@@ -2655,6 +2655,8 @@ func paneShowsStagedDraft(lines []string, m stagedDraftMarker) bool {
 type paneSubmitObservation struct {
 	busy    bool
 	drafted bool
+	// turnRuns is paneShowsRunningTurn. Only observeOwnedPaste sets it.
+	turnRuns bool
 }
 
 // stagedDraftOutcome is the result of recoverStagedDraft.
@@ -3181,7 +3183,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			digest := runtime.NudgePayloadDigest(message)
 			stored = strings.TrimSpace(stored)
 			if err == nil && stored == resetNudgePayload(digest, deliveryID) {
-				delivery.Submit = runtime.NudgeSubmitNotSubmitted
+				delivery.Submit, delivery.AwaitsTurnEnd = runtime.NudgeSubmitNotSubmitted, false
 			} else if ownershipLost || err != nil || (stored != digest && stored != "pending:"+digest && stored != "attached:"+digest) {
 				log.Printf("tmux nudge: cannot retain draft ownership for %q: %v", target, err)
 				delivery.Submit = runtime.NudgeSubmitOwnershipLost
@@ -3273,6 +3275,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	verifySubmit = submitVerifyEligibleFamily(family)
 	waitForRender = family == "claude"
 	idleBeforePaste := false
+	turnBeforePaste := false
 	resumeDraft := false
 	lineReadEmpty := false
 	// pasteOverdue says that an earlier paste of gc was never shown and makes
@@ -3485,6 +3488,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			log.Printf("tmux nudge: target=%q reason=title_unread; a running turn cannot be ruled out: %v", target, err)
 		}
 		idleBeforePaste = !paneContainsBusyIndicator(paneLines) && !titled && err == nil
+		turnBeforePaste = waitForRender && paneShowsRunningTurn(paneLines)
 		lineReadEmpty = observed && draft == ""
 		// A paste or a resumed submit whose Enter lands in a prompt's hook
 		// phase can be queued behind the whole turn. Defer both, after the
@@ -3763,7 +3767,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 					// The paste is seen and kept; a retry finds this owned
 					// draft and sends the submit only, as for an unseen paste.
 					log.Printf("tmux nudge: target=%q digest=%s reason=hook_phase; the paste is in the input line and the hook phase outlasted the wait, no submit sent", target, runtime.NudgePayloadDigest(message))
-					return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitUnconfirmed}, errNudgeAwaitingRender
+					return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitUnconfirmed, AwaitsTurnEnd: t.standsInOwnRow(target)}, errNudgeAwaitingRender
 				}
 				if renderErr != nil {
 					log.Printf("tmux nudge: recording pasted rendering for %q: %v", target, renderErr)
@@ -3906,6 +3910,9 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			recheckBusy := submitted && deliveryID != "" && proof == nudgeSubmitUnreadable
 			if proof == nudgeSubmitStillInLine || recheckBusy {
 				submitted = false
+				// awaitsTurn says that a turn runs around the unchanged paste. One
+				// look can miss it: the signs of a turn go for a moment between tools.
+				awaitsTurn := false
 				// A look that refused a re-send above stopped the re-sends of
 				// this delivery (see lookRefused). The recheck below is not one
 				// of them: it may press Enter once more only after a look of
@@ -3945,12 +3952,14 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 						log.Printf("tmux nudge: target=%q digest=%s reason=prompt_look_refused; submit=%s and a permission prompt is up, no key sent: %v", target, runtime.NudgePayloadDigest(message), refused, retryErr)
 						return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: refused}, retryErr
 					}
-					if retryErr != nil {
+					turnRuns := errors.Is(retryErr, errNudgeTurnRuns)
+					if retryErr != nil && !turnRuns {
 						log.Printf("tmux nudge: rechecking retained paste for %q: %v", target, retryErr)
 					}
 					switch status {
 					case runtime.NudgeSubmitNotSubmitted:
 						proof = nudgeSubmitStillInLine
+						awaitsTurn = turnRuns || (retryErr == nil && turnBeforePaste)
 					case runtime.NudgeSubmitUnconfirmed:
 						if proof == nudgeSubmitUnreadable {
 							return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: status}, nil
@@ -3970,7 +3979,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 				if rendering.draft != recordedDraft {
 					recordErr = t.recordResumedNudgeRendering(target, runtime.NudgePayloadDigest(message), rendering.draft, rendering.clipped)
 				}
-				return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitNotSubmitted}, recordErr
+				return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitNotSubmitted, AwaitsTurnEnd: awaitsTurn && t.standsInOwnRow(target)}, recordErr
 			}
 		}
 		return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: submit}, nil
@@ -5790,6 +5799,10 @@ var (
 	// claudeTurnDoneRe matches the row a finished turn leaves, such as
 	// "✻ Worked for 4s": a glyph, a word, then "for" and its duration.
 	claudeTurnDoneRe = regexp.MustCompile(`^[^\p{L}\p{N}\s] \S+ for [0-9]`)
+	// claudeSpinnerRe matches the row of a running turn, such as
+	// "✶ Stewing… (1h 2m 40s · ↓ 264 tokens)": from column 0, a glyph, what the
+	// turn does ending in "…", then its time.
+	claudeSpinnerRe = regexp.MustCompile(`^[^\p{L}\p{N}\s] .*… \(`)
 )
 
 // paneShowsPromptHookPhase reports whether a busy Claude Code pane's live
@@ -5799,6 +5812,23 @@ var (
 // top frame; the walk up to it stops at a finished turn's row or a
 // transcript row, so text quoting the words is never read.
 func paneShowsPromptHookPhase(lines []string) bool {
+	status, footer := claudeLiveRows(lines)
+	return paneContainsBusyIndicator(footer) && claudeHookPhaseStatusRe.MatchString(status)
+}
+
+// paneShowsRunningTurn reports whether a Claude Code pane's live rows say that
+// a turn runs: the footer, or the spinner just above the composer. Unlike
+// paneContainsBusyIndicator over a whole capture it reads no transcript, which
+// can quote the busy words on an idle pane.
+func paneShowsRunningTurn(lines []string) bool {
+	status, footer := claudeLiveRows(lines)
+	return paneContainsBusyIndicator(footer) || claudeSpinnerRe.MatchString(status)
+}
+
+// claudeLiveRows returns the spinner row just above the composer of a Claude
+// Code pane, if there is one, and the footer rows under it. Both are empty when
+// the composer's frame is not on screen.
+func claudeLiveRows(lines []string) (status string, footer []string) {
 	top, bottom := -1, -1
 	for i := len(lines) - 1; i >= 0 && top < 0; i-- {
 		if !composerFrameBoundary(lines[i]) {
@@ -5810,9 +5840,10 @@ func paneShowsPromptHookPhase(lines []string) bool {
 			top = i
 		}
 	}
-	if top < 0 || !paneContainsBusyIndicator(lines[bottom+1:]) {
-		return false
+	if top < 0 {
+		return "", nil
 	}
+	footer = lines[bottom+1:]
 	read := 0
 	for i := top - 1; i >= 0 && read < claudeStatusRows; i-- {
 		row := strings.TrimRight(lines[i], " \t")
@@ -5822,14 +5853,12 @@ func paneShowsPromptHookPhase(lines []string) bool {
 		read++
 		switch {
 		case strings.HasPrefix(row, "⏺"), strings.HasPrefix(row, "❯"), claudeTurnDoneRe.MatchString(row):
-			return false // a transcript row or a finished turn's row: all above it is transcript
-		case claudeHookPhaseStatusRe.MatchString(row):
-			return true
+			return "", footer // a transcript row or a finished turn's row: all above it is transcript
 		case strings.Contains(row, "… ("):
-			return false // the spinner shows something else
+			return row, footer
 		}
 	}
-	return false
+	return "", footer
 }
 
 // paneContainsBusyIndicator checks captured pane lines for signs that the agent

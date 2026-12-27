@@ -148,6 +148,7 @@ cmd_gc_integration_tests=(
   TestManagedBeadsNativeCLICompatibility
   TestManualStopRealTmuxSessionVanishes
   TestNudgeDeadLetterReplayTmux
+  TestOwnPastesRowQueueTmux
   TestPhase2WorkerCoreRealTransportProof
   TestRigAddIncludeResolvesScopedRegistryPackName
   TestStorageGateRefusesACityServedFromARealEmbeddedWorkspace

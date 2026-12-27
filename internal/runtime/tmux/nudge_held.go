@@ -252,6 +252,11 @@ func ownedPasteShape(stored, shape, draft string) (time.Time, bool) {
 	return time.UnixMilli(at), normalizedNudgeDigest(draft) == parts[3]
 }
 
+// errNudgeTurnRuns accompanies a not-submitted paste that retryRetainedPaste
+// read unchanged in the input line of a pane with a running turn
+// (paneShowsRunningTurn).
+var errNudgeTurnRuns = errors.New("a turn runs and the paste is still in the input line")
+
 // retryRetainedPaste records a timestamped rendering whose departure could
 // not be verified. An empty status means no retry receipt was established.
 // Fence the owner's retry before waiting because Enter can still land.
@@ -327,6 +332,9 @@ func (t *Tmux) retryRetainedPaste(session, target, message, id, draft, prefix st
 		return runtime.NudgeSubmitUnverified, nil
 	}
 	if before.busy {
+		if before.turnRuns {
+			return runtime.NudgeSubmitNotSubmitted, errNudgeTurnRuns
+		}
 		return runtime.NudgeSubmitNotSubmitted, nil
 	}
 	if err := t.submitOwnedPaste(session, target, digest, id, true, look); err != nil {
@@ -339,6 +347,9 @@ func (t *Tmux) retryRetainedPaste(session, target, message, id, draft, prefix st
 		return runtime.NudgeSubmitUnconfirmed, err
 	}
 	if after.drafted {
+		if before.turnRuns || after.turnRuns {
+			return runtime.NudgeSubmitNotSubmitted, errNudgeTurnRuns
+		}
 		return runtime.NudgeSubmitNotSubmitted, nil
 	}
 	if after.busy {
@@ -392,7 +403,7 @@ func (t *Tmux) observeOwnedPaste(target, digest, draft string, read func(string)
 		return paneSubmitObservation{}, fmt.Errorf("composer changed during owned paste recovery")
 	}
 	visible := strings.Split(runtime.RenderPeek(content).Output, "\n")
-	return paneSubmitObservation{busy: paneContainsBusyIndicator(visible), drafted: current.draft != ""}, nil
+	return paneSubmitObservation{busy: paneContainsBusyIndicator(visible), drafted: current.draft != "", turnRuns: paneShowsRunningTurn(visible)}, nil
 }
 
 // submitOwnedPaste sends the submit keys for an owned paste that is still in

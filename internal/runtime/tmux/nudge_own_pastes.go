@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"log"
 	"regexp"
 	"slices"
 	"strconv"
@@ -94,6 +95,17 @@ func (t *Tmux) earlierNudgePastes(ctx context.Context, target string) ([]earlier
 		return nil, fmt.Errorf("reading earlier pastes: %w", err)
 	}
 	return parseEarlierPastes(strings.TrimSpace(value))
+}
+
+// standsInOwnRow reports whether the line shows the current paste, whose
+// rendering is on record, together with earlier pastes of gc: a line that shows
+// it alone has emptied the list (saveNudgeDraftShape).
+func (t *Tmux) standsInOwnRow(target string) bool {
+	earlier, err := t.earlierNudgePastes(context.Background(), target)
+	if err != nil {
+		log.Printf("tmux nudge: target=%q: %v", target, err)
+	}
+	return len(earlier) > 0
 }
 
 // unshownPasteMarks are the marks of a paste that the next one is staged over.

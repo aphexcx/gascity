@@ -3,6 +3,7 @@ package tmux
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -368,6 +369,26 @@ func TestNudgeOwnPastesLeaveTheInputLine(t *testing.T) {
 			}
 			b.wantEachOnce(t, b.drain(t, 10*time.Minute, append(retried(tc.second, tc.first), behind)...), tc.first, tc.second, behind)
 		})
+		inBubble("two pastes/"+tc.name+"/a turn that outlasts the queue's attempts", func(t *testing.T, b *clientBox) {
+			b.overduePaste(t, tc.first, time.Hour)
+			b.stillUntil = time.Now().Add(time.Second)
+			b.runTurn(time.Hour)
+			var marks map[string]string
+			for poll := range 9 {
+				_, d, err := b.deliver(t, tc.second)
+				if cause := d.UnconfirmedSubmitError(t.Name()); err != nil || len(b.pieces) != 2 || !errors.Is(cause, runtime.ErrNudgeNotSubmitted) || !errors.Is(cause, runtime.ErrNudgeAwaitsTurnEnd) {
+					t.Fatalf("poll %d: err=%v cause=%v line=%q; want the row to wait for the turn", poll, err, cause, b.draft)
+				}
+				if poll == 0 {
+					marks = maps.Clone(b.options)
+				} else if !maps.Equal(b.options, marks) {
+					t.Fatalf("poll %d changed the row's marks:\n%v\nwere\n%v", poll, b.options, marks)
+				}
+				<-time.After(15 * time.Second)
+			}
+			b.turnUntil = time.Now()
+			b.wantEachOnce(t, b.drain(t, time.Minute, append(retried(tc.second, tc.first), behind)...), tc.first, tc.second, behind)
+		})
 		inBubble("two pastes/"+tc.name+"/shown in a hook phase that ends in the wait", func(t *testing.T, b *clientBox) {
 			b.overduePaste(t, tc.first, time.Hour)
 			b.stillUntil, b.turnUntil = time.Now().Add(time.Second), time.Now()
@@ -394,6 +415,62 @@ func TestNudgeOwnPastesLeaveTheInputLine(t *testing.T) {
 				b.wantEachOnce(t, b.drain(t, 10*time.Minute, queue...), tc.first, tc.second, behind)
 			})
 		}
+	}
+	// Only a row of gc's pastes in a running turn waits for the end of it. The
+	// queue counts every other unsubmitted paste as a failed attempt.
+	for _, tc := range []struct {
+		name  string
+		row   bool // an earlier paste stands before it
+		set   func(b *clientBox)
+		waits bool
+	}{
+		{"a row in a turn", true, func(b *clientBox) { b.runTurn(time.Hour) }, true},
+		{"a row in a hook phase longer than the wait", true, func(b *clientBox) { b.pasteOpensHookPhase = time.Hour }, true},
+		{"a row in an idle pane that takes no Enter", true, func(b *clientBox) { b.loseEnter = true }, false},
+		{"a row that an interrupt takes out of the line in a turn", true, func(b *clientBox) {
+			b.runTurn(time.Hour)
+			pane, cut := b.tm.exec, false
+			b.tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+				if !cut && b.enters == 2 && slices.Contains(args, "show-options") && args[len(args)-1] == nudgeEarlierPastesOption {
+					cut = true // the delivery has read the line for the last time
+					b.pieces = nil
+					b.options[nudgeDraftPayloadOption] = resetNudgePayload(runtime.NudgePayloadDigest(queuedReminder("queue-B").text), "queue-B")
+				}
+				return pane.execute(args)
+			}}
+		}, false},
+		{"a row in a turn of hours whose footer does not say so", true, func(b *clientBox) {
+			b.loseEnter, b.transcript = true, []string{"✶ Fixing the build… (1h 2m 40s · ↓ 108.6k tokens)", "  ⎿  Tip: a tip"}
+		}, true},
+		{"a row in a turn whose signs are gone at the last looks", true, func(b *clientBox) {
+			b.runTurn(time.Hour)
+			pane := b.tm.exec
+			b.tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+				if b.options[retainedNudgeOption("queue-B")] != "" {
+					b.turnUntil, b.busy = time.Time{}, false
+				}
+				return pane.execute(args)
+			}}
+		}, true},
+		{"a row in an idle pane that takes no Enter and quotes the busy words", true, func(b *clientBox) {
+			b.loseEnter, b.transcript = true, idlePromptQuotingBoth
+		}, false},
+		{"one paste in a turn", false, func(b *clientBox) { b.runTurn(time.Hour) }, false},
+		{"one paste in a hook phase longer than the wait", false, func(b *clientBox) { b.pasteOpensHookPhase = time.Hour }, false},
+	} {
+		inBubble("what waits for the end of a turn/"+tc.name, func(t *testing.T, b *clientBox) {
+			if tc.row {
+				b.overduePaste(t, queuedReminder("queue-A"), time.Hour)
+				b.turnUntil = time.Now()
+				b.settle()
+			}
+			b.stillUntil = time.Now().Add(time.Second)
+			tc.set(b)
+			_, d, err := b.deliver(t, queuedReminder("queue-B"))
+			if cause := d.UnconfirmedSubmitError(t.Name()); err != nil || !errors.Is(cause, runtime.ErrNudgeSubmitUnconfirmed) || errors.Is(cause, runtime.ErrNudgeAwaitsTurnEnd) != tc.waits {
+				t.Fatalf("delivery=%+v err=%v cause=%v; want it unsubmitted, waits=%t", d, err, cause, tc.waits)
+			}
+		})
 	}
 	inBubble("two pastes/two short ones, and only the second's owner comes again", func(t *testing.T, b *clientBox) {
 		first, second := waiting{"", "Run gc hook --claim now."}, waiting{"queue-B", "Finish the turn, then stop."}
