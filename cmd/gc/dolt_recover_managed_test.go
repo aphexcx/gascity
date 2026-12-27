@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -18,8 +19,12 @@ import (
 	"testing/synctest"
 	"time"
 
+	bdpack "github.com/gastownhall/gascity/examples/bd"
 	"github.com/gastownhall/gascity/internal/beads/contract"
+	"github.com/gastownhall/gascity/internal/bootstrap/packs/core"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/orders"
 )
 
 func TestRecoverManagedDoltExistingObserveTimeout(t *testing.T) {
@@ -2155,4 +2160,47 @@ func TestRecoverManagedDoltClientFaultAfterRestartKeepsTheNewServer(t *testing.T
 		t.Fatalf("calls=%q report=%+v err=%v, want the new server kept and the client's error", calls, report, err)
 	}
 	f.checkNoStreak(t)
+}
+
+// The provider runs a recovery in its own process group, so a recovery goes on
+// when the order that began it is ended. The order must not end first: it would
+// report a failure for a store that is about to come back.
+func TestBeadsHealthOrderOutlastsTheRecoveryItStarts(t *testing.T) {
+	data, err := core.PackFS.ReadFile("orders/beads-health.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	order, err := orders.Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	script, err := bdpack.PackFS.ReadFile("assets/scripts/gc-beads-bd.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// recover-managed gives the start of the new server the time it was given itself.
+	given := regexp.MustCompile(`dolt-state recover-managed .*--timeout-ms ([0-9]+) `).FindSubmatch(script)
+	if given == nil {
+		t.Fatal("gc-beads-bd.sh no longer gives recover-managed its time in milliseconds")
+	}
+	startLimit, err := time.ParseDuration(string(given[1]) + "ms")
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovery := managedDoltSQLCommandTimeout + managedDoltSlowQueryLimit + // the queries before the stop
+		config.DefaultDoltStopTimeout + startLimit
+	if limit := providerOpTimeout("recover"); recovery >= limit {
+		t.Errorf("the recovery of a hung server can take %s, the provider ends it after %s", recovery, limit)
+	}
+	for _, course := range []struct {
+		name string
+		time time.Duration
+	}{
+		{"a hung server at the default settings", 2*managedDoltSQLCommandTimeout + recovery + beadsScopesReadyTimeout}, // the check asks twice
+		{"every step at the provider's own limit", providerOpTimeout("health") + providerOpTimeout("recover") + beadsScopesReadyTimeout},
+	} {
+		if got := order.TimeoutOrDefault(); got <= course.time {
+			t.Errorf("%s takes %s, the order ends after %s", course.name, course.time, got)
+		}
+	}
 }
