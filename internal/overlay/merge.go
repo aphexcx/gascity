@@ -6,8 +6,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
+	"slices"
+	"strings"
 )
+
+// GCBinGuard is the clause managed hook lines carry in front of a call of
+// "${GC_BIN:-gc}". It drops a GC_BIN that cannot be run, so the gc on PATH
+// answers and the hook does not end on a dead path.
+const GCBinGuard = `{ [ -x "${GC_BIN:-}" ] || unset GC_BIN; } && `
 
 // mergeablePaths is the set of relative paths that get JSON-level merge
 // instead of file-level overwrite when both base and overlay exist.
@@ -85,6 +93,8 @@ func WithWrapBareHooks() MergeOption {
 //     1. "matcher" key → identity is the matcher value
 //     2. "command" key → identity is "cmd:<value>"
 //     3. "bash" key → identity is "bash:<value>"
+//     For both, a base line that differs from an overlay line only by the
+//     missing GCBinGuard counts as that line and is replaced.
 //     4. nested "hooks" array (Claude/Gemini wrapper shape with no top-level
 //     matcher/command) → identity is "inner:<canonical inner hooks>", so an
 //     overlay re-projecting an already-present command is a no-op instead of
@@ -204,6 +214,8 @@ func mergeHooksMap(base, over map[string]any) map[string]any {
 // Entries with the same identity → overlay replaces base in-place.
 // New entries → appended.
 func mergeHookArray(base, over []any) []any {
+	base, _ = guardLines(base, over)
+
 	// Build ordered result starting from base entries.
 	result := make([]any, len(base))
 	copy(result, base)
@@ -240,6 +252,87 @@ func mergeHookArray(base, over []any) []any {
 		}
 	}
 	return result
+}
+
+// GuardInstalledLines returns the installed hook document with GCBinGuard in
+// each line that current carries with the guard and installed still carries
+// without it. Only the text of such a line changes. It reports whether there
+// was one.
+func GuardInstalledLines(installed, current []byte) ([]byte, bool, error) {
+	doc, err := parseSettingsObject("installed", installed, errBaseNotObject)
+	if err != nil {
+		return nil, false, err
+	}
+	currentDoc, err := parseSettingsObject("current", current, errOverlayNotObject)
+	if err != nil {
+		return nil, false, err
+	}
+	hooks := toMapStringAny(doc["hooks"])
+	changed := false
+	for event, v := range toMapStringAny(currentDoc["hooks"]) {
+		currentEntries, okCurrent := toSliceAny(v)
+		entries, ok := toSliceAny(hooks[event])
+		if !ok || !okCurrent {
+			continue
+		}
+		if guarded, did := guardLines(entries, currentEntries); did {
+			hooks[event] = guarded
+			changed = true
+		}
+	}
+	if !changed {
+		return installed, false, nil
+	}
+	out, err := MarshalCanonicalJSON(doc)
+	if err != nil {
+		return nil, false, fmt.Errorf("guarding installed hook lines: marshaling result: %w", err)
+	}
+	return out, true, nil
+}
+
+// guardLines returns base with the guarded text of each "command" or "bash"
+// line that over carries with GCBinGuard and base still carries without it, and
+// reports whether base had one. The guarded line stands once: where base has it
+// already, the unguarded one goes.
+func guardLines(base, over []any) ([]any, bool) {
+	changed := false
+	for _, entry := range over {
+		m, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, key := range []string{"command", "bash"} {
+			guarded, ok := m[key].(string)
+			if !ok || !strings.Contains(guarded, GCBinGuard) {
+				continue
+			}
+			unguarded := strings.Replace(guarded, GCBinGuard, "", 1)
+			present := slices.ContainsFunc(base, func(e any) bool { return hasLine(e, key, guarded) })
+			kept := make([]any, 0, len(base))
+			for _, e := range base {
+				if !hasLine(e, key, unguarded) {
+					kept = append(kept, e)
+					continue
+				}
+				changed = true
+				if present {
+					continue
+				}
+				present = true
+				line := maps.Clone(e.(map[string]any))
+				line[key] = guarded
+				kept = append(kept, line)
+			}
+			base = kept
+		}
+	}
+	return base, changed
+}
+
+// hasLine reports whether entry is a hook entry whose key holds line.
+func hasLine(entry any, key, line string) bool {
+	m, ok := entry.(map[string]any)
+	return ok && m[key] == line
 }
 
 // hookEntryKey extracts the identity key from a hook entry.

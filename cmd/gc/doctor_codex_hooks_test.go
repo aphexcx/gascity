@@ -1,9 +1,11 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -19,7 +21,7 @@ func TestCodexHooksDriftCheckReportsManagedMissingPreCompact(t *testing.T) {
     "SessionStart": [{
       "hooks": [{
         "type": "command",
-        "command": "export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && \"${GC_BIN:-gc}\" prime --hook --hook-format codex"
+        "command": "export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && { [ -x \"${GC_BIN:-}\" ] || unset GC_BIN; } && \"${GC_BIN:-gc}\" prime --hook --hook-format codex"
       }]
     }]
   }
@@ -43,13 +45,13 @@ func TestCodexHooksDriftCheckPassesCurrentHooks(t *testing.T) {
     "SessionStart": [{
       "hooks": [{
         "type": "command",
-        "command": "export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart \"${GC_BIN:-gc}\" --city %s prime --hook --hook-format codex"
+        "command": "export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && { [ -x \"${GC_BIN:-}\" ] || unset GC_BIN; } && GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart \"${GC_BIN:-gc}\" --city %s prime --hook --hook-format codex"
       }]
     }],
     "PreCompact": [{
       "hooks": [{
         "type": "command",
-        "command": "export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && \"${GC_BIN:-gc}\" --city %s handoff --auto --hook-format codex \"context cycle\""
+        "command": "export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && { [ -x \"${GC_BIN:-}\" ] || unset GC_BIN; } && \"${GC_BIN:-gc}\" --city %s handoff --auto --hook-format codex \"context cycle\""
       }]
     }]
   }
@@ -60,6 +62,138 @@ func TestCodexHooksDriftCheckPassesCurrentHooks(t *testing.T) {
 
 	if result.Status != doctor.StatusOK {
 		t.Fatalf("status = %v, want ok; message=%s", result.Status, result.Message)
+	}
+}
+
+// A line that calls gc by GC_BIN without the guard is one an older gc wrote. The
+// check reports the file, and its fix gives each line the guard, once.
+func TestCodexHooksDriftCheckGuardsGCBinLines(t *testing.T) {
+	dir := t.TempDir()
+	city := shellquote.Quote(dir)
+	writeCodexHooksForDoctorTest(t, dir, fmt.Sprintf(`{
+  "hooks": {
+    "SessionStart": [{
+      "matcher": "startup",
+      "hooks": [{
+        "type": "command",
+        "command": "export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart \"${GC_BIN:-gc}\" --city %s prime --hook --hook-format codex"
+      }]
+    }],
+    "PreCompact": [{
+      "matcher": "",
+      "hooks": [{
+        "type": "command",
+        "command": "export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && \"${GC_BIN:-gc}\" --city %s handoff --auto --hook-format codex \"context cycle\""
+      }]
+    }]
+  }
+}`, city, city))
+
+	check := newCodexHooksDriftCheck(dir, []string{dir})
+	if result := check.Run(&doctor.CheckContext{}); result.Status != doctor.StatusWarning {
+		t.Fatalf("status = %v, want warning; message=%s", result.Status, result.Message)
+	}
+	if err := check.Fix(&doctor.CheckContext{}); err != nil {
+		t.Fatalf("Fix: %v", err)
+	}
+	if result := check.Run(&doctor.CheckContext{}); result.Status != doctor.StatusOK {
+		t.Fatalf("status after fix = %v, want ok; message=%s", result.Status, result.Message)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, ".codex", "hooks.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(data), `{ [ -x \"${GC_BIN:-}\" ] || unset GC_BIN; } && `); got != 2 {
+		t.Fatalf("the fixed file has %d guards, want one for each of its two lines:\n%s", got, data)
+	}
+}
+
+// The file is current but for the guard, and a person chose when its SessionStart
+// groups run: they gave one another matcher and a command of their own, and added
+// a second one like it. The fix puts the guard into gc's lines and leaves every
+// matcher and every other command alone.
+func TestCodexHooksDriftCheckFixKeepsAPersonsGroups(t *testing.T) {
+	const mine = `./notes.sh --when "$PWD" && echo 'a > b'`
+	type hookLine struct {
+		Type    string `json:"type"`
+		Command string `json:"command"`
+	}
+	type group struct {
+		Matcher string     `json:"matcher"`
+		Hooks   []hookLine `json:"hooks"`
+	}
+	for _, tc := range []struct {
+		name     string
+		matchers []string
+		sibling  bool
+	}{
+		{"a matcher and a command beside gc's", []string{"resume"}, true},
+		{"two groups that differ in their matcher", []string{"resume", "clear"}, true},
+		{"two groups with gc's line alone", []string{"resume", "clear"}, false},
+		{"gc's matcher, with a command beside gc's", []string{""}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			line := func(guard, call string) string {
+				return `export PATH="$PATH:$HOME/go/bin:$HOME/.local/bin" && ` + guard + call
+			}
+			prime := `GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart "${GC_BIN:-gc}" --city ` + shellquote.Quote(dir) + ` prime --hook --hook-format codex`
+			cycle := `"${GC_BIN:-gc}" --city ` + shellquote.Quote(dir) + ` handoff --auto --hook-format codex "context cycle"`
+			groups := func(guard string) map[string][]group {
+				var starts []group
+				for _, matcher := range tc.matchers {
+					g := group{Matcher: matcher, Hooks: []hookLine{{"command", line(guard, prime)}}}
+					if tc.sibling {
+						g.Hooks = append(g.Hooks, hookLine{"command", mine})
+					}
+					starts = append(starts, g)
+				}
+				return map[string][]group{
+					"SessionStart": starts,
+					"PreCompact":   {{Hooks: []hookLine{{"command", line(guard, cycle)}}}},
+				}
+			}
+			before, err := json.Marshal(map[string]any{"hooks": groups("")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeCodexHooksForDoctorTest(t, dir, string(before))
+
+			check := newCodexHooksDriftCheck(dir, []string{dir})
+			if result := check.Run(&doctor.CheckContext{}); result.Status != doctor.StatusWarning {
+				t.Fatalf("status = %v, want warning; message=%s", result.Status, result.Message)
+			}
+			if err := check.Fix(&doctor.CheckContext{}); err != nil {
+				t.Fatalf("Fix: %v", err)
+			}
+			fixed, err := os.ReadFile(filepath.Join(dir, ".codex", "hooks.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got struct {
+				Hooks map[string][]group `json:"hooks"`
+			}
+			if err := json.Unmarshal(fixed, &got); err != nil {
+				t.Fatal(err)
+			}
+			if want := groups(`{ [ -x "${GC_BIN:-}" ] || unset GC_BIN; } && `); !reflect.DeepEqual(got.Hooks, want) {
+				t.Fatalf("the fixed file\n got:  %+v\n want: %+v", got.Hooks, want)
+			}
+
+			if result := check.Run(&doctor.CheckContext{}); result.Status != doctor.StatusOK {
+				t.Fatalf("status after fix = %v, want ok; message=%s", result.Status, result.Message)
+			}
+			if err := check.Fix(&doctor.CheckContext{}); err != nil {
+				t.Fatalf("second Fix: %v", err)
+			}
+			again, err := os.ReadFile(filepath.Join(dir, ".codex", "hooks.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(again) != string(fixed) {
+				t.Fatalf("a second fix changed the file\n before: %s\n after:  %s", fixed, again)
+			}
+		})
 	}
 }
 
@@ -91,7 +225,7 @@ func TestCodexHooksDriftCheckFixUpgradesManagedHooks(t *testing.T) {
     "SessionStart": [{
       "hooks": [{
         "type": "command",
-        "command": "export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && \"${GC_BIN:-gc}\" prime --hook --hook-format codex"
+        "command": "export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && { [ -x \"${GC_BIN:-}\" ] || unset GC_BIN; } && \"${GC_BIN:-gc}\" prime --hook --hook-format codex"
       }]
     }]
   }
@@ -136,7 +270,7 @@ func TestCodexHooksDriftCheckFixBindsAgentWorkDirToCityRoot(t *testing.T) {
     "SessionStart": [{
       "hooks": [{
         "type": "command",
-        "command": "export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && \"${GC_BIN:-gc}\" prime --hook --hook-format codex"
+        "command": "export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && { [ -x \"${GC_BIN:-}\" ] || unset GC_BIN; } && \"${GC_BIN:-gc}\" prime --hook --hook-format codex"
       }]
     }]
   }
@@ -170,13 +304,13 @@ func TestCodexHooksDriftCheckReportsManagedWrongCityBinding(t *testing.T) {
     "SessionStart": [{
       "hooks": [{
         "type": "command",
-        "command": "export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart \"${GC_BIN:-gc}\" --city /old/city prime --hook --hook-format codex"
+        "command": "export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && { [ -x \"${GC_BIN:-}\" ] || unset GC_BIN; } && GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart \"${GC_BIN:-gc}\" --city /old/city prime --hook --hook-format codex"
       }]
     }],
     "PreCompact": [{
       "hooks": [{
         "type": "command",
-        "command": "export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && \"${GC_BIN:-gc}\" --city /old/city handoff --auto --hook-format codex \"context cycle\""
+        "command": "export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && { [ -x \"${GC_BIN:-}\" ] || unset GC_BIN; } && \"${GC_BIN:-gc}\" --city /old/city handoff --auto --hook-format codex \"context cycle\""
       }]
     }]
   }
@@ -196,13 +330,13 @@ func TestCodexHooksDriftCheckFixRebindsManagedWrongCityBinding(t *testing.T) {
     "SessionStart": [{
       "hooks": [{
         "type": "command",
-        "command": "export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart \"${GC_BIN:-gc}\" --city /old/city prime --hook --hook-format codex"
+        "command": "export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && { [ -x \"${GC_BIN:-}\" ] || unset GC_BIN; } && GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart \"${GC_BIN:-gc}\" --city /old/city prime --hook --hook-format codex"
       }]
     }],
     "PreCompact": [{
       "hooks": [{
         "type": "command",
-        "command": "export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && \"${GC_BIN:-gc}\" --city /old/city handoff --auto --hook-format codex \"context cycle\""
+        "command": "export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && { [ -x \"${GC_BIN:-}\" ] || unset GC_BIN; } && \"${GC_BIN:-gc}\" --city /old/city handoff --auto --hook-format codex \"context cycle\""
       }]
     }]
   }
