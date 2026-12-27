@@ -65,6 +65,11 @@ func TestCloseGuardAsksAboutTheRootACloseCompletes(t *testing.T) {
 		"a step below another step": {func(beads map[string]testFakeBdRecord) {
 			changeRecord("t-last", func(r *testFakeBdRecord) { r.Parent = "t-done" })(beads)
 		}, []string{"close", "t-last"}},
+		"a root with a blocker, which gc then closes by force": {func(beads map[string]testFakeBdRecord) {
+			changeRecord("t-root", func(r *testFakeBdRecord) { r.BlockedBy = []string{"t-other"} })(beads)
+			changeRecord("t-last", func(r *testFakeBdRecord) { r.Metadata[beadmeta.RootBeadIDMetadataKey] = "t-root" })(beads)
+			beads["t-other"] = makeFakeWorkRecord("t-other", "open", "", "")
+		}, []string{"close", "t-last"}},
 		"steps gc knows by the root they name": {onlyByMetadata, []string{"update", "t-last", "--status=closed"}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -137,6 +142,18 @@ func TestCloseGuardLeavesARootThatStaysOpenAlone(t *testing.T) {
 			}
 		})
 	}
+	t.Run("a last step that bd refuses to close", func(t *testing.T) {
+		state := moleculeState(changeRecord("t-last", func(r *testFakeBdRecord) { r.BlockedBy = []string{"t-other"} }))
+		state.Beads["t-other"] = makeFakeWorkRecord("t-other", "open", "", "")
+		env := setupCommentNoticeCity(t, true, state)
+		code, stderr := env.bdAs(t, "sess-worker", "worker", "close", "t-last")
+		if code != 1 || !strings.Contains(stderr, "is blocked by [t-other]") || strings.Contains(stderr, "not closed") {
+			t.Errorf("close = %d, want bd's own refusal; stderr=%q", code, stderr)
+		}
+		if root, got := env.loadState(t).Beads["t-root"].Status, env.shownRecord(t, "t-root"); root != "in_progress" || got != "" {
+			t.Errorf("the root is %s and gc.comments_shown on it %q, want it open and nothing recorded", root, got)
+		}
+	})
 	t.Run("a root with nothing unseen, whose steps are then not read", func(t *testing.T) {
 		state := moleculeState(nil)
 		delete(state.Comments, "t-root")

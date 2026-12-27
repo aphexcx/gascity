@@ -262,24 +262,31 @@ func (l *commentLedger) comments(ticketID string) ([]bdComment, error) {
 	return comments, nil
 }
 
-// revision reads a ticket's optimistic-concurrency token, "" when this bd
-// prints none.
-func (l *commentLedger) revision(ticketID string) (string, error) {
+// bdCloseState is what bd judges a close by and beads.Bead does not carry.
+type bdCloseState struct {
+	Revision   bdCommentID `json:"revision"` // the optimistic-concurrency token, "" when this bd prints none
+	Pinned     bool        `json:"pinned"`
+	IsTemplate bool        `json:"is_template"`
+	DependsOn  []struct {
+		ID   string `json:"id"`
+		Type string `json:"dependency_type"`
+	} `json:"dependencies"`
+}
+
+func (l *commentLedger) closeState(ticketID string) (bdCloseState, error) {
 	out, err := l.run("show", "--json", ticketID)
 	if err != nil {
-		return "", fmt.Errorf("reading the revision of %s: %w", ticketID, err)
+		return bdCloseState{}, fmt.Errorf("reading the state of %s: %w", ticketID, err)
 	}
 	start := bytes.IndexByte(out, '[')
 	if start < 0 {
-		return "", nil
+		return bdCloseState{}, nil
 	}
-	var rows []struct {
-		Revision bdCommentID `json:"revision"`
-	}
+	var rows []bdCloseState
 	if err := json.Unmarshal(out[start:], &rows); err != nil || len(rows) != 1 {
-		return "", err
+		return bdCloseState{}, err
 	}
-	return string(rows[0].Revision), nil
+	return rows[0], nil
 }
 
 // commentTicket is a ticket's live row and the way to write a gc.* key on that

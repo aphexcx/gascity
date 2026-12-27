@@ -27,10 +27,10 @@ type completableRoot struct {
 // refuseCompletedRoots asks about the roots that closing these tickets closes
 // too, as guardClose does about the tickets, and reports whether the close is
 // refused. A root the caller does not hold is never asked about.
-func (l *commentLedger) refuseCompletedRoots(closing map[string]beads.Bead, byClose bool, caller *commentCaller, stderr io.Writer) bool {
-	refused, asked := false, map[string]bool{}
+func (l *commentLedger) refuseCompletedRoots(rules *bdCloseRules, caller *commentCaller, stderr io.Writer) bool {
+	refused, asked, closing := false, map[string]bool{}, rules.tickets
 	for _, id := range slices.Sorted(maps.Keys(closing)) {
-		roots, err := l.completableRoots(closing[id], byClose)
+		roots, err := l.completableRoots(closing[id], rules.closing.byClose)
 		if err != nil {
 			printUnverifiedClose(id, err, closeAgainOrForce, stderr)
 			refused = true
@@ -47,12 +47,18 @@ func (l *commentLedger) refuseCompletedRoots(closing map[string]beads.Bead, byCl
 				if err != nil || !slices.ContainsFunc(comments, func(c bdComment) bool { return !seen[c.ID] }) {
 					return comments, err
 				}
-				if complete, err := l.completes(closing, root); err != nil || !complete {
+				landing, err := rules.landing()
+				if err != nil {
+					return nil, err
+				}
+				if complete, err := l.completes(landing, root); err != nil || !complete {
 					return nil, err // it stays open
 				}
 				return comments, nil
 			}
-			if caller.refuseUnseen(root.commentTicket, read, closeAgainOrForce, stderr) {
+			// Not asked whether bd refuses the root: gc's own autoclose closes by
+			// force the root of a molecule that gc made.
+			if caller.refuseUnseen(root.commentTicket, read, nil, closeAgainOrForce, stderr) {
 				fmt.Fprintf(stderr, "%s is the root of the molecule of %s and closes with its last step\n", root.ID, id) //nolint:errcheck // best-effort stderr
 				refused = true
 			}
