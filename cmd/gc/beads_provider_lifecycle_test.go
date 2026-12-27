@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -12715,6 +12716,35 @@ func TestHealthBeadsProviderCooldownDuringLifecycle(t *testing.T) {
 	}
 }
 
+// gcProcess is what one gc process remembers of its own recovers. Processes
+// share the city on disk and nothing else.
+type gcProcess struct{ recovers *sync.Map }
+
+func newGCProcess() gcProcess { return gcProcess{recovers: &sync.Map{}} }
+
+// do runs f in the process.
+func (p gcProcess) do(f func()) {
+	others := ownProviderRecovers
+	ownProviderRecovers = p.recovers
+	defer func() { ownProviderRecovers = others }()
+	f()
+}
+
+// recordCityServer records pid as the city's managed Dolt server. The test
+// process is one to the real ownership check while it works in the city's data
+// directory.
+func recordCityServer(t *testing.T, city string, pid int) {
+	t.Helper()
+	dataDir := filepath.Join(city, ".beads", "dolt")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeRecoveryRuntimeState(t, city, pid, reserveRandomTCPPort(t))
+	t.Chdir(dataDir)
+}
+
+// The pause on disk protects the server that the last repair brought, so each
+// row has one that lives, and each check is a process of its own.
 func TestHealthBeadsProviderDiskCooldown(t *testing.T) {
 	for _, tc := range []struct {
 		state string
@@ -12729,6 +12759,11 @@ func TestHealthBeadsProviderDiskCooldown(t *testing.T) {
 			city := t.TempDir()
 			writeMinimalCityToml(t, city)
 			log := writeBreakerAwarePreflightFakes(t, city, "unhealthy")
+			recordCityServer(t, city, os.Getpid())
+			check := func() {
+				// Only the provider calls matter here. Publication can fail on the fake.
+				newGCProcess().do(func() { _ = healthBeadsProviderContext(context.Background(), city, false) })
+			}
 			path := filepath.Join(filepath.Dir(providerManagedDoltStatePath(city)), "last-recover")
 			now := time.Unix(1_700_000_000, 0).UTC()
 			oldNow, oldCooldown := providerRecoverNow, providerRecoverCooldown
@@ -12737,10 +12772,8 @@ func TestHealthBeadsProviderDiskCooldown(t *testing.T) {
 			t.Cleanup(func() {
 				providerRecoverNow, providerRecoverCooldown = oldNow, oldCooldown
 			})
-			// Only the provider calls matter here. Publication can fail on the fake.
-			_ = healthBeadsProviderContext(context.Background(), city, false)
-			// Each call starts with no in-memory recovery state. Verify the only
-			// handoff between them, including the first attempt's timestamp.
+			check()
+			// The file is the only handoff between the checks.
 			stamp, err := os.ReadFile(path)
 			if err != nil || strings.TrimSpace(string(stamp)) != now.Format(time.RFC3339Nano) {
 				t.Fatalf("first attempt timestamp = %q, %v, want %v", stamp, err, now)
@@ -12760,7 +12793,7 @@ func TestHealthBeadsProviderDiskCooldown(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			_ = healthBeadsProviderContext(context.Background(), city, false)
+			check()
 			if tc.state == "future" {
 				stamp, err := os.ReadFile(path)
 				if err != nil || strings.TrimSpace(string(stamp)) != now.Format(time.RFC3339Nano) {
@@ -12768,7 +12801,7 @@ func TestHealthBeadsProviderDiskCooldown(t *testing.T) {
 				}
 			}
 			now = now.Add(30 * time.Second)
-			_ = healthBeadsProviderContext(context.Background(), city, false)
+			check()
 			data, err := os.ReadFile(log)
 			if err != nil {
 				t.Fatal(err)
@@ -12778,6 +12811,130 @@ func TestHealthBeadsProviderDiskCooldown(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Another process may repair at once when no server lives that the last repair
+// brought. The one that made that repair waits out the cooldown.
+func TestHealthBeadsProviderPauseProtectsOnlyALivingServer(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// brought prepares what the first repair leaves behind.
+		brought     func(t *testing.T, city string)
+		wantOther   bool // another process repairs within the cooldown
+		serverDies  bool // then the server ends, still within the cooldown
+		futureStamp bool // the clock was set back after the first repair
+	}{
+		{name: "the repair failed", wantOther: true},
+		{name: "the repair failed, clock set back", wantOther: true, futureStamp: true},
+		{name: "its server lives", brought: func(t *testing.T, city string) {
+			recordCityServer(t, city, os.Getpid())
+		}},
+		{name: "its server dies", serverDies: true, brought: func(t *testing.T, city string) {
+			recordCityServer(t, city, os.Getpid())
+		}},
+		{name: "another program has the server's pid", wantOther: true, brought: func(t *testing.T, city string) {
+			recordCityServer(t, city, os.Getpid())
+			t.Chdir(city)
+		}},
+		{name: "the recorded pid cannot be judged", brought: func(t *testing.T, city string) {
+			recordCityServer(t, city, os.Getpid())
+			fakePS(t, 100, "")
+			t.Chdir(city)
+		}},
+		{name: "the record cannot be read", brought: func(t *testing.T, city string) {
+			// Reading a directory fails for every user, root included.
+			if err := os.MkdirAll(providerManagedDoltStatePath(city), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			city := t.TempDir()
+			writeMinimalCityToml(t, city)
+			log := writeBreakerAwarePreflightFakes(t, city, "unhealthy")
+			now := time.Unix(1_700_000_000, 0).UTC()
+			oldNow := providerRecoverNow
+			providerRecoverNow = func() time.Time { return now }
+			t.Cleanup(func() { providerRecoverNow = oldNow })
+			recovers := 0
+			// repairs reports whether a health check in p repairs, seconds after the first repair.
+			repairs := func(p gcProcess, seconds time.Duration) bool {
+				t.Helper()
+				now = time.Unix(1_700_000_000, 0).UTC().Add(seconds * time.Second)
+				// Only the provider calls matter here. Publication can fail on the fake.
+				p.do(func() { _ = healthBeadsProviderContext(context.Background(), city, false) })
+				data, err := os.ReadFile(log)
+				if err != nil {
+					t.Fatal(err)
+				}
+				before := recovers
+				_, recovers = countOps(strings.Fields(string(data)), "health", "recover")
+				return recovers > before
+			}
+
+			first, other := newGCProcess(), newGCProcess()
+			if !repairs(first, 0) {
+				t.Fatal("the first repair of a new city was refused")
+			}
+			if tc.brought != nil {
+				tc.brought(t, city)
+			}
+			if tc.futureStamp {
+				stamp := filepath.Join(filepath.Dir(providerManagedDoltStatePath(city)), "last-recover")
+				if err := os.WriteFile(stamp, []byte(now.Add(time.Hour).Format(time.RFC3339Nano)), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := repairs(other, 5); got != tc.wantOther {
+				t.Errorf("another process repaired after 5 s: %t, want %t", got, tc.wantOther)
+			}
+			if tc.serverDies {
+				recordCityServer(t, city, deadPID(t))
+				if !repairs(other, 10) {
+					t.Error("another process was refused although the server is gone again")
+				}
+			}
+			if repairs(first, 29) {
+				t.Error("the first process repaired twice within the cooldown")
+			}
+			if !tc.serverDies && !tc.wantOther && repairs(other, 29) {
+				t.Error("another process repaired beside a living server within the cooldown")
+			}
+			if !repairs(first, 60) {
+				t.Error("the first process was refused after the cooldown")
+			}
+		})
+	}
+}
+
+// A process whose reservation could not be written has only its own memory.
+func TestReserveProviderRecoverRemembersWhatItCannotWrite(t *testing.T) {
+	city := t.TempDir()
+	now := time.Unix(1_700_000_000, 0).UTC()
+	oldNow := providerRecoverNow
+	providerRecoverNow = func() time.Time { return now }
+	t.Cleanup(func() { providerRecoverNow = oldNow })
+	// A folder that is not empty takes the file's place for every user, root included.
+	stamp := filepath.Join(filepath.Dir(providerManagedDoltStatePath(city)), "last-recover")
+	if err := os.MkdirAll(filepath.Join(stamp, "full"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	newGCProcess().do(func() {
+		if !reserveProviderRecover(city) {
+			t.Fatal("no reservation in a new city")
+		}
+		if err := os.RemoveAll(stamp); err != nil { // As after a write to a full disk.
+			t.Fatal(err)
+		}
+		now = now.Add(29 * time.Second)
+		if reserveProviderRecover(city) {
+			t.Error("the process repairs again within the cooldown")
+		}
+		now = now.Add(time.Second)
+		if !reserveProviderRecover(city) {
+			t.Error("the process is refused after the cooldown")
+		}
+	})
 }
 
 // A process of one city can check another. The provider's own recover runs on

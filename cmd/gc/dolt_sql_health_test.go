@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -645,5 +646,157 @@ func TestManagedDoltQueryProbeWithinKeepsItsLimit(t *testing.T) {
 	err := managedDoltQueryProbeWithin("127.0.0.1", "3311", "root", 50*time.Millisecond)
 	if !recoveryProbeTimedOut(err) || !strings.Contains(err.Error(), "timed out after 50ms") {
 		t.Fatalf("query probe = %v, want its own limit of 50ms", err)
+	}
+}
+
+// closedFolderWarning is what the dolt client writes to standard error for each
+// folder below its working directory that it may not read. The answer on
+// standard output is right all the same, and the exit code is 0.
+func closedFolderWarning(folder string) string {
+	return `time="2026-01-02T03:04:05Z" level=warning msg="failed to load database configuration at ` + folder +
+		` with error: loading local config \".dolt/config.json\": open ` + folder + `/.dolt/config.json: permission denied"`
+}
+
+// putWarningDoltOnPath puts a dolt program first on PATH that runs body, a
+// shell script in which warn writes the client's warning about folder.
+func putWarningDoltOnPath(t *testing.T, folder, body string) {
+	t.Helper()
+	warning := filepath.Join(t.TempDir(), "warning")
+	if err := os.WriteFile(warning, []byte(closedFolderWarning(folder)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	binDir := t.TempDir()
+	writeFakeDoltSQLBinary(t, binDir, "", "#!/bin/sh\nwarn() { cat '"+warning+"' >&2; }\n"+body)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("GC_DOLT_PASSWORD", "")
+}
+
+// gc may be started anywhere, so also in a home with a folder it may not read.
+func TestManagedDoltHealthCheckBesideAClosedFolder(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("no folder is closed to root")
+	}
+	_, port, _, cleanup := startRealDoltServer(t, filepath.Join(t.TempDir(), "hq"), "")
+	defer cleanup()
+	for _, tc := range []struct {
+		name string
+		mode os.FileMode
+	}{
+		{"open folder", 0o755},
+		{"closed folder", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			folder := filepath.Join(home, "folder")
+			if err := os.Mkdir(folder, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(folder, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(folder, 0o755) })
+			t.Chdir(home)
+
+			report, err := managedDoltHealthCheck("127.0.0.1", strconv.Itoa(port), "root", true)
+			if err != nil || !report.QueryReady || report.ReadOnly != "false" || report.ConnectionCount == "" {
+				t.Errorf("health check = %+v, %v, want a writable server and its connection count", report, err)
+			}
+			if db, err := managedDoltSelectUserDatabase("127.0.0.1", strconv.Itoa(port), "root"); err != nil || db != "hq" {
+				t.Errorf("first user database = %q, %v, want hq", db, err)
+			}
+		})
+	}
+}
+
+// A warning can come before the answer or after it. It is no part of it.
+func TestManagedDoltAnswerIsStandardOutputAlone(t *testing.T) {
+	for _, tc := range []struct {
+		name, answer, want string
+		read               func() (string, error)
+	}{
+		{"databases", "Database\nhq\ninformation_schema\nmysql\n", "hq", func() (string, error) {
+			return managedDoltSelectUserDatabase("127.0.0.1", "3307", "root")
+		}},
+		{"connection count", "cnt\n7\n", "7", func() (string, error) {
+			return managedDoltConnectionCount("127.0.0.1", "3307", "root")
+		}},
+		{"data directory", "@@datadir\n/srv/dolt\n", "/srv/dolt", func() (string, error) {
+			return managedDoltServingDataDir(t.Context(), "3307")
+		}},
+		{"dirty tables", "cnt\n3\n", "3", func() (string, error) {
+			n, err := managedDoltDirtyTableCount("127.0.0.1", "3307", "root", "hq")
+			return strconv.Itoa(n), err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			answer := filepath.Join(t.TempDir(), "answer")
+			if err := os.WriteFile(answer, []byte(tc.answer), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			putWarningDoltOnPath(t, "/home/alice/closed", "warn\ncat '"+answer+"'\nwarn\n")
+			if got, err := tc.read(); err != nil || got != tc.want {
+				t.Fatalf("read %q, %v, want %q", got, err, tc.want)
+			}
+		})
+	}
+}
+
+// A client that failed is quoted with all it wrote.
+func TestManagedDoltErrorHoldsBothOutputs(t *testing.T) {
+	const refused = "dial tcp 127.0.0.1:3307: connect: connection refused"
+	for _, tc := range []struct {
+		name, body string
+		wantTime   bool
+		wantErrno  syscall.Errno
+	}{
+		{"exit code", "exit 1\n", false, 0},
+		{"time limit", "exec sleep 60\n", true, 0},
+		// The warning's own "permission denied" is about a folder, not the dial.
+		{"refused", "echo '" + refused + "' >&2\nexit 1\n", false, 0},
+		{"client cannot dial", "echo \"dial tcp 127.0.0.1:3307: connect: " + syscall.EADDRNOTAVAIL.Error() + "\" >&2\nexit 1\n", false, syscall.EADDRNOTAVAIL},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			putWarningDoltOnPath(t, "/home/alice/closed", "warn\necho 'half an answer'\n"+tc.body)
+			limit := hangBudget
+			if tc.wantTime {
+				limit = managedDoltSQLCommandTimeout
+			}
+			out, err := runManagedDoltSQLWithin(t.Context(), limit, "127.0.0.1", "3307", "root", "-q", "SELECT 1")
+			if out != "" || err == nil || !strings.Contains(err.Error(), "half an answer") || !strings.Contains(err.Error(), closedFolderWarning("/home/alice/closed")) {
+				t.Fatalf("got %q, %v, want an error with the words of both outputs", out, err)
+			}
+			if errors.Is(err, context.DeadlineExceeded) != tc.wantTime {
+				t.Errorf("err = %v, want a time-out: %t", err, tc.wantTime)
+			}
+			var got syscall.Errno
+			if errors.As(err, &got); got != tc.wantErrno {
+				t.Errorf("errno = %v, want %v", got, tc.wantErrno)
+			}
+		})
+	}
+}
+
+// Recover stops a read-only server at once. The name of a folder of the
+// caller's must not say that about it.
+func TestManagedDoltReadOnlyStateIsTheServersWord(t *testing.T) {
+	for _, tc := range []struct {
+		name, write, want string
+	}{
+		{"failed write", "echo 'Error 1105: cannot update manifest' >&2; exit 1", "unknown"},
+		{"slow write", "exec sleep 60", "unknown"},
+		{"read-only", "echo 'Error 1105: database hq is read only' >&2; exit 1", "true"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			putWarningDoltOnPath(t, "/home/alice/read-only", `warn
+case "$*" in
+*"SHOW DATABASES"*) printf 'Database\nhq\n' ;;
+*) `+tc.write+` ;;
+esac
+`)
+			state, err := managedDoltReadOnlyState("127.0.0.1", "3307", "root")
+			if state != tc.want || isManagedDoltWriteError(err) != (tc.want == "unknown") {
+				t.Fatalf("read-only state = %q, %v, want %q", state, err, tc.want)
+			}
+		})
 	}
 }

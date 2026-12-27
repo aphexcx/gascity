@@ -15,6 +15,23 @@ import (
 type primeHookContextInjection struct {
 	text          string
 	afterDelivery func()
+	// short is text with the held step cut to its pointer, for a step that would
+	// push the mail behind it out of what the model is shown. It is empty when
+	// nothing needs that room.
+	short string
+}
+
+// behind returns the context as it goes out behind the output before: short when
+// the model is shown all of that, but not all of text.
+func (i primeHookContextInjection) behind(before string) string {
+	whole := func(text string) bool {
+		total := hookTextLen(before) + hookTextLen(text)
+		return hookTextShown(total, total)
+	}
+	if i.short != "" && !whole(i.text) && whole(i.short) {
+		return i.short
+	}
+	return i.text
 }
 
 // primeHookContextSuffix builds the single provider-hook context owned by gc
@@ -37,14 +54,19 @@ func primeHookContextSuffix(cityPath string, hookMode bool, hookContext primeHoo
 		injection.text += autoHandoff.text
 		if consumeHandoff {
 			archive := autoHandoff.afterDelivery
-			if archive != nil && injectShownEnabled(cityPath) {
+			if archive != nil && hookTextLimited(cityPath) {
 				// Mail the model was not shown stays unread, for the prompts'
 				// mail hook to show or count. The hook context ends the output,
-				// so its end places the handoff in it.
+				// and what follows the handoff is the same in text and in short,
+				// so its end places the handoff in either.
+				measure := hookTextLen
+				if injectShownEnabled(cityPath) {
+					measure = func(text string) int { return len(text) }
+				}
 				end := len(injection.text)
 				archive = func() {
-					total := hookOutputBytes(len(injection.text))
-					if hookTextShown(total-len(injection.text)+end, total) {
+					total := measure(hookOutput(injection.text))
+					if hookTextShown(total-measure(injection.text[end:]), total) {
 						autoHandoff.afterDelivery()
 					}
 				}
@@ -61,6 +83,11 @@ func primeHookContextSuffix(cityPath string, hookMode bool, hookContext primeHoo
 		unreadMail := primeUnreadMailHookInjection(cityPath, hookContext, own, autoHandoffIDs, consumeHandoff)
 		injection.text += unreadMail.text
 		injection.afterDelivery = chainHookAfterDelivery(injection.afterDelivery, unreadMail.afterDelivery)
+		if startupMail := autoHandoff.text + unreadMail.text; startupMail == "" {
+			injection.short = ""
+		} else if injection.short != "" {
+			injection.short += startupMail
+		}
 	}
 	return injection
 }

@@ -29,13 +29,22 @@ import (
 func HashHookSettingsContent(path, relPath string) string {
 	if overlay.IsMergeablePath(relPath) {
 		if data, err := os.ReadFile(path); err == nil {
-			if canon, cErr := overlay.CanonicalJSON(data); cErr == nil {
-				sum := sha256.Sum256(canon)
-				return fmt.Sprintf("%x", sum)
+			if sum, hErr := HashHookSettingsJSON(data); hErr == nil {
+				return sum
 			}
 		}
 	}
 	return HashPathContent(path)
+}
+
+// HashHookSettingsJSON is the hash HashHookSettingsContent gives a mergeable
+// hook settings file that holds data.
+func HashHookSettingsJSON(data []byte) (string, error) {
+	canon, err := overlay.CanonicalJSON(data)
+	if err != nil {
+		return "", fmt.Errorf("reading hook settings: %w", err)
+	}
+	return fmt.Sprintf("%x", sha256.Sum256(canon)), nil
 }
 
 // OverlaySourceHashes snapshots configured provider overlay sources so a later

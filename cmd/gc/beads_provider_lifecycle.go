@@ -64,8 +64,9 @@ var cityDoltConfigs sync.Map // cityPath → config.DoltConfig
 // concurrent provider operation per city (serialize lifecycle ops).
 var providerOpSemaphores sync.Map // cityPath → chan struct{}
 
-// providerRecoverCooldown is the minimum interval between consecutive
-// managed-dolt recover attempts on a single city. Stubbable for tests.
+// providerRecoverCooldown is how long a managed-dolt server that a recover has
+// brought is left alone by every process, and the minimum interval between two
+// recover attempts of one process on a single city. Stubbable for tests.
 // 30s is the lower bound suggested by issue #2792 — long enough to
 // span the bd breaker cooldown + dolt startup, short enough that a
 // genuinely-degraded server still recovers on the next tick.
@@ -74,6 +75,18 @@ var providerRecoverCooldown = func() time.Duration { return 30 * time.Second }
 // providerRecoverNow is the clock for the recover-backoff window.
 // Stubbable for tests.
 var providerRecoverNow = time.Now
+
+// ownRecover is this process's last recover of one city.
+type ownRecover struct {
+	began  time.Time
+	shared bool // the city's last-recover file told the other processes
+}
+
+// ownProviderRecovers maps the path of a city's last-recover file to this
+// process's ownRecover of the city. The file protects a server that lives. This
+// memory keeps the process itself from repairing, over and over, a city whose
+// server does not stay.
+var ownProviderRecovers = &sync.Map{}
 
 // isBreakerOpenError reports whether err looks like a bd circuit
 // breaker fail-fast — emitted by the bd client when the breaker is
@@ -2191,7 +2204,7 @@ func reconcileHealthyManagedRuntimePublication(ctx context.Context, cityPath str
 		return fmt.Errorf("healthy but failed to publish managed dolt runtime state: %w", err)
 	}
 	if waitForScopes {
-		if err := deps.waitScopesReady(ctx, cityPath, 10*time.Second); err != nil {
+		if err := deps.waitScopesReady(ctx, cityPath, beadsScopesReadyTimeout); err != nil {
 			return fmt.Errorf("healthy but store not ready after publishing managed dolt runtime state: %w", err)
 		}
 	}
@@ -2211,9 +2224,15 @@ func releaseProviderRecover(layout managedDoltRuntimeLayout) {
 	}
 }
 
-// reserveProviderRecover serializes the timestamp check and replacement across
-// health processes. Release the lock before the provider takes it for recovery.
-// Its paths are the ones the provider is given, never the caller's own GC_*.
+// reserveProviderRecover reports whether this process may recover the city's
+// managed Dolt server now, and reserves the cooldown if so. Within the cooldown
+// the reservation of another process counts only while the city's recorded
+// server lives: a repair that failed, or whose server is gone again, holds
+// nobody back but the process that made it.
+//
+// It serializes the timestamp check and replacement across health processes.
+// Release the lock before the provider takes it for recovery. Its paths are the
+// ones the provider is given, never the caller's own GC_*.
 func reserveProviderRecover(cityPath string) bool {
 	layout, err := resolveManagedDoltRuntimeLayoutStrict(cityPath)
 	if err != nil {
@@ -2236,25 +2255,39 @@ func reserveProviderRecover(cityPath string) bool {
 	}
 
 	path := managedDoltLastRecoverPath(layout)
-	now := providerRecoverNow().UTC()
+	began := providerRecoverNow()
+	now := began.UTC()
+	data, readErr := os.ReadFile(path)
+	if last, ok := ownProviderRecovers.Load(path); ok {
+		own := last.(ownRecover)
+		// A recovery that judged nothing has taken the file away again.
+		released := own.shared && os.IsNotExist(readErr)
+		if !released && began.Sub(own.began) < providerRecoverCooldown() {
+			return false
+		}
+	}
 	allow := true
-	if data, err := os.ReadFile(path); err == nil {
+	if readErr == nil {
 		last, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(data)))
 		switch {
 		case err != nil:
 			log.Printf("ignoring invalid managed dolt recovery timestamp in %s: %v", path, err)
 		case last.After(now):
 			// Persist the clamp once so a clock rollback cannot extend it forever.
-			allow = false
-		case now.Sub(last) < providerRecoverCooldown():
+			allow = !managedDoltServerLives(cityPath, layout)
+		case now.Sub(last) < providerRecoverCooldown() && managedDoltServerLives(cityPath, layout):
 			return false
 		}
-	} else if !os.IsNotExist(err) {
-		log.Printf("reading managed dolt recovery timestamp: %v", err)
+	} else if !os.IsNotExist(readErr) {
+		log.Printf("reading managed dolt recovery timestamp: %v", readErr)
 	}
-	if err := fsys.WriteFileAtomic(fsys.OSFS{}, path, []byte(now.Format(time.RFC3339Nano)+"\n"), 0o600); err != nil {
-		log.Printf("writing managed dolt recovery timestamp: %v", err)
-		return true
+	writeErr := fsys.WriteFileAtomic(fsys.OSFS{}, path, []byte(now.Format(time.RFC3339Nano)+"\n"), 0o600)
+	if writeErr != nil {
+		log.Printf("writing managed dolt recovery timestamp: %v", writeErr)
+		allow = true
+	}
+	if allow {
+		ownProviderRecovers.Store(path, ownRecover{began: began, shared: writeErr == nil})
 	}
 	return allow
 }
@@ -2369,7 +2402,7 @@ func healthBeadsProviderContext(ctx context.Context, cityPath string, waitForSco
 				return fmt.Errorf("recovered but failed to publish managed dolt runtime state: %w", pubErr)
 			}
 			if waitForScopes {
-				if waitErr := waitForAllBeadsScopesReadyAfterRecovery(ctx, cityPath, 10*time.Second); waitErr != nil {
+				if waitErr := waitForAllBeadsScopesReadyAfterRecovery(ctx, cityPath, beadsScopesReadyTimeout); waitErr != nil {
 					return fmt.Errorf("recovered but store not ready: %w", waitErr)
 				}
 			}
@@ -2388,6 +2421,10 @@ func healthBeadsProviderContext(ctx context.Context, cityPath string, waitForSco
 	}
 	return nil // file: always healthy
 }
+
+// beadsScopesReadyTimeout is how long gc beads health waits for the stores of the
+// city and its rigs to answer, after a recovery or after it published the server.
+const beadsScopesReadyTimeout = 10 * time.Second
 
 func waitForAllBeadsScopesReadyAfterRecovery(ctx context.Context, cityPath string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
