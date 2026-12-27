@@ -61,6 +61,7 @@ type MergeOption func(*mergeConfig)
 
 type mergeConfig struct {
 	wrapBareHooks bool
+	staged        *stagedRecord
 }
 
 // WithWrapBareHooks normalizes bare/flat hook entries (e.g.
@@ -71,6 +72,12 @@ type mergeConfig struct {
 // hooks.json.
 func WithWrapBareHooks() MergeOption {
 	return func(c *mergeConfig) { c.wrapBareHooks = true }
+}
+
+// withStagedRecord says that the base is a work folder's file and the overlay a layer
+// gc stages into it: under a matcher only the hooks that are gc's go.
+func withStagedRecord(record *stagedRecord) MergeOption {
+	return func(c *mergeConfig) { c.staged = record }
 }
 
 // MergeSettingsJSON performs a deep merge of base and overlay JSON documents.
@@ -123,7 +130,7 @@ func MergeSettingsJSON(base, overlay []byte, opts ...MergeOption) ([]byte, error
 		if k == "hooks" {
 			baseHooks := toMapStringAny(baseDoc["hooks"])
 			overHooks := toMapStringAny(v)
-			result["hooks"] = mergeHooksMap(baseHooks, overHooks)
+			result["hooks"] = mergeHooksMap(baseHooks, overHooks, cfg.staged)
 		} else {
 			// Non-hook keys: last writer wins.
 			result[k] = v
@@ -184,8 +191,8 @@ func MarshalCanonicalJSON(doc any) ([]byte, error) {
 
 // mergeHooksMap unions hook categories from base and overlay.
 // Categories present in only one side are preserved as-is.
-// Categories present in both get entry-level merge.
-func mergeHooksMap(base, over map[string]any) map[string]any {
+// Categories present in both get entry-level merge, by the record when there is one.
+func mergeHooksMap(base, over map[string]any, staged *stagedRecord) map[string]any {
 	result := make(map[string]any, len(base)+len(over))
 	for k, v := range base {
 		result[k] = v
@@ -193,10 +200,13 @@ func mergeHooksMap(base, over map[string]any) map[string]any {
 	for k, v := range over {
 		overArr, okOver := toSliceAny(v)
 		baseArr, okBase := toSliceAny(result[k])
-		if okOver && okBase {
-			result[k] = mergeHookArray(baseArr, overArr)
-		} else {
+		switch {
+		case !okOver || !okBase:
 			result[k] = v
+		case staged != nil:
+			result[k] = staged.merge(k, baseArr, overArr)
+		default:
+			result[k] = mergeHookArray(baseArr, overArr)
 		}
 	}
 	return result

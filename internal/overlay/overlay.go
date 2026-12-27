@@ -7,10 +7,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/gastownhall/gascity/internal/fsys"
 )
 
 // PreserveExistingWarningPrefix prefixes nonfatal warnings for provider overlay
-// files that intentionally preserve an existing destination file.
+// files that intentionally preserve an existing destination file, or entries in it.
 const PreserveExistingWarningPrefix = "overlay: preserving existing "
 
 // IsPreserveExistingWarning reports whether line is a nonfatal preservation
@@ -45,10 +47,13 @@ func CopyFileOrDir(src, dst string, stderr io.Writer) error {
 // If srcDir does not exist, returns nil (no-op).
 // Individual file copy failures are logged to stderr but don't abort.
 func CopyDir(srcDir, dstDir string, stderr io.Writer) error {
-	return copyDir(srcDir, dstDir, stderr, nil, nil)
+	return copyDir(srcDir, dstDir, stderr, nil, nil, stageFiles("", stderr))
 }
 
 type preserveExistingFunc func(relPath string) bool
+
+// copyFileFunc copies the file src, at relPath in its folder, to dst.
+type copyFileFunc func(src, dst, relPath string) error
 
 // skipRuntimeMirror reports whether relPath is the runtime `.gc` mirror (the
 // entry itself or anything beneath it) at the root of a copy operation, so it is
@@ -62,14 +67,17 @@ type preserveExistingFunc func(relPath string) bool
 // variant that does not carry this guard. Names merely prefixed with ".gc"
 // (e.g. ".gcignore") are not matched.
 //
+// The record of what gc staged into another folder's settings file is skipped too, at
+// any depth: it says nothing of the destination.
+//
 // It is unconditional: a caller-supplied SkipFunc can only skip more, never
 // re-enable staging of the runtime mirror.
 func skipRuntimeMirror(relPath string) bool {
 	clean := filepath.Clean(relPath)
-	return clean == ".gc" || strings.HasPrefix(clean, ".gc"+string(filepath.Separator))
+	return clean == ".gc" || strings.HasPrefix(clean, ".gc"+string(filepath.Separator)) || filepath.Base(clean) == stagedDir
 }
 
-func copyDir(srcDir, dstDir string, stderr io.Writer, preserveExisting preserveExistingFunc, skip SkipFunc) error {
+func copyDir(srcDir, dstDir string, stderr io.Writer, preserveExisting preserveExistingFunc, skip SkipFunc, copyOne copyFileFunc) error {
 	info, err := os.Stat(srcDir)
 	if os.IsNotExist(err) {
 		return nil // Missing source dir is a no-op (like Gas Town).
@@ -80,14 +88,14 @@ func copyDir(srcDir, dstDir string, stderr io.Writer, preserveExisting preserveE
 	if !info.IsDir() {
 		return fmt.Errorf("overlay: %q is not a directory", srcDir)
 	}
-	return copyDirRecursive(srcDir, dstDir, "", stderr, preserveExisting, skip)
+	return copyDirRecursive(srcDir, dstDir, "", stderr, preserveExisting, skip, copyOne)
 }
 
 // copyDirRecursive walks srcBase/rel and copies files into dstBase/rel. The
 // runtime `.gc` mirror is always skipped. When skip is non-nil, entries for
 // which it returns true are additionally omitted (files and whole subtrees),
 // matching CopyDirWithSkip semantics on the best-effort path.
-func copyDirRecursive(srcBase, dstBase, rel string, stderr io.Writer, preserveExisting preserveExistingFunc, skip SkipFunc) error {
+func copyDirRecursive(srcBase, dstBase, rel string, stderr io.Writer, preserveExisting preserveExistingFunc, skip SkipFunc, copyOne copyFileFunc) error {
 	srcPath := srcBase
 	if rel != "" {
 		srcPath = filepath.Join(srcBase, rel)
@@ -115,7 +123,7 @@ func copyDirRecursive(srcBase, dstBase, rel string, stderr io.Writer, preserveEx
 				fmt.Fprintf(stderr, "overlay: mkdir %q: %v\n", dstSubDir, err) //nolint:errcheck
 				continue
 			}
-			if err := copyDirRecursive(srcBase, dstBase, entryRel, stderr, preserveExisting, skip); err != nil {
+			if err := copyDirRecursive(srcBase, dstBase, entryRel, stderr, preserveExisting, skip, copyOne); err != nil {
 				fmt.Fprintf(stderr, "overlay: %v\n", err) //nolint:errcheck
 			}
 			continue
@@ -133,7 +141,7 @@ func copyDirRecursive(srcBase, dstBase, rel string, stderr io.Writer, preserveEx
 				continue
 			}
 		}
-		if err := copyOrMergeFile(src, dst, IsMergeablePath(entryRel), WrapsBareHooks(entryRel)); err != nil {
+		if err := copyOne(src, dst, entryRel); err != nil {
 			fmt.Fprintf(stderr, "overlay: %v\n", err) //nolint:errcheck
 		}
 	}
@@ -149,6 +157,12 @@ type SkipFunc func(relPath string, isDir bool) bool
 // Unlike CopyDir, this function does not silently ignore errors on individual
 // files — it returns on the first error encountered.
 func CopyDirWithSkip(srcDir, dstDir string, skip SkipFunc, _ io.Writer) error {
+	return copyDirWithSkip(srcDir, dstDir, skip, func(src, dst, relPath string) error {
+		return copyOrMergeFile(src, dst, relPath, "")
+	})
+}
+
+func copyDirWithSkip(srcDir, dstDir string, skip SkipFunc, copyOne copyFileFunc) error {
 	info, err := os.Stat(srcDir)
 	if os.IsNotExist(err) {
 		return nil // Missing source dir is a no-op (consistent with CopyDir).
@@ -159,12 +173,12 @@ func CopyDirWithSkip(srcDir, dstDir string, skip SkipFunc, _ io.Writer) error {
 	if !info.IsDir() {
 		return fmt.Errorf("overlay: %q is not a directory", srcDir)
 	}
-	return copyDirWithSkipRecursive(srcDir, dstDir, "", skip)
+	return copyDirWithSkipRecursive(srcDir, dstDir, "", skip, copyOne)
 }
 
 // copyDirWithSkipRecursive walks srcBase/rel and copies files into dstBase/rel,
 // consulting skip for each entry.
-func copyDirWithSkipRecursive(srcBase, dstBase, rel string, skip SkipFunc) error {
+func copyDirWithSkipRecursive(srcBase, dstBase, rel string, skip SkipFunc, copyOne copyFileFunc) error {
 	srcPath := srcBase
 	if rel != "" {
 		srcPath = filepath.Join(srcBase, rel)
@@ -190,7 +204,7 @@ func copyDirWithSkipRecursive(srcBase, dstBase, rel string, skip SkipFunc) error
 			if err := os.MkdirAll(dstSubDir, 0o755); err != nil {
 				return fmt.Errorf("overlay: mkdir %q: %w", dstSubDir, err)
 			}
-			if err := copyDirWithSkipRecursive(srcBase, dstBase, entryRel, skip); err != nil {
+			if err := copyDirWithSkipRecursive(srcBase, dstBase, entryRel, skip, copyOne); err != nil {
 				return err
 			}
 			continue
@@ -198,7 +212,7 @@ func copyDirWithSkipRecursive(srcBase, dstBase, rel string, skip SkipFunc) error
 
 		src := filepath.Join(srcBase, entryRel)
 		dst := filepath.Join(dstBase, entryRel)
-		if err := copyOrMergeFile(src, dst, IsMergeablePath(entryRel), WrapsBareHooks(entryRel)); err != nil {
+		if err := copyOne(src, dst, entryRel); err != nil {
 			return err
 		}
 	}
@@ -264,14 +278,15 @@ func CopyDirForProvider(srcDir, dstDir, providerName string, stderr io.Writer) e
 	}
 
 	// Step 1: copy universal files (skip per-provider/ and the runtime mirror).
-	if err := CopyDirWithSkip(srcDir, dstDir, universalOverlaySkip(nil), stderr); err != nil {
+	copyOne := stageFiles("", stderr)
+	if err := copyDirWithSkip(srcDir, dstDir, universalOverlaySkip(nil), copyOne); err != nil {
 		return err
 	}
 
 	// Step 2: copy provider-specific files (flattened into dst).
 	if providerName != "" {
 		providerDir := filepath.Join(srcDir, PerProviderDir, providerName)
-		if err := copyDir(providerDir, dstDir, stderr, providerPreserveExisting(providerName), nil); err != nil {
+		if err := copyDir(providerDir, dstDir, stderr, providerPreserveExisting(providerName), nil, copyOne); err != nil {
 			return err
 		}
 	}
@@ -311,6 +326,13 @@ func CopyDirForProviders(srcDir, dstDir string, providers []string, stderr io.Wr
 // persistent agent, session-start staging writes the same paths via the
 // nil-skip path, so a hybrid can reappear until the next tick converges it.
 func CopyDirForProvidersWithSkip(srcDir, dstDir string, providers []string, skip SkipFunc, stderr io.Writer) error {
+	return StageDirForProviders(srcDir, dstDir, "", providers, skip, stderr)
+}
+
+// StageDirForProviders is CopyDirForProvidersWithSkip for the start of a session of
+// city, or of an unknown one for "". An install writes the city into gc's own calls in a
+// hook file, and by it the staging knows them again.
+func StageDirForProviders(srcDir, dstDir, city string, providers []string, skip SkipFunc, stderr io.Writer) error {
 	info, err := os.Stat(srcDir)
 	if os.IsNotExist(err) {
 		return nil
@@ -324,7 +346,8 @@ func CopyDirForProvidersWithSkip(srcDir, dstDir string, providers []string, skip
 
 	// Step 1: copy universal files (skip per-provider/, the runtime mirror, and
 	// caller-skipped paths).
-	if err := CopyDirWithSkip(srcDir, dstDir, universalOverlaySkip(skip), stderr); err != nil {
+	copyOne := stageFiles(city, stderr)
+	if err := copyDirWithSkip(srcDir, dstDir, universalOverlaySkip(skip), copyOne); err != nil {
 		return err
 	}
 
@@ -337,7 +360,7 @@ func CopyDirForProvidersWithSkip(srcDir, dstDir string, providers []string, skip
 		}
 		seen[p] = true
 		providerDir := filepath.Join(srcDir, PerProviderDir, p)
-		if err := copyDir(providerDir, dstDir, stderr, providerPreserveExisting(p), skip); err != nil {
+		if err := copyDir(providerDir, dstDir, stderr, providerPreserveExisting(p), skip, copyOne); err != nil {
 			return err
 		}
 	}
@@ -356,15 +379,46 @@ func providerPreserveExisting(providerName string) preserveExistingFunc {
 	}
 }
 
-// copyOrMergeFile copies src to dst, optionally merging JSON if merge is true
-// and dst already exists. When wrapBareHooks is true (Claude settings), bare
-// hook entries in the result are normalized into wrapped form, both when
-// merging and when creating the file fresh. Falls back to plain copy on any
-// merge error.
-func copyOrMergeFile(src, dst string, merge, wrapBareHooks bool) error {
-	if !merge {
+// stageFiles copies or merges the files of a layer that gc stages into a work folder for
+// a session of city, and notes which hooks of a settings file are gc's from now on, so
+// that the next staging can take them out again.
+func stageFiles(city string, stderr io.Writer) copyFileFunc {
+	return func(src, dst, relPath string) error {
+		if err := copyOrMergeFile(src, dst, relPath, city); err != nil || !IsMergeablePath(relPath) {
+			return err
+		}
+		if err := noteStagedHooks(src, dst, relPath, city); err != nil {
+			// No reason to refuse a start: what the record does not name stays.
+			fmt.Fprintf(stderr, "%s%q: cannot note which hooks are gc's, so a later start leaves them in: %v\n", PreserveExistingWarningPrefix, dst, err) //nolint:errcheck
+		}
+		return nil
+	}
+}
+
+// noteStagedHooks notes the hooks of the layer's file src in the record of dst.
+func noteStagedHooks(src, dst, relPath, city string) error {
+	layer, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	now, err := os.ReadFile(dst)
+	if err != nil {
+		return err
+	}
+	return readStagedRecord(fsys.OSFS{}, dst, city, WrapsBareHooks(relPath)).note(fsys.OSFS{}, dst, layer, now)
+}
+
+// copyOrMergeFile copies src to dst, merging JSON if relPath is a mergeable
+// path and dst already exists. For a path that wraps bare hooks (Claude
+// settings), bare hook entries in the result are normalized into wrapped form,
+// both when merging and when creating the file fresh. Under a matcher that src
+// has too, a hook of dst goes only if it is gc's: see stagedRecord.merge. Falls
+// back to plain copy on any merge error.
+func copyOrMergeFile(src, dst, relPath, city string) error {
+	if !IsMergeablePath(relPath) {
 		return copyFile(src, dst)
 	}
+	wrapBareHooks := WrapsBareHooks(relPath)
 	// Only merge if destination already exists.
 	dstInfo, dstErr := os.Stat(dst)
 	if dstErr != nil {
@@ -381,7 +435,7 @@ func copyOrMergeFile(src, dst string, merge, wrapBareHooks bool) error {
 	if err != nil {
 		return createCanonicalSettingsFile(src, dst, wrapBareHooks)
 	}
-	var opts []MergeOption
+	opts := []MergeOption{withStagedRecord(readStagedRecord(fsys.OSFS{}, dst, city, wrapBareHooks))}
 	if wrapBareHooks {
 		opts = append(opts, WithWrapBareHooks())
 	}

@@ -647,6 +647,10 @@ func desiredClaudeSettings(files claudeSettingsFiles) ([]byte, claudeSettingsSou
 		return nil, claudeSettingsSourceNone, fmt.Errorf("upgrading Claude settings from %s: %w", overridePath, upgradeErr)
 	}
 
+	upgradedOverride, err = withEachClaudeCallOnce(upgradedOverride, overrideData, base, sourceKind == claudeSettingsSourceCityDotClaude)
+	if err != nil {
+		return nil, claudeSettingsSourceNone, fmt.Errorf("merging Claude settings from %s: %w", overridePath, err)
+	}
 	base, err = withoutClaudeLinesOf(upgradedOverride, base)
 	if err != nil {
 		return nil, claudeSettingsSourceNone, fmt.Errorf("merging Claude settings from %s: %w", overridePath, err)
@@ -659,6 +663,155 @@ func desiredClaudeSettings(files claudeSettingsFiles) ([]byte, claudeSettingsSou
 		return nil, claudeSettingsSourceNone, fmt.Errorf("merging Claude settings from %s: %w", overridePath, err)
 	}
 	return merged, sourceKind, nil
+}
+
+// withEachClaudeCallOnce returns the city's settings with each call of the template's
+// lines once per event and matcher, whatever texts of it the city's file holds. The
+// matchers that leave nothing out count as one. source is the file as it was read, and
+// settings what the upgrade made of it, entry for entry; project says that it is the
+// project's file.
+func withEachClaudeCallOnce(settings, source, template []byte, project bool) ([]byte, error) {
+	var doc, read, base any
+	if err := errors.Join(json.Unmarshal(settings, &doc), json.Unmarshal(source, &read), json.Unmarshal(template, &base)); err != nil {
+		return nil, fmt.Errorf("parsing Claude settings: %w", err)
+	}
+	type scope struct{ matcher, arguments string }
+	events, changed := claudeHookEvents(doc), false
+	for event := range events {
+		entries, _ := events[event].([]any)
+		readEntries, _ := claudeHookEvents(read)[event].([]any)
+		stays := make(map[scope]claudeCall)
+		second := make(map[int][]int) // entry → its hooks that go
+		for _, call := range claudeCallsOf(entries, readEntries, claudeHookEvents(base)[event], project) {
+			at := scope{call.matcher, call.arguments}
+			if other, ok := stays[at]; ok {
+				if call.rank >= other.rank {
+					call, other = other, call
+				}
+				second[other.entry] = append(second[other.entry], other.hook)
+			}
+			stays[at] = call
+		}
+		if len(second) > 0 {
+			events[event], changed = withoutHooks(entries, second), true
+		}
+	}
+	if !changed {
+		return settings, nil
+	}
+	return overlay.MarshalCanonicalJSON(doc)
+}
+
+// claudeCall is a hook under an event of the city's file that makes the call of a line
+// of the template.
+type claudeCall struct {
+	entry, hook        int // where it stands
+	matcher, arguments string
+	rank               int // of two texts of one call the lower stays, or the first
+}
+
+// claudeCallsOf returns the hooks of entries that make a call the template has under the
+// event. In doubt a hook is none: a call with a --city of its own is another call, and
+// so is one with something before or after it.
+//
+// The text with a field of the city's own, a timeout for one, ranks first, then the
+// template's. gc never writes the project's file, and a session in the city's root reads
+// it beside gc's. So a text there that only the upgrade made ranks last, or that session
+// would run it as one more, and a call whose --city the upgrade took off is still none.
+func claudeCallsOf(entries, readEntries []any, template any, project bool) []claudeCall {
+	lines := make(map[string]string) // arguments → the template's line
+	for _, entry := range jsonObjects(template) {
+		for _, hook := range jsonObjects(entry["hooks"]) {
+			line, _ := hook["command"].(string)
+			if arguments, ok := overlay.GCCall(line, ""); ok {
+				lines[arguments] = line
+			}
+		}
+	}
+	var calls []claudeCall
+	for i := range entries {
+		entry := jsonObject(entries[i])
+		matcher, ok := claudeMatcher(entry)
+		if !ok {
+			continue
+		}
+		hooks, _ := claudeEntryHooks(entry)
+		readHooks, _ := claudeEntryHooks(jsonObject(readEntries[i]))
+		for j := range hooks {
+			hook := jsonObject(hooks[j])
+			command, _ := hook["command"].(string)
+			arguments, isCall := overlay.GCCall(command, "")
+			line, ofTemplate := lines[arguments]
+			readCommand, _ := jsonObject(readHooks[j])["command"].(string)
+			readArguments, _ := overlay.GCCall(readCommand, "")
+			if !isCall || !ofTemplate || project && strings.HasPrefix(readArguments, "--city") || hook["type"] != "command" {
+				continue
+			}
+			call := claudeCall{entry: i, hook: j, matcher: matcher, arguments: arguments}
+			if project && readCommand != command {
+				call.rank += 4
+			}
+			if !hasOwnFields(entry) && !hasOwnFields(hook) {
+				call.rank += 2
+			}
+			if command != line {
+				call.rank++
+			}
+			calls = append(calls, call)
+		}
+	}
+	return calls
+}
+
+// hasOwnFields reports whether a hook, or an entry, has a field that no call of gc's in
+// the template has.
+func hasOwnFields(object map[string]any) bool {
+	for field := range object {
+		if !slices.Contains([]string{"matcher", "hooks", "type", "command"}, field) {
+			return true
+		}
+	}
+	return false
+}
+
+// withoutHooks returns the entries without some of their hooks, and without an entry
+// that has no hook left by it. gone holds the hooks by the place of their entry.
+func withoutHooks(entries []any, gone map[int][]int) []any {
+	var rest []any
+	for i, entry := range entries {
+		if len(gone[i]) > 0 {
+			hooks, _ := claudeEntryHooks(jsonObject(entry))
+			var left []any
+			for j, hook := range hooks {
+				if !slices.Contains(gone[i], j) {
+					left = append(left, hook)
+				}
+			}
+			if len(left) == 0 {
+				continue
+			}
+			jsonObject(entry)["hooks"] = left
+		}
+		rest = append(rest, entry)
+	}
+	return rest
+}
+
+// claudeHookEvents returns the events of a parsed settings file, or none.
+func claudeHookEvents(settings any) map[string]any {
+	events, _ := jsonObject(settings)["hooks"].(map[string]any)
+	return events
+}
+
+// claudeMatcher returns the matcher of an entry, and "" for each that leaves nothing out:
+// none at all, "*" and ".*". It has no answer for a matcher that is no text.
+func claudeMatcher(entry map[string]any) (string, bool) {
+	value, ok := entry["matcher"]
+	if !ok || value == "*" || value == ".*" {
+		return "", true
+	}
+	matcher, ok := value.(string)
+	return matcher, ok
 }
 
 // withoutClaudeLinesOf returns the template without each line that the city's file
@@ -684,14 +837,18 @@ func withoutClaudeLinesOf(city, template []byte) ([]byte, error) {
 	events, _ := base["hooks"].(map[string]any)
 	for event, entries := range events {
 		var held []string
+		calls := make(map[string]bool) // the arguments of the calls of gc the city makes itself
 		for _, entry := range jsonObjects(cityEvents[event]) {
-			if matcher, ok := entry["matcher"]; ok && matcher != "" && matcher != "*" && matcher != ".*" {
+			if matcher, ok := claudeMatcher(entry); !ok || matcher != "" {
 				continue
 			}
 			hooks, _ := claudeEntryHooks(entry)
 			for _, hook := range jsonObjects(hooks) {
 				if command, ok := hook["command"].(string); ok {
 					held = append(held, command)
+					if arguments, ok := overlay.GCCall(command, ""); ok && hook["type"] == "command" {
+						calls[arguments] = true
+					}
 				}
 			}
 		}
@@ -699,6 +856,9 @@ func withoutClaudeLinesOf(city, template []byte) ([]byte, error) {
 		for _, entry := range jsonObjects(entries) {
 			hooks := slices.DeleteFunc(jsonObjects(entry["hooks"]), func(hook map[string]any) bool {
 				line, _ := hook["command"].(string)
+				if arguments, ok := overlay.GCCall(line, ""); ok && calls[arguments] {
+					return true
+				}
 				return slices.ContainsFunc(held, func(command string) bool {
 					return isTextOfClaudeLine(event, command, line, currentLines)
 				})
@@ -742,6 +902,12 @@ func claudeEntryHooks(entry map[string]any) (hooks []any, bare bool) {
 	return hooks, false
 }
 
+// jsonObject returns a JSON object, or none for anything else.
+func jsonObject(value any) map[string]any {
+	object, _ := value.(map[string]any)
+	return object
+}
+
 // jsonObjects returns the objects of a JSON array and passes over anything else.
 func jsonObjects(array any) []map[string]any {
 	items, _ := array.([]any)
@@ -782,11 +948,31 @@ func writeCodexHooksManaged(fs fsys.FS, cityDir, dst string, data []byte) error 
 		if upgradeErr != nil || !changed {
 			return nil
 		}
-		return writeManagedData(fs, dst, upgraded)
+		if err := writeManagedData(fs, dst, upgraded); err != nil {
+			return err
+		}
+		renameStagedCodexHooks(fs, cityDir, dst, existing)
+		return nil
 	} else if _, statErr := fs.Stat(dst); statErr == nil {
 		return nil
 	}
 	return writeManagedData(fs, dst, data)
+}
+
+// renameStagedCodexHooks tells the record of the Codex hook file which words the upgrade
+// has given the hooks that a session start put into it.
+//
+// An error is no reason to fail an install that has done its work: the next start then
+// leaves those hooks in beside the pack's, until the next install.
+func renameStagedCodexHooks(fs fsys.FS, cityDir, dst string, existing []byte) {
+	var root any
+	if json.Unmarshal(existing, &root) != nil {
+		return
+	}
+	upgradeCodexHookValue(root, "", cityDir)
+	if renamed, err := overlay.MarshalCanonicalJSON(root); err == nil {
+		_ = overlay.RenameStagedHooks(fs, dst, cityDir, existing, renamed)
+	}
 }
 
 func writeManagedData(fs fsys.FS, dst string, data []byte) error {

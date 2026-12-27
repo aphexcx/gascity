@@ -3,8 +3,10 @@ package overlay
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -456,4 +458,65 @@ func assertFileContent(t *testing.T, path, want string) {
 	if string(data) != want {
 		t.Errorf("%q content = %q, want %q", path, string(data), want)
 	}
+}
+
+// TestCopyDirForProvider_TakesOutBareHooksOfThePack holds that a pack's bare Claude hook
+// is known again in the wrapped form it gets, and so is a person's.
+func TestCopyDirForProvider_TakesOutBareHooksOfThePack(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	settings := filepath.Join(".claude", "settings.json")
+	bare := func(command string) string { return `{"type":"command","command":"` + command + `"}` }
+	wrapped := func(command string) string { return `{"matcher":"","hooks":[` + bare(command) + `]}` }
+	hooks := func(entries ...string) string { return `{"hooks":{"PreToolUse":[` + joinJSON(entries) + `]}}` }
+
+	writeFile(t, filepath.Join(dst, settings), hooks(bare("own")))
+	for _, tc := range []struct {
+		pack string
+		want []string
+	}{
+		{hooks(bare("a"), wrapped("b")), []string{"own", "a", "b"}},
+		{hooks(wrapped("c")), []string{"own", "c"}},
+		{hooks(wrapped("c")), []string{"own", "c"}},
+	} {
+		writeFile(t, filepath.Join(src, settings), tc.pack)
+		if err := CopyDirForProvider(src, dst, "claude", io.Discard); err != nil {
+			t.Fatalf("CopyDirForProvider: %v", err)
+		}
+		if got := stagedCommands(t, filepath.Join(dst, settings)); !slices.Equal(got, tc.want) {
+			t.Errorf("commands = %q, want %q", got, tc.want)
+		}
+	}
+}
+
+// TestCopyDirWithSkip_NotesNoHookAsGCs holds that a plain copy, by which a new city gets
+// its template's files, makes the hooks in them nobody's: a pack staged there later
+// leaves them in.
+func TestCopyDirWithSkip_NotesNoHookAsGCs(t *testing.T) {
+	template, pack, city := t.TempDir(), t.TempDir(), t.TempDir()
+	settings := filepath.Join(".claude", "settings.json")
+	for _, layer := range []struct{ dir, command string }{{template, "own"}, {pack, "a"}} {
+		writeFile(t, filepath.Join(layer.dir, settings), `{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"`+layer.command+`"}]}]}}`)
+	}
+	if err := CopyDirWithSkip(template, city, nil, io.Discard); err != nil {
+		t.Fatalf("CopyDirWithSkip: %v", err)
+	}
+	if err := CopyDirForProviders(pack, city, nil, io.Discard); err != nil {
+		t.Fatalf("CopyDirForProviders: %v", err)
+	}
+	if got, want := stagedCommands(t, filepath.Join(city, settings)), []string{"own", "a"}; !slices.Equal(got, want) {
+		t.Errorf("commands = %q, want %q", got, want)
+	}
+}
+
+func stagedCommands(t *testing.T, path string) []string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	var commands []string
+	for _, entry := range preToolUse(t, data) {
+		commands = append(commands, innerCommand(t, entry))
+	}
+	return commands
 }

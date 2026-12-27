@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/overlay"
+	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/shellquote"
 )
 
@@ -581,7 +583,10 @@ func TestInstallClaudeKeepsEveryCommandOfTheCity(t *testing.T) {
 		prime, oldPrime     = line(template, "SessionStart", "prime --hook"), line(old, "SessionStart", "prime --hook")
 		reset, oldReset     = line(template, "SessionStart", "slack context-reset"), line(old, "SessionStart", "slack context-reset")
 	)
-	const plainHandoff = `gc handoff --auto "context cycle"`
+	const (
+		plainHandoff   = `gc handoff --auto "context cycle"`
+		programHandoff = `"${GC_BIN:-gc}" handoff --auto "context cycle"`
+	)
 
 	type hook = map[string]any
 	bare := func(command string) hook { return hook{"type": "command", "command": command} }
@@ -662,6 +667,11 @@ func TestInstallClaudeKeepsEveryCommandOfTheCity(t *testing.T) {
 			want:    []string{`"": ` + plainHandoff},
 		},
 		{
+			name: "gc's line without its prefix, the program as in the template", event: "PreCompact",
+			entries: []hook{unmatched(bare(programHandoff))},
+			want:    []string{`"": ` + programHandoff},
+		},
+		{
 			name: "gc's line, bare, after a command under another matcher", event: "PreCompact",
 			entries: []hook{wrapped("manual", bare("first")), bare(handoff)},
 			want:    []string{`"manual": first`, `"": ` + handoff},
@@ -689,9 +699,98 @@ func TestInstallClaudeKeepsEveryCommandOfTheCity(t *testing.T) {
 		},
 		{
 			name: "gc's line today and before", event: "PreCompact",
-			entries:     []hook{wrapped("", bare(handoff)), wrapped("", bare(oldHandoff))},
+			entries: []hook{wrapped("", bare(handoff)), wrapped("", bare(oldHandoff))},
+			want:    []string{`"": ` + handoff},
+		},
+		{
+			name: "gc's line today and without its prefix", event: "PreCompact",
+			entries: []hook{wrapped("", bare(handoff)), wrapped("", bare(plainHandoff))},
+			want:    []string{`"": ` + handoff},
+		},
+		{
+			name: "gc's line without its prefix and today", event: "PreCompact",
+			entries: []hook{bare(plainHandoff), wrapped("", bare(handoff))},
+			want:    []string{`"": ` + handoff},
+		},
+		{
+			name: "gc's line in two texts, neither of today", event: "PreCompact",
+			entries:     []hook{wrapped("", bare(oldHandoff)), wrapped("", bare(plainHandoff))},
 			want:        []string{`"": ` + handoff},
-			wantProject: []string{`"": ` + handoff, `"": ` + oldHandoff}, // both are the city's words
+			wantProject: []string{`"": ` + oldHandoff},
+		},
+		{
+			name: "gc's line in two texts under two matchers for every time", event: "PreCompact",
+			entries: []hook{wrapped("*", bare(plainHandoff)), unmatched(bare(handoff))},
+			want:    []string{`"": ` + handoff},
+		},
+		{
+			name: "gc's line in two texts under one matcher that is not for every time", event: "PreCompact",
+			entries: []hook{wrapped("manual", bare(handoff)), wrapped("manual", bare(plainHandoff))},
+			want:    []string{`"": ` + handoff, `"manual": ` + handoff},
+		},
+		{
+			name: "gc's line in two texts in one entry", event: "PreCompact",
+			entries: []hook{wrapped("", bare(plainHandoff), limited("first"), bare(handoff))},
+			want:    []string{`"": first (timeout 7)`, `"": ` + handoff},
+		},
+		{
+			name: "gc's line in two texts, one between commands of the city's own", event: "PreCompact",
+			entries: []hook{wrapped("", limited("first"), bare(plainHandoff), bare("second")), wrapped("", bare(handoff))},
+			want:    []string{`"": first (timeout 7)`, `"": second`, `"": ` + handoff},
+		},
+		{
+			name: "gc's line in two texts, one with a timeout", event: "PreCompact",
+			entries: []hook{wrapped("", bare(handoff)), wrapped("", limited(plainHandoff))},
+			want:    []string{`"": ` + plainHandoff + ` (timeout 7)`},
+		},
+		{
+			name: "gc's line today and a restarting one with a timeout", event: "PreCompact",
+			entries:     []hook{wrapped("", limited(`gc handoff "context cycle"`)), wrapped("", bare(handoff))},
+			want:        []string{`"": ` + plainHandoff + ` (timeout 7)`},
+			wantProject: []string{`"": ` + handoff}, // the other is no text of the project file
+		},
+		{
+			name: "gc's two prompt lines today and before", event: "UserPromptSubmit",
+			entries: []hook{unmatched(bare(oldNudge), bare(oldMail)), wrapped("", bare(nudge), bare(mail))},
+			want:    []string{`"": ` + nudge, `"": ` + mail},
+		},
+		{
+			name: "gc's start line today and before", event: "SessionStart",
+			entries: []hook{wrapped("startup", bare(prime)), wrapped("", bare(`gc prime --hook`))},
+			want:    []string{`"startup": ` + prime, `"compact|clear": ` + reset},
+		},
+		{
+			name: "gc's call for another city beside gc's line", event: "PreCompact",
+			entries: []hook{wrapped("", bare(handoff)), wrapped("", bare(`gc --city /elsewhere handoff --auto "context cycle"`))},
+			want:    []string{`"": ` + handoff, `"": gc --city /elsewhere handoff --auto "context cycle"`},
+		},
+		{
+			// The older rewrite of the prompt lines takes the --city off, which leaves gc's own
+			// call. Only the project file still says that it was another.
+			name: "gc's prompt call for another city beside gc's lines", event: "UserPromptSubmit",
+			entries:     []hook{wrapped("", bare(`gc --city /elsewhere nudge drain --inject`)), wrapped("", bare(nudge), bare(mail))},
+			want:        []string{`"": ` + nudge, `"": ` + mail},
+			wantProject: []string{`"": gc hook run --timeout 15s --timeout-exit-code 0 -- nudge drain --inject`, `"": ` + nudge, `"": ` + mail},
+		},
+		{
+			name: "a command of the city's own around gc's call beside gc's line", event: "PreCompact",
+			entries: []hook{wrapped("", bare(handoff)), wrapped("", bare("own-wrapper "+plainHandoff)), wrapped("", bare(plainHandoff+" && first"))},
+			want:    []string{`"": ` + handoff, `"": own-wrapper ` + plainHandoff, `"": ` + plainHandoff + ` && first`},
+		},
+		{
+			name: "gc's line beside one under a matcher that is not for every time", event: "PreCompact",
+			entries: []hook{wrapped("", bare(handoff)), wrapped("manual", bare(plainHandoff))},
+			want:    []string{`"": ` + handoff, `"manual": ` + plainHandoff},
+		},
+		{
+			name: "gc's call with other arguments beside gc's line", event: "PreCompact",
+			entries: []hook{wrapped("", bare(handoff)), wrapped("", bare(`gc handoff --auto "other words"`))},
+			want:    []string{`"": ` + handoff, `"": gc handoff --auto "other words"`},
+		},
+		{
+			name: "another kind of hook with the words of gc's line", event: "PreCompact",
+			entries: []hook{wrapped("", bare(handoff)), wrapped("", hook{"type": "prompt", "command": plainHandoff})},
+			want:    []string{`"": ` + handoff, `"": ` + plainHandoff},
 		},
 		{
 			name: "one of gc's two old lines, bare", event: "UserPromptSubmit",
@@ -767,6 +866,172 @@ func TestInstallClaudeKeepsEveryCommandOfTheCity(t *testing.T) {
 				}
 				if data, ok := fs.Files[projectPath]; ok && !bytes.Equal(data, settings) {
 					t.Errorf("%s was written", projectPath)
+				}
+			})
+		}
+	}
+}
+
+// TestInstallClaudeTakesOutSecondTextOfEarlierInstall holds that the files an earlier
+// install left come to rest with one handoff. That install put the template's line
+// beside a bare one of the city's file without the prefix, and both make the same call.
+func TestInstallClaudeTakesOutSecondTextOfEarlierInstall(t *testing.T) {
+	template, err := readEmbedded()
+	if err != nil {
+		t.Fatalf("readEmbedded: %v", err)
+	}
+	bare := []byte(`{"hooks":{"PreCompact":[{"type":"command","command":"gc handoff --auto \"context cycle\""}]}}`)
+	left, err := overlay.MergeSettingsJSON(template, bare, overlay.WithWrapBareHooks())
+	if err != nil {
+		t.Fatalf("MergeSettingsJSON: %v", err)
+	}
+	if n := bytes.Count(left, []byte("handoff --auto")); n != 2 {
+		t.Fatalf("the earlier install left %d handoffs, want 2", n)
+	}
+	for _, paths := range [][]string{{"/city/.gc/settings.json"}, {"/city/hooks/claude.json", "/city/.gc/settings.json"}} {
+		fs := fsys.NewFake()
+		for _, path := range paths {
+			fs.Files[path] = left
+		}
+		for n := 1; n <= 5; n++ {
+			fs.Calls = nil
+			if err := Install(fs, "/city", "/work", []string{"claude"}); err != nil {
+				t.Fatalf("install %d: %v", n, err)
+			}
+			for _, call := range fs.Calls {
+				if n > 2 && (call.Method == "WriteFile" || call.Method == "Rename") {
+					t.Errorf("install %d: %s %s, want no write", n, call.Method, call.Path)
+				}
+			}
+			for _, path := range paths {
+				if n != 2 && n != 4 {
+					continue
+				}
+				got, want := claudeHookEntries(t, fs.Files[path], "PreCompact"), claudeHookEntries(t, template, "PreCompact")
+				if !reflect.DeepEqual(got, want) {
+					t.Errorf("after %d installs %s has under PreCompact\n got:  %v\n want: %v", n, path, got, want)
+				}
+			}
+		}
+	}
+}
+
+// TestStagingKnowsCodexHooksOfInstall holds that a session start puts the pack's hooks in
+// the place of the ones an install left, which has written the city into gc's calls, and
+// leaves a person's alone. The folder may be from before gc kept a record of them.
+func TestStagingKnowsCodexHooksOfInstall(t *testing.T) {
+	const (
+		city = "/a city/of ours"
+		file = "per-provider/codex/.codex/hooks.json"
+		own  = `{"type":"command","command":"own"}`
+		call = `gc handoff --auto --hook-format codex "context cycle"`
+	)
+	shipped, err := core.PackFS.ReadFile("overlay/" + file)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	hook := func(command, more string) string {
+		return `{"type":"command","command":` + strconv.Quote(command) + more + `}`
+	}
+	under := func(event, matcher string, hooks ...string) string {
+		return `{"hooks":{"` + event + `":[{"matcher":"` + matcher + `","hooks":[` + strings.Join(hooks, ",") + `]}]}}`
+	}
+	for _, tc := range []struct {
+		name, folder, pack, agent string
+		// older says that a layer has gc's call in words the install does more to than write
+		// the city into them. Only the record can say then that the hook is gc's.
+		older bool
+		want  map[string][]string // a word of each hook
+	}{
+		{
+			name:   "the hooks gc ships",
+			folder: `{"hooks":{"PreCompact":[{"matcher":"","hooks":[` + own + `]}],"UserPromptSubmit":[{"matcher":"","hooks":[` + own + `]}]}}`,
+			pack:   string(shipped),
+			want:   map[string][]string{"PreCompact": {"own", "handoff"}, "UserPromptSubmit": {"own", "nudge drain", "mail check"}},
+		},
+		{
+			name:   "gc's call beside another command of the pack",
+			folder: under("PreCompact", "", own), pack: under("PreCompact", "", hook(call, ""), hook("pack-tool", "")),
+			want: map[string][]string{"PreCompact": {"own", "handoff", "pack-tool"}},
+		},
+		{
+			name:   "gc's call with a timeout of the pack",
+			folder: under("PreCompact", "", own), pack: under("PreCompact", "", hook(call, `,"timeout":30`)),
+			want: map[string][]string{"PreCompact": {"own", "handoff"}},
+		},
+		{
+			name:   "a variable of a person's before gc's call",
+			folder: under("PreCompact", "", hook(canonicalGCPathPrefixAppend+"FOO=1 "+call, "")), pack: string(shipped),
+			want: map[string][]string{"PreCompact": {"FOO=1", "handoff"}},
+		},
+		{
+			name:   "an older prompt line of the agent's, with a timeout and beside another command",
+			folder: under("UserPromptSubmit", "", own), pack: string(shipped),
+			agent: under("UserPromptSubmit", "", hook("gc nudge drain --inject", `,"timeout":30`), hook("tool", "")), older: true,
+			want: map[string][]string{"PreCompact": {"handoff"}, "UserPromptSubmit": {"own", "nudge drain", "tool"}},
+		},
+		{
+			name:   "an older handoff of the agent's under another matcher",
+			folder: under("PreCompact", "manual", own), pack: string(shipped),
+			agent: under("PreCompact", "manual", hook(`gc handoff 'context cycle'`, ""), hook("tool", "")), older: true,
+			want: map[string][]string{"PreCompact": {"own", "handoff --auto", "handoff", "tool"}},
+		},
+		{
+			name:   "a variable of the agent's before gc's call",
+			folder: under("PreCompact", "", own), pack: string(shipped),
+			agent: under("PreCompact", "", hook(canonicalGCPathPrefixAppend+"FOO=1 "+call, "")), older: true,
+			want: map[string][]string{"PreCompact": {"own", "FOO=1"}},
+		},
+	} {
+		for _, record := range []bool{true, false} {
+			if tc.older && !record {
+				continue
+			}
+			t.Run(fmt.Sprintf("%s/record kept %t", tc.name, record), func(t *testing.T) {
+				pack, agent, work := t.TempDir(), t.TempDir(), t.TempDir()
+				path := filepath.Join(work, ".codex", "hooks.json")
+				files := map[string]string{filepath.Join(pack, file): tc.pack, path: tc.folder}
+				if tc.agent != "" {
+					files[filepath.Join(agent, file)] = tc.agent
+				}
+				for name, data := range files {
+					if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+						t.Fatalf("MkdirAll: %v", err)
+					}
+					if err := os.WriteFile(name, []byte(data), 0o644); err != nil {
+						t.Fatalf("WriteFile: %v", err)
+					}
+				}
+				for n := 1; n <= 4; n++ {
+					if err := runtime.StageSessionWorkDir(runtime.Config{
+						WorkDir: work, ProviderName: "codex", PackOverlayDirs: []string{pack}, OverlayDir: agent,
+						Env: map[string]string{"GC_CITY_PATH": city},
+					}); err != nil {
+						t.Fatalf("StageSessionWorkDir: %v", err)
+					}
+					data, err := os.ReadFile(path)
+					if err != nil {
+						t.Fatalf("ReadFile: %v", err)
+					}
+					for event, want := range tc.want {
+						var got []string
+						for _, entry := range claudeHookEntries(t, data, event) {
+							for _, hook := range entry.Hooks {
+								got = append(got, hook.Command)
+							}
+						}
+						if !slices.EqualFunc(got, want, strings.Contains) {
+							t.Errorf("staging %d: under %s are\n%s\nwant one with each of %q", n, event, strings.Join(got, "\n"), want)
+						}
+					}
+					if err := Install(fsys.OSFS{}, city, work, []string{"codex"}); err != nil {
+						t.Fatalf("Install: %v", err)
+					}
+					if !record {
+						if err := os.RemoveAll(filepath.Join(work, ".codex", ".gc-staged")); err != nil {
+							t.Fatalf("RemoveAll: %v", err)
+						}
+					}
 				}
 			})
 		}

@@ -94,20 +94,31 @@ func StageSessionWorkDir(cfg Config) error {
 // agent overlay, and CopyFiles staging before a provider starts the session
 // process. Nonfatal overlay preservation warnings are written to warnings.
 func StageSessionWorkDirWithWarnings(cfg Config, warnings io.Writer) error {
-	if cfg.WorkDir != "" {
-		overlayProviders := EffectiveOverlayProviderNames(cfg)
-		for _, od := range cfg.PackOverlayDirs {
-			if err := StageProviderOverlayDir(od, cfg.WorkDir, overlayProviders, warnings); err != nil {
-				return fmt.Errorf("pack overlay %q -> %q: %w", od, cfg.WorkDir, err)
-			}
-		}
-		if cfg.OverlayDir != "" {
-			if err := StageProviderOverlayDir(cfg.OverlayDir, cfg.WorkDir, overlayProviders, warnings); err != nil {
-				return fmt.Errorf("overlay %q -> %q: %w", cfg.OverlayDir, cfg.WorkDir, err)
-			}
-		}
+	if err := StageSessionOverlays(cfg, warnings); err != nil {
+		return err
 	}
 	return stageCopyFiles(cfg.WorkDir, cfg.CopyFiles)
+}
+
+// StageSessionOverlays applies the provider-aware pack overlays and then the agent
+// overlay, which has the highest priority, to the work directory of the session that cfg
+// starts. Nonfatal overlay preservation warnings are written to warnings.
+func StageSessionOverlays(cfg Config, warnings io.Writer) error {
+	if cfg.WorkDir == "" {
+		return nil
+	}
+	overlayProviders := EffectiveOverlayProviderNames(cfg)
+	for _, od := range cfg.PackOverlayDirs {
+		if err := StageProviderOverlayDir(od, cfg.WorkDir, overlayProviders, warnings, withCityOf(cfg)); err != nil {
+			return fmt.Errorf("pack overlay %q -> %q: %w", od, cfg.WorkDir, err)
+		}
+	}
+	if cfg.OverlayDir != "" {
+		if err := StageProviderOverlayDir(cfg.OverlayDir, cfg.WorkDir, overlayProviders, warnings, withCityOf(cfg)); err != nil {
+			return fmt.Errorf("overlay %q -> %q: %w", cfg.OverlayDir, cfg.WorkDir, err)
+		}
+	}
+	return nil
 }
 
 // EffectiveOverlayProviderNames returns the provider overlay slots to stage for
@@ -188,6 +199,17 @@ type stageConfig struct {
 	preserve PreserveFunc
 	staged   map[string]bool
 	mu       *sync.Mutex
+	city     string
+}
+
+// withCityOf names the city of the session that cfg starts, by which staging knows
+// gc's own calls again after an install has written the city into them.
+func withCityOf(cfg Config) StageOption {
+	city := cfg.Env["GC_CITY_PATH"]
+	if city == "" {
+		city = cfg.Env["GC_CITY"]
+	}
+	return func(c *stageConfig) { c.city = city }
 }
 
 // WithPreserve installs a predicate consulted for every non-directory overlay
@@ -280,7 +302,7 @@ func stageProviderOverlayDir(srcDir, dstDir string, providers []string, skip fun
 	}
 
 	var stderr bytes.Buffer
-	if err := overlay.CopyDirForProvidersWithSkip(srcDir, dstDir, providers, skip, &stderr); err != nil {
+	if err := overlay.StageDirForProviders(srcDir, dstDir, cfg.city, providers, skip, &stderr); err != nil {
 		return err
 	}
 	nonfatal, fatal := splitOverlayWarnings(stderr.String())
@@ -319,10 +341,7 @@ func stageDirStrict(srcDir, dstDir string) error {
 	if err := overlay.CopyDir(srcDir, dstDir, &stderr); err != nil {
 		return err
 	}
-	if stderr.Len() > 0 {
-		return fmt.Errorf("%s", strings.TrimSpace(stderr.String()))
-	}
-	return nil
+	return fatalOverlayWarnings(stderr.String())
 }
 
 // StageDir copies a directory overlay while preserving CopyDir's historical
@@ -338,8 +357,14 @@ func StagePath(src, dst string) error {
 	if err := overlay.CopyFileOrDir(src, dst, &stderr); err != nil {
 		return err
 	}
-	if stderr.Len() > 0 {
-		return fmt.Errorf("%s", strings.TrimSpace(stderr.String()))
+	return fatalOverlayWarnings(stderr.String())
+}
+
+// fatalOverlayWarnings returns the lines of a copy that are more than a word on what
+// stays in the destination, as one error.
+func fatalOverlayWarnings(raw string) error {
+	if _, fatal := splitOverlayWarnings(raw); fatal != "" {
+		return fmt.Errorf("%s", fatal)
 	}
 	return nil
 }
