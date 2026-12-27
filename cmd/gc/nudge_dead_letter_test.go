@@ -1648,6 +1648,7 @@ func TestDeadReminderFailsItsWaitAndNamesTheHoldItCleared(t *testing.T) {
 		{name: "held", markers: heldByWait(), wantCleared: "wait_hold, sleep_intent, sleep_reason"},
 		{name: "another wait open", markers: heldByWait(), anotherWait: true, wantMarkers: heldByWait()},
 		{name: "no markers"},
+		{name: "operator's sleep marker", markers: map[string]string{"wait_hold": "true", "sleep_intent": "user-hold"}, wantCleared: "wait_hold, sleep_intent"},
 		{name: "asleep for another reason", markers: map[string]string{"wait_hold": "true", "sleep_reason": "idle-timeout"}, wantCleared: "wait_hold", wantMarkers: map[string]string{"sleep_reason": "idle-timeout"}},
 	} {
 		for _, kill := range kills {
@@ -1678,19 +1679,34 @@ func TestDeadReminderFailsItsWaitAndNamesTheHoldItCleared(t *testing.T) {
 // Only a dead reminder has a line: a delivered one ends its wait and the hold as
 // ordered, and a clear the store refused did not happen.
 func TestWaitLoopTellsNoOtherHold(t *testing.T) {
-	t.Run("delivered", func(t *testing.T) {
-		r := newDeadWaitReminder(t, waitStateReady, heldByWait())
-		if err := nudgeFrontDoor(r.nudges).Terminalize(queuedNudge{ID: r.id}, "injected", "", "", r.clk.Now()); err != nil {
-			t.Fatal(err)
-		}
-		if got := r.lines(t, r.prepareWaits); len(got) != 0 {
-			t.Errorf("lines for a delivered reminder: %q", got)
-		}
-		owner, err := r.store.Get(r.wait.SessionID)
-		if err != nil || owner.Metadata["wait_hold"] != "" {
-			t.Errorf("the delivered reminder left the session held: %v (%v)", owner.Metadata, err)
-		}
-	})
+	for name, deliver := range map[string]func(*deadWaitReminder) error{
+		"delivered by its record": func(r *deadWaitReminder) error {
+			return nudgeFrontDoor(r.nudges).Terminalize(queuedNudge{ID: r.id}, "injected", "", "", r.clk.Now())
+		},
+		"delivered by the queue": func(r *deadWaitReminder) error {
+			return nudgequeue.WithState(r.dir, func(state *nudgeQueueState) error {
+				state.OweDeliveredShadows([]nudgequeue.DeliveredShadow{{ID: r.id, Outcome: "injected", DeliveredAt: r.clk.Now()}})
+				return nil
+			})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newDeadWaitReminder(t, waitStateReady, heldByWait())
+			if err := deliver(r); err != nil {
+				t.Fatal(err)
+			}
+			if got := r.lines(t, r.prepareWaits); len(got) != 0 {
+				t.Errorf("lines for a delivered reminder: %q", got)
+			}
+			if wait, err := r.sessFront.GetWait(r.wait.ID); err != nil || wait.State != waitStateClosed {
+				t.Errorf("the delivered reminder left its wait %q (%v)", wait.State, err)
+			}
+			owner, err := r.store.Get(r.wait.SessionID)
+			if err != nil || owner.Metadata["wait_hold"] != "" {
+				t.Errorf("the delivered reminder left the session held: %v (%v)", owner.Metadata, err)
+			}
+		})
+	}
 	t.Run("clear refused", func(t *testing.T) {
 		r := newDeadWaitReminder(t, waitStateReady, heldByWait())
 		r.expireWithRecord(t)
