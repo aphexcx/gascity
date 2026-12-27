@@ -283,6 +283,10 @@ func (cr *CityRuntime) convergenceTickScope(ctx context.Context, scope *converge
 	}
 
 	for _, beadID := range scope.adapter.activeBeadIDs() {
+		// A condition cannot run once ctx has ended; see tick.
+		if ctx.Err() != nil {
+			return
+		}
 		meta, err := scope.adapter.GetMetadata(beadID)
 		if err != nil {
 			continue
