@@ -17,12 +17,12 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/BurntSushi/toml"
 	"github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/extmsg"
-	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/mail"
 	"github.com/gastownhall/gascity/internal/mail/beadmail"
 	mailexec "github.com/gastownhall/gascity/internal/mail/exec"
@@ -3080,11 +3080,21 @@ func cmdMailCountWithJSON(args []string, jsonOut bool, stdout, stderr io.Writer)
 }
 
 // mailConfirmEnabledInCityFile reads [dispatch] confirm for a command that a server may
-// answer. It reads city.toml alone, the one file in which that table counts: gc takes
-// it from no include and no pack. A load of the whole config can write the pack cache.
+// answer. It reads that table of city.toml and nothing else: gc takes it from no include
+// and no pack, a load of the whole config can write the pack cache, and what is wrong in
+// another table does not turn the switch off.
 func mailConfirmEnabledInCityFile(cityPath string) bool {
-	cfg, err := config.Load(fsys.OSFS{}, filepath.Join(cityPath, "city.toml"))
-	return err == nil && mailConfirmEnabledForConfig(cfg)
+	data, err := os.ReadFile(filepath.Join(cityPath, "city.toml"))
+	if err != nil {
+		return false
+	}
+	var city struct {
+		Dispatch config.DispatchConfig `toml:"dispatch"`
+	}
+	if _, err := toml.Decode(string(data), &city); err != nil {
+		return false
+	}
+	return city.Dispatch.ConfirmEnabled()
 }
 
 // mailCountAPIClient returns (client, "") when the API path is available,

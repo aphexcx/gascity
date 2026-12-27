@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -583,16 +582,15 @@ func TestMailCountFromTheServerTouchesNoFile(t *testing.T) {
 		t.Setenv("GC_HOME", filepath.Join(t.TempDir(), "gc-home"))
 		env := setupCommentNoticeCity(t, false, testFakeBdState{})
 		materializeBuiltinPacksForTest(t, env.cityDir)
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		client := inProcessMailClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if !strings.HasSuffix(r.URL.Path, "/mail/count") {
 				t.Errorf("the server was asked for %s", r.URL.Path)
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"total":7,"unread":3}`))
 		}))
-		t.Cleanup(server.Close)
 		orig := mailCountAPIClient
-		mailCountAPIClient = func(string) (*api.Client, string) { return api.NewCityScopedClient(server.URL, "test-city"), "" }
+		mailCountAPIClient = func(string) (*api.Client, string) { return client, "" }
 		t.Cleanup(func() { mailCountAPIClient = orig })
 		return env.cityDir, os.Getenv("GC_HOME")
 	}
@@ -675,6 +673,22 @@ func TestMailCountFromTheServerTouchesNoFile(t *testing.T) {
 		}
 		config.ResetRemoteCacheValidationCache()
 		builtinRuntimeReadyCache.Delete(normalizePathForCompare(cityDir))
+		if stdout, stderr, _ := count(); stdout == served {
+			t.Errorf("gc mail count = %q, the server's answer; want the store's; stderr=%q", stdout, stderr)
+		}
+	})
+	t.Run("the switch is on beside a table that needs an include", func(t *testing.T) {
+		cityDir, _ := setup(t)
+		appendToFile(t, filepath.Join(cityDir, "rigs.toml"), "[[rigs]]\nname = \"own\"\nprefix = \"own\"\n")
+		city, err := os.ReadFile(filepath.Join(cityDir, "city.toml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(cityDir, "city.toml"), "include = [\"rigs.toml\"]\n\n"+string(city)+switchOn+
+			"\n[[github.pr_monitor]]\nname = \"m\"\nowner = \"o\"\nrepo = \"r\"\nbase_branches = [\"main\"]\nrig = \"own\"\nrepair_route = \"worker\"\n")
+		if cfg, err := loadCityConfig(cityDir); err != nil || !cfg.Dispatch.ConfirmEnabled() {
+			t.Fatalf("the config does not load with the switch on (%v): the test would prove nothing", err)
+		}
 		if stdout, stderr, _ := count(); stdout == served {
 			t.Errorf("gc mail count = %q, the server's answer; want the store's; stderr=%q", stdout, stderr)
 		}
