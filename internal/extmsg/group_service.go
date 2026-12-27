@@ -19,6 +19,14 @@ type groupService struct {
 	transcript groupTranscriptSync
 }
 
+// groupEmptiedBySessionEndKey marks a group whose participant left because that
+// participant's session ended. Once it has no participant, such a group counts as
+// no group for the default route. A person's removal of a participant or of the
+// room's binding clears the mark. An empty group without it is empty on purpose:
+// adapters hold a room off the default route with a group that never had a
+// participant.
+const groupEmptiedBySessionEndKey = "emptied_by_session_end"
+
 type groupTranscriptSync interface {
 	EnsureMembership(ctx context.Context, input EnsureMembershipInput) (ConversationMembershipRecord, error)
 	RemoveMembership(ctx context.Context, input RemoveMembershipInput) error
@@ -104,6 +112,9 @@ func (s *groupService) EnsureGroup(ctx context.Context, caller Caller, input Ens
 			if err := s.store.Update(item.ID, beads.UpdateOpts{Title: &title}); err != nil {
 				return fmt.Errorf("update group title: %w", err)
 			}
+			// Declaring the group again states what the room should be, so an
+			// earlier emptying no longer opens it to the default route.
+			fields[groupEmptiedBySessionEndKey] = ""
 			if err := s.store.SetMetadataBatch(item.ID, fields); err != nil {
 				return fmt.Errorf("update group metadata: %w", err)
 			}
@@ -286,6 +297,11 @@ func (s *groupService) RemoveParticipant(ctx context.Context, caller Caller, inp
 			if record.Handle != handle {
 				continue
 			}
+			if !found {
+				if err := setGroupEmptiedBySessionEnd(s.store, group.RootConversation, isSessionEndCaller(caller)); err != nil {
+					return err
+				}
+			}
 			found = true
 			if record.SessionID != "" {
 				if _, ok := seenSessionIDs[record.SessionID]; !ok {
@@ -362,6 +378,9 @@ func (s *groupService) ResolveInbound(ctx context.Context, event ExternalInbound
 	participants, err := s.listParticipants(group.ID)
 	if err != nil {
 		return nil, err
+	}
+	if len(participants) == 0 && group.emptiedBySessionEnd {
+		return &GroupRouteDecision{Match: GroupRouteNoGroup}, nil
 	}
 	byHandle := make(map[string]ConversationGroupParticipant, len(participants))
 	for _, participant := range participants {
@@ -495,8 +514,31 @@ func (s *groupService) FindByConversation(_ context.Context, _ Caller, ref Conve
 	return group, nil
 }
 
+// setGroupEmptiedBySessionEnd writes groupEmptiedBySessionEndKey on the room's
+// group, if it has one. Call it before the removal it is about: the mark is read
+// only on a group without participants, so a failure between the two writes leaves
+// nothing to repair.
+func setGroupEmptiedBySessionEnd(store beads.Store, ref ConversationRef, emptied bool) error {
+	group, err := findGroupByRoot(store, ref)
+	if err != nil || group == nil || group.emptiedBySessionEnd == emptied {
+		return err
+	}
+	value := ""
+	if emptied {
+		value = "true"
+	}
+	if err := store.SetMetadata(group.ID, groupEmptiedBySessionEndKey, value); err != nil {
+		return fmt.Errorf("record how group %s empties: %w", group.ID, err)
+	}
+	return nil
+}
+
 func (s *groupService) findGroupByRoot(ref ConversationRef) (*ConversationGroupRecord, error) {
-	items, err := s.store.List(beads.ListQuery{Label: groupRootLabel(ref)})
+	return findGroupByRoot(s.store, ref)
+}
+
+func findGroupByRoot(store beads.Store, ref ConversationRef) (*ConversationGroupRecord, error) {
+	items, err := store.List(beads.ListQuery{Label: groupRootLabel(ref)})
 	if err != nil {
 		return nil, fmt.Errorf("list groups by root label: %w", err)
 	}
@@ -772,7 +814,8 @@ func decodeGroupBead(b beads.Bead) (ConversationGroupRecord, error) {
 			MaxPeerTriggeredPublishes:  parseInt(b.Metadata, "fanout_max_peer_triggered_publishes"),
 			MaxTotalPeerDeliveries:     parseInt(b.Metadata, "fanout_max_total_peer_deliveries"),
 		},
-		Metadata: decodePrefixedMetadata(b.Metadata),
+		Metadata:            decodePrefixedMetadata(b.Metadata),
+		emptiedBySessionEnd: parseBool(b.Metadata, groupEmptiedBySessionEndKey),
 	}, nil
 }
 

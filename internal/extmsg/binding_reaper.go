@@ -35,25 +35,30 @@ type BindingReapStats struct {
 // For each active binding the reaper:
 //   - re-points it at the session's current live bead when the binding's stable
 //     session name now resolves to a different (respawned) bead ID;
+//   - leaves it when no live session owns the name but the name is configured:
+//     the next session of that name takes the room over;
 //   - clears it (closing the binding and its delivery/membership state) when no
-//     live session owns the name, or — for legacy bindings with no recorded
-//     name — when the stored bead ID is no longer a live session.
+//     live session owns the name otherwise, or — for legacy bindings with no
+//     recorded name — when the stored bead ID is no longer a live session.
 //
 // Bindings whose live target already matches the stored ID are left untouched.
 // Directory lookup errors, decode errors, Unbind failures, and
 // ReassignSessionBindings failures abort the sweep and are returned to the
 // caller so the reconciler logs the failed tick and retries.
 //
+// configuredNames is the set of stable session names the city's config gives to
+// named sessions. Such a name gets another session after a failed start.
+//
 // The sweep is idempotent and safe to run on every reconciler tick; it must run
 // after session beads have been synced for the tick so a respawned session's
 // replacement bead is already visible.
-func ReapStaleBindings(ctx context.Context, store beads.Store, now time.Time) (BindingReapStats, error) {
-	return ReapStaleBindingsWithSessionDirectory(ctx, store, session.NewStore(beads.SessionStore{Store: store}), now)
+func ReapStaleBindings(ctx context.Context, store beads.Store, configuredNames map[string]bool, now time.Time) (BindingReapStats, error) {
+	return ReapStaleBindingsWithSessionDirectory(ctx, store, session.NewStore(beads.SessionStore{Store: store}), configuredNames, now)
 }
 
 // ReapStaleBindingsWithSessionDirectory reconciles Messaging binding records
 // using the independently selected typed Sessions address/liveness directory.
-func ReapStaleBindingsWithSessionDirectory(ctx context.Context, store beads.Store, sessions session.AddressDirectory, now time.Time) (BindingReapStats, error) {
+func ReapStaleBindingsWithSessionDirectory(ctx context.Context, store beads.Store, sessions session.AddressDirectory, configuredNames map[string]bool, now time.Time) (BindingReapStats, error) {
 	var stats BindingReapStats
 	if err := checkContext(ctx); err != nil {
 		return stats, err
@@ -72,7 +77,7 @@ func ReapStaleBindingsWithSessionDirectory(ctx context.Context, store beads.Stor
 	if err != nil {
 		return stats, err
 	}
-	caller := Caller{Kind: CallerController, ID: "binding-reaper"}
+	caller := Caller{Kind: CallerController, ID: bindingReaperCallerID}
 	now = zeroNow(now)
 	// reassigned tracks stale session IDs already processed so we don't call
 	// ReassignSessionBindings (which operates on all bindings for a session)
@@ -96,6 +101,9 @@ func ReapStaleBindingsWithSessionDirectory(ctx context.Context, store beads.Stor
 			return stats, newSafeOperationError("resolve stale binding live session", err)
 		}
 		switch {
+		case dead && configuredNames[record.SessionName]:
+			// Between two sessions of a configured name. The next one is picked
+			// up by the reassignment below on the sweep that first sees it.
 		case dead:
 			if _, err := svc.Bindings.Unbind(ctx, caller, UnbindInput{
 				Conversation: &record.Conversation,
@@ -127,6 +135,9 @@ type ParticipantReapStats struct {
 	// is counted once even when several participants share it
 	// (ReassignSessionParticipants migrates all participants for the session).
 	Reassigned int
+	// Cleared counts sessions whose start failed and whose rooms were closed
+	// here because their name is no longer configured.
+	Cleared int
 }
 
 // ReapStaleParticipants reconciles active group participants against live
@@ -158,16 +169,23 @@ type ParticipantReapStats struct {
 // bead. Indeterminate directory failures abort the sweep so the reconciler
 // reports the failure and retries on its next tick.
 //
+// One teardown is owned here. The failed start of a configured named session
+// leaves its rooms open for the next session of that name, so when the name
+// leaves the config before that session comes, no close is left to end them.
+// The sweep then runs CloseSessionBindings for the failed session.
+//
+// configuredNames is as in ReapStaleBindings.
+//
 // The sweep is idempotent and safe to run on every reconciler tick; it must run
 // after session beads have been synced for the tick so a respawned session's
 // replacement bead is already visible.
-func ReapStaleParticipants(ctx context.Context, store beads.Store) (ParticipantReapStats, error) {
-	return ReapStaleParticipantsWithSessionDirectory(ctx, store, session.NewStore(beads.SessionStore{Store: store}))
+func ReapStaleParticipants(ctx context.Context, store beads.Store, configuredNames map[string]bool) (ParticipantReapStats, error) {
+	return ReapStaleParticipantsWithSessionDirectory(ctx, store, session.NewStore(beads.SessionStore{Store: store}), configuredNames)
 }
 
 // ReapStaleParticipantsWithSessionDirectory heals Messaging participants from
 // the independently selected typed Sessions address/liveness directory.
-func ReapStaleParticipantsWithSessionDirectory(ctx context.Context, store beads.Store, sessions session.AddressDirectory) (ParticipantReapStats, error) {
+func ReapStaleParticipantsWithSessionDirectory(ctx context.Context, store beads.Store, sessions session.AddressDirectory, configuredNames map[string]bool) (ParticipantReapStats, error) {
 	var stats ParticipantReapStats
 	if err := checkContext(ctx); err != nil {
 		return stats, err
@@ -186,6 +204,7 @@ func ReapStaleParticipantsWithSessionDirectory(ctx context.Context, store beads.
 	// ReassignSessionParticipants (which migrates all participants for a session)
 	// more than once per session per sweep.
 	reassigned := make(map[string]struct{})
+	cleared := make(map[string]struct{})
 	for _, item := range items {
 		if err := checkContext(ctx); err != nil {
 			return stats, err
@@ -203,9 +222,27 @@ func ReapStaleParticipantsWithSessionDirectory(ctx context.Context, store beads.
 		if name == "" || oldID == "" {
 			continue
 		}
+		if _, done := cleared[oldID]; done {
+			continue
+		}
 		live, err := resolveLiveSession(sessions, name)
 		switch {
 		case errors.Is(err, session.ErrSessionNotFound):
+			if configuredNames[name] {
+				continue
+			}
+			failed, err := sessionStartFailed(sessions, oldID)
+			if err != nil {
+				return stats, newSafeOperationError("resolve stale participant session", err)
+			}
+			if !failed {
+				continue
+			}
+			if err := CloseSessionBindings(ctx, store, oldID, timeNow()); err != nil {
+				return stats, newSafeOperationError("close rooms of a failed session start", err)
+			}
+			cleared[oldID] = struct{}{}
+			stats.Cleared++
 			continue
 		case err != nil:
 			return stats, newSafeOperationError("resolve stale participant live session", err)
@@ -252,6 +289,19 @@ func ReapStaleParticipantsWithSessionDirectory(ctx context.Context, store beads.
 		}
 	}
 	return stats, nil
+}
+
+// sessionStartFailed reports whether the session record at id is closed because
+// its start failed. A record that is gone answers false.
+func sessionStartFailed(sessions session.AddressDirectory, id string) (bool, error) {
+	info, err := sessions.ResolveAddress(id, true)
+	if errors.Is(err, session.ErrSessionNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return info.ID == id && info.Closed && session.State(info.MetadataState) == session.StateFailedCreate, nil
 }
 
 // bindingLiveTarget resolves the current live session bead a binding should

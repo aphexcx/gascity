@@ -1659,6 +1659,38 @@ func cancelStateAssignedToRetiredSessionBead(store beads.Store, sessionID string
 	if stderr == nil {
 		stderr = io.Discard
 	}
+	cancelWaitsOfRetiredSessionBead(store, sessionID, now, stderr)
+	if err := extmsg.CloseSessionBindings(context.Background(), store, sessionID, now); err != nil {
+		fmt.Fprintf(stderr, "session beads: closing external message bindings for retired session %s: %v\n", sessionID, err) //nolint:errcheck
+	}
+}
+
+// cancelStateAfterFailedCreate ends the state assigned to a session whose start
+// failed. Its rooms close too, unless it is a configured named session: the next
+// session of that name takes those over (extmsg.ReapStaleBindings and
+// ReapStaleParticipants), and the same two sweeps close them when the name has
+// left the config. A row that cannot be read keeps its rooms for the sweeps to
+// judge.
+func cancelStateAfterFailedCreate(sessFront *session.Store, sessionID string, now time.Time, stderr io.Writer) {
+	store := sessFront.Store().Store
+	if store == nil || strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	if stderr == nil {
+		stderr = io.Discard
+	}
+	info, err := sessFront.Get(sessionID)
+	switch {
+	case err != nil:
+		fmt.Fprintf(stderr, "session beads: reading failed-create session %s, its rooms stay open: %v\n", sessionID, err) //nolint:errcheck
+	case !isNamedSessionInfo(info):
+		cancelStateAssignedToRetiredSessionBead(store, sessionID, now, stderr)
+		return
+	}
+	cancelWaitsOfRetiredSessionBead(store, sessionID, now, stderr)
+}
+
+func cancelWaitsOfRetiredSessionBead(store beads.Store, sessionID string, now time.Time, stderr io.Writer) {
 	sessFront := sessionFrontDoor(store)
 	_, capped, err := sessFront.CancelWaits(sessionID, now)
 	if capped {
@@ -1670,9 +1702,6 @@ func cancelStateAssignedToRetiredSessionBead(store beads.Store, sessionID string
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "session beads: canceling waits for retired session %s: %v\n", sessionID, err) //nolint:errcheck
-	}
-	if err := extmsg.CloseSessionBindings(context.Background(), store, sessionID, now); err != nil {
-		fmt.Fprintf(stderr, "session beads: closing external message bindings for retired session %s: %v\n", sessionID, err) //nolint:errcheck
 	}
 }
 
@@ -2925,7 +2954,7 @@ func closeFailedCreateBead(sessFront *session.Store, id string, now time.Time, s
 	// Defense in depth: a startup race between bead creation and an early
 	// bind could leave participant records behind. Cleanup helpers no-op
 	// when the session has no labeled state.
-	cancelStateAssignedToRetiredSessionBead(sessFront.Store().Store, id, now, stderr)
+	cancelStateAfterFailedCreate(sessFront, id, now, stderr)
 	return true
 }
 
