@@ -290,6 +290,7 @@ case "$query" in
   *"INSERT IGNORE INTO custom_types"*)
     if [ -n "${FAKE_DOLT_TABLE_OUTPUT:-}" ]; then echo "$FAKE_DOLT_TABLE_OUTPUT" >&2; exit 1; fi ;;
   *gc-missing-custom-types*)
+    printf '%s\n' "${FAKE_DOLT_REMOTE_WARNING:-}" >&2
     printf '%s\n' "${FAKE_DOLT_REMOTE_OUTPUT:-}" ;;
 esac
 exit 0
@@ -419,10 +420,12 @@ func TestEnsureBdRuntimeCustomTypesRemoteServerWarnsWithoutWriting(t *testing.T)
 }
 
 // TestEnsureBdRuntimeCustomTypesRemoteServerCompleteIsQuiet: no warning when the
-// external table already carries every required type.
+// external table already carries every required type. What the dolt client
+// writes to standard error is not the table's answer.
 func TestEnsureBdRuntimeCustomTypesRemoteServerCompleteIsQuiet(t *testing.T) {
 	out, _ := runEnsureCustomTypes(t,
 		"GC_DOLT_HOST=db.example.com",
+		"FAKE_DOLT_REMOTE_WARNING=/home/alice/gc-missing-custom-types:molecule",
 		"FAKE_DOLT_REMOTE_OUTPUT=| gc-missing-custom-types: |")
 	if strings.Contains(out, "warning") {
 		t.Errorf("complete external table must not warn, got: %q", out)

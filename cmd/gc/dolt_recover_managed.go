@@ -266,7 +266,7 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 		// Not even a dead server is replaced: this client could not tell
 		// whether the new one works, and would take it down again.
 		releaseProviderRecover(layout)
-		return report, fmt.Errorf("managed dolt not judged, this client cannot ask it: %w", probeErr)
+		return report, fmt.Errorf("managed dolt not judged, this client cannot ask it or read its answer: %w", probeErr)
 	case busy:
 		if probeErr == nil {
 			probeErr = fmt.Errorf("health check inconclusive: query ready %t, read-only %q", health.QueryReady, health.ReadOnly)
@@ -314,7 +314,7 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 	if managedDoltClientFault(err) {
 		// The new server passed start's own check. A client that can ask it judges it.
 		clearManagedDoltBusy(layout)
-		return report, fmt.Errorf("managed dolt restarted but not judged, this client cannot ask it: %w", err)
+		return report, fmt.Errorf("managed dolt restarted but not judged, this client cannot ask it or read its answer: %w", err)
 	}
 	if err != nil {
 		return report, ops.failedCleanup(cityPath, report.PID, report.Port, err)

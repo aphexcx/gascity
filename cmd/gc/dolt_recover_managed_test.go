@@ -2204,3 +2204,50 @@ func TestBeadsHealthOrderOutlastsTheRecoveryItStarts(t *testing.T) {
 		}
 	}
 }
+
+// unreadableAnswer is a dolt program whose query is answered and whose list of
+// databases gc cannot parse.
+const unreadableAnswer = `
+case "$*" in
+*"SHOW DATABASES"*) printf 'Database\nhq "broken\n' ;;
+*) printf 'cnt\n1\n' ;;
+esac
+`
+
+// An answer that gc cannot read is no fault of the server that gave it. A
+// supervisor meets the same one at every health check.
+func TestRecoverManagedDoltUnreadableAnswerLeavesTheServer(t *testing.T) {
+	f := newBusyRecoveryFixture(t)
+	f.sql = &sqlAnswers{} // The recovery asks with its own operations.
+	putWarningDoltOnPath(t, "/home/alice/closed", unreadableAnswer)
+	for range 2 {
+		calls, report, err := f.attempt(recoveryScript{})
+		if calls != "" || report.Busy || report.Restarted || err == nil ||
+			!strings.Contains(err.Error(), "not judged") || !strings.Contains(err.Error(), "parse SHOW DATABASES csv") {
+			t.Fatalf("calls=%q report=%+v err=%v, want the answering server left alone, not judged", calls, report, err)
+		}
+		f.checkNoStreak(t)
+		f.now = f.now.Add(managedDoltBusyLimit + time.Second)
+	}
+}
+
+// The new server passed its start's own check, so it stays.
+func TestRecoverManagedDoltUnreadableAnswerAfterRestartKeepsTheNewServer(t *testing.T) {
+	f := newBusyRecoveryFixture(t)
+	f.sql = &sqlAnswers{} // The recovery asks with its own operations.
+	if err := f.listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The old server refuses the first question. The new one answers the rest.
+	putWarningDoltOnPath(t, "/home/alice/closed", `if [ ! -e "$0.asked" ]; then
+	: >"$0.asked"
+	echo 'connect: connection refused' >&2
+	exit 1
+fi
+`+unreadableAnswer)
+	calls, report, err := f.attempt(recoveryScript{})
+	if calls != "stop cleanup start" || !report.Restarted || report.Healthy || err == nil ||
+		!strings.Contains(err.Error(), "restarted but not judged") || !strings.Contains(err.Error(), "parse SHOW DATABASES csv") {
+		t.Fatalf("calls=%q report=%+v err=%v, want the new server kept, not judged", calls, report, err)
+	}
+}
