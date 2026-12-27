@@ -751,7 +751,7 @@ func TestABeadThatCannotBeClosedGoesLast(t *testing.T) {
 		t.Fatal(err)
 	}
 	front := nudgequeue.NewStore(beads.NudgesStore{Store: &failingTerminalNudgeStore{MemStore: beads.NewMemStore(), failID: "gc-stuck"}})
-	if err := closeOwedNudgeShadows(cityPath, front, shadows[:1], now); err == nil {
+	if _, err := closeOwedNudgeShadows(cityPath, front, shadows[:1], now, 0); err == nil {
 		t.Fatal("a bead that could not be closed was reported as closed")
 	}
 	state, err := nudgequeue.LoadState(cityPath)
