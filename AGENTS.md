@@ -455,6 +455,12 @@ Makefile is insufficient because each nested runner rebuilds the environment
 and would otherwise restore user Git configuration through the preserved
 `HOME`.
 
+The same four take the tests' `PATH` from `scripts/test-path`. Where `git` on
+that `PATH` is Apple's `/usr/bin/git` and the Command Line Tools are installed,
+it puts their git first: Apple's starts `xcodebuild` on its first call under
+each new `HOME`. A test that sets its own `PATH` with `/usr/bin` in it finds
+Apple's git again.
+
 ## Code quality gates
 
 Before considering any task complete:

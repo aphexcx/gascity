@@ -202,11 +202,15 @@ func TestListAllForReconcileMatchesListAllSessionBeads(t *testing.T) {
 			for i := range wantBeads {
 				wantInfo := infoFromPersistedBead(wantBeads[i])
 				wantCircuit := CircuitStateFromMetadata(wantBeads[i].Metadata)
+				wantUsageMeta := UsageMetadataFromMetadata(wantBeads[i].Metadata)
 				if !reflect.DeepEqual(got[i].Info, wantInfo) {
 					t.Fatalf("opts=%+v row %d (%s): Info diverged\n got=%+v\nwant=%+v", tc.opts, i, wantBeads[i].ID, got[i].Info, wantInfo)
 				}
 				if !reflect.DeepEqual(got[i].Circuit, wantCircuit) {
 					t.Fatalf("opts=%+v row %d (%s): Circuit diverged\n got=%+v\nwant=%+v", tc.opts, i, wantBeads[i].ID, got[i].Circuit, wantCircuit)
+				}
+				if !reflect.DeepEqual(got[i].UsageMeta, wantUsageMeta) {
+					t.Fatalf("opts=%+v row %d (%s): UsageMeta diverged\n got=%+v\nwant=%+v", tc.opts, i, wantBeads[i].ID, got[i].UsageMeta, wantUsageMeta)
 				}
 			}
 		})

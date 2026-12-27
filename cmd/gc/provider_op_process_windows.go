@@ -13,3 +13,10 @@ func prepareProviderOpCommand(cmd *exec.Cmd) {
 		return cmd.Process.Kill()
 	}
 }
+
+// prepareHookRunCommand is prepareProviderOpCommand: Windows has no signal to
+// ask a command to stop with.
+func prepareHookRunCommand(cmd *exec.Cmd) (ended func()) {
+	prepareProviderOpCommand(cmd)
+	return func() {}
+}

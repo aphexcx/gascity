@@ -265,10 +265,11 @@ func (t *Tmux) noClientAttached(session string) error {
 // callers come through here: StopTurn, and the replacement input of
 // interrupt_now.
 func (t *Tmux) ClearInput(ctx context.Context, session string, restoreWindow time.Duration) error {
-	if !acquireNudgeLock(session, t.cfg.NudgeLockTimeout) {
+	unlock, ok := t.lockNudges(session, t.cfg.NudgeLockTimeout)
+	if !ok {
 		return fmt.Errorf("nudge lock timeout for session %q: previous nudge may be hung", session)
 	}
-	defer releaseNudgeLock(session)
+	defer unlock()
 
 	target := session
 	if agentPane, err := t.FindAgentPane(session); err == nil && agentPane != "" {
@@ -300,7 +301,7 @@ func (t *Tmux) ClearInput(ctx context.Context, session string, restoreWindow tim
 			// retired after it, the way an interrupt that discards the input
 			// line retires it (resetPaneInput): the retry then delivers the
 			// message.
-			paste, owned, snapErr := t.snapshotOwnedPaste(session, target)
+			paste, sight, snapErr := t.snapshotOwnedPaste(session, target)
 			if snapErr != nil {
 				return fmt.Errorf("reading the input box's paste marks before clearing it: %w", snapErr)
 			}
@@ -315,8 +316,8 @@ func (t *Tmux) ClearInput(ctx context.Context, session string, restoreWindow tim
 				keysSent = true
 				return nil
 			})
-			if owned && keysSent {
-				if err := t.settleClearedPaste(session, paste); err != nil {
+			if keysSent {
+				if err := t.settleClearedPaste(session, paste, sight); err != nil {
 					return errors.Join(clearErr, fmt.Errorf("retiring the cleared paste's retry receipt: %w", err))
 				}
 			}

@@ -80,6 +80,11 @@ var defaultNudgeSubmitKeySequence = []string{"Enter"}
 // the submit-confirm loop and the best-effort fallback re-send, and a re-sent
 // bare Enter would be swallowed exactly like the first one.
 //
+// That Escape is for an idle codex only. To a working one it means "interrupt":
+// the running turn is aborted and its work is lost. A working codex takes a lone
+// Enter and reads the message within its turn, so the key senders drop the
+// leading Escape while a turn runs (see submitKeysNow).
+//
 // This table does NOT yet contain an entry for the claude-specific stall
 // this patch was scoped to fix (ra-oudpha finding-3 / gascity#5012, #5013's
 // "LIVE RESIDUAL": a claude TUI composer left with pasted-but-unsubmitted
@@ -216,7 +221,8 @@ type RuntimeTmuxConfig struct {
 	ReadyDelayMs      int      // fixed delay used when prompt detection unavailable
 }
 
-// sessionNudgeLocks serializes nudges to the same session.
+// sessionNudgeLocks serializes this process's nudges to the same session;
+// lockNudges adds the lock shared with other gc processes.
 // This prevents interleaving when multiple nudges arrive concurrently,
 // which can cause garbled input and missed Enter keys.
 // Uses channel-based semaphores instead of sync.Mutex to support
@@ -2214,6 +2220,13 @@ func (t *Tmux) sendHiddenAttachedText(target, text string) (used bool, delivery 
 	if text == "" {
 		return true, runtime.NudgeDelivery{}, nil
 	}
+	// The pane's input line is the one NudgeSession types into, and another
+	// process has a hidden client of its own.
+	unlock, ok := t.lockNudges(target, t.cfg.NudgeLockTimeout)
+	if !ok {
+		return true, runtime.NudgeDelivery{}, fmt.Errorf("nudge lock timeout for session %q: previous nudge may be hung", target)
+	}
+	defer unlock()
 	// A hidden attach client injects gc's own keystrokes just like NudgeSession,
 	// so record a poke here too (the residual NudgeNow gap): capture the
 	// pre-nudge activity before the first write and stamp it only after the
@@ -2749,13 +2762,67 @@ func recoverStagedDraft(sendSubmit func() error, wake func(), observe func() (pa
 }
 
 // paneBusy reports whether the target pane shows an active processing indicator
-// (Claude's live spinner / "esc to interrupt"). Used to confirm a submitted turn.
+// (Claude's live spinner / "esc to interrupt"). Used to confirm a submitted turn
+// and to keep Escape away from a running one (submitKeysNow).
 func (t *Tmux) paneBusy(target string) (bool, error) {
 	lines, err := t.CapturePaneLines(target, promptObservationLines)
 	if err != nil {
 		return false, err
 	}
 	return paneContainsBusyIndicator(lines), nil
+}
+
+// paneTitleEnd closes a read of the pane title. tmux can cut a format short, or
+// return it empty, once expanding it has taken too long, and still exit 0. A
+// read without this mark is no answer.
+const paneTitleEnd = "|gc-title-end"
+
+// paneTitleSpins reports whether the target pane's title starts with a Braille
+// spinner frame, as codex titles its pane for as long as a turn runs.
+//
+// codex needs this beside paneBusy, whose "esc to interrupt" it does not always
+// show: a running reasoning summary fills the status row and pushes the hint off
+// its end (CLI 0.170.0 and 0.177.4), and 0.170.0 has no hint on screen while
+// answer text streams. The title spun through all of these and never on an idle
+// pane. It outlives the process that set it, which is why a relaunch empties it
+// (RespawnPaneWithWorkDir).
+func (t *Tmux) paneTitleSpins(target string) (bool, error) {
+	out, err := t.run("display-message", "-p", "-t", paneTarget(target), "#{pane_title}"+paneTitleEnd)
+	if err != nil {
+		return false, fmt.Errorf("reading the title of pane %q: %w", target, err)
+	}
+	title, whole := strings.CutSuffix(strings.TrimRight(out, "\r\n"), paneTitleEnd)
+	if !whole {
+		return false, fmt.Errorf("reading the title of pane %q: tmux cut the answer short at %d bytes", target, len(out))
+	}
+	first, _ := utf8.DecodeRuneInString(title)
+	return first > '\u2800' && first <= '\u28ff', nil
+}
+
+// submitKeysNow returns the keys that submit to target at this moment: keys as
+// declared, or without their leading Escape while a turn runs there, which that
+// Escape would interrupt (see nudgeSubmitKeySequences). The key senders call it
+// for every submit, retries included, right before the first key, so a turn that
+// began after the paste is seen. A sequence with no leading Escape takes no look.
+//
+// A look that fails counts as a running turn. A wrong Escape costs a turn for
+// certain. A missing one costs an idle codex its message only where the lone
+// Enter is swallowed (#4706). CLI 0.170.0 and 0.177.4 took it in every try.
+func (t *Tmux) submitKeysNow(target string, keys []string) []string {
+	if len(keys) < 2 || keys[0] != "Escape" {
+		return keys
+	}
+	working, err := t.paneBusy(target)
+	if err == nil && !working {
+		working, err = t.paneTitleSpins(target)
+	}
+	if err != nil {
+		log.Printf("tmux nudge: target=%q reason=turn_look_failed; submitting without Escape: %v", target, err)
+	}
+	if working || err != nil {
+		return keys[1:]
+	}
+	return keys
 }
 
 // submitVerifyFamily identifies providers with an observable busy transition.
@@ -2833,8 +2900,10 @@ const nudgeSubmitKeySettle = 100 * time.Millisecond
 // multi-key sequence included: a prompt can come up during the settle pause,
 // and Enter on one picks its highlighted option. A refused look is returned as
 // it is and no further key is sent.
+//
+// A leading Escape is left out while a turn runs (see submitKeysNow).
 func (t *Tmux) sendNudgeSubmitSequence(target string, keys []string, look func() error) error {
-	for i, key := range keys {
+	for i, key := range t.submitKeysNow(target, keys) {
 		if i > 0 {
 			time.Sleep(nudgeSubmitKeySettle)
 		}
@@ -3059,10 +3128,11 @@ func (g *nudgePromptGuard) key() error {
 func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(string, string, time.Duration) (int, error), noPendingPrompt func(target string) error) (delivery runtime.NudgeDelivery, deliveryErr error) {
 	// Serialize nudges to this session to prevent interleaving.
 	// Use a timed lock to avoid permanent blocking if a previous nudge hung.
-	if !acquireNudgeLock(session, t.cfg.NudgeLockTimeout) {
+	unlock, ok := t.lockNudges(session, t.cfg.NudgeLockTimeout)
+	if !ok {
 		return runtime.NudgeDelivery{}, fmt.Errorf("nudge lock timeout for session %q: previous nudge may be hung", session)
 	}
-	defer releaseNudgeLock(session)
+	defer unlock()
 	lockDeadline := time.Now().Add(t.cfg.NudgeLockTimeout)
 
 	// Resolve the correct target: in multi-pane sessions, find the pane
@@ -3121,6 +3191,10 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	// receiptRecorded says this delivery left its retry receipt, the retained
 	// mark its owner's next delivery reads against the paste's mark.
 	receiptRecorded := false
+	// ownSubmitKeySent says a submit key of this delivery went out to its own
+	// paste. A look that let a submit through does not say so: the send after
+	// it can fail.
+	ownSubmitKeySent := false
 	// unresolvedBehindLook says a look refused a re-send of this delivery and
 	// it could hold no retry receipt: it ended unresolved with the refusing
 	// screen still up (see lookRefused).
@@ -3176,7 +3250,14 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 		// A delivery that ended unresolved behind a refused look has the
 		// refusing screen still up, and that read would not be of the line
 		// either. Its marks stay as they are too.
-		awaitsReceipt := receiptRecorded && delivery.Submit == runtime.NudgeSubmitUnconfirmed
+		//
+		// The marks of a retry owner's paste also stay when its Enter went out
+		// and is not known to have been taken, with a receipt or without. An
+		// empty line here is that Enter taken late, and the next delivery
+		// settles it from those marks (recordLateNudgeSubmit).
+		unsettled := delivery.Submit == runtime.NudgeSubmitUnconfirmed || delivery.Submit == runtime.NudgeSubmitNotSubmitted
+		awaitsReceipt := (receiptRecorded && delivery.Submit == runtime.NudgeSubmitUnconfirmed) ||
+			(waitForRender && deliveryID != "" && ownSubmitKeySent && unsettled)
 		if canClear && verifySubmit && !submitted && !awaitsReceipt && !unresolvedBehindLook && !errors.Is(deliveryErr, runtime.ErrPendingInteraction) {
 			content, err := t.run("capture-pane", "-p", "-e", "-J", "-t", exactPaneTarget(target), "-S", fmt.Sprintf("-%d", promptObservationLines))
 			if err == nil {
@@ -3217,6 +3298,15 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	idleBeforePaste := false
 	resumeDraft := false
 	lineReadEmpty := false
+	// turnInTitle reports a turn that only the title of a codex pane shows. Read
+	// as idle, it would leave a message that joined it unconfirmed, and the
+	// caller would send the message again.
+	turnInTitle := func() (bool, error) {
+		if family != "codex" {
+			return false, nil
+		}
+		return t.paneTitleSpins(target)
+	}
 	if verifySubmit {
 		content, err := t.run("capture-pane", "-p", "-e", "-J", "-t", exactPaneTarget(target), "-S", fmt.Sprintf("-%d", promptObservationLines))
 		if err != nil {
@@ -3345,13 +3435,30 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 				if err != nil {
 					return runtime.NudgeDelivery{}, fmt.Errorf("checking for a reset during nudge retry: %w", err)
 				}
-				if strings.TrimSpace(stored) != resetNudgePayload(runtime.NudgePayloadDigest(message), deliveryID) {
+				if stored = strings.TrimSpace(stored); stored != resetNudgePayload(runtime.NudgePayloadDigest(message), deliveryID) {
+					late, err := t.confirmLateSubmit(session, target, strings.TrimPrefix(stored, "pending:"), read, prompt.check)
+					if err == nil && !late {
+						// The next retry reads the receipt against the new marks.
+						err = fmt.Errorf("%w: draft ownership changed while reading a late submit", ErrNudgeDraftDeferred)
+					}
+					if err != nil {
+						return runtime.NudgeDelivery{}, err
+					}
 					return runtime.NudgeDelivery{Delivered: true, Bytes: len(message), Submit: runtime.NudgeSubmitUnverified}, nil
 				}
 			}
 			if waitForRender {
 				if held, err := t.holdForUnseenNudgePaste(target, time.Now()); err != nil {
 					return runtime.NudgeDelivery{Held: held}, err
+				}
+				// A paste that got its Enter here and is gone was submitted late.
+				// Its owner's receipt must exist before these marks are cleared.
+				owner, err := t.recordLateNudgeSubmit(session, target, read, prompt.check)
+				if err != nil {
+					return runtime.NudgeDelivery{}, err
+				}
+				if owner != "" && owner == deliveryID {
+					return runtime.NudgeDelivery{Delivered: true, Bytes: len(message), Submit: runtime.NudgeSubmitUnverified}, nil
 				}
 			}
 			if _, err := t.run("set-option", "-p", "-t", exactPaneTarget(target), nudgeDraftPayloadOption, ""); err != nil {
@@ -3362,7 +3469,11 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			}
 		}
 		paneLines := strings.Split(runtime.RenderPeek(content).Output, "\n")
-		idleBeforePaste = !paneContainsBusyIndicator(paneLines)
+		titled, err := turnInTitle()
+		if err != nil {
+			log.Printf("tmux nudge: target=%q reason=title_unread; a running turn cannot be ruled out: %v", target, err)
+		}
+		idleBeforePaste = !paneContainsBusyIndicator(paneLines) && !titled && err == nil
 		lineReadEmpty = observed && draft == ""
 		// A paste or a resumed submit whose Enter lands in a prompt's hook
 		// phase can be queued behind the whole turn. Defer both, after the
@@ -3513,22 +3624,14 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	// (recoverStagedDraft). Providers without a reliable indicator keep
 	// best-effort delivery.
 	submitKeys := t.nudgeSubmitKeySequence(target)
-	// RE-SEND HAZARD (noted, not redesigned): a submit sequence that leads with
-	// Escape is only safe to repeat while the pane is still idle. If the first
-	// attempt actually submitted and the pane went busy, a re-sent Escape is an
-	// INTERRUPT for the very TUIs that need the Escape (codex reads it as
-	// cancel), so a retry could kill the turn it just started. submitEnterAndConfirm
-	// re-checks busy before every re-send, which is why the verified path is safe
-	// — and why codex is on it (submitVerifyEligibleFamilies). The best-effort
-	// fallback below and NudgePane's retry loop do NOT re-check; they are safe
-	// only for single-key (plain Enter) sequences, which is what every family
-	// without a table entry has. Adding a multi-key entry for a family that is
-	// not submit-verify eligible would need that gap closed first.
+	// A sequence that leads with Escape is only safe while the pane is idle: to
+	// the TUIs that need the Escape it is an INTERRUPT during a turn, the running
+	// one or the one an earlier attempt just started. The key senders therefore
+	// look at the pane before every submit, first tries and re-sends alike, and
+	// leave the Escape out while a turn runs (submitKeysNow). That covers this
+	// path, the best-effort fallback below, NudgePane and the recovery of an
+	// earlier paste.
 	requireDetached := resumeDraft
-	// ownSubmitKeySent says a submit key of this delivery went out to its own
-	// paste. A look that let a submit through does not say so: the send after
-	// it can fail.
-	ownSubmitKeySent := false
 	// Every submit key is preceded by a look for a permission prompt: Enter on
 	// one picks its highlighted option. The order inside a submit is fixed:
 	// first the reads that can block (the paste's retry owner, and through it
@@ -3675,11 +3778,17 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			if !idleBeforePaste {
 				return true, nil // this turn predates the paste; no usable transition
 			}
+			// The title first: the capture checks that the paste is still
+			// gc's, and that answer has to cover the title too.
+			titled, titleErr := turnInTitle()
 			lines, err := capture()
+			if err == nil && !paneContainsBusyIndicator(lines) {
+				err = titleErr
+			}
 			if err != nil {
 				log.Printf("tmux nudge: cannot observe submit for %q: %v", target, err)
 			}
-			return paneContainsBusyIndicator(lines), err
+			return titled || paneContainsBusyIndicator(lines), err
 		}
 		submit, err := submitEnterAndConfirm(sendSubmit, wake, busy, time.Sleep)
 		submitted = submit == runtime.NudgeSubmitConfirmed
@@ -3907,14 +4016,15 @@ func (t *Tmux) recordUnconfirmedSubmit(session, message string) {
 // NudgePane sends a message to a specific pane reliably.
 // Same pattern as NudgeSession but targets a pane ID (e.g., "%9") instead of session name.
 // After sending, triggers SIGWINCH to wake Claude in detached sessions.
-// Nudges to the same pane are serialized to prevent interleaving.
+// Nudges to the pane and to its session are serialized to prevent interleaving.
 func (t *Tmux) NudgePane(pane, message string) error {
-	// Serialize nudges to this pane to prevent interleaving.
+	// Serialize nudges to this pane's session to prevent interleaving.
 	// Use a timed lock to avoid permanent blocking if a previous nudge hung.
-	if !acquireNudgeLock(pane, t.cfg.NudgeLockTimeout) {
+	unlock, ok := t.lockNudges(t.paneSession(pane), t.cfg.NudgeLockTimeout)
+	if !ok {
 		return fmt.Errorf("nudge lock timeout for pane %q: previous nudge may be hung", pane)
 	}
-	defer releaseNudgeLock(pane)
+	defer unlock()
 
 	// See NudgeSession for why prior is captured before the first keystroke
 	// (via pokePrior, which also carries a still-unanswered earlier poke's
@@ -4101,10 +4211,11 @@ func (t *Tmux) DismissModelSwitchModalIfPresent(session string) error {
 // dismissModelSwitch is DismissModelSwitchModalIfPresent with lockWait as the
 // longest wait for the nudge lock, as one of looks.
 func (t *Tmux) dismissModelSwitch(session string, lockWait time.Duration, looks *modelSwitchLooks) error {
-	if !acquireNudgeLock(session, lockWait) {
+	unlock, ok := t.lockNudges(session, lockWait)
+	if !ok {
 		return fmt.Errorf("nudge lock timeout for session %q before answering the model-switch dialog", session)
 	}
-	defer releaseNudgeLock(session)
+	defer unlock()
 	target := session
 	if agentPane, err := t.FindAgentPane(session); err == nil && agentPane != "" {
 		target = agentPane
@@ -6025,6 +6136,11 @@ func (t *Tmux) RespawnPaneWithWorkDir(pane, workDir, command string) error {
 		args = append(args, "-c", workDir)
 	}
 	args = append(args, t.wrapPaneCommand(command))
+	// A pane title outlives the process that set it, and a starting codex does
+	// not always write one: in a new home it left the title alone until its
+	// first turn. A spinner from the turn this respawn kills must not make the
+	// new codex read as working (see paneTitleSpins).
+	args = append(args, ";", "select-pane", "-t", paneTarget(pane), "-T", "")
 	return t.resetPaneInput(pane, args...)
 }
 

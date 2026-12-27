@@ -804,13 +804,12 @@ func finalizeDrainAckStoppedSession(
 			Payload:   api.SessionLifecyclePayloadJSON(info.ID, template, "drain acknowledged"),
 		})
 	}
-	hasAssignedWork, assignedErr := sessionHasOpenAssignedWorkForReachableStoreForCloseGate(cityPath, cfg, store, rigStores, info)
-	if assignedErr != nil {
-		fmt.Fprintf(stderr, "session reconciler: checking assigned work for drain-acked %s: %v\n", name, assignedErr) //nolint:errcheck
-		hasAssignedWork = true
-	}
-	if closeIfUnassigned && !hasAssignedWork {
-		if closeSessionBeadIfReachableStoreUnassigned(cityPath, cfg, store, rigStores, info, "drained", clk.Now().UTC(), stderr, true) {
+	var hasAssignedWork bool
+	if closeIfUnassigned {
+		closed, assigned, assignedErr := closeSessionBeadIfReachableStoreUnassignedWithOutcome(
+			cityPath, cfg, store, rigStores, info, "drained", clk.Now().UTC(), stderr, true,
+		)
+		if closed {
 			closePatch := sessionpkg.ClosePatch(clk.Now().UTC(), "drained")
 			if dops != nil {
 				_ = dops.clearDrain(name)
@@ -826,36 +825,51 @@ func finalizeDrainAckStoppedSession(
 			// close reader now, and the telemetry close-path test re-pins on it.
 			return drainAckFinalizeResult{batch: closePatch, closed: true}
 		}
-		if witnessInfo, err := sessionFrontDoor(store).Get(info.ID); err == nil && witnessInfo.Closed {
-			// NDI witness close: another observer already closed the bead. The
-			// session-front-door Get returns the authoritative closed Info directly —
-			// the one documented status-close Store.Get refresh (a metadata patch
-			// cannot express a status close, so no local fold reproduces it). It is a
-			// rare non-fast-path branch, so it does not affect the tick Get budget.
-			// The witness Info (already Closed) is the caller's snapshot fold; the raw
-			// session.Status="closed" mirror is deleted. Behaviorally equivalent to the
-			// old raw store.Get + reproject on well-formed session beads, with two
-			// intentional front-door deltas: Get applies the IsSessionBeadOrRepairable
-			// class gate (a corrupt non-session bead admitted only by a stale session
-			// label now errs → falls through to the assigned-work close gate instead of
-			// witnessing) and projects the fully-latest bead fields — both confined to
-			// corrupt-class / concurrent-mutation edges.
-			if dops != nil {
-				_ = dops.clearDrain(name)
+		switch {
+		case assignedErr != nil:
+			fmt.Fprintf(stderr, "session reconciler: checking assigned work for drain-acked %s: %v\n", name, assignedErr) //nolint:errcheck
+			hasAssignedWork = true
+		case assigned:
+			hasAssignedWork = true
+		default:
+			if witnessInfo, err := sessionFrontDoor(store).Get(info.ID); err == nil && witnessInfo.Closed {
+				// NDI witness close: another observer already closed the bead. The
+				// session-front-door Get returns the authoritative closed Info directly —
+				// the one documented status-close Store.Get refresh (a metadata patch
+				// cannot express a status close, so no local fold reproduces it). It is a
+				// rare non-fast-path branch, so it does not affect the tick Get budget.
+				// The witness Info (already Closed) is the caller's snapshot fold; the raw
+				// session.Status="closed" mirror is deleted. Behaviorally equivalent to the
+				// old raw store.Get + reproject on well-formed session beads, with two
+				// intentional front-door deltas: Get applies the IsSessionBeadOrRepairable
+				// class gate (a corrupt non-session bead admitted only by a stale session
+				// label now errs → falls through to the assigned-work close gate instead of
+				// witnessing) and projects the fully-latest bead fields — both confined to
+				// corrupt-class / concurrent-mutation edges.
+				if dops != nil {
+					_ = dops.clearDrain(name)
+				}
+				if dt != nil {
+					dt.clearIdleProbe(info.ID)
+					dt.remove(info.ID)
+				}
+				recordStopped(false)
+				return drainAckFinalizeResult{witnessInfo: &witnessInfo}
 			}
-			if dt != nil {
-				dt.clearIdleProbe(info.ID)
-				dt.remove(info.ID)
+			assignedAfterCloseGate, closeGateAssignedErr := sessionHasOpenAssignedWorkForReachableStoreForCloseGate(cityPath, cfg, store, rigStores, info)
+			if closeGateAssignedErr != nil {
+				fmt.Fprintf(stderr, "session reconciler: checking assigned work after failed drain-ack close gate for %s: %v\n", name, closeGateAssignedErr) //nolint:errcheck
+				assignedAfterCloseGate = true
 			}
-			recordStopped(false)
-			return drainAckFinalizeResult{witnessInfo: &witnessInfo}
+			if assignedAfterCloseGate {
+				hasAssignedWork = true
+			}
 		}
-		assignedAfterCloseGate, closeGateAssignedErr := sessionHasOpenAssignedWorkForReachableStoreForCloseGate(cityPath, cfg, store, rigStores, info)
-		if closeGateAssignedErr != nil {
-			fmt.Fprintf(stderr, "session reconciler: checking assigned work after failed drain-ack close gate for %s: %v\n", name, closeGateAssignedErr) //nolint:errcheck
-			assignedAfterCloseGate = true
-		}
-		if assignedAfterCloseGate {
+	} else {
+		var assignedErr error
+		hasAssignedWork, assignedErr = sessionHasOpenAssignedWorkForReachableStoreForCloseGate(cityPath, cfg, store, rigStores, info)
+		if assignedErr != nil {
+			fmt.Fprintf(stderr, "session reconciler: checking assigned work for drain-acked %s: %v\n", name, assignedErr) //nolint:errcheck
 			hasAssignedWork = true
 		}
 	}

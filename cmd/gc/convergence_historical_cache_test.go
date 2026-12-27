@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
@@ -68,7 +67,7 @@ func TestConditionHistoricalCacheAfterPinUpgrade(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			result := convergence.RunCondition(t.Context(), meta[convergence.FieldGateCondition], convergence.ConditionEnv{CityPath: city}, time.Second, 0)
+			result := convergence.RunCondition(t.Context(), meta[convergence.FieldGateCondition], convergence.ConditionEnv{CityPath: city}, hangBudget, 0)
 			switch change {
 			case "clean":
 				if result.Outcome != convergence.GatePass {
