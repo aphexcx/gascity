@@ -375,6 +375,19 @@ func StrandedToolContext(city string, now time.Time) ([]string, error) {
 // that could not be read waits for the next try. Neither holds back the messages
 // behind it.
 func ReturnToolContext(city, id string, give func(name string, msg ToolContextMessage) error) error {
+	return returnToolContext(city, id, func(string, time.Time) bool { return true }, give)
+}
+
+// ReturnStrandedToolContext is [ReturnToolContext] for a session whose next hook may
+// still come: it takes only messages that have waited as long as
+// [StrandedToolContext] asks, and of those the ones that pick chooses.
+func ReturnStrandedToolContext(city, id string, now time.Time, pick func(name string) bool, give func(name string, msg ToolContextMessage) error) error {
+	return returnToolContext(city, id, func(name string, since time.Time) bool {
+		return now.Sub(since) >= toolContextStrandedAfter && pick(name)
+	}, give)
+}
+
+func returnToolContext(city, id string, pick func(name string, since time.Time) bool, give func(name string, msg ToolContextMessage) error) error {
 	paths, err := waitingToolContext(city, id)
 	if err != nil {
 		return err
@@ -387,6 +400,10 @@ func ReturnToolContext(city, id string, give func(name string, msg ToolContextMe
 		}
 		if err != nil {
 			return errors.Join(errs, err)
+		}
+		name := strings.TrimSuffix(filepath.Base(path), toolContextReady)
+		if !pick(name, info.ModTime()) {
+			continue
 		}
 		if ok, err := claimToolContext(path); err != nil {
 			return errors.Join(errs, err)
@@ -409,7 +426,7 @@ func ReturnToolContext(city, id string, give func(name string, msg ToolContextMe
 		if !there {
 			continue
 		}
-		if err := give(strings.TrimSuffix(filepath.Base(path), toolContextReady), msg); err != nil {
+		if err := give(name, msg); err != nil {
 			return errors.Join(errs, err, waitOn())
 		}
 		if err := os.Remove(path + toolContextClaimed); err != nil {

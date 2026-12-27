@@ -21,8 +21,8 @@ const toolContextSweepInterval = 5 * time.Second
 
 // toolContextSweeper gives messages that no tool hook took to the nudge queue,
 // which delivers to an idle session and keeps a message for one that is not
-// there. idle holds the sessions that the last sweep saw idle: one look can fall
-// between two tool calls, so a message leaves its hook only after two.
+// there. idle holds the messages that the last sweep saw beside an idle session: one
+// look can fall between two tool calls, so a message leaves its hook only after two.
 type toolContextSweeper struct {
 	cityPath string
 	cfg      *config.City
@@ -104,7 +104,7 @@ func (s *toolContextSweeper) needed(on bool) (bool, error) {
 
 func (s *toolContextSweeper) sweep(now time.Time) error {
 	ids, errs := tmux.StrandedToolContext(s.cityPath, now)
-	seen := s.idle
+	before := s.idle
 	s.idle = map[string]bool{}
 	if len(ids) == 0 {
 		return errs
@@ -113,17 +113,32 @@ func (s *toolContextSweeper) sweep(now time.Time) error {
 		return errors.Join(errs, errors.New("messages wait for a session, but the session store, the nudge store or the session provider is missing"))
 	}
 	for _, id := range ids {
-		if err := s.settle(id, now, seen[id]); err != nil {
+		if err := s.settle(id, now, before); err != nil {
 			errs = errors.Join(errs, fmt.Errorf("session %s: %w", id, err))
 		}
 	}
 	return errs
 }
 
+// asks reports whether a permission dialog is open in the session. The runtime
+// tells one from a text on the screen that quotes it.
+func (s *toolContextSweeper) asks(sessionName string) (bool, error) {
+	dialogs, ok := s.provider.(runtime.InteractionProvider)
+	if !ok {
+		return false, nil
+	}
+	pending, err := dialogs.Pending(sessionName)
+	if errors.Is(err, runtime.ErrInteractionUnsupported) {
+		return false, nil
+	}
+	return pending != nil, err
+}
+
 // settle leaves a session at work to its next hook, and queues the messages of
 // every other one. It starts no session: whoever stopped one had a reason, and
-// the queue keeps the messages until it runs.
-func (s *toolContextSweeper) settle(id string, now time.Time, seenIdle bool) error {
+// the queue keeps the messages until it runs. before holds the messages that the
+// last sweep saw beside their idle session.
+func (s *toolContextSweeper) settle(id string, now time.Time, before map[string]bool) error {
 	target := nudgeTarget{cityPath: s.cityPath, cfg: s.cfg, sessionID: id}
 	info, err := sessionFrontDoor(s.sessions).Get(id)
 	switch {
@@ -144,14 +159,27 @@ func (s *toolContextSweeper) settle(id string, now time.Time, seenIdle bool) err
 		// work shows.
 		quiet = obs.LastActivity != nil && !obs.LastActivity.IsZero() && now.Sub(*obs.LastActivity) >= defaultNudgePollQuiescence
 	}
+	take := tmux.ReturnToolContext
 	if looker, ok := s.provider.(runtime.IdleSnapshotProvider); ok && running {
 		idle, err := looker.SnapshotIdle(target.sessionName)
-		if err != nil || !idle && !quiet {
+		if err != nil {
 			return err
 		}
-		if !seenIdle {
-			s.idle[id] = true
-			return nil
+		if !idle {
+			if !quiet {
+				return nil
+			}
+			// A turn that waits for an answer to its dialog stands still and is not
+			// over: the next hook comes after the answer.
+			if asks, err := s.asks(target.sessionName); err != nil || asks {
+				return err
+			}
+		}
+		take = func(city, id string, give func(string, tmux.ToolContextMessage) error) error {
+			return tmux.ReturnStrandedToolContext(city, id, now, func(name string) bool {
+				s.idle[name] = true
+				return before[name]
+			}, give)
 		}
 	}
 	// The messages belong to the session they were sent to. When it is gone only the
@@ -163,7 +191,7 @@ func (s *toolContextSweeper) settle(id string, now time.Time, seenIdle bool) err
 		owner = seat
 	}
 	queued := false
-	err = tmux.ReturnToolContext(s.cityPath, id, func(name string, msg tmux.ToolContextMessage) error {
+	err = take(s.cityPath, id, func(name string, msg tmux.ToolContextMessage) error {
 		opts, text := queuedNudgeOptionsFromTarget(target), msg.Message
 		if msg.Source == "mail" {
 			// The queue names the source itself, and drops the reminder of a mail
