@@ -584,6 +584,29 @@ func TestProvider_PreStartPending(t *testing.T) {
 	}
 }
 
+// A start that ends in its pre_start step says that nothing was launched, with
+// or without an answer from the box.
+func TestProvider_PreStartFailureEndsBeforeTheLaunch(t *testing.T) {
+	for _, tc := range []struct {
+		code      int
+		transport error
+	}{{code: 3}, {code: 75}, {code: 255, transport: errors.New("exit status 255")}, {transport: context.DeadlineExceeded}} {
+		f := &fakeRunner{respond: func(argv []string) ([]byte, int, error) {
+			switch {
+			case isTmux("has-session")(argv):
+				return nil, 1, nil
+			case len(argv) >= 2 && argv[0] == "sh" && argv[1] == "-c":
+				return nil, tc.code, tc.transport
+			}
+			return nil, 0, nil
+		}}
+		err := providerWith(f).Start(t.Context(), "s", runtime.Config{Command: "agent", PreStart: []string{"prepare"}})
+		if !errors.Is(err, runtime.ErrPreStartFailed) {
+			t.Fatalf("%+v: Start = %v, want ErrPreStartFailed", tc, err)
+		}
+	}
+}
+
 func TestProvider_StartRunsPreStartAndAbortsOnFailure(t *testing.T) {
 	f := &fakeRunner{respond: func(argv []string) ([]byte, int, error) {
 		switch {

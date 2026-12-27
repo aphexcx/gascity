@@ -137,6 +137,50 @@ func TestInstalledHookFilesGetTheGuard(t *testing.T) {
 	}
 }
 
+// TestCodexHooksWithoutGCBinGuard takes the guard out again of a file that gc
+// guarded, and gets the file from before it. A person's line keeps its guard.
+func TestCodexHooksWithoutGCBinGuard(t *testing.T) {
+	for frozen, road := range map[string]string{"codex-installed.json": roadInstall, "codex-staged.json": roadStart} {
+		t.Run(frozen, func(t *testing.T) {
+			before, err := os.ReadFile(filepath.Join("testdata", "unguarded", frozen))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, guarded, err := CodexHooksWithoutGCBinGuard(before); err != nil || guarded || !bytes.Equal(got, before) {
+				t.Fatalf("guarded = %v, err = %v for a file without a guard:\n%s", guarded, err, got)
+			}
+			workDir := t.TempDir()
+			dst := filepath.Join(workDir, ".codex", "hooks.json")
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(dst, before, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			takeRoad(t, road, "codex", coreOverlayDir(t), workDir)
+			after, err := os.ReadFile(dst)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, guarded, err := CodexHooksWithoutGCBinGuard(after); err != nil || !guarded || !bytes.Equal(got, before) {
+				t.Fatalf("guarded = %v, err = %v, the file without its guards:\n%s\nwant:\n%s", guarded, err, got, before)
+			}
+		})
+	}
+
+	mine := []byte(`{"hooks":{"UserPromptSubmit":[{"hooks":[{"command":"{ [ -x \"${GC_BIN:-}\" ] || unset GC_BIN; } && ./mine.sh","timeout":9007199254740993,"type":"command"}]}]}}`)
+	want, err := overlay.CanonicalJSON(mine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, guarded, err := CodexHooksWithoutGCBinGuard(mine); err != nil || guarded || !bytes.Equal(got, want) {
+		t.Fatalf("guarded = %v, err = %v for a person's own line:\n%s", guarded, err, got)
+	}
+	if _, _, err := CodexHooksWithoutGCBinGuard([]byte(`{"hooks":`)); err == nil {
+		t.Fatal("a broken file gave no error")
+	}
+}
+
 // TestInstallReplacesOnlyItsOwnUnguardedLines puts a person's lines around gc's
 // old one. The install changes the text of gc's line where it stands and nothing
 // else: not the time limit a person gave it, and not a line that only contains it.

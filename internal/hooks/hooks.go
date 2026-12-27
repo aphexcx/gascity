@@ -814,6 +814,41 @@ func codexHookValueHasManagedCommand(v any, event string) bool {
 }
 
 func upgradeCodexHookValue(v any, event, cityDir string) bool {
+	return rewriteCodexHookCommands(v, event, func(event, command string) (string, bool) {
+		return upgradeCodexHookCommand(event, command, cityDir)
+	})
+}
+
+// CodexHooksWithoutGCBinGuard returns a Codex hooks document with
+// overlay.GCBinGuard taken out of every command line of gc's own, in canonical
+// form, and whether there was a guard to take out. It shows what the file was
+// before gc guarded it. A command that is not gc's keeps its text.
+func CodexHooksWithoutGCBinGuard(data []byte) ([]byte, bool, error) {
+	var root any
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(&root); err != nil {
+		return nil, false, fmt.Errorf("reading Codex hooks: %w", err)
+	}
+	guarded := rewriteCodexHookCommands(root, "", func(event, command string) (string, bool) {
+		if !codexHookCommandLooksManaged(event, command) {
+			return "", false
+		}
+		prefix := managedPathPrefix(command)
+		body, found := strings.CutPrefix(strings.TrimPrefix(command, prefix), overlay.GCBinGuard)
+		return prefix + body, found
+	})
+	plain, err := overlay.MarshalCanonicalJSON(root)
+	if err != nil {
+		return nil, false, fmt.Errorf("writing Codex hooks: %w", err)
+	}
+	return plain, guarded, nil
+}
+
+// rewriteCodexHookCommands hands every command below v to rewrite, with the
+// event it belongs to, and stores the text it returns with true. It reports
+// whether a command changed.
+func rewriteCodexHookCommands(v any, event string, rewrite func(event, command string) (string, bool)) bool {
 	switch node := v.(type) {
 	case map[string]any:
 		changed := false
@@ -821,7 +856,7 @@ func upgradeCodexHookValue(v any, event, cityDir string) bool {
 			if key == "hooks" {
 				if hooksMap, ok := val.(map[string]any); ok {
 					for eventName, eventVal := range hooksMap {
-						if upgradeCodexHookValue(eventVal, eventName, cityDir) {
+						if rewriteCodexHookCommands(eventVal, eventName, rewrite) {
 							changed = true
 						}
 					}
@@ -830,14 +865,14 @@ func upgradeCodexHookValue(v any, event, cityDir string) bool {
 			}
 			if key == "command" {
 				if command, ok := val.(string); ok {
-					if upgraded, didUpgrade := upgradeCodexHookCommand(event, command, cityDir); didUpgrade {
-						node[key] = upgraded
+					if rewritten, did := rewrite(event, command); did {
+						node[key] = rewritten
 						changed = true
 					}
 				}
 				continue
 			}
-			if upgradeCodexHookValue(val, event, cityDir) {
+			if rewriteCodexHookCommands(val, event, rewrite) {
 				changed = true
 			}
 		}
@@ -845,7 +880,7 @@ func upgradeCodexHookValue(v any, event, cityDir string) bool {
 	case []any:
 		changed := false
 		for _, elem := range node {
-			if upgradeCodexHookValue(elem, event, cityDir) {
+			if rewriteCodexHookCommands(elem, event, rewrite) {
 				changed = true
 			}
 		}
@@ -873,12 +908,10 @@ func normalizeCodexManagedHookEntries(root any) bool {
 		normalized := entries[:0]
 		seenManaged := map[string]bool{}
 		for _, entry := range entries {
-			if event == "SessionStart" {
-				if normalizeCodexManagedSessionStartEntry(entry) {
+			if codexGeneratedHookEntry(entry, event) {
+				if event == "SessionStart" && normalizeCodexManagedSessionStartEntry(entry) {
 					changed = true
 				}
-			}
-			if codexHookValueHasManagedCommand(entry, event) {
 				keyData, err := overlay.MarshalCanonicalJSON(entry)
 				if err == nil {
 					key := string(keyData)
@@ -898,9 +931,48 @@ func normalizeCodexManagedHookEntries(root any) bool {
 	return changed
 }
 
+// codexGeneratedHookEntry reports whether entry is a group as gc writes it: a
+// matcher gc gives the event and nothing but gc's own command lines. A person
+// who picked another matcher, or put a command, a field or a variable of their
+// own into the group, chose when these commands run, so the group is theirs.
+func codexGeneratedHookEntry(entry any, event string) bool {
+	group, ok := entry.(map[string]any)
+	if !ok {
+		return false
+	}
+	for key := range group {
+		if key != "matcher" && key != "hooks" {
+			return false
+		}
+	}
+	if matcher, present := group["matcher"]; present && matcher != "" &&
+		(event != "SessionStart" || matcher != "startup") {
+		return false
+	}
+	lines, ok := group["hooks"].([]any)
+	if !ok || len(lines) == 0 {
+		return false
+	}
+	for _, line := range lines {
+		hook, ok := line.(map[string]any)
+		if !ok || len(hook) != 2 || hook["type"] != "command" {
+			return false
+		}
+		command, ok := hook["command"].(string)
+		if !ok || !codexHookCommandLooksManaged(event, command) {
+			return false
+		}
+		prefix, _, _, _, _ := parseManagedGCCommand(command)
+		if strings.TrimSuffix(prefix, overlay.GCBinGuard) != managedPathPrefix(command) {
+			return false // a variable of a person's stands in front of the call
+		}
+	}
+	return true
+}
+
 func normalizeCodexManagedSessionStartEntry(entry any) bool {
 	entryMap, ok := entry.(map[string]any)
-	if !ok || !codexHookValueHasManagedCommand(entryMap, "SessionStart") {
+	if !ok {
 		return false
 	}
 	if matcher, ok := entryMap["matcher"].(string); !ok || matcher != "startup" {
