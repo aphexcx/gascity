@@ -3,6 +3,7 @@ package overlay
 import (
 	"bytes"
 	"encoding/json"
+	"slices"
 	"testing"
 )
 
@@ -747,6 +748,77 @@ func TestMergeSettingsJSON_WrapBareHooks_PreservesDistinctBareEntries(t *testing
 	}
 	if !seen["a"] || !seen["b"] {
 		t.Errorf("expected both commands a and b preserved, got %v", seen)
+	}
+}
+
+func TestMergeSettingsJSON_WrapBareHooks_PreservesDistinctBareEntriesInTheNextMerge(t *testing.T) {
+	// The first merge wraps both commands under the empty matcher the base's entry
+	// has. When its result is the next overlay, the three entries have one identity.
+	base := []byte(`{"hooks":{"PreToolUse":[{"matcher":"","hooks":[{"type":"command","command":"base"}]}]}}`)
+	over := []byte(`{"hooks":{"PreToolUse":[{"type":"command","command":"a","timeout":7},{"type":"command","command":"b"}]}}`)
+
+	first, err := MergeSettingsJSON(base, over, WithWrapBareHooks())
+	if err != nil {
+		t.Fatalf("first MergeSettingsJSON: %v", err)
+	}
+	var got []string
+	for _, entry := range preToolUse(t, first) {
+		got = append(got, innerCommand(t, entry))
+	}
+	if want := []string{"base", "a", "b"}; !slices.Equal(got, want) {
+		t.Fatalf("commands after the first merge = %q, want %q", got, want)
+	}
+	second, err := MergeSettingsJSON(base, first, WithWrapBareHooks())
+	if err != nil {
+		t.Fatalf("second MergeSettingsJSON: %v", err)
+	}
+	if !bytes.Equal(second, first) {
+		t.Errorf("the second merge changed the settings\n got:\n%s\n want:\n%s", second, first)
+	}
+}
+
+func TestMergeSettingsJSON_OneMatcherOnSeveralEntries(t *testing.T) {
+	bash := func(command string) string {
+		return `{"matcher":"Bash","hooks":[{"type":"command","command":"` + command + `"}]}`
+	}
+	const other = `{"matcher":"Write","hooks":[{"type":"command","command":"other"}]}`
+	for _, tc := range []struct {
+		name       string
+		base, over []string
+		want       []string
+	}{
+		{"two of one overlay both stand", nil, []string{bash("a"), bash("b")}, []string{"a", "b"}},
+		{"they take the place of the base's together", []string{bash("old"), other, bash("older")}, []string{bash("a"), bash("b")}, []string{"a", "other", "b"}},
+		{"nothing stays of the overlay's version before", []string{bash("a"), bash("b")}, []string{bash("c"), bash("b")}, []string{"c", "b"}},
+		{"one takes the place of the base's last and leaves the others", []string{bash("own"), other, bash("old")}, []string{bash("a")}, []string{"own", "other", "a"}},
+		{"an entry that stands twice in the overlay stands once", []string{bash("old")}, []string{bash("a"), bash("b"), bash("a")}, []string{"a", "b"}},
+		{"and counts once", []string{bash("own"), bash("old")}, []string{bash("a"), bash("a")}, []string{"own", "a"}},
+		{"the base's stay when the overlay has none", []string{bash("a"), bash("b")}, []string{other}, []string{"a", "b", "other"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			settings := func(entries []string) []byte {
+				return []byte(`{"hooks":{"PreToolUse":[` + joinJSON(entries) + `]}}`)
+			}
+			merged, err := MergeSettingsJSON(settings(tc.base), settings(tc.over))
+			if err != nil {
+				t.Fatalf("MergeSettingsJSON: %v", err)
+			}
+			var got []string
+			for _, entry := range preToolUse(t, merged) {
+				got = append(got, innerCommand(t, entry))
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("commands = %q, want %q", got, tc.want)
+			}
+			// A file is staged again and again: the same overlay adds nothing more.
+			again, err := MergeSettingsJSON(merged, settings(tc.over))
+			if err != nil {
+				t.Fatalf("second MergeSettingsJSON: %v", err)
+			}
+			if !bytes.Equal(again, merged) {
+				t.Errorf("the same overlay once more changed the settings\n got:\n%s\n want:\n%s", again, merged)
+			}
+		})
 	}
 }
 
