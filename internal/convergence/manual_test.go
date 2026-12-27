@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -43,6 +45,75 @@ func setupWaitingManualHandler(t *testing.T, extraMeta map[string]string) (*Hand
 	}
 
 	return handler, store, emitter
+}
+
+// --- Check Tests ---
+
+// TestCheckAgreesWithHandler asks, for a loop in every state, whether each
+// command would be refused, and then gives that command. The check returns the
+// handler's own refusal, or nil where the handler acts, and changes nothing.
+func TestCheckAgreesWithHandler(t *testing.T) {
+	ctx := context.Background()
+	for _, loop := range []struct {
+		name string
+		meta map[string]string
+	}{
+		{"creating", map[string]string{FieldState: StateCreating}},
+		{"active", map[string]string{FieldState: StateActive}},
+		{"waiting for a trigger", map[string]string{FieldState: StateWaitingTrigger}},
+		{"waiting for a person", nil},
+		{"waiting at the last iteration", map[string]string{FieldMaxIterations: "1"}},
+		{"approved", map[string]string{FieldState: StateTerminated, FieldTerminalReason: TerminalApproved}},
+		{"stopped", map[string]string{FieldState: StateTerminated, FieldTerminalReason: TerminalStopped}},
+		{"ended with a gate that cannot be read", map[string]string{FieldState: StateTerminated, FieldGateMode: "guess"}},
+		{"ended without a formula", map[string]string{FieldState: StateTerminated, FieldFormula: ""}},
+		{"ended with a trigger that cannot be read", map[string]string{FieldState: StateTerminated, FieldTrigger: "guess"}},
+	} {
+		for _, command := range []struct {
+			name  string
+			check func(h *Handler, id string) error
+			give  func(h *Handler, id string) error
+		}{
+			{"approve", (*Handler).CheckApprove, func(h *Handler, id string) error {
+				_, err := h.ApproveHandler(ctx, id, "alice", "")
+				return err
+			}},
+			{"iterate", (*Handler).CheckIterate, func(h *Handler, id string) error {
+				_, err := h.IterateHandler(ctx, id, "alice", "")
+				return err
+			}},
+			{"stop", (*Handler).CheckStop, func(h *Handler, id string) error {
+				_, err := h.StopHandler(ctx, id, "alice", "")
+				return err
+			}},
+			{"retry", func(h *Handler, id string) error { return h.CheckRetry(id, 3) }, func(h *Handler, id string) error {
+				_, err := h.RetryHandler(ctx, id, "alice", 3)
+				return err
+			}},
+		} {
+			for _, id := range []string{"root-1", "no-such-loop"} {
+				t.Run(loop.name+"/"+command.name+"/"+id, func(t *testing.T) {
+					handler, store, emitter := setupWaitingManualHandler(t, loop.meta)
+					records := func() string {
+						lines := make([]string, 0, len(store.beads))
+						for id, b := range store.beads {
+							lines = append(lines, fmt.Sprintf("%s %+v", id, *b))
+						}
+						slices.Sort(lines)
+						return strings.Join(lines, "\n")
+					}
+					before := records()
+					checked := command.check(handler, id)
+					if after := records(); after != before || len(emitter.events) != 0 {
+						t.Errorf("the check changed the store or emitted %d events:\n%s\nwas\n%s", len(emitter.events), after, before)
+					}
+					if given := command.give(handler, id); fmt.Sprint(checked) != fmt.Sprint(given) {
+						t.Errorf("the check says %v, the handler %v", checked, given)
+					}
+				})
+			}
+		}
+	}
 }
 
 // --- ApproveHandler Tests ---

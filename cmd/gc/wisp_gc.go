@@ -485,9 +485,6 @@ func reapOrphanedClosedWisps(ctx context.Context, store beads.Store, cutoff time
 	probeTruncated := false
 	var deleteErr error
 	for _, c := range candidates {
-		if ctx.Err() != nil {
-			break
-		}
 		// The batch cap bounds DELETION ATTEMPTS per sweep — counting failed
 		// deletes, not just successful reaps — so a failing delete backend can't
 		// attempt the whole backlog in one tick. In dry-run attempted stays 0 and
@@ -495,6 +492,10 @@ func reapOrphanedClosedWisps(ctx context.Context, store beads.Store, cutoff time
 		// true eligible backlog an operator needs before enabling enforcement, not
 		// just the cap-sized prefix the enforced sweep would reap this tick.
 		if enforce && batchCap > 0 && attempted >= batchCap {
+			break
+		}
+		// After the cap: a stop leaves nothing undone in a sweep that is through.
+		if ctx.Err() != nil {
 			break
 		}
 
@@ -712,10 +713,11 @@ func purgeClosedInfraSessionsPage(ctx context.Context, store beads.Store, now ti
 	last := cursor
 	var deleteErr error
 	for _, candidate := range candidates {
-		if ctx.Err() != nil {
+		if batchCap > 0 && attempted >= batchCap {
 			break
 		}
-		if batchCap > 0 && attempted >= batchCap {
+		// After the cap, as in reapOrphanedClosedWisps.
+		if ctx.Err() != nil {
 			break
 		}
 		examined++

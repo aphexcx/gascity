@@ -20,6 +20,16 @@ type laneSeat struct {
 	identity string
 	names    []laneEpisodeName
 	sessions []session.Info
+	// assigned is set for the seat of one session that has the ticket assigned to
+	// it, a named one included. That session starts for it, also when an operator
+	// opened it by hand.
+	assigned bool
+}
+
+// counts reports whether the session's own starts say anything about the seat. No
+// routed ticket starts an operator's session, so its hold is not the lane's.
+func (s laneSeat) counts(info session.Info, template *config.Agent) bool {
+	return s.assigned || !isManualSessionInfoForAgent(info, template)
 }
 
 // laneEpisodeName is a startup-health episode name. serves is false for a name that
@@ -67,13 +77,18 @@ func (s laneSeat) runs(template *config.Agent, episodes map[string]session.Start
 	for _, name := range s.names {
 		ep := episodes[name.name]
 		run := laneStartRun{identity: s.identity, count: ep.ConsecutiveCount, last: ep.LastFailureAt, until: ep.QuarantinedUntil, serves: name.serves}
-		if run.count >= defaultMaxWakeAttempts && (run.held(now) || !s.startedAfter(template, run.last)) {
+		// A good start ends the run. For a lane that is so only when the hold is over,
+		// because the reconciler still holds back the slot's next session. The session
+		// of an assigned seat made the good start itself; one by hand leaves the hold
+		// on record.
+		ended := s.startedAfter(template, run.last) && (s.assigned || !run.held(now))
+		if run.count >= defaultMaxWakeAttempts && !ended {
 			runs = append(runs, run)
 		}
 	}
 	for _, info := range s.sessions {
-		if isManualSessionInfoForAgent(info, template) {
-			continue // no routed ticket starts an operator's session, so its hold is not the lane's
+		if !s.counts(info, template) {
+			continue
 		}
 		// A session that exists and will not wake counts on its own record, which
 		// the reconciler resets when the hold ends.
@@ -91,7 +106,7 @@ func (s laneSeat) runs(template *config.Agent, episodes map[string]session.Start
 // no ticket's workspace and proves nothing.
 func (s laneSeat) startedAfter(template *config.Agent, t time.Time) bool {
 	for _, info := range s.sessions {
-		if isManualSessionInfoForAgent(info, template) {
+		if !s.counts(info, template) {
 			continue
 		}
 		for _, started := range []string{info.CreationCompleteAt, info.AwakeStartedAt} {
@@ -183,6 +198,24 @@ func (s laneShape) serves(info session.Info) bool {
 	}
 }
 
+// laneAssignedSession returns the open session of template that assignee names by
+// its session ID, its alias or its runtime name. That session alone serves the
+// ticket. The template's own name is an alias too, and names the lane.
+func laneAssignedSession(cfg *config.City, template config.Agent, assignee string, sessions []session.Info) (session.Info, bool) {
+	assignee = strings.TrimSpace(assignee)
+	qualified := template.QualifiedName()
+	if assignee == "" || assignee == qualified {
+		return session.Info{}, false
+	}
+	for _, info := range sessions {
+		named := assignee == info.ID || assignee == strings.TrimSpace(info.Alias) || assignee == strings.TrimSpace(info.SessionNameMetadata)
+		if named && !info.Closed && normalizedSessionTemplateInfo(info, cfg) == qualified {
+			return info, true
+		}
+	}
+	return session.Info{}, false
+}
+
 // laneSeats returns the seats that serve work routed to template: its pool slots,
 // its always-on named sessions where those take the place of pool demand, or both, and
 // in their place the on-demand session whose own name the route is (laneShapeOf).
@@ -212,6 +245,7 @@ func laneSeats(cfg *config.City, cityName, cityPath string, template config.Agen
 				seat.sessions = append(seat.sessions, info)
 			}
 		}
+		seat.assigned = shape.only
 		seats = append(seats, seat)
 	}
 	if shape.slots == 0 {
@@ -331,7 +365,20 @@ func slingCannotStartLine(template config.Agent, assignedTo string, deps slingDe
 	}
 	records, err := startRecordsWithin(slingStartRecordsTimeout, deps.StartRecords)
 	var seats []laneSeat
-	if err == nil {
+	if err == nil && assignedTo == "" {
+		// Before the lane's seats are chosen: they leave out a named session that
+		// takes no routed work, and an operator's.
+		if info, ok := laneAssignedSession(deps.Cfg, template, ticket.Assignee, records.Sessions); ok {
+			assignedTo = slingAssignedNamedSession(deps, template, namedSessionIdentityInfo(info))
+			if assignedTo == "" {
+				assignedTo = ticket.Assignee
+				// The reconciler holds the session back by this same episode.
+				episode := laneEpisodeName{name: startupHealthEpisodeKey(info, info.SessionNameMetadata), serves: true}
+				seats = []laneSeat{{identity: assignedTo, names: []laneEpisodeName{episode}, sessions: []session.Info{info}, assigned: true}}
+			}
+		}
+	}
+	if err == nil && seats == nil {
 		seats, err = laneSeats(deps.Cfg, deps.CityName, deps.CityPath, template, assignedTo, records.Sessions)
 	}
 	if err != nil {

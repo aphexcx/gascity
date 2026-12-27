@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/citylayout"
+	"github.com/gastownhall/gascity/internal/execgrace"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/runtime/lanectx"
 	"github.com/gastownhall/gascity/internal/shellquote"
@@ -2258,9 +2259,32 @@ func checkPreStartDeadlineIsNeverPending(t *testing.T) {
 	}
 }
 
+// A start that ends in its pre_start step says that nothing was launched, also
+// when gc ended the command for its time. One that ends later does not say so.
+func checkPreStartFailureEndsBeforeTheLaunch(t *testing.T) {
+	cfg := runtime.Config{Command: "claude", WorkDir: "/proj", PreStart: []string{"setup-worktree"}}
+	for _, tc := range []struct {
+		name string
+		ops  *fakeStartOps
+		want bool
+	}{
+		{"the command failed", &fakeStartOps{runSetupCommandErr: errors.New("exit status 1")}, true},
+		{"the command was idle for too long", &fakeStartOps{runSetupCommandErr: fmt.Errorf("setup: %w", execgrace.ErrIdle)}, true},
+		{"the session could not be created", &fakeStartOps{createErrs: []error{errors.New("no server")}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := doStartSession(context.Background(), tc.ops, "test", cfg, DefaultConfig().SetupTimeout)
+			if err == nil || errors.Is(err, runtime.ErrPreStartFailed) != tc.want {
+				t.Fatalf("doStartSession = %v, want ErrPreStartFailed: %v", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestDoStartSession_PreStartFailureIsFatal(t *testing.T) {
 	t.Run("pending", checkPreStartPending)
 	t.Run("deadline", checkPreStartDeadlineIsNeverPending)
+	t.Run("before the launch", checkPreStartFailureEndsBeforeTheLaunch)
 
 	ops := &fakeStartOps{
 		runSetupCommandErr: errors.New("context canceled"),

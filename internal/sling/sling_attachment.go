@@ -695,10 +695,11 @@ func checkBeadState(q BeadQuerier, beadID string, b beads.Bead, a config.Agent, 
 // claimed before the upgrade. Since #6324 an unaliased pool session claims
 // under its session bead ID, which carries no pool prefix, so the assignee is
 // also resolved as a bead ID: it is this pool's own when it names an open
-// session bead created from target. getters are tried in order; the first
+// session bead created from target, also one from before a change of target's
+// import (agentutil.SameTemplateIdentity). getters are tried in order; the first
 // that resolves the exact ID decides (bd resolves partial IDs, so a result
 // whose ID differs from assignee is not a match).
-func assigneeIsOwnPoolSession(assignee, target string, getters ...BeadQuerier) bool {
+func assigneeIsOwnPoolSession(cfg *config.City, assignee, target string, getters ...BeadQuerier) bool {
 	assignee = strings.TrimSpace(assignee)
 	if assignee == "" || target == "" {
 		return false
@@ -710,7 +711,8 @@ func assigneeIsOwnPoolSession(assignee, target string, getters ...BeadQuerier) b
 	if !ok || sb.ID != assignee {
 		return false
 	}
-	return session.IsOpenSessionOfTemplate(sb, target)
+	template := sb.Metadata["template"]
+	return session.IsOpenSessionOfTemplate(sb, template) && agentutil.SameTemplateIdentity(cfg, template, target)
 }
 
 // AssigneeServedByTarget reports whether target a's own sessions pick up b as it
@@ -754,11 +756,13 @@ func beadAssignedToTarget(b beads.Bead, a config.Agent, deps SlingDeps) (bool, e
 		return false, fmt.Errorf("checking session assignee %q for bead %s: %w", assignee, b.ID, err)
 	}
 	// Verify the persisted spelling even when a backing Get resolves a fuzzy
-	// ID, or an alias changes between identifier resolution and record load.
+	// ID, or an alias changes between identifier resolution and record load. A
+	// session that is older than a change of the agent's import still carries the
+	// agent's name from before.
 	identifierMatches := assignee == info.ID || assignee == strings.TrimSpace(info.Alias) ||
 		assignee == strings.TrimSpace(info.SessionNameMetadata)
 	return identifierMatches && strings.TrimSpace(info.ID) != "" && !info.Closed && session.IsSessionBeadOrRepairableInfo(info) &&
-		strings.TrimSpace(info.Template) != "" && strings.TrimSpace(info.Template) == target, nil
+		agentutil.SameTemplateIdentity(deps.Cfg, info.Template, target), nil
 }
 
 // routedStateWarnings reports human-readable warnings describing any existing

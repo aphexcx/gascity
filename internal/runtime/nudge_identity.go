@@ -1,6 +1,10 @@
 package runtime
 
-import "context"
+import (
+	"context"
+	"log"
+	"time"
+)
 
 // NudgeReservationProvider retires a delivery's retry reservation without
 // modifying composer input. Providers without reservations need no operation.
@@ -36,6 +40,66 @@ func (e *NudgeRetryOwnerError) Error() string {
 func (e *NudgeRetryOwnerError) Unwrap() error { return e.Cause }
 
 type nudgeIdentityKey struct{}
+
+// ToolContextEnv is "1" in the environment of a session whose client runs gc's
+// tool hooks. A message for it can then arrive between two tool calls.
+const ToolContextEnv = "GC_TOOL_CONTEXT"
+
+// ToolBoundary says what a message is that may be delivered between two tool
+// calls. The zero value is a line that nobody but its sender keeps track of.
+type ToolBoundary struct {
+	// Source is "mail" for a mail's reminder, and the provider of the
+	// conversation for a room line.
+	Source string `json:"source,omitempty"`
+	// Key is the mail's id, or the room line's key in its conversation.
+	Key string `json:"key,omitempty"`
+	// CreatedAt is when a room line came in.
+	CreatedAt time.Time `json:"created_at,omitzero"`
+}
+
+type toolBoundaryKey struct{}
+
+// WithToolBoundary asks for delivery between two tool calls when the session is
+// at work and its runtime can do that ([ToolBoundaryProvider]). Every other
+// session gets the ordinary delivery.
+func WithToolBoundary(ctx context.Context, about ToolBoundary) context.Context {
+	return context.WithValue(ctx, toolBoundaryKey{}, about)
+}
+
+// ToolBoundaryFrom returns what [WithToolBoundary] put into ctx.
+func ToolBoundaryFrom(ctx context.Context) (ToolBoundary, bool) {
+	if ctx == nil {
+		return ToolBoundary{}, false
+	}
+	about, ok := ctx.Value(toolBoundaryKey{}).(ToolBoundary)
+	return about, ok
+}
+
+// ToolBoundaryProvider is an optional extension for runtimes that can hand a
+// message to a session between two of its tool calls.
+type ToolBoundaryProvider interface {
+	// OfferAtToolBoundary reports whether the session's next tool hook has the
+	// message. Then no other copy may be delivered. Otherwise nothing happened
+	// and the ordinary delivery is due.
+	OfferAtToolBoundary(name, text string, about ToolBoundary) (taken bool, err error)
+}
+
+// OfferAtToolBoundary reports whether the session takes text between two tool
+// calls, for a caller that asked for it ([WithToolBoundary]) and a runtime that
+// can. A failed offer costs the early delivery and not the message: the ordinary
+// one follows.
+func OfferAtToolBoundary(ctx context.Context, p Provider, name, text string) bool {
+	about, asked := ToolBoundaryFrom(ctx)
+	tp, ok := p.(ToolBoundaryProvider)
+	if !asked || !ok {
+		return false
+	}
+	taken, err := tp.OfferAtToolBoundary(name, text, about)
+	if err != nil {
+		log.Printf("runtime: %q: delivery between tool calls: %v", name, err)
+	}
+	return taken
+}
 
 type nudgeDeliveryCheckKey struct{}
 

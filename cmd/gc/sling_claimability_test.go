@@ -74,6 +74,7 @@ func slingClaimabilityStore(cfg *config.City) beads.Store {
 		{IssueID: "wk-parent", DependsOnID: "wk-gate", Type: "blocks"},
 		{IssueID: "wk-held", DependsOnID: "wk-holder", Type: "blocks"},
 	})
+	store.HonorExplicitIDs = true // a session added by its ID is found by it
 	return wrapStoreWithBeadPolicies(bdReadyAnswerStore{MemStore: store, leftOut: map[string]bool{"wk-child": true}}, cfg)
 }
 

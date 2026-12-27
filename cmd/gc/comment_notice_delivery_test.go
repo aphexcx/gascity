@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -87,39 +88,14 @@ func queuedNudgeSessions(t *testing.T, cityPath string) []string {
 func TestCommentNoticeWakesOnlyTheTicketsOwnCity(t *testing.T) {
 	far := setupCommentNoticeCity(t, true, heldTicketState("t-far"))
 	useRealCommentNoticeWake(t)
-	farState := filepath.Join(far.cityDir, ".beads", "bd-state.json")
-	writeFakeBdState(t, farState, far.loadState(t))
-	far.statePath = farState
-
-	near := t.TempDir()
-	toml, err := os.ReadFile(filepath.Join(far.cityDir, "city.toml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(near, "city.toml"), toml, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.CopyFS(filepath.Join(near, "agents"), os.DirFS(filepath.Join(far.cityDir, "agents"))); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(near, ".gc"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	writeBuiltinImportsFixture(t, near, "core", "bd")
-	writeFakeBdState(t, filepath.Join(near, ".beads", "bd-state.json"), testFakeBdState{Beads: map[string]testFakeBdRecord{
-		"sess-near-worker": makeFakeSessionRecord("sess-near-worker", "worker", "worker", "active", ""),
-		"sess-near-caller": makeFakeSessionRecord("sess-near-caller", "reviewer", "reviewer", "active", ""),
-	}})
-	setCwd(t, near)
-	cityFlag = near
-	t.Setenv("GC_CITY", near)
-	t.Setenv("GC_CITY_PATH", near)
+	far.ownLedgerFile(t)
+	near := setupSecondCity(t, far)
 
 	code, stderr := far.bdAs(t, "sess-near-caller", "reviewer", "--city", far.cityDir, "comments", "add", "t-far", "review note")
 	if code != 0 {
 		t.Fatalf("comment exit = %d; stderr=%q", code, stderr)
 	}
-	if got := queuedNudgeSessions(t, near); len(got) != 0 {
+	if got := queuedNudgeSessions(t, near.cityDir); len(got) != 0 {
 		t.Errorf("the caller's city was asked to wake %v for another city's mail", got)
 	}
 	if got := queuedNudgeSessions(t, far.cityDir); len(got) != 1 || got[0] != "sess-worker" {
@@ -348,8 +324,8 @@ func TestCommentHolderIsTheTicketsCurrentOne(t *testing.T) {
 		if code, stderr := env.bdAs(t, "sess-reviewer", "reviewer", "comments", "add", "t-plain", "one more thing"); code != 0 {
 			t.Fatalf("comment exit = %d; stderr=%q", code, stderr)
 		}
-		if msgs := env.messageBeads(t); len(msgs) != 1 || msgs[0].Assignee != "worker" {
-			t.Errorf("notices = %+v, want one to worker", msgs)
+		if msgs := env.messageBeads(t); len(msgs) != 1 || msgs[0].Assignee != "sess-worker" {
+			t.Errorf("notices = %+v, want one to sess-worker", msgs)
 		}
 		if code, stderr := env.bdAs(t, "sess-worker", "worker", "close", "t-plain"); code == 0 || !strings.Contains(stderr, "one more thing") {
 			t.Errorf("the holder's first close = %d, want a refusal that prints the comment; stderr=%q", code, stderr)
@@ -383,5 +359,113 @@ func TestCommentHolderIsTheTicketsCurrentOne(t *testing.T) {
 func TestCommentNoticePendingKeyIsOneBdAccepts(t *testing.T) {
 	if got, want := pendingCommentNoticeKey("0198-ab.c/d"), beadmeta.CommentNoticePendingMetadataPrefix+"0198_ab_c_d"; got != want {
 		t.Errorf("key = %q, want %q", got, want)
+	}
+}
+
+// TestCommentNoticeWakeKeepsAnEarlierAcknowledgement has the holder read its
+// mail while the command that sent it is still asking for the turn.
+func TestCommentNoticeWakeKeepsAnEarlierAcknowledgement(t *testing.T) {
+	env := setupCommentNoticeCity(t, true, heldTicketState("t-ack"))
+	stubCommentNoticeWake(t, func(_, _, messageID string) {
+		store, err := openCityStoreAt(env.cityDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = closeBeadStoreHandle(store) }()
+		if err := recordMailAck(store, nil, messageID, "sess-worker", "1", mailAckKindInjected, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if code, stderr := env.bdAs(t, "sess-reviewer", "reviewer", "comments", "add", "t-ack", "read at once"); code != 0 || stderr != "" {
+		t.Fatalf("comment exit = %d; stderr=%q", code, stderr)
+	}
+	msgs := env.messageBeads(t)
+	if len(msgs) != 1 {
+		t.Fatalf("notices = %v, want 1", noticeTitles(msgs))
+	}
+	var got []string
+	for _, a := range parseMailAttempts(msgs[0].Metadata[mailAttemptsMetadataKey]) {
+		got = append(got, a.How+" "+a.Session)
+	}
+	if want := []string{"ack sess-worker", "notify sess-worker"}; !slices.Equal(got, want) {
+		t.Errorf("mail.attempts = %v, want %v: the wake erased what was recorded before it returned", got, want)
+	}
+}
+
+// TestCommentNoticeIsForTheHolderAlone gives a name one session had to the
+// session that holds the ticket now.
+func TestCommentNoticeIsForTheHolderAlone(t *testing.T) {
+	state := heldTicketState("t-named")
+	former := makeFakeSessionRecord("sess-former", "retired", "worker", "active", "")
+	former.Metadata["alias_history"] = "worker"
+	state.Beads["sess-former"] = former
+	state.Beads["gc-60"] = testFakeBdRecord{
+		ID: "gc-60", Title: "for the former holder", Status: "open", IssueType: "message", Assignee: "retired", From: "reviewer",
+		CreatedAt: "2026-12-10T03:30:00Z", UpdatedAt: "2026-12-10T03:30:00Z", Labels: []string{"thread:thread-60"},
+	}
+	env := setupCommentNoticeCity(t, true, state)
+	if code, stderr := env.bdAs(t, "sess-reviewer", "reviewer", "comments", "add", "t-named", "for the holder only"); code != 0 || stderr != "" {
+		t.Fatalf("comment exit = %d; stderr=%q", code, stderr)
+	}
+	msgs := slices.DeleteFunc(env.messageBeads(t), func(m testFakeBdRecord) bool { return m.ID == "gc-60" })
+	if len(msgs) != 1 {
+		t.Fatalf("notices = %v, want 1", noticeTitles(msgs))
+	}
+	notice := msgs[0]
+	if notice.Assignee != "sess-worker" || notice.Metadata["mail.to_display"] != "worker" {
+		t.Errorf("the notice is stored under %q and shown as for %q, want sess-worker and worker", notice.Assignee, notice.Metadata["mail.to_display"])
+	}
+	as := func(id, alias string) {
+		t.Setenv("GC_SESSION_ID", id)
+		t.Setenv("GC_ALIAS", alias)
+		t.Setenv("GC_AGENT", alias)
+	}
+	as("sess-former", "retired")
+	if inbox := mustRunMailTestCommand(t, "mail", "inbox"); strings.Contains(inbox, notice.ID) || !strings.Contains(inbox, "gc-60") {
+		t.Errorf("the inbox of the session that gave the name up is to show its own mail gc-60 and not the notice %s:\n%s", notice.ID, inbox)
+	}
+	_, _, _ = runMailTestCommand("mail", "read", notice.ID)
+	if got := env.loadState(t).Beads[notice.ID].Metadata; got["mail.ack_at"] != "" || got["mail.ack_session"] != "" {
+		t.Errorf("the session that gave the name up acknowledged the notice: %v", got)
+	}
+	as("sess-worker", "worker")
+	if inbox := mustRunMailTestCommand(t, "mail", "inbox"); !strings.Contains(inbox, notice.ID) {
+		t.Errorf("the holder's inbox lacks the notice:\n%s", inbox)
+	}
+	mustRunMailTestCommand(t, "mail", "read", notice.ID)
+	if got := env.loadState(t).Beads[notice.ID].Metadata["mail.ack_session"]; got != "sess-worker" {
+		t.Errorf("mail.ack_session = %q after the holder read the notice, want sess-worker", got)
+	}
+}
+
+// TestCommentNoticeStoredUnderANameIsNotSentTwice sends the notice of a comment
+// that an earlier gc stored under the holder's name.
+func TestCommentNoticeStoredUnderANameIsNotSentTwice(t *testing.T) {
+	for name, tc := range map[string]struct {
+		status string
+		notify string
+		woken  int
+	}{
+		"finished":              {"open", "true", 0},
+		"finished and archived": {"closed", "true", 0},
+		"stored and no more":    {"open", "", 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := heldTicketState("t-old", commentBy("t-old", "c-1", "reviewer", "sent before"))
+			state.Beads["gc-50"] = testFakeBdRecord{
+				ID: "gc-50", Title: "COMMENT on t-old (1 of 1): sent before", Status: tc.status, IssueType: "message",
+				CreatedAt: "2026-12-10T03:42:00Z", UpdatedAt: "2026-12-10T03:42:00Z", Assignee: "worker", From: "reviewer",
+				Description: "sent before", Labels: []string{"thread:thread-1"},
+				Metadata: map[string]string{"mail.dedup_key": "comment:t-old:c-1", "mail.notify": tc.notify},
+			}
+			env := setupCommentNoticeCity(t, true, state)
+			replayCommentNotice(t, env, "t-old", "sess-reviewer")
+			if msgs := env.messageBeads(t); len(msgs) != 1 || msgs[0].Metadata["mail.notify"] != "true" {
+				t.Errorf("notices = %+v, want the one stored before, marked for notify", msgs)
+			}
+			if len(env.notifyCalls) != tc.woken {
+				t.Errorf("asked for a turn %d times, want %d", len(env.notifyCalls), tc.woken)
+			}
+		})
 	}
 }
