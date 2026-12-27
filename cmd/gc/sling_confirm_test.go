@@ -866,7 +866,7 @@ func (s *gatedStorage) reasons(id string) []string {
 					open, closed = open || gatedActive(child), closed || child.Status == beadslib.StatusClosed
 				}
 			}
-			keeps = open && !(closed && strings.Contains(dep.Metadata, `"any-children"`)) ||
+			keeps = open && (!closed || !strings.Contains(dep.Metadata, `"any-children"`)) ||
 				target != nil && gatedActive(target) && strings.Contains(dep.Metadata, `"also_blocks":true`)
 		}
 		if keeps {
@@ -1091,6 +1091,7 @@ func TestSlingConfirmJudgesEachEdgeOfATicketAlone(t *testing.T) {
 		waitsFor             = beadslib.DependencyType("waits-for")
 		shut                 = "not slung: t-1 is blocked by t-2 (closed, but its child t-3 is open)\n"
 		held                 = "NOT CLAIMABLE: t-1 is blocked by t-6 (open task t-7)\n"
+		heldAtGate           = "NOT CLAIMABLE: t-1 is blocked by t-6 (open), which is held by t-7 (open)\n"
 	)
 	shipped := `{"` + beadmeta.WorkOutcomeMetadataKey + `":"` + beadmeta.WorkOutcomeShipped + `","` + beadmeta.WorkCommitMetadataKey + `":"` + strings.Repeat("a", 40) +
 		`","` + beadmeta.SessionIDMetadataKey + `":"sess-old"}`
@@ -1102,6 +1103,9 @@ func TestSlingConfirmJudgesEachEdgeOfATicketAlone(t *testing.T) {
 	// t-6 is a parent that waits on t-7.
 	heldParent := func(more ...*beadslib.Issue) rows {
 		return append(rows{gatedIssue("t-6", open, on("t-7")), gatedIssue("t-7", open)}, more...)
+	}
+	parentAtGate := func(more ...*beadslib.Issue) rows {
+		return append(rows{gatedIssue("t-6", open, gatedEdge(waitsFor, "t-7", "")), gatedIssue("t-7", open), gatedIssue("t-8", open, under("t-7"))}, more...)
 	}
 	for _, tc := range []struct {
 		name     string
@@ -1139,6 +1143,12 @@ func TestSlingConfirmJudgesEachEdgeOfATicketAlone(t *testing.T) {
 			rows: heldParent(gatedIssue("t-2", open), gatedIssue("t-3", closed, under("t-2"))), after: held,
 		},
 		{name: "no edge but a held parent", edges: edges{under("t-6")}, rows: heldParent(), after: held},
+		{name: "an open gate under a parent at a shut gate", edges: edges{gate(""), under("t-6")}, rows: parentAtGate(gatedIssue("t-2", open), gatedIssue("t-3", closed, under("t-2"))), after: heldAtGate},
+		{
+			name: "an open gate under a parent at a shut gate, its spawner has closed", edges: edges{gate(""), under("t-6")},
+			rows: parentAtGate(gatedIssue("t-2", closed), gatedIssue("t-3", closed, under("t-2"))), after: heldAtGate,
+		},
+		{name: "no edge but a parent at a shut gate", edges: edges{under("t-6")}, rows: parentAtGate(), after: heldAtGate},
 		{name: "a pinned blocker under a held parent", edges: edges{on("t-2"), under("t-6")}, rows: heldParent(gatedIssue("t-2", pinned))},
 		{
 			name: "a shut gate under a held parent", edges: edges{gate(""), under("t-6")},
@@ -1189,6 +1199,36 @@ func TestSlingConfirmJudgesEachEdgeOfATicketAlone(t *testing.T) {
 			}
 			if tc.after != "" && (code != slingExitNotClaimable || !strings.Contains(stdout.String(), tc.after)) {
 				t.Errorf("gc sling = %d, %q %q; want %d and %q", code, stdout.String(), stderr.String(), slingExitNotClaimable, tc.after)
+			}
+		})
+	}
+}
+
+// A sling reads the ticket of a drained session where the status reads it, and not the
+// copy that a migration left in the city's work ledger.
+func TestSlingConfirmExplainsADrainedSessionAsTheStatusDoes(t *testing.T) {
+	stubSlingPoke(t, func(string) error { return nil })
+	left := beads.Bead{ID: "gc-2", Title: "moved", Type: "task", Status: "open"}
+	moved := left
+	moved.Status = "closed"
+	for name, record := range map[string]map[string]string{
+		"by its last claim":                {beadmeta.CurrentClaimBeadIDMetadataKey: "gc-2"},
+		"by the ticket it was started for": {beadmeta.TriggerBeadIDMetadataKey: "gc-2"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := slingConfirmTestConfig("35ms")
+			work := truthStore(left, beads.Bead{ID: "gc-7", Title: "ticket", Type: "task", Status: "open"})
+			graph := truthStore(moved, makeDispatchSessionBead("sess-a", "rig/worker-a", "drained", record))
+			deps, stdout, stderr := makeSlingConfirmDeps(t, cfg, work)
+			routes := splitRoutes(graph)
+			registerResidencyRoutes(deps.CityPath, routes, func() beads.Store { return work })
+			cliStorageRoutesEntryFor(deps.CityPath).resolve(func() *storageRoutes { return routes })
+			t.Cleanup(func() { unregisterResidencyRoutes(deps.CityPath, routes) })
+			opts := testOpts(cfg.Agents[0], "gc-7")
+			opts.NoConvoy = true
+			const want = "not claimed: gc-7 (sess-a is bound to gc-2 (closed) and drains at each wake)\n"
+			if code := doSling(opts, deps, work, stdout, stderr); code != 3 || stdout.String() != want {
+				t.Errorf("gc sling = %d, %q %q; want 3 and %q", code, stdout.String(), stderr.String(), want)
 			}
 		})
 	}
@@ -1255,7 +1295,7 @@ func TestSlingConfirmWakesOnlyASeatOfTheLane(t *testing.T) {
 			"an on-demand session under the name of the route beside a held seat and an idle session opened by hand",
 			config.Agent{MaxActiveSessions: intPtr(2)},
 			[]config.NamedSession{named("front", "always"), named("pool", "on_demand")},
-			[]beads.Bead{truthNamed("sess-front", "rig/front", "asleep", map[string]string{"held_until": until}), truthNamed("sess-own", "rig/pool", "asleep", nil), truthByHand("sess-hand", "active", nil)},
+			[]beads.Bead{truthNamed("sess-front", "rig/front", "asleep", map[string]string{"held_until": until}), truthNamed("sess-own", "rig/pool", "asleep", nil), truthByHand("active", nil)},
 			"(sess-own is asleep; wake requested)", "sess-own",
 		},
 		{
@@ -1269,7 +1309,7 @@ func TestSlingConfirmWakesOnlyASeatOfTheLane(t *testing.T) {
 			"the always-on session under the name of the route alone, beside an idle session opened by hand",
 			config.Agent{MaxActiveSessions: intPtr(2)},
 			[]config.NamedSession{named("pool", "always")},
-			[]beads.Bead{truthNamed("sess-own", "rig/pool", "asleep", nil), truthByHand("sess-hand", "active", nil)},
+			[]beads.Bead{truthNamed("sess-own", "rig/pool", "asleep", nil), truthByHand("active", nil)},
 			"(sess-own is asleep; wake requested)", "sess-own",
 		},
 		{

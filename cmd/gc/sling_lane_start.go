@@ -190,8 +190,8 @@ func (s laneShape) ownNameAlone() bool {
 // lane or holds a place of it. An always-on named session that is no seat does
 // neither. An on-demand one takes only what is routed to its own name; but in a
 // one-session lane its session holds the one place. Where the session of the route's
-// own name is the only seat, no record under another name or none serves: the work query
-// gives the route to nobody else (its self-route rule).
+// own name is the only seat, a record under another name or none is no seat: nothing
+// starts one for the route.
 func (s laneShape) serves(info session.Info) bool {
 	identity := namedSessionIdentityInfo(info)
 	switch {

@@ -134,7 +134,7 @@ func (d edgeRowDep) gate(target edgeRow, children []edgeRow) EdgeVerdict {
 			open = child.ID
 		}
 	}
-	if open != "" && !(meta.Gate == "any-children" && anyClosed) {
+	if open != "" && (meta.Gate != "any-children" || !anyClosed) {
 		return EdgeVerdict{Blocks: true, OpenChild: open}
 	}
 	return EdgeVerdict{Blocks: meta.AlsoBlocks && target.active()}
