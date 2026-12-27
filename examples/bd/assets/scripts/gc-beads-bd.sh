@@ -880,7 +880,7 @@ ensure_bd_runtime_custom_types() {
     tables_changed=config
     if is_remote; then
         # Read-only on a server GC does not own: report, never write.
-        output=$(server_sql "USE \`$db\`; SELECT CONCAT('gc-missing-custom-types:', COALESCE(GROUP_CONCAT(n), '')) AS r FROM ($req_sql) req WHERE EXISTS (SELECT 1 FROM custom_types) AND n NOT IN (SELECT name FROM custom_types)" 2>&1) || output=""
+        output=$(server_sql "USE \`$db\`; SELECT CONCAT('gc-missing-custom-types:', COALESCE(GROUP_CONCAT(n), '')) AS r FROM ($req_sql) req WHERE EXISTS (SELECT 1 FROM custom_types) AND n NOT IN (SELECT name FROM custom_types)" 2>/dev/null) || output=""
         missing=$(printf '%s\n' "$output" | sed -n 's/.*gc-missing-custom-types:\([A-Za-z0-9_,-]*\).*/\1/p' | head -n 1)
         if [ -n "$missing" ]; then
             echo "warning: bd custom_types table for $db on external Dolt server is missing required types ($missing); bd will reject beads of those types. Run \`gc doctor\` and, if custom-types fails, \`gc doctor --fix\`." >&2
