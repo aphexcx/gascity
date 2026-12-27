@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/citylayout"
 )
@@ -26,6 +27,15 @@ type Service struct {
 	// StateRoot overrides the managed service state root. Defaults to
 	// .gc/services/{name}. The path must stay within .gc/services/.
 	StateRoot string `toml:"state_root,omitempty"`
+	// DrainTimeout is how long the calls running in the service may take to
+	// finish when it is ended, as a duration string (e.g., "25s", "5m"): on a
+	// restart, and when a config reload replaces or removes it. A call that is
+	// still running then is canceled. State the longest time that one call can
+	// rightly take; it is no limit on a call while the service is not ended.
+	// Defaults to "10s"; at most "10m". A city's stop never waits longer than 10
+	// seconds, whatever is set here, and neither does any ending for an upgraded
+	// connection (a WebSocket).
+	DrainTimeout string `toml:"drain_timeout,omitempty" jsonschema:"default=10s"`
 	// Publication declares generic publication intent. The platform decides
 	// whether and how that intent becomes a public route.
 	Publication ServicePublicationConfig `toml:"publication,omitempty"`
@@ -97,6 +107,16 @@ func (s Service) StateRootOrDefault() string {
 		return filepath.Clean(s.StateRoot)
 	}
 	return filepath.Join(citylayout.RuntimeServicesRoot, s.Name)
+}
+
+// MaxServiceDrainTimeout is the longest drain_timeout a service may state. It
+// bounds how long an ended service can stay beside the one that replaced it.
+const MaxServiceDrainTimeout = 10 * time.Minute
+
+// DrainTimeoutOr returns the service's drain_timeout, or def when it states
+// none.
+func (s Service) DrainTimeoutOr(def time.Duration) time.Duration {
+	return durationOr(s.DrainTimeout, def)
 }
 
 // NormalizePublicationLabel converts arbitrary input into a bounded DNS label.
@@ -200,6 +220,16 @@ func ValidateServices(services []Service) error {
 		}
 		if hostname := strings.TrimSpace(strings.ToLower(svc.Publication.Hostname)); hostname != "" && !validPublicationLabel.MatchString(hostname) {
 			return fmt.Errorf("service %q: publication.hostname must be a single DNS label, got %q", svc.Name, svc.Publication.Hostname)
+		}
+
+		if svc.DrainTimeout != "" {
+			drain, err := time.ParseDuration(svc.DrainTimeout)
+			if err != nil {
+				return fmt.Errorf("service %q: drain_timeout %q is not a duration: %w", svc.Name, svc.DrainTimeout, err)
+			}
+			if drain <= 0 || drain > MaxServiceDrainTimeout {
+				return fmt.Errorf("service %q: drain_timeout must be above 0 and at most %s, got %q", svc.Name, MaxServiceDrainTimeout, svc.DrainTimeout)
+			}
 		}
 
 		root := filepath.ToSlash(filepath.Clean(svc.StateRootOrDefault()))

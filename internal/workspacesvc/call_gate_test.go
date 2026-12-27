@@ -35,6 +35,7 @@ type standInService struct {
 	handle         func(s *standInService, w http.ResponseWriter, r *http.Request)
 	running        atomic.Int32
 	closed         atomic.Bool
+	closes         atomic.Int32
 	runningAtClose atomic.Int32
 	callsOnClosed  atomic.Int32
 }
@@ -57,6 +58,7 @@ func (s *standInService) Tick(context.Context, time.Time) {}
 
 func (s *standInService) Close() error {
 	s.runningAtClose.Store(s.running.Load())
+	s.closes.Add(1)
 	s.closed.Store(true)
 	return nil
 }

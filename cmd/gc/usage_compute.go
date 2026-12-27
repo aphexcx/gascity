@@ -223,6 +223,14 @@ func liveModelSweepCandidate(info session.Info) bool {
 // first steady-state tick costs one tick of billing latency and keeps startup off
 // the critical path (the same trade beadReconcileTick makes for the pool sweep).
 func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []session.Info, bootReconcile bool) {
+	rows := make([]session.ReconcileSession, len(sessions))
+	for i := range sessions {
+		rows[i] = session.ReconcileSession{Info: sessions[i]}
+	}
+	cr.emitDueComputeFactsFromReconcileRows(ctx, rows, bootReconcile)
+}
+
+func (cr *CityRuntime) emitDueComputeFactsFromReconcileRows(ctx context.Context, rows []session.ReconcileSession, bootReconcile bool) {
 	if cr.cs == nil {
 		return
 	}
@@ -282,25 +290,26 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 	}
 	now := time.Now().UTC()
 	liveLane := !bootReconcile
-	cr.retireSweepMemos(ctx, sessions, store, now, modelSweepFactory, logf)
+	cr.retireSweepMemos(ctx, rows, store, now, modelSweepFactory, logf)
 	processSessionBead := func(b beads.Bead) {
 		if b.Metadata == nil {
 			return
 		}
 		state := b.Metadata["state"]
 		if isLiveModelSweepState(state) {
-			// Routed off the FRESH bead, so a session that woke since the snapshot
-			// lands here too — and on the boot pass it is skipped just like a
-			// snapshot-live one.
+			// Routed off the bead handed in: the snapshot's row, or a fresh Get for a
+			// row without UsageMeta. A session such a Get finds awake lands here too,
+			// and on the boot pass it is skipped just like a snapshot-live one.
 			if liveLane {
 				cr.sweepLiveSessionModelUsage(ctx, b, now, logf, modelSweepFactory)
 			}
 			return
 		}
-		// Re-check the terminal state from the FRESH bead: a session that re-awoke in
-		// the window since the snapshot was taken must not mint a tiny-wall fact for its
-		// just-STARTED interval and suppress the real end-of-interval emission. Best-
-		// effort accounting, the same NDI class as the sync-tail re-list delta.
+		// Check the terminal state on the same bead the interval is read from. A
+		// snapshot row still holds the ENDED interval of a session that re-awoke since;
+		// a fresh Get holds the just-STARTED one, which must not mint a tiny-wall fact
+		// and suppress the real end-of-interval emission. Best-effort accounting, the
+		// same NDI class as the sync-tail re-list delta.
 		if !isComputeTerminalState(state) {
 			return
 		}
@@ -358,7 +367,8 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 			cr.storeLiveSweepMemo(b.ID, memo)
 		}
 	}
-	for _, info := range sessions {
+	for _, row := range rows {
+		info := row.Info
 		// A canceled tick (controller shutdown, reconcile deadline) stops here
 		// rather than working through the rest of the fleet: every remaining
 		// session is picked up idempotently by the next tick.
@@ -374,6 +384,10 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 				continue
 			}
 		}
+		if row.UsageMeta != nil {
+			processSessionBead(beads.Bead{ID: info.ID, Metadata: row.UsageMeta})
+			continue
+		}
 		b, err := store.Get(info.ID)
 		if err != nil {
 			logf("usage: loading session %s for usage facts failed: %v", info.ID, err)
@@ -386,22 +400,22 @@ func (cr *CityRuntime) emitDueComputeFacts(ctx context.Context, sessions []sessi
 // retireSweepMemos drops departed sessions and gives a backed-off conversation
 // one last lookup before a replacement can overwrite its memo. A partial open
 // snapshot alone is insufficient evidence that a pending session closed.
-func (cr *CityRuntime) retireSweepMemos(ctx context.Context, sessions []session.Info, store beads.Store, now time.Time, factory func() *worker.Factory, logf func(string, ...any)) {
+func (cr *CityRuntime) retireSweepMemos(ctx context.Context, rows []session.ReconcileSession, store beads.Store, now time.Time, factory func() *worker.Factory, logf func(string, ...any)) {
 	var open map[string]string
 	cr.liveSweepMemos.Range(func(key, value any) bool {
 		if ctx.Err() != nil {
 			return false
 		}
 		if open == nil {
-			open = make(map[string]string, len(sessions))
-			for _, info := range sessions {
-				open[info.ID] = strings.TrimSpace(info.SessionKey)
+			open = make(map[string]string, len(rows))
+			for _, row := range rows {
+				open[row.Info.ID] = strings.TrimSpace(row.Info.SessionKey)
 			}
 		}
 		id, _ := key.(string)
 		memo, _ := value.(liveSweepMemo)
 		current, present := open[id]
-		// The live lane validates its key against the fresh bead itself.
+		// The live lane validates its key against the row it sweeps.
 		if present && (memo.terminalMeta == nil || current == memo.sessionKey) {
 			return true
 		}

@@ -37,7 +37,7 @@ type CachingStore struct {
 	dirty               map[string]struct{}
 	beadSeq             map[string]uint64
 	localBeadAt         map[string]time.Time
-	pendingCloses       map[string]int // local Close calls own the close transition until their refresh completes
+	pendingCloses       map[string]int // local writes of the status own the close transition until their refresh completes (reserveStatus)
 	deletedSeq          map[string]uint64
 	state               cacheState
 	lastFreshAt         time.Time
@@ -1240,6 +1240,9 @@ func (c *CachingStore) prime(ctx context.Context) error {
 	c.primePartialErr = partialErr
 	c.advanceObservationLocked()
 	c.markFreshLocked(now)
+	// The prime is a full scan. The next one is due an interval from here, not
+	// from the last write, which on a busy store is never that long ago.
+	c.stats.LastReconcileAt = now
 	c.updateStatsLocked()
 	return nil
 }

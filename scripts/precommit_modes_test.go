@@ -662,45 +662,49 @@ func TestWholeRunNeedsNPMForADashboardChange(t *testing.T) {
 }
 
 // Without bazel the inventory check leaves the BUILD files out and still
-// passes. Nobody may read "passed" for them, so the last line has to say it.
-func TestWholeRunNamesTheBuildCheckThatDidNotRun(t *testing.T) {
+// passes. The whole run vouches for them, so it has to refuse such a machine.
+func TestWholeRunNeedsBazelForAnInventoryChange(t *testing.T) {
 	t.Parallel()
-	const note = ` note="BUILD CHECK NOT RUN: no bazel on this machine"`
 	f := newHookModeFixture(t)
+	if err := os.Remove(filepath.Join(f.bin, "bazel")); err != nil {
+		t.Fatal(err)
+	}
+	path := "PATH=" + f.bin + string(os.PathListSeparator)
+	noBazel := path + restrictedPathWithoutNpm(t, nil)
+	withBazel := path + restrictedPathWithoutNpm(t, map[string]string{"bazel": "#!/bin/sh\n"})
 	f.write(t, "README.md", "changed\n")
 	f.lightCommit(t)
-	docsOnly := f.git(t, "rev-parse", "HEAD")
-	f.write(t, "alpha/BUILD.bazel", "changed\n")
-	f.lightCommit(t)
-	noBazel := "PATH=" + restrictedPathWithoutNpm(t, map[string]string{
-		"uname": "#!/bin/sh\necho Darwin\n",
-		"make":  "#!/bin/sh\necho \"make $*\"\ncase \"$*\" in *\"${PLANT_AT:-no such call}\"*) exit 1 ;; esac\n",
-	})
-	lastLine := func(out string) string { return out[strings.LastIndex(out, "\n")+1:] }
 
 	out, err := f.checkRange(t, f.base, noBazel)
-	if err != nil || !strings.Contains(out, "check-inventories") {
-		t.Errorf("without bazel the other inventory checks still count: err %v, output %s", err, out)
+	if err != nil || !strings.Contains(out, "result=passed") {
+		t.Errorf("this change does not call for the inventory check: err %v, output %s", err, out)
 	}
-	if last := lastLine(out); !strings.HasPrefix(last, "check-range: result=passed ") || !strings.HasSuffix(last, note) {
-		t.Errorf("the last line hides the missing BUILD check: %s", last)
+	f.requireCalls(t, callBeads, callDocs)
+
+	// Only the whole run vouches for a change. A commit works without bazel.
+	for mode, steps := range map[string][]string{"": {callBeads, callInventories}, "light": {callBeads}} {
+		f.write(t, "alpha/BUILD.bazel", "changed "+mode+"\n")
+		if out, err := f.commit(t, noBazel, "GC_PRECOMMIT="+mode); err != nil {
+			t.Fatalf("commit with GC_PRECOMMIT=%q refused: %v\n%s", mode, err, out)
+		}
+		f.requireCalls(t, steps...)
 	}
 
-	out, err = f.checkRange(t, f.base, noBazel, "PLANT_AT=check-docs")
-	if last := lastLine(out); err == nil || !strings.HasSuffix(last, ` step="docs check"`+note) {
-		t.Errorf("a failed run has to name both: err %v, last line %s", err, last)
-	}
-
-	out, err = f.checkRange(t, f.base)
-	if err != nil || strings.Contains(out, "NOT RUN") {
-		t.Errorf("with bazel: err %v, output %s", err, out)
-	}
-
-	f.git(t, "switch", "-q", "--detach", docsOnly)
 	out, err = f.checkRange(t, f.base, noBazel)
-	if err != nil || strings.Contains(out, "NOT RUN") {
-		t.Errorf("this change does not call for the BUILD check: err %v, output %s", err, out)
+	if err == nil || !strings.Contains(out, "bazel is not on PATH") || strings.Contains(out, "result=passed") {
+		t.Errorf("the BUILD check was skipped: err %v, output %s", err, out)
 	}
+	last := out[strings.LastIndex(out, "\n")+1:]
+	if !strings.HasPrefix(last, "check-range: result=failed ") || !strings.HasSuffix(last, ` step="inventories"`) {
+		t.Errorf("last line = %q", last)
+	}
+	f.requireCalls(t)
+
+	out, err = f.checkRange(t, f.base, withBazel)
+	if err != nil || !strings.Contains(out, "result=passed") {
+		t.Errorf("the same change with bazel: err %v, output %s", err, out)
+	}
+	f.requireCalls(t, callBeads, callInventories, callDocs)
 }
 
 func TestCheckRangeTargetRunsTheHookOverTheRange(t *testing.T) {

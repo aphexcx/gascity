@@ -2073,8 +2073,8 @@ func TestMailReplyNotifyNudgeError(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 	code := doMailReply(mp, events.Discard, "gc-1", "bob", "RE: Hello", "reply body", nf, &stdout, &stderr)
-	if code != 0 {
-		t.Fatalf("doMailReply = %d, want 0 (nudge failure is non-fatal); stderr: %s", code, stderr.String())
+	if code != mailNotifyFailedExitCode {
+		t.Fatalf("doMailReply = %d, want 4 (stored, no turn asked); stderr: %s", code, stderr.String())
 	}
 	if !strings.Contains(stdout.String(), "Replied to gc-1") {
 		t.Errorf("stdout = %q, want reply confirmation", stdout.String())
@@ -2250,8 +2250,8 @@ func TestCmdMailReplyExecProviderNotifyWithoutCityWarnsAndSendsReply(t *testing.
 
 	var stdout, stderr bytes.Buffer
 	code := cmdMailReply([]string{"gc-1", "reply body"}, "", "", true, &stdout, &stderr)
-	if code != 0 {
-		t.Fatalf("cmdMailReply() = %d, want 0; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	if code != mailNotifyFailedExitCode {
+		t.Fatalf("cmdMailReply() = %d, want 4 (stored, no turn asked); stdout=%s stderr=%s", code, stdout.String(), stderr.String())
 	}
 	if !strings.Contains(stdout.String(), "Replied to gc-1") {
 		t.Fatalf("stdout = %q, want reply confirmation", stdout.String())
@@ -2289,7 +2289,11 @@ func testExecProviderBareReplies(t *testing.T, script string) {
 		for _, notify := range []bool{false, true} {
 			var out, errOut bytes.Buffer
 			rc := cmdMailReply([]string{"gc-1", "answer"}, "", "", notify, &out, &errOut)
-			if rc != 0 || !strings.Contains(out.String(), "to alice") || (unavailable && notify && !strings.Contains(errOut.String(), "nudge skipped")) {
+			want := 0
+			if notify {
+				want = mailNotifyFailedExitCode // alice has no session to give a turn to
+			}
+			if rc != want || !strings.Contains(out.String(), "to alice") || (unavailable && notify && !strings.Contains(errOut.String(), "nudge skipped")) {
 				t.Errorf("unavailable=%t notify=%t: rc=%d out=%q stderr=%q", unavailable, notify, rc, &out, &errOut)
 			}
 		}
@@ -2318,7 +2322,7 @@ func TestCmdMailReplyExecProviderNotifyWithUnreadableConfig(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out, stderr bytes.Buffer
-	if rc := cmdMailReply([]string{"gc-1", "Answer"}, "", "", true, &out, &stderr); rc != 0 || !strings.Contains(out.String(), "to alice") {
+	if rc := cmdMailReply([]string{"gc-1", "Answer"}, "", "", true, &out, &stderr); rc != mailNotifyFailedExitCode || !strings.Contains(out.String(), "to alice") {
 		t.Errorf("rc=%d stdout=%q stderr=%q", rc, &out, &stderr)
 	}
 }
@@ -3468,8 +3472,8 @@ func TestMailSendNotifyNudgeError(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 	code := doMailSend(mp, events.Discard, recipients, "human", []string{"mayor", "wake up"}, nf, &stdout, &stderr)
-	if code != 0 {
-		t.Fatalf("doMailSend = %d, want 0 (nudge failure is non-fatal); stderr: %s", code, stderr.String())
+	if code != mailNotifyFailedExitCode {
+		t.Fatalf("doMailSend = %d, want 4 (stored, no turn asked); stderr: %s", code, stderr.String())
 	}
 	// Mail should still be sent.
 	if !strings.Contains(stdout.String(), "Sent message gc-1 to mayor") {

@@ -329,7 +329,7 @@ func newDoltStateCmd(stdout, stderr io.Writer) *cobra.Command {
 		Hidden: true,
 		Args:   cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			report, err := managedDoltHealthCheck(hostText, portText, userText, checkReadOnly)
+			report, err := managedDoltHealthCheck(hostText, portText, userText, checkReadOnly, true)
 			if err != nil {
 				fmt.Fprintf(stderr, "gc dolt-state health-check: %v\n", err) //nolint:errcheck
 				return errExit

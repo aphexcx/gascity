@@ -56,6 +56,8 @@ set -euo pipefail
 __SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091
 . "$__SCRIPT_DIR/_bd_trace.sh" "renudge-stale-human-gates"
+# shellcheck disable=SC1091
+. "$__SCRIPT_DIR/order_outcome.sh"
 
 # jq is a hard dependency: it decodes the gate list and the re-fetched gate
 # record. Without it every re-nudge would be silently skipped. Fail loud.
@@ -223,10 +225,20 @@ Resolve with: gc bd gate resolve $gate_id"
 
         # Loud-fail: record the re-nudge only on a delivered send, so an
         # undeliverable one surfaces and retries next sweep.
-        if gc mail send "$ADDRESSEE" -s "$SUBJECT" -m "$BODY" --notify >/dev/null 2>&1; then
+        # Exit 4 is a delivered mail whose addressee got no turn. Another send
+        # would put a second copy in the inbox, so it is recorded like any
+        # delivered one, and the lost turn is declared: the controller drops the
+        # output of an order that exits 0.
+        send_rc=0
+        if gc mail send "$ADDRESSEE" -s "$SUBJECT" -m "$BODY" --notify >/dev/null 2>&1; then :; else send_rc=$?; fi
+        if [ "$send_rc" -eq 0 ] || [ "$send_rc" -eq 4 ]; then
             STATE="$(echo "$STATE" | jq --arg k "$gate_id" --arg now "$NOW_ISO" '.[$k] = $now')"
             write_state
             RENUDGED=$((RENUDGED + 1))
+            if [ "$send_rc" -eq 4 ]; then
+                echo "renudge-stale-human-gates: mailed addressee '$ADDRESSEE' about stale human gate $gate_id, but gc could not request a turn" >&2
+                order_outcome_scope_skipped "$gate_id" "mailed $ADDRESSEE, but gc could not request a turn"
+            fi
         else
             echo "renudge-stale-human-gates: FAILED to re-notify addressee '$ADDRESSEE' of stale human gate $gate_id (will retry next sweep)" >&2
             FAILED=$((FAILED + 1))
@@ -246,6 +258,9 @@ write_state
 if [ "$RENUDGED" -gt 0 ]; then
     echo "renudge-stale-human-gates: re-notified $RENUDGED stale human gate addressee(s)"
 fi
+
+# Declare the turns that were lost (order_outcome.sh). A no-op when none was.
+order_outcome_write
 
 # Loud-fail: state has been written (successful re-nudges are deduped), so a
 # non-zero exit now surfaces the per-gate failure lines above to the controller

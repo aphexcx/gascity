@@ -201,15 +201,16 @@ func runE2c2ProviderFailureHelper(t *testing.T, cityPath, sessionID, markerPath 
 	assertE2c2ProviderBuilds(t, providerBuilds, 7, "session nudge JSON")
 	assertE2c2NoQueuedNudges(t, target, "session nudge provider failures")
 
-	if err := sendMailNotify(target, "human", ""); err == nil || err.Error() != e2c2ProviderConstructionFailure {
+	if err := sendMailNotify(target, "human", "", nil); err == nil || err.Error() != e2c2ProviderConstructionFailure {
 		t.Fatalf("sendMailNotify provider failure = %v, want %q", err, e2c2ProviderConstructionFailure)
 	}
 	assertE2c2ProviderBuilds(t, providerBuilds, 8, "mail notify")
 	assertE2c2NoQueuedNudges(t, target, "mail notify provider failure")
 
 	t.Setenv("GC_MAIL", "fake")
-	const mailNotifyFailure = "gc mail send: nudge failed: " + e2c2ProviderConstructionFailure + "\n"
-	assertE2c2RunResult(t, []string{"--city", cityPath, "mail", "send", "worker", "provider failure notice", "--notify", "--from", "human"}, 0, "Sent message fake-1 to worker\n", mailNotifyFailure)
+	mailNotifyFailure := "gc mail send: nudge failed: " + e2c2ProviderConstructionFailure +
+		"; mail fake-1 to worker is stored, so do not send it again; to ask for the turn alone: gc --city " + cityPath + " session nudge worker 'You have mail: gc mail read fake-1'\n"
+	assertE2c2RunResult(t, []string{"--city", cityPath, "mail", "send", "worker", "provider failure notice", "--notify", "--from", "human"}, mailNotifyFailedExitCode, "Sent message fake-1 to worker\n", mailNotifyFailure)
 	assertE2c2ProviderBuilds(t, providerBuilds, 9, "mail notify text command")
 	assertE2c2MailNotifyJSONResult(t, []string{"--city", cityPath, "mail", "send", "worker", "provider failure notice", "--notify", "--from", "human", "--json"}, mailNotifyFailure)
 	assertE2c2ProviderBuilds(t, providerBuilds, 10, "mail notify JSON command")
@@ -249,8 +250,8 @@ func assertE2c2ProviderBuilds(t *testing.T, got, want int, operation string) {
 func assertE2c2MailNotifyJSONResult(t *testing.T, args []string, wantStderr string) {
 	t.Helper()
 	var stdout, stderr bytes.Buffer
-	if code := run(args, &stdout, &stderr); code != 0 {
-		t.Fatalf("run(%v) = %d, want 0; stdout=%q stderr=%q", args, code, stdout.String(), stderr.String())
+	if code := run(args, &stdout, &stderr); code != mailNotifyFailedExitCode {
+		t.Fatalf("run(%v) = %d, want %d; stdout=%q stderr=%q", args, code, mailNotifyFailedExitCode, stdout.String(), stderr.String())
 	}
 	if got := stderr.String(); got != wantStderr {
 		t.Fatalf("run(%v) stderr = %q, want %q", args, got, wantStderr)
@@ -259,7 +260,7 @@ func assertE2c2MailNotifyJSONResult(t *testing.T, args []string, wantStderr stri
 	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
 		t.Fatalf("run(%v) stdout is not a mail JSON result: %v; stdout=%q", args, err, stdout.String())
 	}
-	if result.SchemaVersion != "1" || !result.OK || result.Command != "mail.send" || result.Action != "send" || result.ID != "fake-1" || result.Notified {
+	if result.SchemaVersion != "1" || !result.OK || result.Command != "mail.send" || result.Action != "send" || result.ID != "fake-1" || result.Notified || result.Notify != mailTurnFailed {
 		t.Fatalf("run(%v) JSON result = %#v, want successful unnotified fake-1 mail send", args, result)
 	}
 	if result.Count == nil || *result.Count != 1 || result.Message == nil || result.Message.ID != "fake-1" || len(result.Messages) != 1 || result.Messages[0].ID != "fake-1" {

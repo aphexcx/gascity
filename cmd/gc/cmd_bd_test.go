@@ -3120,6 +3120,7 @@ prefix = "fe"
 	// "fe-wisp-abc9" — and which would happily perform the write.
 	fakeBD := "#!/bin/sh\n" +
 		"printf ' %s' \"$@\" >> " + strconv.Quote(argvLog) + "\n" +
+		"if [ \"$1\" = --readonly ]; then shift; fi\n" +
 		"if [ \"$1\" = \"show\" ]; then\n" +
 		"  printf '[{\"id\":\"fe-wisp-abc9\",\"status\":\"in_progress\",\"assignee\":\"worker-1\"}]\\n'\n" +
 		"  exit 0\n" +

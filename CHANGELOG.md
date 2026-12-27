@@ -12,6 +12,12 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
 
 ### Upgrading Notes
 
+- **`gc mail send --notify` and `gc mail reply --notify` exit 4 when the mail is
+  stored but its recipient's turn could not be requested.** They exited 0 before,
+  unless `[dispatch] confirm = "on"`. A script that sends again after every
+  non-zero exit must treat 4 as sent, or the recipient gets the mail twice.
+  `--json` adds `notify` (`asked` or `failed`) and `notify_failures`.
+
 - **Delete any `[[orders.overrides]]` entry that names `wisp-compact`.** The
   core pack no longer ships that order (see Fixed). An override naming an
   order that no longer exists is a config error: `gc order` commands exit 1,
@@ -75,6 +81,46 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   hunks M1–M5 (citadel) / F-1–F-5 (jadegate).
 
 ### Fixed
+
+- **`gc mail sent` lists mail in a city whose messaging has a store of its own,
+  and `gc mail status` counts mail that was read as delivered.** The listing was
+  empty there. Mail that was read before `[dispatch] confirm` was switched on,
+  or without it, was reported overdue for good; it is now `acked`, and mail a
+  person has not read yet is `pending`. Both commands print this with the switch
+  off too.
+
+- **`[dispatch] confirm = "on"`: mail reaches the right session, and asks for its
+  turn.** A reply to mail from before the switch wakes the session it is stored
+  for; `--ticket` mail, redirects and forwards go to the session the ticket names
+  as its holder, wherever the ticket is stored; mail that `gc dispatch tick`
+  forwards or returns asks for a turn; notified mail comes first in a
+  `hook_text = "new"` block; `gc mail send --all` records what a single send
+  records; and a redirected reply stays in its thread.
+
+- The config watcher asks for a reload only for the entries of a city's root
+  that the loader reads: its config files and fragments, `pack.toml`,
+  `packs.lock`, and the convention folders. A write to any other file there, a
+  tool's log or a copy of an old `city.toml`, no longer asks for one.
+
+- The config watcher leaves `.git` folders out, as it does `.gc` and `.beads`.
+  With a pack cache outside a `.gc` folder, gc's own check of a cached pack
+  wrote a file there and so asked for the next reload. For a pack imported from
+  a local repository, each commit and fetch asked for one.
+
+- `gc import upgrade` checks the cached packs before it writes `packs.lock`.
+  It checked them after the write, and by then a running city's config watcher
+  had read the new file, ahead of a `gc reload --soft` typed right behind the
+  upgrade. When the check fails, `packs.lock` now stays as it was.
+
+- Senders no longer wait on the nudge queue's lock behind its dead letters.
+  Every enqueue, claim and release re-read the bead of every dead letter with the
+  queue locked, up to two seconds each time. A dead letter's bead is now read
+  until it is seen closed, and never again. A mail's turn that still misses the
+  lock is asked for again for up to 40 seconds before the command gives up.
+
+- `gc mail send` to a configured agent without a session or a
+  `[[named_session]]` says so, and names the agent's sessions if it has any,
+  instead of `unknown recipient`.
 
 - **The local Dolt backup no longer grows without end.** A sync only adds to
   `<city>/.dolt-backup/<db>`, so the folder kept everything the store had

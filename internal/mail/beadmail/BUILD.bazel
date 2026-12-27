@@ -17,6 +17,7 @@ go_test(
     srcs = [
         "beadmail_bench_test.go",
         "beadmail_retention_test.go",
+        "beadmail_sweep_batch_test.go",
         "beadmail_test.go",
         "conformance_test.go",
         "delivery_test.go",

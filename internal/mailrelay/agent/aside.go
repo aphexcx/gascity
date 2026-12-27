@@ -17,6 +17,10 @@ import (
 
 const holdLimit = 5 * time.Minute
 
+// holdFilesNotSaved is the hold reason of a mail whose files could not be
+// saved.
+const holdFilesNotSaved = "files-not-saved"
+
 // A restart during a refusal must not give the same mail another five minutes.
 type filingHold struct {
 	Number int64             `json:"number"`
@@ -169,6 +173,11 @@ func (r *receiver) retryOne(ctx context.Context, path string) error {
 	}
 	m, err := envelope.Open(env, r.s.City, r.ring.private, label.From, signer, held.Accepted)
 	if err != nil {
+		return err
+	}
+	// A set-aside mail is never refused for good here: a folder this try
+	// saves stays for the next try, which uses it again.
+	if m, _, err = r.unpack(held.Delivery.Number, label, m); err != nil {
 		return err
 	}
 	key := filingKey(label.From, label.ID)

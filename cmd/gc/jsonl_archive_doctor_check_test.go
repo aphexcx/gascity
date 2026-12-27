@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/doctor"
@@ -50,9 +52,64 @@ func writeArchiveState(t *testing.T, stateDir, body string) {
 
 func runJsonlArchiveCheck(t *testing.T, cityPath string, env map[string]string) *doctor.CheckResult {
 	t.Helper()
+	return runJsonlArchiveCheckWithSleep(t, cityPath, env, func(time.Duration) {})
+}
+
+// runJsonlArchiveCheckWithSleep runs the check with sleep in place of its real
+// pauses, so a test decides what happens to the archive while the check waits.
+func runJsonlArchiveCheckWithSleep(t *testing.T, cityPath string, env map[string]string, sleep func(time.Duration)) *doctor.CheckResult {
+	t.Helper()
 	check := newJsonlArchiveDoctorCheck(cityPath)
 	check.getenv = stubArchiveEnv{vars: env}.get
+	check.sleep = sleep
 	return check.Run(&doctor.CheckContext{CityPath: cityPath})
+}
+
+// halfMadeArchiveStates are the archives a look can meet while jsonl-export.sh
+// creates one, in the order it happens: the script makes the folder, then
+// git init makes .git first and objects/ last. A state holds everything the
+// states before it hold. git calls none of them a repository.
+var halfMadeArchiveStates = []struct {
+	name string
+	// add makes this state out of the one before it.
+	add func(t *testing.T, gitDir string)
+}{
+	{"folder without .git", func(*testing.T, string) {}},
+	{"empty .git", func(t *testing.T, gitDir string) { mkdirArchivePart(t, gitDir) }},
+	{"templates", func(t *testing.T, gitDir string) {
+		mkdirArchivePart(t, filepath.Join(gitDir, "info"))
+		writeArchivePart(t, filepath.Join(gitDir, "description"), "unnamed\n")
+	}},
+	{"config", func(t *testing.T, gitDir string) {
+		writeArchivePart(t, filepath.Join(gitDir, "config"), "[core]\n\trepositoryformatversion = 0\n\tbare = false\n")
+	}},
+	{"refs", func(t *testing.T, gitDir string) { mkdirArchivePart(t, filepath.Join(gitDir, "refs", "heads")) }},
+	{"HEAD", func(t *testing.T, gitDir string) {
+		writeArchivePart(t, filepath.Join(gitDir, "HEAD"), "ref: refs/heads/main\n")
+	}},
+}
+
+func mkdirArchivePart(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(path, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+}
+
+func writeArchivePart(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+}
+
+// makeHalfMadeArchive builds halfMadeArchiveStates[state] in dir.
+func makeHalfMadeArchive(t *testing.T, dir string, state int) {
+	t.Helper()
+	mkdirArchivePart(t, dir)
+	for _, s := range halfMadeArchiveStates[:state+1] {
+		s.add(t, filepath.Join(dir, ".git"))
+	}
 }
 
 func TestJsonlArchiveDoctorCheck_NoStateNoArchive(t *testing.T) {
@@ -83,6 +140,279 @@ func TestJsonlArchiveDoctorCheck_MalformedArchiveRepo(t *testing.T) {
 	}
 	if result.FixHint == "" {
 		t.Fatalf("expected a fix hint on malformed archive")
+	}
+}
+
+// TestJsonlArchiveDoctorCheck_ArchiveBeingCreatedIsNoError covers a doctor run
+// on a fresh city: the first jsonl-export run is still creating the archive
+// when the check looks at it.
+func TestJsonlArchiveDoctorCheck_ArchiveBeingCreatedIsNoError(t *testing.T) {
+	for i, state := range halfMadeArchiveStates {
+		t.Run(state.name, func(t *testing.T) {
+			cityDir := t.TempDir()
+			archiveDir := filepath.Join(cityDir, "archive")
+			makeHalfMadeArchive(t, archiveDir, i)
+
+			pauses := 0
+			result := runJsonlArchiveCheckWithSleep(t, cityDir, map[string]string{"GC_JSONL_ARCHIVE_REPO": archiveDir}, func(time.Duration) {
+				pauses++
+				if pauses == 2 {
+					initBareArchiveRepo(t, archiveDir, false)
+				}
+			})
+			if result.Status != doctor.StatusWarning {
+				t.Fatalf("status = %v, want Warning; result=%#v", result.Status, result)
+			}
+			if !strings.Contains(result.Message, "local-only mode") {
+				t.Fatalf("message = %q, want the answer for the finished archive", result.Message)
+			}
+			if pauses != 2 {
+				t.Fatalf("pauses = %d, want 2: the check goes on as soon as the archive is whole", pauses)
+			}
+		})
+	}
+}
+
+// TestJsonlArchiveDoctorCheck_ArchiveThatStaysHalfMadeIsAnError covers a
+// git init that was cut off: the export script does not run it again once
+// .git exists, so nothing but the operator repairs the archive.
+func TestJsonlArchiveDoctorCheck_ArchiveThatStaysHalfMadeIsAnError(t *testing.T) {
+	for i, state := range halfMadeArchiveStates {
+		t.Run(state.name, func(t *testing.T) {
+			cityDir := t.TempDir()
+			archiveDir := filepath.Join(cityDir, "archive")
+			makeHalfMadeArchive(t, archiveDir, i)
+
+			var waited time.Duration
+			result := runJsonlArchiveCheckWithSleep(t, cityDir, map[string]string{"GC_JSONL_ARCHIVE_REPO": archiveDir}, func(d time.Duration) {
+				waited += d
+			})
+			if result.Status != doctor.StatusError || result.Severity != doctor.SeverityBlocking {
+				t.Fatalf("status = %v severity = %v, want a blocking Error; result=%#v", result.Status, result.Severity, result)
+			}
+			want := "not a git repository"
+			if i == 0 {
+				want = "malformed (no .git)"
+			}
+			if !strings.Contains(result.Message, want) {
+				t.Fatalf("message = %q, want it to say %q", result.Message, want)
+			}
+			if !strings.Contains(result.FixHint, "so the next export run recreates it") {
+				t.Fatalf("fix hint = %q, want the way to a new archive", result.FixHint)
+			}
+			if waited != 10*time.Second {
+				t.Fatalf("waited %v, want the whole 10s and no more", waited)
+			}
+		})
+	}
+}
+
+// TestJsonlArchiveDoctorCheck_BrokenArchiveIsAnErrorAtOnce covers archives git
+// refuses although no part of them is missing. git init leaves nothing like
+// them behind, so there is nothing to wait for.
+func TestJsonlArchiveDoctorCheck_BrokenArchiveIsAnErrorAtOnce(t *testing.T) {
+	for _, tt := range []struct {
+		name, file, body, want string
+	}{
+		{"garbage HEAD", "HEAD", "garbage\n", "not a git repository"},
+		{"unreadable config", "config", "[core\n", "bad config line 1"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cityDir := t.TempDir()
+			archiveDir := filepath.Join(cityDir, "archive")
+			initBareArchiveRepo(t, archiveDir, true)
+			writeArchivePart(t, filepath.Join(archiveDir, ".git", tt.file), tt.body)
+
+			result := runJsonlArchiveCheckWithSleep(t, cityDir, map[string]string{"GC_JSONL_ARCHIVE_REPO": archiveDir}, func(time.Duration) {
+				t.Error("the check waited for an archive that has all its parts")
+			})
+			if result.Status != doctor.StatusError {
+				t.Fatalf("status = %v, want Error; result=%#v", result.Status, result)
+			}
+			if !strings.Contains(result.Message, tt.want) {
+				t.Fatalf("message = %q, want git's own words %q", result.Message, tt.want)
+			}
+		})
+	}
+}
+
+// TestJsonlArchiveDoctorCheck_LinkedHEADIsNotWaitedFor covers a HEAD that is a
+// symbolic link (core.preferSymlinkRefs). Before the first commit it points at
+// a branch file that does not exist yet, and git takes the archive as whole.
+func TestJsonlArchiveDoctorCheck_LinkedHEADIsNotWaitedFor(t *testing.T) {
+	cityDir := t.TempDir()
+	archiveDir := filepath.Join(cityDir, "archive")
+	makeHalfMadeArchive(t, archiveDir, len(halfMadeArchiveStates)-2)
+	mkdirArchivePart(t, filepath.Join(archiveDir, ".git", "objects"))
+	if err := os.Symlink("refs/heads/main", filepath.Join(archiveDir, ".git", "HEAD")); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	result := runJsonlArchiveCheckWithSleep(t, cityDir, map[string]string{"GC_JSONL_ARCHIVE_REPO": archiveDir}, func(time.Duration) {
+		t.Error("the check waited for an archive that git takes as whole")
+	})
+	if result.Status != doctor.StatusWarning || !strings.Contains(result.Message, "local-only mode") {
+		t.Fatalf("result = %#v, want the local-only Warning", result)
+	}
+}
+
+// TestJsonlArchiveDoctorCheck_BrokenArchiveInsideAnotherRepository covers a
+// city that is itself a git repository with an origin. git looks for a
+// repository in the parent folders too, and must not answer for the city.
+func TestJsonlArchiveDoctorCheck_BrokenArchiveInsideAnotherRepository(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		link bool
+	}{
+		{"direct path", false},
+		{"path through a symbolic link", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cityDir := t.TempDir()
+			initBareArchiveRepo(t, cityDir, true)
+			archiveDir := filepath.Join(cityDir, "archive")
+			makeHalfMadeArchive(t, archiveDir, len(halfMadeArchiveStates)-1)
+			if tt.link {
+				link := filepath.Join(t.TempDir(), "link")
+				if err := os.Symlink(archiveDir, link); err != nil {
+					t.Fatalf("Symlink: %v", err)
+				}
+				archiveDir = link
+			}
+
+			result := runJsonlArchiveCheck(t, cityDir, map[string]string{"GC_JSONL_ARCHIVE_REPO": archiveDir})
+			if result.Status != doctor.StatusError {
+				t.Fatalf("status = %v, want Error; result=%#v", result.Status, result)
+			}
+			if !strings.Contains(result.Message, "not a git repository") {
+				t.Fatalf("message = %q", result.Message)
+			}
+		})
+	}
+}
+
+func TestJsonlArchiveDoctorCheck_WaitEndsWithTheRun(t *testing.T) {
+	cityDir := t.TempDir()
+	archiveDir := filepath.Join(cityDir, "archive")
+	makeHalfMadeArchive(t, archiveDir, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	pauses := 0
+	check := newJsonlArchiveDoctorCheck(cityDir)
+	check.getenv = stubArchiveEnv{vars: map[string]string{"GC_JSONL_ARCHIVE_REPO": archiveDir}}.get
+	check.sleep = func(time.Duration) {
+		pauses++
+		cancel()
+	}
+	result := check.Run(&doctor.CheckContext{CityPath: cityDir, Context: ctx})
+	if pauses != 1 {
+		t.Fatalf("pauses = %d, want 1: the wait ends when the run is canceled", pauses)
+	}
+	if result.Status != doctor.StatusError {
+		t.Fatalf("status = %v, want Error; result=%#v", result.Status, result)
+	}
+}
+
+// TestJsonlArchiveDoctorCheck_AnswersWithinAShortCheckTimeout runs the check
+// under a doctor timeout shorter than its longest wait. A check the doctor
+// abandons is advisory, so the wait must leave time for the blocking error.
+func TestJsonlArchiveDoctorCheck_AnswersWithinAShortCheckTimeout(t *testing.T) {
+	const checkTimeout = 18 * time.Second
+	cityDir := t.TempDir()
+	archiveDir := filepath.Join(cityDir, "archive")
+	makeHalfMadeArchive(t, archiveDir, 1)
+
+	var waited time.Duration
+	check := newJsonlArchiveDoctorCheck(cityDir)
+	check.getenv = stubArchiveEnv{vars: map[string]string{"GC_JSONL_ARCHIVE_REPO": archiveDir}}.get
+	check.sleep = func(d time.Duration) { waited += d }
+	d := &doctor.Doctor{CheckTimeout: checkTimeout}
+	d.Register(check)
+	report := d.RunCollect(&doctor.CheckContext{CityPath: cityDir}, false)
+	if report.BlockingFailed != 1 {
+		t.Fatalf("BlockingFailed = %d, want 1; report=%#v", report.BlockingFailed, report)
+	}
+	if waited == 0 || waited > checkTimeout/2+archiveCreationPoll {
+		t.Fatalf("waited %v, want some of the timeout's %v and at most half", waited, checkTimeout)
+	}
+}
+
+// TestJsonlArchiveDoctorCheck_GitWordsWithoutRemoteAddress uses a git that
+// really prints an address: it names a config key it cannot read, and the key
+// of an insteadOf rule is a remote's address.
+func TestJsonlArchiveDoctorCheck_GitWordsWithoutRemoteAddress(t *testing.T) {
+	cityDir := t.TempDir()
+	archiveDir := filepath.Join(cityDir, "archive")
+	initBareArchiveRepo(t, archiveDir, true)
+	writeArchivePart(t, filepath.Join(archiveDir, ".git", "config"),
+		"[url \"https://operator7:pa55phrase@example.invalid/\"]\n\tinsteadOf\n")
+
+	result := runJsonlArchiveCheck(t, cityDir, map[string]string{"GC_JSONL_ARCHIVE_REPO": archiveDir})
+	if result.Status != doctor.StatusError {
+		t.Fatalf("status = %v, want Error; result=%#v", result.Status, result)
+	}
+	for _, want := range []string{"exit status 128", "bad config variable"} {
+		if !strings.Contains(result.Message, want) {
+			t.Errorf("message = %q, want it to say %q", result.Message, want)
+		}
+	}
+	for _, private := range []string{"pa55phrase", "operator7", "example.invalid", "https:"} {
+		if strings.Contains(result.Message+result.FixHint, private) {
+			t.Errorf("message = %q, hint = %q: must not carry %q of the address", result.Message, result.FixHint, private)
+		}
+	}
+	if strings.Contains(result.Message, "\n") {
+		t.Errorf("message = %q, want one line", result.Message)
+	}
+}
+
+// TestJsonlArchiveDoctorCheck_GitSpeaksEnglish pins the locale of the git
+// call: describeGitFailure reads git's messages by their untranslated form.
+func TestJsonlArchiveDoctorCheck_GitSpeaksEnglish(t *testing.T) {
+	cityDir := t.TempDir()
+	archiveDir := filepath.Join(cityDir, "archive")
+	initBareArchiveRepo(t, archiveDir, true)
+	binDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(binDir, "git"), []byte("#!/bin/sh\necho \"fatal: locale $LC_ALL\" >&2\nexit 128\n"), 0o755); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("LC_ALL", "de_DE.UTF-8")
+
+	result := runJsonlArchiveCheck(t, cityDir, map[string]string{"GC_JSONL_ARCHIVE_REPO": archiveDir})
+	if !strings.HasSuffix(result.Message, "fatal: locale C") {
+		t.Fatalf("message = %q, want git to run in the C locale", result.Message)
+	}
+}
+
+func TestDescribeGitFailure(t *testing.T) {
+	for _, tt := range []struct {
+		// want is what follows the exit status.
+		name, stderr, want string
+	}{
+		{"no words", "", ""},
+		{"no value", "fatal: not a git repository (or any of the parent directories): .git\n", ": fatal: not a git repository (or any of the parent directories): .git"},
+		{"file and line", "fatal: bad config line 8 in file .git/config\n", ": fatal: bad config line 8 in file .git/config"},
+		{"several messages", "warning: one\n\nerror: two\nfatal: three\n", ": warning: one; error: two; fatal: three"},
+		{"quoted value", "fatal: bad config variable 'url.https://user:secret@host.invalid/.insteadof' in file '.git/config' at line 9", ": fatal: bad config variable <not shown>"},
+		{"quote and space in the value", "fatal: invalid refspec 'https://host.invalid/it's/a b'c.git?token=secret'", ": fatal: invalid refspec <not shown>"},
+		{"quote at the start of the value", "fatal: invalid refspec ''https://host.invalid/a b.git?token=secret''", ": fatal: invalid refspec <not shown>"},
+		{"value without a scheme", "fatal: invalid refspec '//host.invalid/a.git?token=secret'", ": fatal: invalid refspec <not shown>"},
+		{"line break in the value", "fatal: invalid refspec 'https://host.invalid/a?token=sec\nret'\n", ": fatal: invalid refspec <not shown>"},
+		{"address without quotes", "fatal: cannot use https://user:sec ret@host.invalid/a.git now", ": fatal: cannot use <not shown>"},
+		{"user and host without quotes", "fatal: cannot use git@host.invalid:org/a.git now", ": fatal: cannot use <not shown>"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			exitErr := &exec.ExitError{ProcessState: &os.ProcessState{}, Stderr: []byte(tt.stderr)}
+			want := exitErr.Error() + tt.want
+			if got := describeGitFailure(exitErr); got != want {
+				t.Fatalf("describeGitFailure = %q, want %q", got, want)
+			}
+		})
+	}
+	if got := describeGitFailure(exec.ErrNotFound); got != exec.ErrNotFound.Error() {
+		t.Errorf("describeGitFailure(git missing) = %q", got)
 	}
 }
 

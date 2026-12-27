@@ -371,10 +371,9 @@ func TestMailWakeFlagPrecedence(t *testing.T) {
 					explicit = func(string, string) error { flagCalls++; return nil }
 				}
 				list := func(mail.Message) bool { listCalls++; return listed && !spent }
-				var diagnostic bytes.Buffer
-				got := notifyStoredMail(mail.Message{ID: "m", To: "reader"}, explicit, list, "gc mail send", &diagnostic)
-				if got != (flag || listed && !spent) || (flagCalls == 1) != flag || (listCalls == 1) == flag || diagnostic.Len() != 0 {
-					t.Fatalf("flag=%t listed=%t spent=%t: notified=%t explicit=%d list=%d stderr=%q", flag, listed, spent, got, flagCalls, listCalls, diagnostic.String())
+				got, failure := notifyStoredMail(mail.Message{ID: "m", To: "reader"}, explicit, list)
+				if got != (flag || listed && !spent) || (flagCalls == 1) != flag || (listCalls == 1) == flag || failure != nil {
+					t.Fatalf("flag=%t listed=%t spent=%t: notified=%t explicit=%d list=%d failure=%v", flag, listed, spent, got, flagCalls, listCalls, failure)
 				}
 			}
 		}
@@ -703,7 +702,7 @@ func TestMailWakeLoop(t *testing.T) {
 			lastID = m.ID
 			var diagnostic bytes.Buffer
 			wake := newLocalMailWake(dir, cfg, store, store, mp, from, ids[from], "gc mail send", &diagnostic, func() time.Time { return now })
-			result := notifyStoredMail(m, nil, wake, "gc mail send", &diagnostic)
+			result, _ := notifyStoredMail(m, nil, wake)
 			return result, diagnostic.String()
 		}
 		for window := range 2 {
@@ -1110,7 +1109,7 @@ func TestMailWakeExistingNamedSession(t *testing.T) {
 			t.Cleanup(func() { nudgeCityUsesManagedReconciler, nudgePokeController = managed, poke })
 			var diagnostic bytes.Buffer
 			wake := newLocalMailWake(dir, cfg, store.Store, store.Store, beadmail.New(store.Store), "human", "", "gc mail send", &diagnostic, func() time.Time { return now })
-			got := notifyStoredMail(mail.Message{ID: "message", From: "human", To: recipient}, nil, wake, "gc mail send", &diagnostic)
+			got, _ := notifyStoredMail(mail.Message{ID: "message", From: "human", To: recipient}, nil, wake)
 			if got != tc.wantWake || (pokes == 1) != tc.wantWake || strings.Count(diagnostic.String(), "\n") != map[bool]int{true: 0, false: 1}[tc.wantWake] {
 				t.Errorf("notified=%t pokes=%d stderr=%q", got, pokes, diagnostic.String())
 			}
