@@ -3775,6 +3775,20 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						// version — silently rebaseline rather than treating
 						// the asleep named session as drifted. ga-s760 FRs 1-3.
 						generatedHooks := generatedHookFilesAdded(storedHash, infoByID[id].CoreHashBreakdown, agentCfg)
+						if !generatedHooks {
+							// gc's own rewrite of a hook file is no new configuration
+							// either: a session at rest has nothing of the old file
+							// loaded, so its conversation goes on.
+							var hookErr error
+							generatedHooks, hookErr = generatedHookFilesRewritten(storedHash, infoByID[id].CoreHashBreakdown, agentCfg, cityPath, cfg.Providers)
+							if hookErr != nil {
+								// A reset cannot be undone, and a start now would meet
+								// the same fault and drop the conversation too. The
+								// next pass looks again.
+								fmt.Fprintf(stderr, "session reconciler: leaving %s asleep for this pass: comparing its hook files: %v\n", name, hookErr) //nolint:errcheck
+								continue
+							}
+						}
 						if runtime.IsLegacyOrMismatchedVersion(storedHash) || generatedHooks {
 							outcome := rebaselineLegacyHashOutcome(storedHash)
 							label := "legacy hash"

@@ -237,6 +237,16 @@ recorded, and the supervisor log shows one info line for the affected session.
 The `core_hash_breakdown` JSON shape is part of the same upgrade contract: a
 shape change must be paired with a fingerprint version bump.
 
+The content of a generated hook file is part of the hash, and a controller pass
+brings that file up to date before it takes the hash. A configured named session
+that is not running has nothing of the old file loaded, so the reconciler accepts
+the change when it is the whole difference and the file holds just what a pass
+writes into an empty work folder. It moves the stored hashes, keeps
+`session_key`, and logs one `rebaselined generated hooks` line. A file that also
+holds something else is drift as before: hooks of a person's own, or a line that
+the install does not bring up to date. A running session may have loaded the old
+file and stays on the drift path.
+
 Implementation references:
 [`internal/runtime/fingerprint.go`](https://github.com/gastownhall/gascity/blob/main/internal/runtime/fingerprint.go)
 owns the version constant and hash helpers,
@@ -266,6 +276,8 @@ Do not bump the version for:
 - Pure refactors that produce the same hash for the same input. Verify with the
   cross-tick stability test for the affected surface.
 - Comments, tests, or documentation.
+- An edit of a bundled hook template. `TestHookTemplateChangeIsRecorded` in
+  `cmd/gc` names the step it needs instead.
 - Changes to consumers such as `session_reconciler.go` or
   `LogCoreFingerprintDrift` that do not change hash output.
 
