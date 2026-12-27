@@ -378,13 +378,13 @@ func (n commentNotices) sendTo(holder sessionpkg.Info, c bdComment, senderSessio
 		fmt.Fprintf(n.stderr, "gc bd: %s has mail %s about the comment on %s, but could not be woken for it: %s\n", holder.ID, msg.ID, n.ticket.ID, terminalSafe(err.Error())) //nolint:errcheck // best-effort stderr
 		return nil
 	}
-	attempt := encodeMailAttempts([]mailAttempt{{
+	// The holder may have read its mail while the wake was under way.
+	if err := recordMailAttempt(mailStore, msg.ID, mailAttempt{
 		Session:     holder.ID,
 		Incarnation: strings.TrimSpace(holder.ContinuationEpoch),
 		At:          time.Now().UTC().Format(time.RFC3339),
-		How:         "notify",
-	}})
-	if err := mailStore.SetMetadata(msg.ID, mailAttemptsMetadataKey, attempt); err != nil {
+		How:         mailAttemptNotify,
+	}); err != nil {
 		fmt.Fprintf(n.stderr, "gc bd: could not record the wake for mail %s: %s\n", msg.ID, terminalSafe(err.Error())) //nolint:errcheck // best-effort stderr
 	}
 	return nil

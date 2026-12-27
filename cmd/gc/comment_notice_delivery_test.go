@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -358,5 +359,35 @@ func TestCommentHolderIsTheTicketsCurrentOne(t *testing.T) {
 func TestCommentNoticePendingKeyIsOneBdAccepts(t *testing.T) {
 	if got, want := pendingCommentNoticeKey("0198-ab.c/d"), beadmeta.CommentNoticePendingMetadataPrefix+"0198_ab_c_d"; got != want {
 		t.Errorf("key = %q, want %q", got, want)
+	}
+}
+
+// TestCommentNoticeWakeKeepsAnEarlierAcknowledgement has the holder read its
+// mail while the command that sent it is still asking for the turn.
+func TestCommentNoticeWakeKeepsAnEarlierAcknowledgement(t *testing.T) {
+	env := setupCommentNoticeCity(t, true, heldTicketState("t-ack"))
+	stubCommentNoticeWake(t, func(_, _, messageID string) {
+		store, err := openCityStoreAt(env.cityDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = closeBeadStoreHandle(store) }()
+		if err := recordMailAck(store, nil, messageID, "sess-worker", "1", mailAckKindInjected, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if code, stderr := env.bdAs(t, "sess-reviewer", "reviewer", "comments", "add", "t-ack", "read at once"); code != 0 || stderr != "" {
+		t.Fatalf("comment exit = %d; stderr=%q", code, stderr)
+	}
+	msgs := env.messageBeads(t)
+	if len(msgs) != 1 {
+		t.Fatalf("notices = %v, want 1", noticeTitles(msgs))
+	}
+	var got []string
+	for _, a := range parseMailAttempts(msgs[0].Metadata[mailAttemptsMetadataKey]) {
+		got = append(got, a.How+" "+a.Session)
+	}
+	if want := []string{"ack sess-worker", "notify sess-worker"}; !slices.Equal(got, want) {
+		t.Errorf("mail.attempts = %v, want %v: the wake erased what was recorded before it returned", got, want)
 	}
 }
