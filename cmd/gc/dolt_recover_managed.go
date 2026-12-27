@@ -493,6 +493,22 @@ func recordedManagedDolt(ctx context.Context, cityPath, requestedPort string, la
 	return other, nil
 }
 
+// managedDoltLivesLimit bounds the look at the recorded server's process.
+const managedDoltLivesLimit = 5 * time.Second
+
+// managedDoltServerLives reports whether the city's recorded server is alive.
+// One that cannot be judged counts as alive.
+func managedDoltServerLives(cityPath string, layout managedDoltRuntimeLayout) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), managedDoltLivesLimit)
+	defer cancel()
+	recorded, err := recordedManagedDolt(ctx, cityPath, "", layout, recordedPIDIsManagedDolt)
+	if err != nil {
+		log.Printf("taking the city's managed dolt for alive, its runtime state cannot be read: %v", err)
+		return true
+	}
+	return recorded.PID > 0
+}
+
 // managedDoltPortRefuses reports whether nobody listens on the port. A dial
 // that fails in any other way does not show that.
 func managedDoltPortRefuses(ctx context.Context, host, port string) bool {
