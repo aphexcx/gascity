@@ -2,7 +2,12 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,6 +18,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/beadmeta"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/nudgequeue"
 )
 
@@ -532,4 +538,134 @@ func TestCommentNoticeStoredUnderANameIsNotSentTwice(t *testing.T) {
 			}
 		})
 	}
+}
+
+// filesBelow returns every file below dirs with its mode, time and content.
+func filesBelow(t *testing.T, dirs ...string) map[string]string {
+	t.Helper()
+	files := map[string]string{}
+	for _, dir := range dirs {
+		if err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+			if err != nil || entry.IsDir() {
+				return err
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			content := []byte{}
+			if info.Mode().IsRegular() {
+				if content, err = os.ReadFile(path); err != nil {
+					return err
+				}
+			}
+			files[path] = fmt.Sprintf("%s %s %x", info.Mode(), info.ModTime(), sha256.Sum256(content))
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return files
+}
+
+// TestMailCountFromTheServerTouchesNoFile counts mail with [dispatch] confirm off and
+// a server that answers, in cities whose generated files another command would mend.
+func TestMailCountFromTheServerTouchesNoFile(t *testing.T) {
+	const served = "7 total, 3 unread for worker\n"
+	setup := func(t *testing.T) (cityDir, cache string) {
+		t.Helper()
+		t.Setenv("GC_HOME", filepath.Join(t.TempDir(), "gc-home"))
+		env := setupCommentNoticeCity(t, false, testFakeBdState{})
+		materializeBuiltinPacksForTest(t, env.cityDir)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !strings.HasSuffix(r.URL.Path, "/mail/count") {
+				t.Errorf("the server was asked for %s", r.URL.Path)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"total":7,"unread":3}`))
+		}))
+		t.Cleanup(server.Close)
+		orig := mailCountAPIClient
+		mailCountAPIClient = func(string) (*api.Client, string) { return api.NewCityScopedClient(server.URL, "test-city"), "" }
+		t.Cleanup(func() { mailCountAPIClient = orig })
+		return env.cityDir, os.Getenv("GC_HOME")
+	}
+	write := func(t *testing.T, path, text string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(text), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		old := time.Now().Add(-48 * time.Hour)
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, stale := range map[string]func(t *testing.T, cityDir string){
+		"a retired pack tree that nothing refers to": func(t *testing.T, cityDir string) {
+			write(t, filepath.Join(cityDir, ".gc", "system", "packs", "core", "pack.toml"), "[pack]\nname = \"core\"\nschema = 2\n")
+		},
+		"an older generated script": func(t *testing.T, cityDir string) {
+			write(t, gcBeadsBdScriptPath(cityDir), "#!/bin/sh\nexec /an/older/target \"$@\"\n")
+		},
+		"a changed file in the pack cache": func(t *testing.T, _ string) {
+			write(t, bundledGcBeadsBdScriptForTest(t), "#!/bin/sh\necho changed\n")
+		},
+		"a config that cannot be parsed": func(t *testing.T, cityDir string) {
+			write(t, filepath.Join(cityDir, "city.toml"), "[workspace\nnot toml")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cityDir, cache := setup(t)
+			stale(t, cityDir)
+			config.ResetRemoteCacheValidationCache()
+			builtinRuntimeReadyCache.Delete(normalizePathForCompare(cityDir)) // as in a new process
+			before := filesBelow(t, cityDir, cache)
+			stdout, stderr, code := runMailTestCommand("mail", "count", "worker")
+			if code != 0 || stdout != served || stderr != "" {
+				t.Errorf("gc mail count = %d, %q; want the server's numbers; stderr=%q", code, stdout, stderr)
+			}
+			after := filesBelow(t, cityDir, cache)
+			var changed []string
+			for path := range after {
+				if after[path] != before[path] {
+					changed = append(changed, path+" written")
+				}
+			}
+			for path := range before {
+				if after[path] == "" {
+					changed = append(changed, path+" removed")
+				}
+			}
+			if len(changed) > 0 {
+				t.Errorf("%d files changed, the first: %s", len(changed), slices.Min(changed))
+			}
+		})
+	}
+	const switchOn = "\n[dispatch]\nconfirm = \"on\"\n"
+	t.Run("the switch is on", func(t *testing.T) {
+		cityDir, _ := setup(t)
+		appendToFile(t, filepath.Join(cityDir, "city.toml"), switchOn)
+		if stdout, stderr, _ := runMailTestCommand("mail", "count", "worker"); stdout == served {
+			t.Errorf("gc mail count = %q, the server's answer; want the store's; stderr=%q", stdout, stderr)
+		}
+	})
+	t.Run("an include has the switch", func(t *testing.T) {
+		cityDir, _ := setup(t)
+		appendToFile(t, filepath.Join(cityDir, "confirm.toml"), switchOn)
+		city, err := os.ReadFile(filepath.Join(cityDir, "city.toml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(cityDir, "city.toml"), "include = [\"confirm.toml\"]\n\n"+string(city))
+		cfg, err := loadCityConfig(cityDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stdout, stderr, _ := runMailTestCommand("mail", "count", "worker"); (stdout == served) == cfg.Dispatch.ConfirmEnabled() {
+			t.Errorf("gc mail count = %q while the switch reads on = %v for the rest of gc; stderr=%q", stdout, cfg.Dispatch.ConfirmEnabled(), stderr)
+		}
+	})
 }

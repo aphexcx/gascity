@@ -3070,7 +3070,9 @@ func cmdMailCountWithJSON(args []string, jsonOut bool, stdout, stderr io.Writer)
 	if err != nil {
 		return doMailCountFallback(args, jsonOut, stdout, stderr)
 	}
-	if cfg, err := loadCityConfig(cityPath, io.Discard); err == nil && mailConfirmEnabledForConfig(cfg) {
+	// Only the switch is read here, and a server may answer: the config is taken as it
+	// is on disk, without the pass that mends the pack cache and the generated files.
+	if cfg, err := loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard); err == nil && mailConfirmEnabledForConfig(cfg) {
 		return routeMailCount(cityPath, args, nil, ownMailRouteReason, jsonOut, stdout, stderr)
 	}
 	c, reason := mailCountAPIClient(cityPath)
