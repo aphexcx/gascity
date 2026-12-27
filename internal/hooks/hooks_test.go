@@ -1035,7 +1035,7 @@ func TestUpgradeCodexHooksPreservesLegacyShapeWhenAddingPreCompact(t *testing.T)
 		{
 			name:            "current append and GC_BIN",
 			sessionStart:    canonicalGCPathPrefixAppend + managedGCBinInvocation + ` prime --hook --hook-format codex`,
-			wantPrefix:      canonicalGCPathPrefixAppend,
+			wantPrefix:      canonicalGCPathPrefixAppend + overlay.GCBinGuard,
 			wantGCToken:     managedGCBinInvocation,
 			forbidSubstring: canonicalGCPathPrefix,
 		},

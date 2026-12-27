@@ -202,6 +202,13 @@ func installOverlayManaged(fs fsys.FS, cityDir, workDir, provider string) error 
 			if normalized, normErr := overlay.CanonicalJSON(data); normErr == nil {
 				data = normalized
 			}
+			// Entries known by their text would keep an older line of gc's for
+			// good. A file that cannot be read or parsed is a person's and stays.
+			if installed, err := fs.ReadFile(dst); err == nil {
+				if guarded, changed, err := overlay.GuardInstalledLines(installed, data); err == nil && changed {
+					return writeManagedData(fs, dst, guarded)
+				}
+			}
 		}
 		return writeEmbeddedManaged(fs, dst, data, overlayManagedNeedsUpgrade(provider, rel, data))
 	})
@@ -284,8 +291,12 @@ func cursorHookLegacyVariants(desired []byte) [][]byte {
 	// GC_BIN-aware commands are introduced by this change, so no released
 	// document carries them and no unreleased intermediate shape needs its
 	// own variant. Pre-#3457 released documents are out of scope here by
-	// choice, not because they do not exist.
-	legacy := bytes.ReplaceAll(desired, []byte(workspacePath), []byte(oldPath+` && `))
+	// choice, not because they do not exist. A document with today's lines but
+	// without their GC_BIN guard needs no variant: installOverlayManaged gives
+	// each such line its guard.
+	guard := strings.ReplaceAll(overlay.GCBinGuard, `"`, `\"`)
+	legacy := bytes.ReplaceAll(desired, []byte(guard), nil)
+	legacy = bytes.ReplaceAll(legacy, []byte(workspacePath), []byte(oldPath+` && `))
 	legacy = bytes.ReplaceAll(legacy, []byte(gcAware), []byte(gcBare))
 	if !bytes.Equal(legacy, desired) {
 		variants = append(variants, legacy)
@@ -920,7 +931,8 @@ func codexHookCommandLooksManaged(event, command string) bool {
 }
 
 func upgradeCodexHookCommand(event, command, cityDir string) (string, bool) {
-	prefix, gcToken, env, args, ok := parseManagedGCCommand(command)
+	guarded := guardGCBinCall(command)
+	prefix, gcToken, env, args, ok := parseManagedGCCommand(guarded)
 	if !ok {
 		return "", false
 	}
@@ -938,9 +950,10 @@ func upgradeCodexHookCommand(event, command, cityDir string) (string, bool) {
 		desired := preCompactCurrentFormBody(cityDir, gcToken)
 		return prefix + desired, strings.TrimPrefix(command, prefix) != desired
 	case "UserPromptSubmit":
-		return upgradeManagedPromptHookCommand(command, "codex", cityDir)
+		upgraded, _ := upgradeManagedPromptHookCommand(guarded, "codex", cityDir)
+		return upgraded, upgraded != "" && upgraded != command
 	default:
-		if upgraded, ok := upgradeManagedPromptHookCommand(command, "codex", cityDir); ok {
+		if upgraded, _ := upgradeManagedPromptHookCommand(guarded, "codex", cityDir); upgraded != "" && upgraded != command {
 			return upgraded, true
 		}
 		if codexSessionStartArgsMatch(env, args) || codexLegacySessionStartRunArgsMatch(args) {
@@ -953,6 +966,32 @@ func upgradeCodexHookCommand(event, command, cityDir string) (string, bool) {
 		}
 		return "", false
 	}
+}
+
+// guardGCBinCall puts overlay.GCBinGuard behind the PATH export of a managed
+// command that calls gc by GC_BIN and does not have the guard yet. Any other
+// command comes back as it is.
+func guardGCBinCall(command string) string {
+	_, gcToken, _, _, ok := parseManagedGCCommand(command)
+	if !ok || gcToken != managedGCBinInvocation {
+		return command
+	}
+	prefix := managedPathPrefix(command)
+	body := strings.TrimPrefix(command, prefix)
+	if strings.HasPrefix(body, overlay.GCBinGuard) {
+		return command
+	}
+	return prefix + overlay.GCBinGuard + body
+}
+
+// managedPathPrefix returns the PATH export gc put in front of command, or "".
+func managedPathPrefix(command string) string {
+	for _, prefix := range []string{canonicalGCPathPrefix, canonicalGCPathPrefixAppend} {
+		if strings.HasPrefix(command, prefix) {
+			return prefix
+		}
+	}
+	return ""
 }
 
 func managedPromptHookRunPrefix(cityDir, gcToken string) string {
@@ -1098,16 +1137,16 @@ func isManagedGCCommandEnvKey(key string) bool {
 	}
 }
 
+// parseManagedGCCommand cuts a hook command that gc wrote into the text in front
+// of the managed environment (PATH export, GC_BIN guard, extra environment), the
+// gc token, the environment and gc's arguments without --city.
 func parseManagedGCCommand(command string) (string, string, map[string]string, []string, bool) {
-	prefix := ""
-	body := command
-	switch {
-	case strings.HasPrefix(body, canonicalGCPathPrefix):
-		prefix = canonicalGCPathPrefix
-		body = strings.TrimPrefix(body, canonicalGCPathPrefix)
-	case strings.HasPrefix(body, canonicalGCPathPrefixAppend):
-		prefix = canonicalGCPathPrefixAppend
-		body = strings.TrimPrefix(body, canonicalGCPathPrefixAppend)
+	pathPrefix := managedPathPrefix(command)
+	prefix := pathPrefix
+	body := strings.TrimPrefix(command, pathPrefix)
+	if rest, guarded := strings.CutPrefix(body, overlay.GCBinGuard); guarded {
+		prefix += overlay.GCBinGuard
+		body = rest
 	}
 	tokens := shellquote.Split(body)
 	if len(tokens) == 0 {
@@ -1141,7 +1180,7 @@ func parseManagedGCCommand(command string) (string, string, map[string]string, [
 	default:
 		return "", "", nil, nil, false
 	}
-	if len(envTokens) > 0 && prefix == "" && !hasManagedEnv {
+	if len(envTokens) > 0 && pathPrefix == "" && !hasManagedEnv {
 		return "", "", nil, nil, false
 	}
 	if len(extraEnvTokens) > 0 {
@@ -1240,7 +1279,7 @@ func addCodexPreCompactHook(root any, desired []byte, cityDir string) bool {
 		return false
 	}
 	if prefix, gcToken, ok := findCodexManagedCommandShape(root); ok {
-		rewriteCodexCommands(preCompact, prefix+preCompactCurrentFormBody(cityDir, gcToken))
+		rewriteCodexCommands(preCompact, guardGCBinCall(prefix+preCompactCurrentFormBody(cityDir, gcToken)))
 	}
 	hooksMap["PreCompact"] = preCompact
 	return true
@@ -1279,14 +1318,7 @@ func findCodexManagedCommandShape(v any) (string, string, bool) {
 				}
 				if key == "command" {
 					if command, ok := val.(string); ok && codexHookCommandLooksManaged(event, command) {
-						switch {
-						case strings.HasPrefix(command, canonicalGCPathPrefixAppend):
-							prefix = canonicalGCPathPrefixAppend
-						case strings.HasPrefix(command, canonicalGCPathPrefix):
-							prefix = canonicalGCPathPrefix
-						default:
-							prefix = ""
-						}
+						prefix = managedPathPrefix(command)
 						if _, token, _, _, ok := parseManagedGCCommand(command); ok {
 							gcToken = token
 							found = true
@@ -1692,6 +1724,10 @@ func upgradeClaudeHookCommand(event, command string) (string, bool) {
 			return prefix + sessionStartCurrentFormBody("", "gc"), true
 		}
 	case "UserPromptSubmit":
+		// A guarded line is the current form, whatever a person added to it.
+		if strings.Contains(command, overlay.GCBinGuard) {
+			return "", false
+		}
 		return upgradeManagedPromptHookCommand(command, "", "")
 	}
 	return "", false
