@@ -39,7 +39,7 @@ type slingConfirmTestStore struct {
 
 func newSlingConfirmTestStore(seed []beads.Bead) *slingConfirmTestStore {
 	return &slingConfirmTestStore{
-		MemStore:    beads.NewMemStoreFrom(0, seed, nil),
+		MemStore:    beads.NewMemStoreFrom(0, seed, inlineDeps(seed)),
 		routedFired: make(map[string]bool),
 		getCounts:   make(map[string]int),
 	}

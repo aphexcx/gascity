@@ -988,7 +988,7 @@ func TestDispatchStatusKeyOffPreservesBaseOutput(t *testing.T) {
 	}
 
 	seedStore := func() beads.Store {
-		return beads.NewMemStoreFrom(0, []beads.Bead{
+		rows := []beads.Bead{
 			{
 				ID:     "t-01",
 				Title:  "dependency blocked work",
@@ -1119,12 +1119,13 @@ func TestDispatchStatusKeyOffPreservesBaseOutput(t *testing.T) {
 			makeDispatchSessionBead("sess-wh-str", "rig/worker-wh-str", "asleep", map[string]string{
 				"wait_hold": "await-human",
 			}),
-		}, nil)
+		}
+		return beads.NewMemStoreFrom(0, rows, inlineDeps(rows))
 	}
 
 	wantKeyOff := strings.Join([]string{
 		"the check is not running (health file missing)",
-		"not slung: t-01 is blocked by t-open-dep (open)",
+		"not claimed after 180 s: t-01 (it is blocked by t-open-dep (open))",
 		"not claimed after 180 s: t-02 (sess-c is asleep; no wake requested)",
 		"not claimed after 180 s: t-03 (sess-c is asleep; no wake requested)",
 		"not claimed after 180 s: t-04 (sess-c is asleep; no wake requested)",
@@ -1137,11 +1138,11 @@ func TestDispatchStatusKeyOffPreservesBaseOutput(t *testing.T) {
 
 	wantKeyOn := strings.Join([]string{
 		"the check is not running (health file missing)",
-		"not slung: t-01 is blocked by t-open-dep (open)",
-		"not slung: t-02 is under hold label hold:external",
-		"not slung: t-03 is deferred until " + deferUntilStr,
-		"not slung: t-04 is deferred until " + deferUntilStr,
-		"holder_gone: t-06 in progress under sess-named (not live) after 180 s",
+		"not claimed after 180 s: t-01 (it is blocked by t-open-dep (open))",
+		"not claimed after 180 s: t-02 (it is under hold label hold:external)",
+		"not claimed after 180 s: t-03 (it is deferred until " + deferUntilStr + ")",
+		"not claimed after 180 s: t-04 (it is deferred until " + deferUntilStr + ")",
+		"holder_gone: t-06 in progress under sess-named (live, but its record names no claim) after 180 s",
 		"queued: t-07 on rig/worker-susp (sess-susp is held (suspended))",
 		"queued: t-08 on rig/worker-quar (sess-quar is held (quarantined))",
 		"queued: t-09 on rig/worker-wh-bool (sess-wh-bool is held (wait-hold))",
@@ -1227,8 +1228,8 @@ func TestDispatchStatusKeyOffPreservesBaseOutput(t *testing.T) {
 			status     string
 			wantOnLine string
 		}{
-			{id: "t-blk-st", status: "blocked", wantOnLine: "not slung: t-blk-st is blocked"},
-			{id: "t-def-st", status: "deferred", wantOnLine: "not slung: t-def-st is deferred"},
+			{id: "t-blk-st", status: "blocked", wantOnLine: "not claimed after 180 s: t-blk-st (it is blocked)"},
+			{id: "t-def-st", status: "deferred", wantOnLine: "not claimed after 180 s: t-def-st (it is deferred)"},
 		} {
 			ticket := beads.Bead{
 				ID:     sc.id,

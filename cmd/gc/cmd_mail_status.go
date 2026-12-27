@@ -114,9 +114,14 @@ func runMailStatus(opts dispatchScanOptions, msgID string, jsonOut bool, stdout,
 		fmt.Fprintf(stderr, "gc mail status: %v\n", err) //nolint:errcheck
 		return 1
 	}
-	var sessions []sessionpkg.Info
-	if opts.SessionStore != nil {
-		sessions, _ = sessionFrontDoor(opts.SessionStore).List("all", "")
+	if b.Type != "message" {
+		fmt.Fprintf(stderr, "gc mail status: %s is no mail (its type is %s)\n", b.ID, b.Type) //nolint:errcheck
+		return 1
+	}
+	sessions, err := listMailStatusSessions(opts)
+	if err != nil {
+		fmt.Fprintf(stderr, "gc mail status: %v\n", err) //nolint:errcheck
+		return 1
 	}
 	now := opts.Now.UTC()
 	if now.IsZero() {
@@ -134,6 +139,20 @@ func runMailStatus(opts dispatchScanOptions, msgID string, jsonOut bool, stdout,
 	return 0
 }
 
+// listMailStatusSessions reads the sessions a mail's delivery state is judged by.
+// Without them an acknowledged mail would read as overdue, so a failure ends the
+// command.
+func listMailStatusSessions(opts dispatchScanOptions) ([]sessionpkg.Info, error) {
+	if opts.SessionStore == nil {
+		return nil, nil
+	}
+	sessions, err := sessionFrontDoor(opts.SessionStore).List("all", "")
+	if err != nil {
+		return nil, fmt.Errorf("listing sessions: %w", err)
+	}
+	return sessions, nil
+}
+
 func cmdMailSentWithJSON(unacked bool, from string, jsonOut bool, stdout, stderr io.Writer) int {
 	opts, cleanup, code := loadDispatchCLIOptions("gc mail sent", false, stderr)
 	if code != 0 {
@@ -148,9 +167,10 @@ func runMailSent(opts dispatchScanOptions, unacked bool, from string, jsonOut bo
 		fmt.Fprintln(stderr, "gc mail sent: mail store unavailable") //nolint:errcheck
 		return 1
 	}
-	var sessions []sessionpkg.Info
-	if opts.SessionStore != nil {
-		sessions, _ = sessionFrontDoor(opts.SessionStore).List("all", "")
+	sessions, err := listMailStatusSessions(opts)
+	if err != nil {
+		fmt.Fprintf(stderr, "gc mail sent: %v\n", err) //nolint:errcheck
+		return 1
 	}
 	senderAddrs := resolveSentSenderFilter(opts, from)
 
