@@ -1,0 +1,736 @@
+package scripts_test
+
+import (
+	"errors"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// These tests look at a run while every slot is taken: what it says, what it
+// has done already, and what it makes of a change in the meantime.
+
+// fill takes every slot, so that whoever asks has to wait.
+func (q heavyQueue) fill(t *testing.T) {
+	t.Helper()
+	for _, slot := range []string{"1", "2"} {
+		if err := os.Mkdir(q.base+"-"+slot+".lock", 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// open gives back what fill took.
+func (q heavyQueue) open(t *testing.T) {
+	t.Helper()
+	for _, slot := range []string{"1", "2"} {
+		if err := os.Remove(q.base + "-" + slot + ".lock"); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+// slotRun is a run that a test watches while it goes on.
+type slotRun struct {
+	cmd  *exec.Cmd
+	log  string
+	done chan struct{}
+}
+
+func startSlotRun(t *testing.T, dir string, env []string, name string, args ...string) *slotRun {
+	t.Helper()
+	r := &slotRun{cmd: testCommand(name, args...), log: filepath.Join(t.TempDir(), "said"), done: make(chan struct{})}
+	log, err := os.Create(r.log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.cmd.Dir, r.cmd.Env, r.cmd.Stdout, r.cmd.Stderr = dir, env, log, log
+	r.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := r.cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if err := log.Close(); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		_ = r.cmd.Wait() // ProcessState has the result.
+		close(r.done)
+	}()
+	t.Cleanup(r.stop)
+	return r
+}
+
+// stop ends the run as a lane's command limit does: all that it started, at once.
+func (r *slotRun) stop() {
+	select {
+	case <-r.done:
+	default:
+		_ = syscall.Kill(-r.cmd.Process.Pid, syscall.SIGTERM)
+		<-r.done
+	}
+}
+
+func (r *slotRun) said(t *testing.T) string {
+	t.Helper()
+	body, err := os.ReadFile(r.log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(body)
+}
+
+// watch returns when the run has ended or ready holds, and says which.
+func (r *slotRun) watch(t *testing.T, ready func() bool) (ended bool) {
+	t.Helper()
+	look := time.NewTicker(20 * time.Millisecond)
+	defer look.Stop()
+	limit := time.After(time.Minute)
+	for {
+		select {
+		case <-r.done:
+			return true
+		case <-limit:
+			r.stop()
+			t.Errorf("%v went on for ever\n%s", r.cmd.Args, r.said(t))
+			return true
+		case <-look.C:
+			if ready() {
+				return false
+			}
+		}
+	}
+}
+
+// waits fails unless the run says that it waits.
+func (r *slotRun) waits(t *testing.T) {
+	t.Helper()
+	if r.watch(t, func() bool { return heavySlotWaits(r.said(t)) }) {
+		t.Errorf("%v ended without a wait\n%s", r.cmd.Args, r.said(t))
+	}
+}
+
+// ends returns the run's result, and fails when it waits for a slot first.
+func (r *slotRun) ends(t *testing.T) (int, string) {
+	t.Helper()
+	if !r.watch(t, func() bool { return heavySlotWaits(r.said(t)) }) {
+		t.Errorf("%v waits for a slot", r.cmd.Args)
+		r.stop()
+	}
+	return r.cmd.ProcessState.ExitCode(), r.said(t)
+}
+
+// result waits for the end of a run that has its slot now.
+func (r *slotRun) result(t *testing.T) (int, string) {
+	t.Helper()
+	r.watch(t, func() bool { return false })
+	return r.cmd.ProcessState.ExitCode(), r.said(t)
+}
+
+// indexTree names the content of the index, as `git commit` would take it.
+func (f *hookModeFixture) indexTree(t *testing.T) string {
+	t.Helper()
+	return f.git(t, "write-tree")
+}
+
+const (
+	callLintStaged = "make lint-changed LINT_CHANGED_SCOPE=staged LINT_FLAGS=--new-from-rev=HEAD --whole-files"
+	callLintMac    = "make lint-changed LINT_CHANGED_SCOPE=tracked LINT_FLAGS=--allow-serial-runners --new-from-rev=HEAD --whole-files"
+	askedContent   = "package alpha\n\n// asked for\n"
+	laterContent   = "package alpha\n\n// saved later\n"
+)
+
+// A lane works on while its commit waits. What it saved, staged or committed
+// in the meantime is not what it asked to commit, so the commit is refused
+// before its first step, and everything stays as the lane has it.
+func TestHeavySlotWaitingCommitRefusesAChange(t *testing.T) {
+	t.Parallel()
+	light := []string{"GC_PRECOMMIT=light"}
+	saves := func(path string) func(*testing.T, *hookModeFixture) {
+		return func(t *testing.T, f *hookModeFixture) { f.write(t, path, laterContent) }
+	}
+	stages := func(path string) func(*testing.T, *hookModeFixture) {
+		return func(t *testing.T, f *hookModeFixture) {
+			f.write(t, path, laterContent)
+			f.git(t, "add", path)
+		}
+	}
+	for name, tc := range map[string]struct {
+		file   string // The commit's only file.
+		before func(*testing.T, *hookModeFixture)
+		env    []string
+		change func(*testing.T, *hookModeFixture)
+		names  string
+	}{
+		"full, a file saved before is staged": {file: "alpha/alpha.go", before: saves("alpha/new.go"), change: stages("alpha/new.go"), names: "alpha/new.go"},
+		"light, its renamed file is saved again": {file: "alpha/moved_darwin.go", env: light, change: saves("alpha/moved_darwin.go"), names: "alpha/moved_darwin.go", before: func(t *testing.T, f *hookModeFixture) {
+			f.git(t, "mv", "-f", "alpha/spawn_darwin.go", "alpha/moved_darwin.go")
+		}},
+		"light, its file is saved again":  {file: "alpha/spawn_darwin.go", env: light, change: saves("alpha/spawn_darwin.go"), names: "alpha/spawn_darwin.go"},
+		"light, something is staged":      {file: "alpha/spawn_darwin.go", env: light, change: stages("README.md"), names: "README.md"},
+		"light, a generator reads it":     {file: "internal/supervisor/config.go", env: light, change: saves("alpha/alpha.go"), names: "alpha/alpha.go"},
+		"full, its file is saved again":   {file: "alpha/alpha.go", change: saves("alpha/alpha.go"), names: "alpha/alpha.go"},
+		"full, one staged and one saved":  {file: "alpha/alpha.go", change: func(t *testing.T, f *hookModeFixture) { stages("README.md")(t, f); saves("alpha/alpha.go")(t, f) }, names: "README.md alpha/alpha.go"},
+		"full, something is staged":       {file: "alpha/alpha.go", change: stages("README.md"), names: "README.md"},
+		"full, a generated file is saved": {file: "alpha/alpha.go", change: saves("docs/reference/cli.md"), names: "docs/reference/cli.md"},
+		"full, an embedded file is saved": {file: "alpha/alpha.go", change: saves("internal/supervisor/unit.tmpl"), names: "internal/supervisor/unit.tmpl"},
+		"full, its file is deleted": {file: "alpha/alpha.go", change: func(t *testing.T, f *hookModeFixture) {
+			if err := os.Remove(filepath.Join(f.repo, "alpha/alpha.go")); err != nil {
+				t.Fatal(err)
+			}
+		}, names: "alpha/alpha.go"},
+		"full, a generator reads it": {
+			file: "alpha/alpha.go", change: saves("alpha/new.go"), names: "alpha/new.go",
+			env: []string{"PLANT_AT=genspec", "PLANT_DO=cat alpha/new.go > " + hookModeSpec},
+		},
+		"full, HEAD names another branch": {file: "alpha/alpha.go", names: "HEAD", change: func(t *testing.T, f *hookModeFixture) {
+			f.git(t, "switch", "-q", "-c", "other")
+		}},
+		"full, HEAD moves": {file: "alpha/alpha.go", names: "HEAD", change: func(t *testing.T, f *hookModeFixture) {
+			f.git(t, "update-ref", "HEAD", f.git(t, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "another"))
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			q := newHeavyQueue(t)
+			f := newHookModeFixture(t)
+			f.write(t, tc.file, askedContent)
+			f.git(t, "add", tc.file)
+			if tc.before != nil {
+				tc.before(t, f)
+			}
+			f.reset(t)
+			q.fill(t)
+			run := startSlotRun(t, f.repo, append(append(slices.Clone(f.env), q.env(t)...), tc.env...), "git", "commit", "-qm", "change")
+			run.waits(t)
+			tc.change(t, f)
+			head, index, folder := f.git(t, "rev-parse", "HEAD"), f.indexTree(t), f.git(t, "status", "--porcelain")
+			q.open(t)
+			code, out := run.result(t)
+
+			said := regexp.MustCompile(`(?m)^pre-commit: refused.*$`).FindAllString(out, -1)
+			if code == 0 || len(said) != 1 || !strings.Contains(said[0], "these changed: "+tc.names+". Stage what belongs to it and commit again") {
+				t.Errorf("exit %d, lines %q, want a red end and one line that names %q\n%s", code, said, tc.names, out)
+			}
+			if now := f.git(t, "rev-parse", "HEAD"); now != head {
+				t.Errorf("a commit was made:\n%s", f.git(t, "show", now))
+			}
+			if now := f.indexTree(t); now != index {
+				t.Errorf("the index changed:\n%s", f.git(t, "diff-tree", "-p", index, now))
+			}
+			if now := f.git(t, "status", "--porcelain"); now != folder {
+				t.Errorf("the folder was\n%s\nand is\n%s", folder, now)
+			}
+			f.requireCalls(t, callBeads)
+			q.requireOne(t, "ex-lane1")
+		})
+	}
+}
+
+// Beside it the commits that a wait must not stop, each step of them once.
+func TestHeavySlotWaitingCommitRunsEachStepOnce(t *testing.T) {
+	t.Parallel()
+	light := []string{"GC_PRECOMMIT=light"}
+	formats := func(path string) []string {
+		return []string{"PLANT_AT=fmt-staged-go", "PLANT_DO=echo '// formatted' >> " + path}
+	}
+	full := []string{callBeads, callInventories, callFormat, callLintStaged, callCGO, callSpec, callClient, callSchema, callVet}
+	for name, tc := range map[string]struct {
+		file   string
+		before string // Content that stands unstaged when the commit begins.
+		args   []string
+		env    []string
+		steps  []string
+		saved  []string // Files that the lane saves in the wait.
+		want   string   // What the commit then holds of file.
+		more   string   // Another file that the commit holds.
+	}{
+		"light": {
+			file: "alpha/spawn_darwin.go", env: append(formats("alpha/spawn_darwin.go"), light...),
+			steps: []string{callBeads, callFormat, callCGO, callLintMac, "go vet ./alpha"},
+			saved: []string{"README.md", "alpha/alpha.go", "alpha/new.go"}, want: askedContent + "// formatted\n",
+		},
+		"light, with the schema": {
+			file: "internal/supervisor/config.go", env: light,
+			steps: []string{callBeads, callFormat, callCGO, callSchema},
+			saved: []string{"README.md", "docs/guides/guide.md"}, want: askedContent,
+		},
+		"full": {
+			file: "alpha/alpha.go", env: formats("alpha/alpha.go"), steps: full,
+			saved: []string{"README.md", "docs/guides/guide.md", "notes.txt"}, want: askedContent + "// formatted\n",
+		},
+		"full, unstaged before it began": {
+			file: "alpha/alpha.go", before: askedContent + "// not staged\n", steps: full,
+			want: askedContent + "// not staged\n",
+		},
+		"full, the beads chain stages": {
+			file: "alpha/alpha.go", steps: full, want: askedContent, more: "ledger.txt",
+			env: []string{"PLANT_AT=" + callBeads, "PLANT_DO=echo entry > ledger.txt; git add ledger.txt"},
+		},
+		"full, a step finds no pipe of the wait": {
+			file: "alpha/alpha.go", steps: full, want: askedContent,
+			env: []string{"PLANT_AT=" + callVet, "PLANT_DO=if [ -e /dev/fd/63 ]; then exit 1; fi"},
+		},
+		"full, all changes":  {file: "alpha/alpha.go", args: []string{"-a"}, steps: full, saved: []string{"README.md"}, want: askedContent},
+		"full, a named path": {file: "alpha/alpha.go", args: []string{"--", "alpha/alpha.go"}, steps: full, saved: []string{"README.md"}, want: askedContent},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			q := newHeavyQueue(t)
+			f := newHookModeFixture(t)
+			f.write(t, tc.file, askedContent)
+			if tc.args == nil {
+				f.git(t, "add", tc.file)
+			}
+			if tc.before != "" {
+				f.write(t, tc.file, tc.before)
+			}
+			f.reset(t)
+			q.fill(t)
+			env := append(append(slices.Clone(f.env), q.env(t)...), q.oneSlot(t))
+			run := startSlotRun(t, f.repo, append(env, tc.env...), "git", append([]string{"commit", "-qm", "change"}, tc.args...)...)
+			run.waits(t)
+			f.requireCalls(t, callBeads)
+			for _, path := range tc.saved {
+				f.write(t, path, laterContent)
+			}
+			q.open(t)
+			if code, out := run.result(t); code != 0 {
+				t.Fatalf("exit %d\n%s", code, out)
+			}
+			f.requireCalls(t, tc.steps...)
+			q.requireOne(t, "ex-lane1")
+			files := strings.Fields(tc.file + " " + tc.more)
+			slices.Sort(files)
+			if got := strings.Fields(f.git(t, "diff", "--name-only", f.base, "HEAD")); !slices.Equal(got, files) {
+				t.Errorf("the commit holds %v, want %v", got, files)
+			}
+			if got := f.git(t, "show", "HEAD:"+tc.file) + "\n"; got != tc.want {
+				t.Errorf("the commit holds %q, want %q", got, tc.want)
+			}
+			for _, path := range tc.saved {
+				body, err := os.ReadFile(filepath.Join(f.repo, path))
+				if err != nil || string(body) != laterContent {
+					t.Errorf("%s is no longer what the lane saved: %q, %v", path, body, err)
+				}
+			}
+		})
+	}
+}
+
+// A light commit that gets no slot leaves the lane's files and index alone.
+func TestHeavySlotRefusedLightCommitChangesNothing(t *testing.T) {
+	t.Parallel()
+	for name, setting := range map[string]func(*testing.T) []string{
+		"setting missing": func(t *testing.T) []string { return heavySlotSetting(t, "") },
+		"tool missing":    func(t *testing.T) []string { return heavySlotSetting(t, filepath.Join(t.TempDir(), "gone.py")) },
+		"no slot": func(t *testing.T) []string {
+			if os.Getenv("GC_TEST_HEAVY_SLOT_TOOL") != "" {
+				t.Skip("only the stand-in can be told how to end")
+			}
+			return append(newHeavyQueue(t).env(t), "STAND_IN_RESULT=75")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newHookModeFixture(t)
+			const file = "alpha/spawn_darwin.go"
+			f.write(t, file, askedContent)
+			f.git(t, "add", file)
+			f.reset(t)
+			index := f.indexTree(t)
+			env := append(setting(t), "GC_TEMPLATE=example/worker", "GC_WORKTREE_BEAD_ID=ex-lane1",
+				"GC_PRECOMMIT=light", "PLANT_AT=fmt-staged-go", "PLANT_DO=echo '// formatted' >> "+file)
+			out, err := f.try(env, "git", "commit", "-qm", "change")
+			if err == nil || f.git(t, "rev-parse", "HEAD") != f.base {
+				t.Errorf("the commit was made\n%s", out)
+			}
+			f.requireCalls(t, callBeads)
+			body, err := os.ReadFile(filepath.Join(f.repo, file))
+			if err != nil || string(body) != askedContent {
+				t.Errorf("the file is now %q, %v", body, err)
+			}
+			if now := f.indexTree(t); now != index {
+				t.Errorf("the index changed:\n%s", f.git(t, "diff-tree", "-p", index, now))
+			}
+		})
+	}
+}
+
+// The last line of a whole run vouches for the commit it was started on.
+func TestHeavySlotWaitingRangeRefusesAChange(t *testing.T) {
+	t.Parallel()
+	for name, change := range map[string]func(*testing.T, *hookModeFixture){
+		"another commit": func(t *testing.T, f *hookModeFixture) {
+			f.write(t, "README.md", laterContent)
+			f.git(t, "add", "README.md")
+			f.git(t, "-c", "core.hooksPath=/dev/null", "commit", "-qm", "another")
+		},
+		"a commit below the base": func(t *testing.T, f *hookModeFixture) {
+			f.git(t, "update-ref", "HEAD", f.git(t, "commit-tree", "HEAD^{tree}", "-m", "another"))
+		},
+		"a file is saved": func(t *testing.T, f *hookModeFixture) { f.write(t, "alpha/alpha.go", laterContent) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			q := newHeavyQueue(t)
+			f := newHookModeFixture(t)
+			f.write(t, "alpha/alpha.go", askedContent)
+			f.lightCommit(t)
+			f.reset(t)
+			head, tree := f.git(t, "rev-parse", "HEAD"), f.git(t, "rev-parse", "HEAD^{tree}")
+			q.fill(t)
+			run := startSlotRun(t, f.repo, append(slices.Clone(f.env), q.env(t)...), filepath.Join(f.repo, ".githooks", "pre-commit"), "--range", f.base)
+			run.waits(t)
+			change(t, f)
+			q.open(t)
+			code, out := run.result(t)
+			receipt := regexp.MustCompile(`(?m)^check-range: result=.*$`).FindAllString(out, -1)
+			want := "check-range: result=failed head=" + head + " tree=" + tree + " base=" + f.base + ` step="`
+			if code == 0 || len(receipt) != 1 || !strings.HasPrefix(receipt[0], want) {
+				t.Errorf("exit %d, receipt %q, want one that begins %q\n%s", code, receipt, want, out)
+			}
+			f.requireCalls(t)
+			q.requireOne(t, "ex-lane1")
+		})
+	}
+}
+
+// A lane whose commit has to wait reads at once where it stands and what to do,
+// and nothing of its commit is touched before that.
+func TestHeavySlotWaitingCommitSaysWhatToDo(t *testing.T) {
+	t.Parallel()
+	q := newHeavyQueue(t)
+	q.fill(t)
+	line := regexp.MustCompile(`(?m)^pre-commit: .*\bwait.*$`)
+	var runs []*slotRun
+	var fixtures []*hookModeFixture
+	for place, mode := range []string{"light", ""} {
+		f := newHookModeFixture(t)
+		f.write(t, "alpha/spawn_darwin.go", askedContent)
+		f.git(t, "add", "-A")
+		f.reset(t)
+		index := f.indexTree(t)
+		run := startSlotRun(t, f.repo, append(append(slices.Clone(f.env), q.env(t)...), "GC_PRECOMMIT="+mode, "GC_WORKTREE_BEAD_ID=ex-lane"+strconv.Itoa(place+1)), "git", "commit", "-qm", "change")
+		run.waits(t)
+		said := line.FindAllString(run.said(t), -1)
+		if len(said) != 1 || !strings.HasPrefix(run.said(t), said[0]) {
+			t.Fatalf("mode %q says %q, want one line ahead of all others\n%s", mode, said, run.said(t))
+		}
+		for _, part := range []string{"number " + strconv.Itoa(place+1) + " in the queue", "for an hour", "in the foreground is cut", "in the background"} {
+			if !strings.Contains(said[0], part) {
+				t.Errorf("mode %q: %q does not say %q", mode, said[0], part)
+			}
+		}
+		f.requireCalls(t, callBeads)
+		if now := f.indexTree(t); now != index {
+			t.Errorf("mode %q: the index changed before the wait", mode)
+		}
+		runs, fixtures = append(runs, run), append(fixtures, f)
+	}
+
+	// The first lane's command is cut: Git ends, and nothing may wait on for a
+	// commit that is gone. The other lane goes on.
+	if err := runs[0].cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	<-runs[0].done
+	if !processGone(-runs[0].cmd.Process.Pid, 20*time.Second) {
+		t.Errorf("the wait goes on without its commit\n%s", runs[0].said(t))
+		_ = syscall.Kill(-runs[0].cmd.Process.Pid, syscall.SIGKILL)
+	}
+	fixtures[0].requireCalls(t, callBeads)
+	q.open(t)
+	if code, out := runs[1].result(t); code != 0 {
+		t.Errorf("exit %d\n%s", code, out)
+	}
+	q.requireOne(t, "ex-lane2")
+
+	// With a free slot nobody waits, and nobody says so.
+	fixtures[0].reset(t)
+	out, err := fixtures[0].try(q.env(t), "git", "commit", "-qm", "change")
+	if said := line.FindString(out); err != nil || said != "" {
+		t.Errorf("a free slot: %v, says %q\n%s", err, said, out)
+	}
+}
+
+// shardRunnerFixture runs the repository's own Makefile and shard runners on a
+// Mac whose Go only records what it was asked.
+type shardRunnerFixture struct {
+	root, record string
+	env          []string
+}
+
+func newShardRunnerFixture(t *testing.T) *shardRunnerFixture {
+	t.Helper()
+	dir := t.TempDir()
+	f := &shardRunnerFixture{root: repoRoot(t), record: filepath.Join(dir, "asked")}
+	runner, err := os.ReadFile(filepath.Join(f.root, "scripts/test-integration-shard"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := []string{"TestAlpha", "TestBeta"}
+	for _, match := range regexp.MustCompile(`(?m)^  (Test\w+)$`).FindAllStringSubmatch(string(runner), -1) {
+		names = append(names, match[1])
+	}
+	slices.Sort(names)
+	names = slices.Compact(names)
+	bin, goroot := filepath.Join(dir, "bin"), filepath.Join(dir, "goroot")
+	standInMac(t, bin)
+	writeExecutable(t, filepath.Join(bin, "brew"), "#!/bin/sh\nexit 1\n")
+	body := `#!/usr/bin/env bash
+if [ "$1" = env ]; then
+  case "$2" in GOROOT) echo ` + shellQuote(goroot) + ` ;; GOTMPDIR) ;; GOOS) echo darwin ;; GOARCH) echo arm64 ;; *) echo ` + shellQuote(dir) + `/"$2" ;; esac
+  exit 0
+fi
+printf '%s\n' "$*" >> ` + shellQuote(f.record) + `
+case " $* " in
+  " list ./... ") echo github.com/gastownhall/gascity/example ;;
+  *" -list "*) printf '%s\n' ` + strings.Join(names, " ") + ` ;;
+esac
+`
+	if err := os.MkdirAll(filepath.Join(goroot, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeExecutable(t, filepath.Join(bin, "go"), body)
+	writeExecutable(t, filepath.Join(goroot, "bin", "go"), body)
+	f.env = []string{
+		"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"), "HOME=" + dir, "TMPDIR=" + dir, "SHELL=/bin/sh",
+		"GIT_CONFIG_NOSYSTEM=1", "GC_TEST_NO_SLICE=1", "SYS_USR_CGO_FALLBACK=0", "GC_HEAVY_SLOT_TICKET=ex-lane1",
+	}
+	return f
+}
+
+// tests counts the calls that build or run tests.
+func (f *shardRunnerFixture) tests(t *testing.T) int {
+	t.Helper()
+	body, err := os.ReadFile(f.record)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		t.Fatal(err)
+	}
+	return len(regexp.MustCompile(`(?m)^(test|build|vet|run) `).FindAll(body, -1))
+}
+
+// The commands that TESTING.md gives a lane for one shard, started by hand.
+func TestHeavySlotShardRunnersWait(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct {
+		command []string
+		tests   int
+	}{
+		"one package":                  {[]string{"scripts/test-go-test-shard", "./cmd/gc", "1", "2"}, 2},
+		"integration, through another": {[]string{"scripts/test-integration-shard", "packages-cmd-gc-1-of-2"}, 2},
+		"integration, one bucket":      {[]string{"scripts/test-integration-shard", "bdstore"}, 1},
+		"integration, all":             {[]string{"scripts/test-integration-shard", "all"}, 12},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			q := newHeavyQueue(t)
+			f := newShardRunnerFixture(t)
+			q.fill(t)
+			env := append(append(slices.Clone(f.env), q.env(t)...), q.oneSlot(t))
+			run := startSlotRun(t, f.root, env, filepath.Join(f.root, tc.command[0]), tc.command[1:]...)
+			run.waits(t)
+			if got := f.tests(t); got != 0 {
+				t.Errorf("%d Go runs before the slot", got)
+			}
+			q.open(t)
+			if code, out := run.result(t); code != 0 || f.tests(t) != tc.tests {
+				t.Errorf("exit %d, %d Go runs, want %d\n%s", code, f.tests(t), tc.tests, out)
+			}
+			q.requireOne(t, "ex-lane1")
+		})
+	}
+	for name, tc := range map[string]struct {
+		env   []string
+		slots int
+	}{
+		"in hosted CI":            {env: []string{"GITHUB_ACTIONS=true"}},
+		"on a Mac with no tool":   {env: heavySlotSetting(t, "none")},
+		"below a run with none":   {env: []string{"GC_HEAVY_SLOT=none"}},
+		"below a run with a slot": {env: []string{"GC_HEAVY_SLOT=held"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			q := newHeavyQueue(t)
+			f := newShardRunnerFixture(t)
+			q.fill(t)
+			for _, command := range [][]string{{"scripts/test-go-test-shard", "./cmd/gc", "1", "2"}, {"scripts/test-integration-shard", "bdstore"}} {
+				run := startSlotRun(t, f.root, append(append(slices.Clone(f.env), q.env(t)...), tc.env...), filepath.Join(f.root, command[0]), command[1:]...)
+				if code, out := run.ends(t); code != 0 {
+					t.Errorf("%v: exit %d\n%s", command, code, out)
+				}
+			}
+			if got := q.taken(t); len(got) != tc.slots {
+				t.Errorf("slots taken by %v, want none", got)
+			}
+		})
+	}
+	t.Run("below a Make goal", func(t *testing.T) {
+		t.Parallel()
+		q := newHeavyQueue(t)
+		f := newShardRunnerFixture(t)
+		env := append(append(slices.Clone(f.env), q.env(t)...), q.oneSlot(t))
+		run := startSlotRun(t, f.root, env, "make", "test-integration-bdstore", "test-cmd-gc-process-shard")
+		if code, out := run.ends(t); code != 0 || f.tests(t) != 3 {
+			t.Errorf("exit %d, %d Go runs\n%s", code, f.tests(t), out)
+		}
+		q.requireOne(t, "ex-lane1")
+	})
+	// What the checkout's own Git configuration says must not reach these tests:
+	// they start the runners where they stand, and a clone can say none.
+	t.Run("in a clone that says none", func(t *testing.T) {
+		t.Parallel()
+		q := newHeavyQueue(t)
+		f := newShardRunnerFixture(t)
+		f.root = filepath.Join(t.TempDir(), "clone")
+		copyHeavySlotFiles(t, f.root, "go.mod", "scripts/test-go-test-shard", "scripts/test-path", "scripts/test-gitconfig-path",
+			"scripts/lib/go-toolchain.sh", "scripts/lib/common.sh", "scripts/lib/test-slice.sh", "scripts/lib/harness-reap.sh")
+		for _, args := range [][]string{{"init", "-q"}, {"config", "gascity.heavySlotTool", "none"}} {
+			if code, out := runBounded(t, f.root, f.env, "", "git", args...); code != 0 {
+				t.Fatalf("git %v: exit %d\n%s", args, code, out)
+			}
+		}
+		q.fill(t)
+		run := startSlotRun(t, f.root, append(slices.Clone(f.env), q.env(t)...), "bash", "scripts/test-go-test-shard", "./cmd/gc", "1", "2")
+		run.waits(t)
+		q.open(t)
+		if code, out := run.result(t); code != 0 || f.tests(t) != 2 {
+			t.Errorf("exit %d, %d Go runs\n%s", code, f.tests(t), out)
+		}
+		q.requireOne(t, "ex-lane1")
+	})
+	t.Run("in a slot taken by hand", func(t *testing.T) {
+		t.Parallel()
+		q := newHeavyQueue(t)
+		f := newShardRunnerFixture(t)
+		env := append(append(slices.Clone(f.env), q.env(t)...), q.oneSlot(t))
+		run := startSlotRun(t, f.root, env, q.tool, "run", "--ticket", "ex-hand2", "--minutes", "20", "--", filepath.Join(f.root, "scripts/test-integration-shard"), "bdstore")
+		if code, out := run.ends(t); code != 0 || f.tests(t) != 1 {
+			t.Errorf("exit %d, %d Go runs\n%s", code, f.tests(t), out)
+		}
+		q.requireOne(t, "ex-hand2")
+	})
+}
+
+// A signal to a runner in a slot ends the tests below the tool.
+func TestHeavySlotShardRunnerPassesOnTheEnd(t *testing.T) {
+	t.Parallel()
+	q := newHeavyQueue(t)
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	f := newReapFixture(t, "    echo $$ > "+shellQuote(pidFile)+"\n    exec sleep 60")
+	standInMac(t, f.binDir)
+	cmd := f.start(t, append(q.env(t), "GC_HEAVY_SLOT_TICKET=ex-lane1")...)
+	pid := waitForPIDFile(t, pidFile, 30*time.Second)
+	if got := q.taken(t); len(got) != 1 {
+		t.Errorf("slots taken by %v, want one", got)
+	}
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err == nil {
+		t.Error("a stopped runner returned success")
+	}
+	if !processGone(pid, 5*time.Second) {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+		t.Error("the tests went on")
+	}
+	q.requireOne(t, "ex-lane1")
+}
+
+func TestHeavySlotNativeDependencyCheckWaits(t *testing.T) {
+	t.Parallel()
+	q := newHeavyQueue(t)
+	f := newHeavyMakeFixture(t, "check-native-dependency-surface:\n\tbash scripts/check-native-dependency-surface.sh\n")
+	copyHeavySlotFiles(t, f.repo, "scripts/check-native-dependency-surface.sh")
+	writeExecutable(t, filepath.Join(filepath.Dir(f.record), "bin", "go"), `#!/usr/bin/env bash
+echo "$1 $2" >> "$RECORD"
+case "$1 $2" in
+  "list -m") echo "github.com/steveyegge/beads v1.0.0" ;;
+  "build -trimpath") printf '#!/bin/sh\n' > "$4"; chmod +x "$4" ;;
+esac
+`)
+	q.fill(t)
+	run := startSlotRun(t, f.repo, append(append(slices.Clone(f.env), q.env(t)...), q.oneSlot(t)), "make", "check-native-dependency-surface")
+	run.waits(t)
+	if ran := f.ran(t); ran != "" {
+		t.Errorf("ran before the slot: %s", ran)
+	}
+	q.open(t)
+	if code, out := run.result(t); code != 0 || !strings.Contains(f.ran(t), "build -trimpath") {
+		t.Errorf("exit %d, ran %q\n%s", code, f.ran(t), out)
+	}
+	q.requireOne(t, "ex-lane1")
+}
+
+// What was refused at once without the queue is refused at once with it, and
+// in the same words.
+func TestHeavySlotWrongGoalDoesNotWait(t *testing.T) {
+	t.Parallel()
+	const index, number = "invalid shard ", "shard index and total must be positive integers"
+	for _, tc := range []struct {
+		want string
+		args []string
+	}{
+		{index + "0 of 6", []string{"test-cmd-gc-process-shard", "CMD_GC_PROCESS_SHARD=0"}},
+		{index + "7 of 6", []string{"test-cmd-gc-process-shard", "CMD_GC_PROCESS_SHARD=7"}},
+		{index + "3 of 2", []string{"test-cmd-gc-process-shard", "CMD_GC_PROCESS_SHARD=3", "CMD_GC_PROCESS_TOTAL=2"}},
+		{number, []string{"test-cmd-gc-process-shard", "CMD_GC_PROCESS_TOTAL=six"}},
+		{index + "0 of 6", []string{"test-cover-cmdgc-shard", "CMD_GC_COVER_SHARD=0"}},
+		{"No rule to make target", []string{"lint-missing"}},
+		{"No rule to make target", []string{"vet", "lint-missing"}},
+		{"No rule to make target", []string{"test-missing-parallel"}},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			t.Parallel()
+			q := newHeavyQueue(t)
+			f := newShardRunnerFixture(t)
+			q.fill(t)
+			run := startSlotRun(t, f.root, append(slices.Clone(f.env), q.env(t)...), "make", tc.args...)
+			code, out := run.ends(t)
+			if code == 0 || !strings.Contains(out, tc.want) || strings.Contains(out, "heavy-slot:") || f.tests(t) != 0 {
+				t.Errorf("exit %d, %d Go runs, want %q at once\n%s", code, f.tests(t), tc.want, out)
+			}
+		})
+	}
+	for _, command := range [][]string{
+		{"scripts/test-go-test-shard", "./cmd/gc", "0", "6"},
+		{"scripts/test-go-test-shard", "./cmd/gc"},
+		{"scripts/test-integration-shard"},
+	} {
+		t.Run(strings.Join(command, " "), func(t *testing.T) {
+			t.Parallel()
+			q := newHeavyQueue(t)
+			f := newShardRunnerFixture(t)
+			q.fill(t)
+			run := startSlotRun(t, f.root, append(slices.Clone(f.env), q.env(t)...), filepath.Join(f.root, command[0]), command[1:]...)
+			if code, out := run.ends(t); code != 1 || strings.Contains(out, "heavy-slot:") || f.tests(t) != 0 {
+				t.Errorf("exit %d, %d Go runs\n%s", code, f.tests(t), out)
+			}
+		})
+	}
+	t.Run("a right shard waits", func(t *testing.T) {
+		t.Parallel()
+		q := newHeavyQueue(t)
+		f := newShardRunnerFixture(t)
+		q.fill(t)
+		env := append(append(slices.Clone(f.env), q.env(t)...), q.oneSlot(t))
+		run := startSlotRun(t, f.root, env, "make", "test-cmd-gc-process-shard", "CMD_GC_PROCESS_SHARD=2", "CMD_GC_PROCESS_TOTAL=2")
+		run.waits(t)
+		if got := f.tests(t); got != 0 {
+			t.Errorf("%d Go runs before the slot", got)
+		}
+		q.open(t)
+		if code, out := run.result(t); code != 0 || f.tests(t) != 2 {
+			t.Errorf("exit %d, %d Go runs\n%s", code, f.tests(t), out)
+		}
+		q.requireOne(t, "ex-lane1")
+	})
+}
