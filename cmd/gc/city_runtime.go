@@ -171,6 +171,10 @@ type CityRuntime struct {
 	// (order_tracking_retention_lane.go). It owns the pass's interval stamp.
 	orderTrackingRetention orderTrackingRetentionLane
 
+	// messageWaits holds, by queue id, the messages that reportWaitingMessages saw
+	// waiting in the last pass. Only the tick goroutine touches it.
+	messageWaits map[string]messageWait
+
 	orderSweepWatchdogLast     time.Time
 	nudgeMailSweepWatchdogLast time.Time
 	wispIndexMigrationApplied  bool
@@ -1576,6 +1580,9 @@ func (cr *CityRuntime) tick(
 	phaseStart = time.Now()
 	reapStaleExtmsgParticipants(ctx, cr.sessionsBeadStore(), configuredIdentities, cr.stderr)
 	recordPhase(TraceSiteControllerTickPhase, "reap_stale_extmsg_participants", phaseStart, nil)
+	phaseStart = time.Now()
+	cr.reportWaitingMessages(configuredIdentities, sessionBeads, time.Now())
+	recordPhase(TraceSiteControllerTickPhase, "report_waiting_messages", phaseStart, nil)
 	phaseStart = time.Now()
 	result = cr.refreshDesiredState(result, sessionBeads)
 	recordPhase(TraceSiteDesiredStateBuild, "refresh_desired_state.after_sync", phaseStart, traceDesiredStateFields(result))
