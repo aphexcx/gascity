@@ -246,8 +246,9 @@ type preparedStart struct {
 	// from sessionKeyStored and reaches the store only through
 	// storeLaunchSessionKey, once the start has decided to launch a process
 	// with it, which sets sessionKeyLaunchStored. A start that adopts a runtime
-	// it did not launch gave its key to no process, so restoreReusedSessionKey
-	// puts sessionKeyPrevious back over whatever this pass left on the bead.
+	// it did not launch, or that ended before its launch, gave its key to no
+	// process, so restoreReusedSessionKey puts sessionKeyPrevious back over
+	// whatever this pass left on the bead.
 	sessionKeyPrevious     string
 	sessionKeyStored       string
 	sessionKeyPrepared     string
@@ -2694,13 +2695,14 @@ func storeLaunchSessionKey(item *preparedStart, store *sessionpkg.Store) error {
 }
 
 // restoreReusedSessionKey puts back the session_key a prepared start found when
-// the start adopted a runtime it did not launch. This pass may have left a key
-// on the bead that no process received: prepare's stale-resume clear, or the
-// launch's key when the runtime came up between the launch decision and the
-// launch. The restore replaces it only while the bead still holds it, as one
-// compare-and-swap, so a key another writer stored meanwhile (the prime hook
-// recording the provider's own session id) belongs to the running process and
-// is kept. Either way the twin ends with the key the bead holds.
+// the start adopted a runtime it did not launch, or ended before its launch.
+// This pass may have left a key on the bead that no process received: prepare's
+// stale-resume clear, or the launch's key when the runtime came up between the
+// launch decision and the launch, or when pre_start failed. The restore replaces
+// it only while the bead still holds it, as one compare-and-swap, so a key
+// another writer stored meanwhile (the prime hook recording the provider's own
+// session id) belongs to the running process and is kept. Either way the twin
+// ends with the key the bead holds.
 func restoreReusedSessionKey(item *preparedStart, store *sessionpkg.Store) error {
 	id := item.candidate.info.ID
 	if id == "" || item.sessionKeyPrepared == item.sessionKeyPrevious {
@@ -3093,6 +3095,8 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 			if releaseBeadScopedPoolRuntime(info, result.provider, stderr) {
 				rollbackPendingCreate(info, sessFront, clk.Now().UTC(), stderr)
 			}
+		} else if errors.Is(result.err, runtime.ErrPreStartFailed) {
+			keepUnlaunchedConversation(&result.prepared, sessFront, stderr)
 		}
 		logLifecycleOutcome(stderr, "start", wave, name, tp.TemplateName, string(result.outcome), result.started, result.finished, result.err, result.phases)
 		return
@@ -3112,13 +3116,61 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 	// not carry it. Terminal failure arm; discard the fold (never assign back into
 	// infoByID — this is the async start goroutine). The persist lands via
 	// recordWakeFailure's ApplyPatchInfo/SetMarker writes.
-	_ = recordWakeFailure(result.prepared.candidate.info, sessFront, clk, tp.DisplayName(), pending)
+	if errors.Is(result.err, runtime.ErrPreStartFailed) && keepUnlaunchedConversation(&result.prepared, sessFront, stderr) {
+		if !pending {
+			_ = accrueWakeFailure(result.prepared.candidate.info, sessFront, clk, tp.DisplayName())
+		}
+	} else {
+		_ = recordWakeFailure(result.prepared.candidate.info, sessFront, clk, tp.DisplayName(), pending)
+	}
 	if trace != nil {
 		trace.RecordOperation(TraceSiteLifecycleStartFailed, TraceReasonStart, result.outcome, "", tp.TemplateName, name, 0, traceRecordPayload{
 			"error": formatLifecycleError(result.err),
 		})
 	}
 	logLifecycleOutcome(stderr, "start", wave, name, tp.TemplateName, string(result.outcome), result.started, result.finished, result.err, result.phases)
+}
+
+// keepUnlaunchedConversation keeps the conversation of a session whose start
+// ended before its launch, and reports whether there was one: a session that was
+// never confirmed started has none. The key this start stored for its launch
+// reached no process, so the earlier one goes back.
+//
+// The row stays in creating, as any failed wake leaves it, so the next pass
+// treats it like one. That state alone makes healState drop the conversation
+// once it is old, so the row also says that this very start launched nothing.
+// A create claim goes: when its lease runs out, the pass rolls the whole row
+// back as a create that failed.
+func keepUnlaunchedConversation(item *preparedStart, sessFront *sessionpkg.Store, stderr io.Writer) bool {
+	info := item.candidate.info
+	if info.StartedConfigHash == "" {
+		return false
+	}
+	err := restoreReusedSessionKey(item, sessFront)
+	// Two looks: another writer may change the row between the read and the write.
+	for range 2 {
+		current, _, readErr := sessFront.GetPersistedResponse(info.ID)
+		if readErr != nil {
+			err = errors.Join(err, readErr)
+			break
+		}
+		if !asyncStartIdentityMatchesInfo(info, current) || strings.TrimSpace(current.MetadataState) != string(sessionpkg.StateCreating) {
+			break // another start or another state owns the row now
+		}
+		applied, writeErr := sessFront.ApplyPatchIfLifecycleUnchanged(current, sessionpkg.MetadataPatch{
+			"state_reason":         unlaunchedStartReason(current.Generation),
+			"last_woke_at":         "",
+			"pending_create_claim": "",
+		})
+		err = errors.Join(err, writeErr)
+		if applied || writeErr != nil {
+			break
+		}
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "session reconciler: keeping the conversation of %s: %v\n", item.candidate.name(), err) //nolint:errcheck // best-effort stderr
+	}
+	return true
 }
 
 // recoverRunningPendingCreate heals an already-active bead whose
@@ -3463,14 +3515,14 @@ func rollbackPendingCreateClears(info sessionpkg.Info, sessFront *sessionpkg.Sto
 		// close back, so the bead reads not-closed and this is skipped — the
 		// existing whole-rollback retry path stays unchanged.
 		if snapshot, err := store.Get(info.ID); err == nil && snapshot.Status == "closed" {
-			cancelStateAssignedToRetiredSessionBead(store.Store, info.ID, now, stderr)
+			cancelStateAfterFailedCreate(sessFront, info.ID, now, stderr)
 		}
 		return nil, false
 	}
 	if !applied {
 		return nil, false
 	}
-	cancelStateAssignedToRetiredSessionBead(store.Store, info.ID, now, stderr)
+	cancelStateAfterFailedCreate(sessFront, info.ID, now, stderr)
 	// Mirror the union of both clears onto the typed snapshot. The post-close
 	// clear is left out when it did not land (the row was reopened before it).
 	batch := map[string]string{"last_woke_at": ""}

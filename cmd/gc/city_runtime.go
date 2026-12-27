@@ -171,6 +171,10 @@ type CityRuntime struct {
 	// (order_tracking_retention_lane.go). It owns the pass's interval stamp.
 	orderTrackingRetention orderTrackingRetentionLane
 
+	// messageWaits holds, by queue id, the messages that reportWaitingMessages saw
+	// waiting in the last pass. Only the tick goroutine touches it.
+	messageWaits map[string]messageWait
+
 	orderSweepWatchdogLast     time.Time
 	nudgeMailSweepWatchdogLast time.Time
 	wispIndexMigrationApplied  bool
@@ -1566,15 +1570,19 @@ func (cr *CityRuntime) tick(
 	// Re-point external-message bindings at respawned sessions (and clear
 	// bindings whose session is gone) now that replacement beads are visible.
 	phaseStart = time.Now()
-	reapStaleExtmsgBindings(ctx, cr.sessionsBeadStore(), time.Now(), cr.stderr)
+	configuredIdentities := configuredNamedIdentities(cr.cfg)
+	reapStaleExtmsgBindings(ctx, cr.sessionsBeadStore(), configuredIdentities, time.Now(), cr.stderr)
 	recordPhase(TraceSiteControllerTickPhase, "reap_stale_extmsg_bindings", phaseStart, nil)
 	// Re-point group participants at respawned sessions and carry their
 	// group-owned transcript membership; the participant side has no read-time
 	// membership overlay, so this backstop is what converges binding-less
 	// participants the binding reaper never sees.
 	phaseStart = time.Now()
-	reapStaleExtmsgParticipants(ctx, cr.sessionsBeadStore(), cr.stderr)
+	reapStaleExtmsgParticipants(ctx, cr.sessionsBeadStore(), configuredIdentities, cr.stderr)
 	recordPhase(TraceSiteControllerTickPhase, "reap_stale_extmsg_participants", phaseStart, nil)
+	phaseStart = time.Now()
+	cr.reportWaitingMessages(configuredIdentities, sessionBeads, time.Now())
+	recordPhase(TraceSiteControllerTickPhase, "report_waiting_messages", phaseStart, nil)
 	phaseStart = time.Now()
 	result = cr.refreshDesiredState(result, sessionBeads)
 	recordPhase(TraceSiteDesiredStateBuild, "refresh_desired_state.after_sync", phaseStart, traceDesiredStateFields(result))
@@ -2093,12 +2101,15 @@ func (cr *CityRuntime) runNudgeMailSweepWatchdog(now time.Time) {
 		return
 	}
 	statePtr := &nudgeState
-	if err := closeOwedNudgeShadows(cr.cityPath, nudgeFrontDoor(nudgeStore), nudgeState.DeliveredShadows, now); err != nil && cr.stderr != nil {
+	delivered, err := closeOwedNudgeShadows(cr.cityPath, nudgeFrontDoor(nudgeStore), nudgeState.DeliveredShadows, now, nudgeMailSweepWatchdogCloseBudget)
+	if err != nil && cr.stderr != nil {
 		fmt.Fprintf(cr.stderr, "%s: nudge-mail-sweep watchdog: %v\n", cr.logPrefix, err) //nolint:errcheck // best-effort stderr
 	}
 
 	mailTTL := nudgeMailSweepMailTTLForConfig(cr.cfg, cr.stderr)
-	result, sweepErr := sweepStaleNudgeMail(nudgeStore, mailStore, statePtr, now, nudgeMailSweepDefaultNudgeTTL, mailTTL, nudgeMailSweepWatchdogCloseBudget)
+	result, sweepErr := afterDeliveredNudges(delivered, nudgeMailSweepWatchdogCloseBudget, func(limit int) (nudgeMailSweepResult, error) {
+		return sweepStaleNudgeMail(nudgeStore, mailStore, statePtr, now, nudgeMailSweepDefaultNudgeTTL, mailTTL, limit)
+	})
 	if sweepErr != nil && cr.stderr != nil {
 		fmt.Fprintf(cr.stderr, "%s: nudge-mail-sweep watchdog: %v\n", cr.logPrefix, sweepErr) //nolint:errcheck // best-effort stderr
 	}

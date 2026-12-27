@@ -23,8 +23,10 @@ This order picks the store `gc bd` works from. The first match wins:
 
 1. `--rig <rig-name>`: that rig's store.
 2. `--city <city-path>`: the city (HQ) store.
-3. The ID of an existing bead as an argument of its own, as in `show <id>` or
-   `--parent <id>` (not `--parent=<id>`): the store that holds it.
+3. The ID of an existing bead as an argument of its own, as in `show <id>`,
+   `--parent <id>` or `--assignee <id>` (not `--parent=<id>`): the store that
+   holds it. With beads of several stores in one command, the city's bead is
+   found first, whatever the order of the words.
 4. `-C <dir>` or `--directory <dir>`, with the directory in a rig: that rig's
    store. If a store nested in the rig is nearer to the directory, bd opens that
    one instead.
@@ -32,6 +34,21 @@ This order picks the store `gc bd` works from. The first match wins:
    city is skipped with a warning.
 6. The current directory, when it is in a rig: that rig's store.
 7. The city (HQ) store.
+
+A session's ID is a bead of the city. So a command that names a rig's bead and,
+behind `--assignee`, a session's ID works from the city store: a write says that
+the bead is not found, and a list comes back empty. Pin such a command to the
+rig:
+
+```
+gc bd update <rig-bead> --assignee <session-id> --rig <rig-name>
+gc bd list --assignee <session-id> --rig <rig-name>
+```
+
+One exception to `--rig`: a city can keep a class of beads, such as sessions or
+messages, in a store of its own (a `[storage]` binding). That store answers a
+command on the ID of such a bead, and refuses it with `--rig`. Leave `--rig` out
+there.
 
 bd's own selectors (`-C`, `--directory`, `--db`, `--repo`, `--global`) are passed
 on to bd and can still open another store, such as one nested in the rig's

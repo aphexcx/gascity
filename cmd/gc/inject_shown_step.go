@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf16"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
@@ -38,20 +39,30 @@ import (
 const (
 	// Claude Code shows a hook's text whole up to 10,000 characters. It saves a
 	// longer one to a file and shows a preview, the first 2,000 characters up to
-	// a line end. Both limits are compared with bytes here, of which a text never
-	// has fewer than characters.
-	hookTextWholeBytes   = 10_000
-	hookTextPreviewBytes = 2_000
+	// a line end. hook_text "new" compares both limits with bytes, of which a text
+	// never has fewer than characters. Without it hookTextLen counts characters.
+	hookTextWhole   = 10_000
+	hookTextPreview = 2_000
 
 	// injectShownBranchTail is how many rows below the confirmed one a record
 	// keeps. New rows hang from one of the last few, not always the very last.
 	injectShownBranchTail = 32
 )
 
-// hookTextShown reports whether the model is shown the first end bytes of a
-// hook output of total bytes.
+// hookTextShown reports whether the model is shown the first end characters of a
+// hook output of total characters. Given bytes, it can say no too often, never yes.
 func hookTextShown(end, total int) bool {
-	return total <= hookTextWholeBytes || end <= hookTextPreviewBytes
+	return total <= hookTextWhole || end <= hookTextPreview
+}
+
+// hookTextLen returns the length of text in characters as Claude Code counts
+// them, UTF-16 units.
+func hookTextLen(text string) int {
+	n := 0
+	for _, r := range text {
+		n += utf16.RuneLen(r)
+	}
+	return n
 }
 
 // injectShownEnabled reports whether hook_text "new" is on for the Claude Code
@@ -59,6 +70,15 @@ func hookTextShown(end, total int) bool {
 func injectShownEnabled(cityPath string) bool {
 	_, enabled := resolveInjectShownSessionContext(cityPath, "")
 	return enabled
+}
+
+// hookTextLimited reports whether hookTextShown holds for the session this hook
+// runs in: for one of the Claude family, whatever hook_text says.
+func hookTextLimited(cityPath string) bool {
+	cityPath = injectShownCityPath(cityPath)
+	cfg, _ := loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
+	_, limited := resolveClaudeHookSession(cityPath, cfg, "")
+	return limited
 }
 
 type injectShownStepPending struct {
@@ -526,6 +546,8 @@ func prepareStepInjectionForPrompt(target nudgeTarget, targetID, hookFormat stri
 // SessionStart, it appends a fresh trailing tag and (when recordPending is
 // true) returns an afterDelivery callback that seeds .step.json so the first
 // UserPromptSubmit can confirm the SessionStart copy and skip repeating it.
+// Otherwise a Claude Code SessionStart gets the step's pointer as short too, for
+// the startup mail to go behind.
 func preparePrimeStepInjection(cityPath string, hookContext primeHookContext, recordPending bool) primeHookContextInjection {
 	b := resolveWispStepForInjection(cityPath)
 	if b == nil {
@@ -537,6 +559,9 @@ func preparePrimeStepInjection(cityPath string, hookContext primeHookContext, re
 	}
 	sctx, enabled := resolveInjectShownSessionContext(cityPath, "")
 	if !enabled {
+		if hookTextLimited(cityPath) {
+			defaultOut.short = formatWispStepPointer(b)
+		}
 		return defaultOut
 	}
 	tag, tagHash, ok := newInjectHookTag()

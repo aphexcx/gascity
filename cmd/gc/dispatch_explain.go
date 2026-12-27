@@ -55,11 +55,11 @@ type dispatchExplainInput struct {
 	RigStores    map[string]beads.Store
 
 	// Optional preloaded snapshots.
-	Sessions    []sessionpkg.Info
-	WorkByID    map[string]beads.Bead
-	Work        []dispatchWorkLeg    // every store of tickets the check read, WorkStore's among them
-	SessionLegs []dispatchSessionLeg // the stores Sessions were read from
-	Unread      []string             // the scopes whose store the check did not read
+	Sessions []sessionpkg.Info // SessionStore's own
+	Scanned  []dispatchSession // in place of Sessions: the open sessions of every store the check read
+	WorkByID map[string]beads.Bead
+	Work     []dispatchWorkLeg // every store of tickets the check read, WorkStore's among them
+	Unread   []string          // the scopes whose store the check did not read
 
 	UnreadSessions []string // those of them that failed, so a session may be missing for it
 
@@ -98,6 +98,7 @@ type dispatchExplanation struct {
 	AgeApprox     bool
 	DispatchedAt  time.Time
 	Queued        bool
+	Unread        bool // it rests on something a store that could not be read may know better
 	IdleInstances []string
 }
 
@@ -201,7 +202,7 @@ func explainDispatch(in dispatchExplainInput) dispatchExplanation {
 }
 
 // explainReadyTicket explains an open ticket that nothing blocks.
-func explainReadyTicket(in dispatchExplainInput, base dispatchExplanation, sessions []sessionpkg.Info, now time.Time) dispatchExplanation {
+func explainReadyTicket(in dispatchExplainInput, base dispatchExplanation, sessions []dispatchSession, now time.Time) dispatchExplanation {
 	b := in.Bead
 	// Row 8: Open ticket already assigned to a holder.
 	if !dispatchExplainConfirmEnabled(in) || !in.Reassign {
@@ -236,7 +237,7 @@ func dispatchTicketLine(in dispatchExplainInput, exp dispatchExplanation, cause 
 	return fmt.Sprintf("not claimed after %s: %s (it %s)", formatDispatchAge(exp.AgeSeconds, exp.AgeApprox), exp.BeadID, cause)
 }
 
-func explainInProgressTicket(in dispatchExplainInput, base dispatchExplanation, sessions []sessionpkg.Info) dispatchExplanation {
+func explainInProgressTicket(in dispatchExplainInput, base dispatchExplanation, sessions []dispatchSession) dispatchExplanation {
 	confirmEnabled := dispatchExplainConfirmEnabled(in)
 	b := in.Bead
 	holderID := strings.TrimSpace(b.Metadata[beadmeta.SessionIDMetadataKey])
@@ -245,16 +246,13 @@ func explainInProgressTicket(in dispatchExplainInput, base dispatchExplanation, 
 	if lookupKey == "" {
 		lookupKey = assignee
 	}
-	holder, found := findDispatchSession(sessions, lookupKey)
+	holder, claim, found := in.findHolder(sessions, lookupKey)
 	if !found && assignee != "" && assignee != lookupKey {
-		holder, found = findDispatchSession(sessions, assignee)
+		holder, claim, found = in.findHolder(sessions, assignee)
 	}
-	liveness := in.sessionLiveness(holder)
-	var claim dispatchClaim
+	liveness := in.sessionLiveness(holder.Info)
 	if found && liveness.live() && claimedWorkStillHeldBy(b, holder.ID) {
-		claim = dispatchSessionLiveClaim(in, holder)
-		owns := claim.state == dispatchClaimHeld && claim.id == b.ID
-		if owns || !confirmEnabled && (claim.state != dispatchClaimHeld || claim.id == b.ID) {
+		if claim.holds(in) || !confirmEnabled && claim.state != dispatchClaimHeld && claim.state != dispatchClaimUnsettled {
 			if liveness == dispatchSessionStarting && in.Running != nil {
 				base.Reason = dispatchReasonHolderStarting
 				base.SessionID = holder.ID
@@ -275,10 +273,7 @@ func explainInProgressTicket(in dispatchExplainInput, base dispatchExplanation, 
 	}
 	if confirmEnabled {
 		for _, s := range sessions {
-			if !claimedWorkStillHeldBy(b, s.ID) || !in.sessionLiveness(s).live() {
-				continue
-			}
-			if other := dispatchSessionLiveClaim(in, s); other.state == dispatchClaimHeld && other.id == b.ID {
+			if in.claimOnTicket(s).holds(in) {
 				base.Reason = dispatchReasonClaimed
 				base.SessionID = s.ID
 				base.Incarnation = strings.TrimSpace(s.ContinuationEpoch)
@@ -293,11 +288,12 @@ func explainInProgressTicket(in dispatchExplainInput, base dispatchExplanation, 
 		holderLabel = "unknown"
 	}
 	base.Reason = dispatchReasonHolderGone
+	base.Unread = !found && in.holderMayBeUnread(holderID)
 	base.SessionID = holderID
 	base.ExitCode = 3
 	base.Action = "reopen or reassign"
 	base.Line = fmt.Sprintf("holder_gone: %s in progress under %s (%s) after %s",
-		b.ID, holderLabel, describeGoneHolder(in, holder, found, liveness, claim), formatDispatchAge(base.AgeSeconds, base.AgeApprox))
+		b.ID, holderLabel, describeGoneHolder(in, holder.Info, found, liveness, claim), formatDispatchAge(base.AgeSeconds, base.AgeApprox))
 	return base
 }
 
@@ -311,8 +307,12 @@ func describeGoneHolder(in dispatchExplainInput, holder sessionpkg.Info, found b
 		return "not live"
 	case liveness == dispatchSessionRuntimeGone:
 		return "not live: its record says it is, but its runtime is not running"
+	case claim.state == dispatchClaimHeld && claim.id == in.Bead.ID:
+		return fmt.Sprintf("live, but it holds %s [%s] now", claim.id, claim.lookup.home)
 	case claim.state == dispatchClaimHeld:
 		return fmt.Sprintf("live, but it holds %s now", claim.id)
+	case claim.state == dispatchClaimUnsettled:
+		return fmt.Sprintf("live, but its record names %s, which more than one store has", claim.id)
 	case claim.state == dispatchClaimLost:
 		return fmt.Sprintf("live, but its record names %s (%s)", claim.id, claim.lookup.absence())
 	case claim.state == dispatchClaimGivenUp:
@@ -322,24 +322,86 @@ func describeGoneHolder(in dispatchExplainInput, holder sessionpkg.Info, found b
 	}
 }
 
-func explainAlreadyRouted(in dispatchExplainInput, base dispatchExplanation, sessions []sessionpkg.Info, now time.Time) dispatchExplanation {
+// findHolder finds the session a ticket names, with the claim on its record. An id
+// means the session of the ticket's own store. A session of another store is the
+// holder only when its record names this ticket, with one exception: gc keeps the
+// sessions it starts for a rig in the city's store, so one of those is taken for
+// the holder of a rig's ticket when the rig's store has no session of that id and
+// had none.
+func (in dispatchExplainInput) findHolder(sessions []dispatchSession, key string) (dispatchSession, dispatchClaim, bool) {
+	home := in.home()
+	var own, others []dispatchSession
+	for _, s := range sessions {
+		if !dispatchSessionAnswersTo(s.Info, key) {
+			continue
+		}
+		if s.scope == "" || dispatchHome(s.scope) == home {
+			own = append(own, s)
+		} else {
+			others = append(others, s)
+		}
+	}
+	var ownClaim dispatchClaim
+	if len(own) > 0 {
+		if ownClaim = in.claimOnTicket(own[0]); ownClaim.holds(in) || len(others) == 0 {
+			return own[0], ownClaim, true
+		}
+	}
+	claims := make([]dispatchClaim, len(others))
+	for i, s := range others {
+		if claims[i] = in.claimOnTicket(s); claims[i].holds(in) {
+			return s, claims[i], true
+		}
+	}
+	if len(own) > 0 {
+		return own[0], ownClaim, true
+	}
+	i := slices.IndexFunc(others, func(s dispatchSession) bool { return dispatchHome(s.scope) == dispatchCityScope })
+	if i < 0 {
+		return dispatchSession{}, dispatchClaim{}, false
+	}
+	if dispatchStoreHasSession(in.WorkStore, key) { // it has ended
+		return dispatchSession{}, dispatchClaim{}, false
+	}
+	return others[i], claims[i], true
+}
+
+// holderMayBeUnread reports whether the session a ticket names can live in a store
+// that failed a read: that store may hold its id, and no store that was read has the
+// record of a session that had it.
+func (in dispatchExplainInput) holderMayBeUnread(id string) bool {
+	if id == "" || !slices.ContainsFunc(in.UnreadSessions, func(scope string) bool { return dispatchScopeMayHold(in.Cfg, scope, id) }) {
+		return false
+	}
+	return !slices.ContainsFunc(in.Work, func(leg dispatchWorkLeg) bool { return dispatchStoreHasSession(leg.store, id) })
+}
+
+// claimOnTicket reads the claim of a session that can hold the ticket: it is live,
+// and the ticket names no other.
+func (in dispatchExplainInput) claimOnTicket(s dispatchSession) dispatchClaim {
+	if !claimedWorkStillHeldBy(in.Bead, s.ID) || !in.sessionLiveness(s.Info).live() {
+		return dispatchClaim{}
+	}
+	return dispatchSessionLiveClaim(in, s)
+}
+
+func explainAlreadyRouted(in dispatchExplainInput, base dispatchExplanation, sessions []dispatchSession, now time.Time) dispatchExplanation {
 	confirmEnabled := dispatchExplainConfirmEnabled(in)
 	parts := []string{fmt.Sprintf("already routed: %s to %s", base.BeadID, base.Target)}
 	if in.AssigneeCleared {
 		parts = append(parts, "assignee cleared")
 	}
-	matched := matchingTargetSessions(sessions, base.Target)
 	laneState := "lane asleep"
-	for _, s := range matched {
-		if dispatchSessionIsLive(s) {
-			if in.keepsBusy(s, dispatchSessionLiveClaim(in, s)) {
+	for _, s := range in.lane(sessions, base.Target).sessions {
+		if dispatchSessionIsLive(s.Info) {
+			if in.keepsBusy(s.Info, dispatchSessionLiveClaim(in, s)) {
 				laneState = "lane busy"
 			} else {
 				laneState = "lane active"
 			}
 			break
 		}
-		if dispatchSessionIsHeld(s, now, confirmEnabled) {
+		if dispatchSessionIsHeld(s.Info, now, confirmEnabled) {
 			laneState = "lane held"
 		}
 	}
@@ -397,10 +459,10 @@ type dispatchBoundSession struct {
 	old   dispatchLookup
 }
 
-func explainTargetLaneSessions(in dispatchExplainInput, base dispatchExplanation, sessions []sessionpkg.Info, now time.Time) dispatchExplanation {
+func explainTargetLaneSessions(in dispatchExplainInput, base dispatchExplanation, sessions []dispatchSession, now time.Time) dispatchExplanation {
 	confirmEnabled := dispatchExplainConfirmEnabled(in)
-	matched := matchingTargetSessions(sessions, base.Target)
-	sort.Slice(matched, func(i, j int) bool { return matched[i].ID < matched[j].ID })
+	lane := in.lane(sessions, base.Target)
+	sort.Slice(lane.sessions, func(i, j int) bool { return lane.sessions[i].ID < lane.sessions[j].ID })
 
 	var liveIdle []sessionpkg.Info
 	var liveBusy []dispatchBusySession
@@ -409,13 +471,13 @@ func explainTargetLaneSessions(in dispatchExplainInput, base dispatchExplanation
 	var asleep []sessionpkg.Info
 	idleClaims := make(map[string]dispatchClaim)
 
-	for _, s := range matched {
-		if in.sessionLiveness(s).live() {
+	for _, s := range lane.sessions {
+		if in.sessionLiveness(s.Info).live() {
 			claim := dispatchSessionLiveClaim(in, s)
-			if in.keepsBusy(s, claim) {
-				liveBusy = append(liveBusy, dispatchBusySession{info: s, claim: claim})
+			if in.keepsBusy(s.Info, claim) {
+				liveBusy = append(liveBusy, dispatchBusySession{info: s.Info, claim: claim})
 			} else {
-				liveIdle = append(liveIdle, s)
+				liveIdle = append(liveIdle, s.Info)
 				idleClaims[s.ID] = claim
 			}
 			continue
@@ -424,11 +486,11 @@ func explainTargetLaneSessions(in dispatchExplainInput, base dispatchExplanation
 			bound = append(bound, wb)
 			continue
 		}
-		if dispatchSessionIsHeld(s, now, confirmEnabled) {
-			held = append(held, s)
+		if dispatchSessionIsHeld(s.Info, now, confirmEnabled) {
+			held = append(held, s.Info)
 			continue
 		}
-		asleep = append(asleep, s)
+		asleep = append(asleep, s.Info)
 	}
 
 	// Row 11: Live idle session exists and has not claimed the routed ticket.
@@ -460,16 +522,17 @@ func explainTargetLaneSessions(in dispatchExplainInput, base dispatchExplanation
 	}
 
 	// Rows 5 & 4: Every session the pool may run holds another ticket.
-	poolCap, limited := dispatchPoolCapacity(in.Cfg, base.Target, len(liveBusy))
+	poolCap, limited := lane.capacity(len(liveBusy))
 	if len(liveBusy) > 0 && limited && len(liveBusy) >= poolCap {
+		base.Unread = slices.ContainsFunc(liveBusy, func(bs dispatchBusySession) bool { return bs.claim.unread() })
 		if poolCap > 1 {
 			heldIDs := make([]string, 0, len(liveBusy))
 			names := make([]string, 0, len(liveBusy))
 			for _, bs := range liveBusy {
 				heldIDs = append(heldIDs, bs.claim.id)
 				name := bs.claim.id
-				if bs.claim.unread() {
-					name += " (" + bs.claim.lookup.absence() + ")"
+				if doubt := bs.claim.doubt(); doubt != "" {
+					name += " (" + doubt + ")"
 				}
 				names = append(names, name)
 			}
@@ -486,10 +549,10 @@ func explainTargetLaneSessions(in dispatchExplainInput, base dispatchExplanation
 		}
 		bs := liveBusy[0]
 		sinceDesc := "in progress"
-		if bs.claim.unread() {
-			sinceDesc = bs.claim.lookup.absence()
-		} else if work := lookupDispatchWork(in, bs.claim.id); work.found {
-			if since := workClaimedTime(work.work); !since.IsZero() {
+		if doubt := bs.claim.doubt(); doubt != "" {
+			sinceDesc = doubt
+		} else if bs.claim.lookup.found {
+			if since := workClaimedTime(bs.claim.lookup.work); !since.IsZero() {
 				sinceDesc = fmt.Sprintf("in progress since %s", since.UTC().Format("15:04Z"))
 				base.BehindSince = since.UTC().Format(time.RFC3339)
 			}
@@ -673,19 +736,27 @@ func doctorIdleInstancesForExplain(cfg *config.City, target string, bead beads.B
 	return findings[0].idleInstances
 }
 
-func loadDispatchSessions(in dispatchExplainInput) []sessionpkg.Info {
-	if in.Sessions != nil {
-		return in.Sessions
+func loadDispatchSessions(in dispatchExplainInput) []dispatchSession {
+	if in.Scanned != nil {
+		return in.Scanned
 	}
-	sessStore := in.SessionStore
-	if sessStore == nil {
-		return nil
+	infos := in.Sessions
+	if infos == nil && in.SessionStore != nil {
+		var err error
+		if infos, err = sessionFrontDoor(in.SessionStore).List("", ""); err != nil {
+			return nil
+		}
 	}
-	infos, err := sessionFrontDoor(sessStore).List("", "")
-	if err != nil {
-		return nil
+	return dispatchSessionsIn(in.SessionStore, infos)
+}
+
+// dispatchSessionsIn are the sessions a caller read from one store alone.
+func dispatchSessionsIn(store beads.Store, infos []sessionpkg.Info) []dispatchSession {
+	sessions := make([]dispatchSession, 0, len(infos))
+	for _, info := range infos {
+		sessions = append(sessions, dispatchSession{Info: info, store: store})
 	}
-	return infos
+	return sessions
 }
 
 func dispatchSessionIsLive(info sessionpkg.Info) bool {
@@ -759,48 +830,49 @@ func dispatchSessionIsHeld(info sessionpkg.Info, now time.Time, confirmEnabled b
 	return false
 }
 
-func dispatchLaneBusyClaim(in dispatchExplainInput, sessions []sessionpkg.Info, target string) (string, bool) {
+func dispatchLaneBusyClaim(in dispatchExplainInput, sessions []dispatchSession, target string) (string, bool) {
 	for _, s := range matchingTargetSessions(sessions, target) {
-		if !dispatchSessionIsLive(s) {
+		if !dispatchSessionIsLive(s.Info) {
 			continue
 		}
-		if claim := dispatchSessionLiveClaim(in, s); in.keepsBusy(s, claim) {
+		if claim := dispatchSessionLiveClaim(in, s); in.keepsBusy(s.Info, claim) {
 			return claim.id, true
 		}
 	}
 	return "", false
 }
 
-func detectWorkspaceBoundSession(in dispatchExplainInput, info sessionpkg.Info, currentBeadID string) (dispatchBoundSession, bool) {
-	if !isDrainedSessionInfo(info) {
+func detectWorkspaceBoundSession(in dispatchExplainInput, s dispatchSession, currentBeadID string) (dispatchBoundSession, bool) {
+	if !isDrainedSessionInfo(s.Info) {
 		return dispatchBoundSession{}, false
 	}
-	var oldID string
-	if store := in.sessionStore(info); store != nil && strings.TrimSpace(info.ID) != "" {
-		if id, err := sessionFrontDoor(store).CurrentClaimBeadID(info.ID); err == nil && id != "" {
-			oldID = id
-		}
-	}
+	trigger := strings.TrimSpace(s.TriggerBeadID)
+	oldID, judge := in.stampedClaim(s), in.notedClaim
 	if oldID == "" {
-		oldID = strings.TrimSpace(info.TriggerBeadID)
+		oldID, judge = trigger, in.startedClaim
 	}
-	if oldID == "" || oldID == currentBeadID {
+	var home string
+	if oldID == trigger {
+		home = dispatchHomeOfRef(s.TriggerBeadStoreRef)
+	}
+	if oldID == "" || oldID == currentBeadID && (home == "" || home == in.home()) {
 		return dispatchBoundSession{}, false
 	}
-	old := lookupDispatchWork(in, oldID)
-	if old.found && old.work.Status != "closed" {
+	old := judge(s, oldID, home)
+	if old.state == dispatchClaimUnsettled || old.lookup.found && old.lookup.work.Status != "closed" {
 		return dispatchBoundSession{}, false
 	}
-	return dispatchBoundSession{info: info, oldID: oldID, old: old}, true
+	return dispatchBoundSession{info: s.Info, oldID: oldID, old: old.lookup}, true
 }
 
 // dispatchNotReadyCause says why an open ticket is not ready, empty when it is.
 // A hold label, a deferral and a blocked status are named with [dispatch]
 // confirm = "on" only.
 func dispatchNotReadyCause(in dispatchExplainInput, b beads.Bead, now time.Time) (string, error) {
-	blocker, err := dispatchBlockedBy(in, b, now)
+	reader := in.readyReader()
+	blocker, err := dispatchBlockedBy(in, reader, b, now)
 	if blocker == "" && in.BeforeRoute {
-		blocker, err = slingRefusedByEdge(in, b, err != nil), nil
+		blocker, err = slingRefusedByEdge(in, reader, b), nil
 	}
 	if err != nil {
 		return "", err
@@ -833,12 +905,12 @@ func dispatchNotReadyCause(in dispatchExplainInput, b beads.Bead, now time.Time)
 	return "", nil
 }
 
-func matchingTargetSessions(sessions []sessionpkg.Info, target string) []sessionpkg.Info {
+func matchingTargetSessions(sessions []dispatchSession, target string) []dispatchSession {
 	target = strings.TrimSpace(target)
 	if target == "" {
 		return nil
 	}
-	var out []sessionpkg.Info
+	var out []dispatchSession
 	for _, s := range sessions {
 		if s.Closed {
 			continue
@@ -855,50 +927,82 @@ func matchingTargetSessions(sessions []sessionpkg.Info, target string) []session
 
 func findDispatchSession(sessions []sessionpkg.Info, key string) (sessionpkg.Info, bool) {
 	key = strings.TrimSpace(key)
-	if key == "" {
-		return sessionpkg.Info{}, false
-	}
 	for _, s := range sessions {
-		if s.ID == key || strings.TrimSpace(s.SessionName) == key || strings.TrimSpace(s.Alias) == key {
+		if dispatchSessionAnswersTo(s, key) {
 			return s, true
 		}
 	}
 	return sessionpkg.Info{}, false
 }
 
+func dispatchSessionAnswersTo(s sessionpkg.Info, key string) bool {
+	return key != "" && (s.ID == key || strings.TrimSpace(s.SessionName) == key || strings.TrimSpace(s.Alias) == key)
+}
+
+// findDispatchAgentConfig finds the agent of a full name, or else the only one of
+// that bare name.
 func findDispatchAgentConfig(cfg *config.City, target string) *config.Agent {
 	if cfg == nil || target == "" {
 		return nil
 	}
+	var bare []*config.Agent
 	for i := range cfg.Agents {
-		if cfg.Agents[i].QualifiedName() == target || cfg.Agents[i].Name == target {
+		if cfg.Agents[i].QualifiedName() == target {
 			return &cfg.Agents[i]
 		}
+		if cfg.Agents[i].Name == target {
+			bare = append(bare, &cfg.Agents[i])
+		}
 	}
-	return nil
+	if len(bare) != 1 {
+		return nil
+	}
+	return bare[0]
 }
 
-// dispatchPoolCapacity returns how many sessions the target may run at once, as
-// the agent, its rig or the workspace caps it, and false when nothing does. An
-// always-on named session that serves the target's work is the whole of it. A
-// target that is no configured agent is one session, or as many as are busy.
-func dispatchPoolCapacity(cfg *config.City, target string, busy int) (poolCap int, limited bool) {
-	atLeast := max(busy, 1)
-	agentCfg := findDispatchAgentConfig(cfg, target)
-	if agentCfg == nil {
-		return atLeast, true
+// dispatchLane is what serves the work of one route.
+type dispatchLane struct {
+	sessions []dispatchSession // the open sessions that take it
+	agent    bool              // the route names a configured agent
+	shape    laneShape         // the seats of that agent
+	limit    *int              // the session cap of its pool, nil when nothing caps it
+}
+
+// lane finds what serves the work routed to target, by the judgment of the start
+// check of gc sling (laneSeats). A ticket assigned to one of the target's named
+// sessions is for that session alone.
+func (in dispatchExplainInput) lane(sessions []dispatchSession, target string) dispatchLane {
+	lane := dispatchLane{sessions: matchingTargetSessions(sessions, target)}
+	template := findDispatchAgentConfig(in.Cfg, target)
+	if template == nil {
+		return lane
 	}
-	if seats := alwaysOnSeatCount(cfg, *agentCfg); seats > 0 {
-		return seats, true
+	var assignedTo string
+	if !in.BeforeRoute { // a sling that goes on takes the ticket from its assignee
+		deps := slingDeps{Cfg: in.Cfg, CityName: loadedCityName(in.Cfg, in.CityPath)}
+		assignedTo = slingAssignedNamedSession(deps, *template, strings.TrimSpace(in.Bead.Assignee))
 	}
-	resolved := agentCfg.ResolvedMaxActiveSessions(cfg)
+	infos := make([]sessionpkg.Info, 0, len(lane.sessions))
+	for _, s := range lane.sessions {
+		infos = append(infos, s.Info)
+	}
+	lane.agent, lane.limit = true, template.ResolvedMaxActiveSessions(in.Cfg)
+	lane.shape = laneShapeOf(in.Cfg, *template, assignedTo, infos)
+	lane.sessions = slices.DeleteFunc(lane.sessions, func(s dispatchSession) bool { return !lane.shape.serves(s.Info) })
+	return lane
+}
+
+// capacity returns how many sessions the lane may run at once, and false when
+// nothing limits them. A route that names no configured agent is one session, or
+// as many as are busy, and so is an agent whose cap is zero.
+func (l dispatchLane) capacity(busy int) (seats int, limited bool) {
 	switch {
-	case resolved == nil || *resolved < 0:
+	case l.shape.counted:
+		return len(l.shape.named) + l.shape.slots, true
+	case l.agent && (l.limit == nil || *l.limit < 0):
 		return 0, false
-	case *resolved == 0:
-		return atLeast, true
 	default:
-		return *resolved, true
+		return max(busy, 1), true
 	}
 }
 
