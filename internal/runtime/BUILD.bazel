@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "beacon.go",
         "carrier.go",
+        "city_server.go",
         "dialog.go",
         "envsecret.go",
         "fake.go",

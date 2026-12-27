@@ -214,6 +214,7 @@
             "pages": [
               "runbooks/managed-city-endpoints",
               "runbooks/remote-hardened-city",
+              "runbooks/scratch-city",
               "runbooks/split-storage-classes"
             ]
           }

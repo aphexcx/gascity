@@ -2489,6 +2489,28 @@ func startOneCity(
 	}
 	applyRuntimeCityIdentity(cfg, cityName)
 
+	// Take the city's session servers before anything is done for this city, so
+	// that neither another city's server nor this city under another supervisor
+	// (a second GC_HOME) is touched. A refusal is this city's init failure: the
+	// supervisor and its other cities run on, and the start is tried again
+	// after a backoff. The runtime takes its own hold below; this one spans the
+	// way there.
+	startClaim, claimErr := claimCityServers(configuredCityServers(cfg, cityName, path))
+	if errors.Is(claimErr, runtime.ErrCityServedElsewhere) {
+		// The same city's previous controller holds the claim as long as it
+		// holds the lock; gc start waits it out for that failure only.
+		code, msg := supervisorPrepareFailure(fmt.Errorf("%w: %w", errControllerAlreadyRunning, claimErr))
+		emitPendingCityCreateFailure(cr, path, cityName, code, claimErr, stderr)
+		recordInitFailure(cityName, msg)
+		return
+	}
+	if claimErr != nil {
+		emitPendingCityCreateFailure(cr, path, cityName, "session_server_in_use", claimErr, stderr)
+		recordInitFailure(cityName, claimErr.Error())
+		return
+	}
+	defer startClaim.Close() //nolint:errcheck // the runtime's own hold keeps the servers
+
 	// Track initialization progress for the API.
 	cr.BatchUpdate(func(
 		_ map[string]*managedCity,
@@ -2650,7 +2672,7 @@ func startOneCity(
 		// here would leave the engine open for the life of the supervisor —
 		// including across the next attempt to start this same city.
 		cityCancel()
-		cityRuntime.shutdown()
+		cityRuntime.discard()
 		if fr != nil {
 			fr.Close() //nolint:errcheck
 		}
@@ -2707,7 +2729,7 @@ func startOneCity(
 		// so it is shut down rather than abandoned with its storage binding
 		// still open.
 		cityCancel()
-		cityRuntime.shutdown()
+		cityRuntime.discard()
 		if fr != nil {
 			fr.Close() //nolint:errcheck
 		}
@@ -2730,7 +2752,7 @@ func startOneCity(
 			delete(initStatus, path)
 		})
 		cityCancel()
-		cityRuntime.shutdown()
+		cityRuntime.discard()
 		if fr != nil {
 			fr.Close() //nolint:errcheck
 		}
@@ -2743,7 +2765,7 @@ func startOneCity(
 	if lockErr != nil {
 		fmt.Fprintf(stderr, "gc supervisor: city '%s': controller lock: %v\n", cityName, lockErr) //nolint:errcheck
 		cityCancel()
-		cityRuntime.shutdown()
+		cityRuntime.discard()
 		if fr != nil {
 			fr.Close() //nolint:errcheck
 		}
@@ -2757,6 +2779,26 @@ func startOneCity(
 		})
 		emitPendingCityCreateFailure(cr, path, cityName, "controller_lock_failed", lockErr, stderr)
 		recordInitFailure(cityName, fmt.Sprintf("controller lock: %v", lockErr))
+		return
+	}
+
+	if claimErr := cityRuntime.claimServers(); claimErr != nil {
+		lock.Close() //nolint:errcheck // no socket to race with
+		cityCancel()
+		cityRuntime.discard()
+		if fr != nil {
+			fr.Close() //nolint:errcheck
+		}
+		cr.BatchUpdate(func(
+			cities map[string]*managedCity,
+			_ map[string]cityInitProgress,
+			_ map[string]*initFailRecord,
+			_ map[string]*panicRecord,
+		) {
+			delete(cities, path)
+		})
+		emitPendingCityCreateFailure(cr, path, cityName, "session_server_in_use", claimErr, stderr)
+		recordInitFailure(cityName, claimErr.Error())
 		return
 	}
 
@@ -2776,7 +2818,7 @@ func startOneCity(
 		fmt.Fprintf(stderr, "gc supervisor: city '%s': controller socket: %v\n", cityName, lisErr) //nolint:errcheck
 		lock.Close()                                                                               //nolint:errcheck // no socket to race with
 		cityCancel()
-		cityRuntime.shutdown()
+		cityRuntime.discard()
 		if fr != nil {
 			fr.Close() //nolint:errcheck
 		}
@@ -2802,7 +2844,7 @@ func startOneCity(
 		os.Remove(sockPath)                                                                         //nolint:errcheck
 		lock.Close()                                                                                //nolint:errcheck // lock released last
 		cityCancel()
-		cityRuntime.shutdown()
+		cityRuntime.discard()
 		if fr != nil {
 			fr.Close() //nolint:errcheck
 		}
@@ -2825,7 +2867,7 @@ func startOneCity(
 		os.Remove(sockPath)                                                                            //nolint:errcheck
 		lock.Close()                                                                                   //nolint:errcheck // lock released last
 		cityCancel()
-		cityRuntime.shutdown()
+		cityRuntime.discard()
 		if fr != nil {
 			fr.Close() //nolint:errcheck
 		}

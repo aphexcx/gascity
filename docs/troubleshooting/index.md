@@ -16,4 +16,5 @@ alive.
 
 ## Operate
 
+- [Run a Scratch City](/runbooks/scratch-city) — start a throwaway or rehearsal city beside a live one without sharing its tmux socket or its supervisor.
 - [Operate Managed-City Dolt Endpoints](/runbooks/managed-city-endpoints) — mental model, forbidden edits, sanctioned escape hatches, and recovery recipe for the city-level Dolt endpoint architecture.

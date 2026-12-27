@@ -51,6 +51,8 @@ var envArgvSafe = map[string]bool{
 	"GT_RIG":           true,
 	"GT_ROLE":          true,
 	"GT_PROCESS_NAMES": true,
+	// The tmux provider's record of the city a session belongs to.
+	"GC_OWNER_CITY_PATH": true,
 
 	// Session identity and epoch counters. GC_INSTANCE_TOKEN is NOT here: it
 	// fences drain/stop and async delivery against a stale incarnation, so it

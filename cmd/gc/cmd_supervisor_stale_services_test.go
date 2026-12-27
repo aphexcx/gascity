@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 )
@@ -52,7 +51,7 @@ func writeStaleSweepSystemdUnit(t *testing.T, dir, unit, gcHome string) string {
 	return path
 }
 
-func TestSweepStaleIsolatedSupervisorLaunchdRemovesOnlyStale(t *testing.T) {
+func TestStaleIsolatedSupervisorLaunchdIsNamedAndKept(t *testing.T) {
 	homeDir := t.TempDir()
 	ownGCHome := t.TempDir()
 	t.Setenv("HOME", homeDir)
@@ -69,15 +68,14 @@ func TestSweepStaleIsolatedSupervisorLaunchdRemovesOnlyStale(t *testing.T) {
 	staleHome := filepath.Join(t.TempDir(), "deleted-gc-home")
 	liveHome := t.TempDir()
 
-	// The default (unsuffixed) agent must never be swept, even when its
-	// GC_HOME is gone.
+	// The default (unsuffixed) agent is the user's own and never named.
 	defaultPath := writeStaleSweepLaunchdPlist(t, launchAgents, defaultSupervisorLaunchdLabel, staleHome)
-	// The current process's own suffixed agent must never be swept.
+	// Nor is the current process's own suffixed agent.
 	ownPath := writeStaleSweepLaunchdPlist(t, launchAgents, supervisorLaunchdLabel(), ownGCHome)
-	// A leaked agent whose GC_HOME no longer exists must be removed.
+	// An agent whose GC_HOME no longer exists is named, and stays.
 	staleLabel := defaultSupervisorLaunchdLabel + ".gc-home-12345678"
 	stalePath := writeStaleSweepLaunchdPlist(t, launchAgents, staleLabel, staleHome)
-	// Another isolated agent whose GC_HOME still exists must be kept.
+	// Another isolated agent whose GC_HOME still exists is nobody's concern.
 	livePath := writeStaleSweepLaunchdPlist(t, launchAgents, defaultSupervisorLaunchdLabel+".other-abcd1234", liveHome)
 	// A suffixed plist that cannot be parsed must be left alone.
 	junkPath := filepath.Join(launchAgents, defaultSupervisorLaunchdLabel+".junk-ffffffff.plist")
@@ -99,35 +97,36 @@ func TestSweepStaleIsolatedSupervisorLaunchdRemovesOnlyStale(t *testing.T) {
 	t.Cleanup(func() { supervisorLaunchctlRun = oldRun })
 
 	var stderr bytes.Buffer
-	sweepStaleIsolatedSupervisorServices(&stderr)
+	reportStaleIsolatedSupervisorServices(&stderr)
 
-	if _, err := os.Stat(stalePath); !os.IsNotExist(err) {
-		t.Fatalf("stale plist %q should be removed; err=%v", stalePath, err)
-	}
-	for _, keep := range []string{defaultPath, ownPath, livePath, junkPath, otherPath} {
+	for _, keep := range []string{stalePath, defaultPath, ownPath, livePath, junkPath, otherPath} {
 		if _, err := os.Stat(keep); err != nil {
 			t.Fatalf("plist %q should be untouched: %v", keep, err)
 		}
 	}
 
-	joined := strings.Join(calls, "\n")
-	target := "gui/" + strconv.Itoa(os.Getuid()) + "/" + staleLabel
-	for _, want := range []string{"unload " + stalePath, "disable " + target} {
-		if !strings.Contains(joined, want) {
-			t.Fatalf("launchctl calls = %v, want %q", calls, want)
-		}
+	if len(calls) != 0 {
+		t.Fatalf("launchctl calls = %v, want none for another GC_HOME's service", calls)
 	}
-	for _, path := range []string{defaultPath, ownPath, livePath, junkPath, otherPath} {
-		if strings.Contains(joined, path) {
-			t.Fatalf("launchctl calls %v must not reference %q", calls, path)
-		}
+	requireOneStaleServiceNotice(t, stderr.String(), staleLabel, staleHome, stalePath)
+}
+
+// requireOneStaleServiceNotice checks that exactly one line names the service,
+// the GC_HOME it was made for and its file, so a person can remove it.
+func requireOneStaleServiceNotice(t *testing.T, stderr string, wants ...string) {
+	t.Helper()
+	lines := strings.Split(strings.TrimSpace(stderr), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("stderr = %q, want one line", stderr)
 	}
-	if !strings.Contains(stderr.String(), staleLabel) {
-		t.Fatalf("stderr = %q, want removal notice for %q", stderr.String(), staleLabel)
+	for _, want := range wants {
+		if !strings.Contains(lines[0], want) {
+			t.Fatalf("notice %q does not name %q", lines[0], want)
+		}
 	}
 }
 
-func TestSweepStaleIsolatedSupervisorSystemdRemovesOnlyStale(t *testing.T) {
+func TestStaleIsolatedSupervisorSystemdIsNamedAndKept(t *testing.T) {
 	homeDir := t.TempDir()
 	ownGCHome := t.TempDir()
 	t.Setenv("HOME", homeDir)
@@ -163,35 +162,21 @@ func TestSweepStaleIsolatedSupervisorSystemdRemovesOnlyStale(t *testing.T) {
 	t.Cleanup(func() { supervisorSystemctlRun = oldRun })
 
 	var stderr bytes.Buffer
-	sweepStaleIsolatedSupervisorServices(&stderr)
+	reportStaleIsolatedSupervisorServices(&stderr)
 
-	if _, err := os.Stat(stalePath); !os.IsNotExist(err) {
-		t.Fatalf("stale unit %q should be removed; err=%v", stalePath, err)
-	}
-	for _, keep := range []string{defaultPath, ownPath, livePath, unrelatedPath} {
+	for _, keep := range []string{stalePath, defaultPath, ownPath, livePath, unrelatedPath} {
 		if _, err := os.Stat(keep); err != nil {
 			t.Fatalf("unit %q should be untouched: %v", keep, err)
 		}
 	}
 
-	joined := strings.Join(calls, "\n")
-	for _, want := range []string{
-		"--user stop " + staleUnit,
-		"--user disable " + staleUnit,
-		"--user daemon-reload",
-	} {
-		if !strings.Contains(joined, want) {
-			t.Fatalf("systemctl calls = %v, want %q", calls, want)
-		}
+	if len(calls) != 0 {
+		t.Fatalf("systemctl calls = %v, want none for another GC_HOME's service", calls)
 	}
-	for _, unit := range []string{defaultSupervisorSystemdUnit, supervisorSystemdServiceName(), "gascity-supervisor-other-abcd1234.service"} {
-		if strings.Contains(joined, "stop "+unit) || strings.Contains(joined, "disable "+unit) {
-			t.Fatalf("systemctl calls %v must not stop/disable %q", calls, unit)
-		}
-	}
+	requireOneStaleServiceNotice(t, stderr.String(), staleUnit, staleHome, stalePath)
 }
 
-func TestSweepStaleIsolatedSupervisorSystemdNoStaleMakesNoSystemctlCalls(t *testing.T) {
+func TestStaleIsolatedSupervisorSystemdSilentWhenNothingIsStale(t *testing.T) {
 	homeDir := t.TempDir()
 	ownGCHome := t.TempDir()
 	t.Setenv("HOME", homeDir)
@@ -216,7 +201,7 @@ func TestSweepStaleIsolatedSupervisorSystemdNoStaleMakesNoSystemctlCalls(t *test
 	t.Cleanup(func() { supervisorSystemctlRun = oldRun })
 
 	var stderr bytes.Buffer
-	sweepStaleIsolatedSupervisorServices(&stderr)
+	reportStaleIsolatedSupervisorServices(&stderr)
 
 	if len(calls) != 0 {
 		t.Fatalf("systemctl calls = %v, want none when nothing is stale", calls)
@@ -226,7 +211,7 @@ func TestSweepStaleIsolatedSupervisorSystemdNoStaleMakesNoSystemctlCalls(t *test
 	}
 }
 
-func TestSweepStaleIsolatedSupervisorServicesMissingDirIsNoop(t *testing.T) {
+func TestStaleIsolatedSupervisorServicesMissingDirIsNoop(t *testing.T) {
 	homeDir := t.TempDir()
 	t.Setenv("HOME", homeDir)
 	t.Setenv("GC_HOME", t.TempDir())
@@ -236,14 +221,17 @@ func TestSweepStaleIsolatedSupervisorServicesMissingDirIsNoop(t *testing.T) {
 	for _, goos := range []string{"darwin", "linux"} {
 		supervisorRuntimeGOOS = goos
 		var stderr bytes.Buffer
-		sweepStaleIsolatedSupervisorServices(&stderr)
+		reportStaleIsolatedSupervisorServices(&stderr)
 		if stderr.Len() != 0 {
 			t.Fatalf("goos=%s: stderr = %q, want empty for missing service dir", goos, stderr.String())
 		}
 	}
 }
 
-func TestInstallSupervisorLaunchdSweepsStaleSiblings(t *testing.T) {
+// gc register, gc start and gc init reach this installer when no supervisor
+// runs. Beside it stand the service files of two other GC_HOMEs, one whose
+// folder is there and one whose folder is gone.
+func TestInstallSupervisorLaunchdKeepsOtherHomesServices(t *testing.T) {
 	homeDir := t.TempDir()
 	gcHome := filepath.Join(t.TempDir(), "isolated-home")
 	t.Setenv("HOME", homeDir)
@@ -258,9 +246,14 @@ func TestInstallSupervisorLaunchdSweepsStaleSiblings(t *testing.T) {
 	}
 	staleHome := filepath.Join(t.TempDir(), "deleted-gc-home")
 	stalePath := writeStaleSweepLaunchdPlist(t, launchAgents, defaultSupervisorLaunchdLabel+".gc-home-87654321", staleHome)
+	livePath := writeStaleSweepLaunchdPlist(t, launchAgents, defaultSupervisorLaunchdLabel+".gc-home-12348765", t.TempDir())
 
 	oldRun := supervisorLaunchctlRun
-	supervisorLaunchctlRun = func(_ ...string) error { return nil }
+	var calls []string
+	supervisorLaunchctlRun = func(args ...string) error {
+		calls = append(calls, strings.Join(args, " "))
+		return nil
+	}
 	t.Cleanup(func() { supervisorLaunchctlRun = oldRun })
 
 	data := &supervisorServiceData{
@@ -275,15 +268,28 @@ func TestInstallSupervisorLaunchdSweepsStaleSiblings(t *testing.T) {
 	if code := installSupervisorLaunchd(data, &stdout, &stderr); code != 0 {
 		t.Fatalf("installSupervisorLaunchd code = %d, want 0; stderr=%q", code, stderr.String())
 	}
-	if _, err := os.Stat(stalePath); !os.IsNotExist(err) {
-		t.Fatalf("stale sibling plist %q should be swept during install; err=%v", stalePath, err)
-	}
+	requireOtherServicesKept(t, calls, stalePath, livePath)
 	if _, err := os.Stat(supervisorLaunchdPlistPath()); err != nil {
 		t.Fatalf("own plist should be installed: %v", err)
 	}
 }
 
-func TestUninstallSupervisorLaunchdSweepsStaleSiblings(t *testing.T) {
+// requireOtherServicesKept checks that no other GC_HOME's service file was
+// removed and that launchctl was never pointed at one.
+func requireOtherServicesKept(t *testing.T, calls []string, paths ...string) {
+	t.Helper()
+	for _, path := range paths {
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("service file of another GC_HOME is gone: %v", err)
+		}
+		label := strings.TrimSuffix(filepath.Base(path), ".plist")
+		if joined := strings.Join(calls, "\n"); strings.Contains(joined, label) {
+			t.Errorf("launchctl calls = %v, want none for %s", calls, label)
+		}
+	}
+}
+
+func TestUninstallSupervisorLaunchdKeepsOtherHomesServices(t *testing.T) {
 	homeDir := t.TempDir()
 	gcHome := t.TempDir()
 	t.Setenv("HOME", homeDir)
@@ -298,10 +304,15 @@ func TestUninstallSupervisorLaunchdSweepsStaleSiblings(t *testing.T) {
 	}
 	staleHome := filepath.Join(t.TempDir(), "deleted-gc-home")
 	stalePath := writeStaleSweepLaunchdPlist(t, launchAgents, defaultSupervisorLaunchdLabel+".gc-home-13572468", staleHome)
+	livePath := writeStaleSweepLaunchdPlist(t, launchAgents, defaultSupervisorLaunchdLabel+".gc-home-86427531", t.TempDir())
 	ownPath := writeStaleSweepLaunchdPlist(t, launchAgents, supervisorLaunchdLabel(), gcHome)
 
 	oldRun := supervisorLaunchctlRun
-	supervisorLaunchctlRun = func(_ ...string) error { return nil }
+	var calls []string
+	supervisorLaunchctlRun = func(args ...string) error {
+		calls = append(calls, strings.Join(args, " "))
+		return nil
+	}
 	t.Cleanup(func() { supervisorLaunchctlRun = oldRun })
 	oldActive := supervisorLaunchdActive
 	supervisorLaunchdActive = func(string) bool { return false }
@@ -311,9 +322,7 @@ func TestUninstallSupervisorLaunchdSweepsStaleSiblings(t *testing.T) {
 	if code := uninstallSupervisorLaunchd(nil, &stdout, &stderr); code != 0 {
 		t.Fatalf("uninstallSupervisorLaunchd code = %d, want 0; stderr=%q", code, stderr.String())
 	}
-	if _, err := os.Stat(stalePath); !os.IsNotExist(err) {
-		t.Fatalf("stale sibling plist %q should be swept during uninstall; err=%v", stalePath, err)
-	}
+	requireOtherServicesKept(t, calls, stalePath, livePath)
 	if _, err := os.Stat(ownPath); !os.IsNotExist(err) {
 		t.Fatalf("own plist %q should be removed by uninstall; err=%v", ownPath, err)
 	}
