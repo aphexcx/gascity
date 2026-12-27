@@ -947,10 +947,6 @@ func TestStagedCodexGroupKeepsWhatIsAPersons(t *testing.T) {
 			"a command, but a pack ships the group with a line of its own", hookGroup(line(codexInstalled), line(mine)),
 			hookGroup(line(codexPrime), line("./pack.sh")), hookGroup(line(codexPrime), line("./pack.sh")),
 		},
-		{
-			"a group behind gc's, but a pack ships the group with a line of its own", twoGroups(line(codexInstalled), line(mine)),
-			hookGroup(line("./pack.sh")), twoGroups(line(codexInstalled), line("./pack.sh")),
-		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			event := "SessionStart"
@@ -1012,6 +1008,61 @@ func TestStagedCodexGroupReplacesEveryLineGCShipped(t *testing.T) {
 				t.Errorf("%s, the line %s\n got:  %s\n want: %s", tc.event, old, got, want)
 			}
 		}
+	}
+}
+
+// A start stages the file of every pack, one after the other, and each start does
+// so again. Without anything of a person's in it, the file is the one that whole
+// groups replacing each other give, so gc's lines are where they were trusted.
+func TestStagedCodexFilesOfSeveralPacks(t *testing.T) {
+	object := func(matcher, command string) string {
+		return `{"matcher":"` + matcher + `","hooks":[` + hookLine(t, command) + `]}`
+	}
+	const earlier = `export PATH="$HOME/go/bin:$HOME/.local/bin:$PATH" && GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart gc prime --hook --hook-format codex`
+	core, own := object("", codexPrime), object("", "./pack.sh")
+	installed, town := object("startup", codexInstalled), object("startup", earlier)
+	for _, tc := range []struct {
+		name, base   string
+		packs, wants []string
+	}{
+		{"gc's lines in two groups, and a pack with an earlier form of them", installed + "," + installed, []string{core, town}, []string{installed, town, core}},
+		{"a line of the pack's own", "", []string{core, own}, []string{own}},
+		{"a line of the pack's own, in front of gc's file", "", []string{own, core}, []string{own, core}},
+		{"a line of the pack's own, and a person's group", object("", "mine"), []string{core, own}, []string{object("", "mine"), own}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			work := t.TempDir()
+			file := filepath.Join(work, ".codex", "hooks.json")
+			write := func(file, groups string) {
+				if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(file, []byte(`{"hooks":{"SessionStart":[`+groups+`]}}`), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			write(file, tc.base)
+			var dirs []string
+			for _, groups := range tc.packs {
+				dirs = append(dirs, t.TempDir())
+				write(filepath.Join(dirs[len(dirs)-1], ".codex", "hooks.json"), groups)
+			}
+			want := canonicalText(t, `{"hooks":{"SessionStart":[`+strings.Join(tc.wants, ",")+`]}}`)
+			for start := 1; start <= 4; start++ {
+				for _, dir := range dirs {
+					if err := CopyDirForProviders(dir, work, []string{"codex"}, io.Discard); err != nil {
+						t.Fatal(err)
+					}
+				}
+				got, err := os.ReadFile(file)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(got) != want {
+					t.Fatalf("after start %d\n got:  %s\n want: %s", start, got, want)
+				}
+			}
+		})
 	}
 }
 

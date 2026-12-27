@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -270,49 +271,62 @@ func personsLines(group map[string]any, gcs *regexp.Regexp) (persons []any, gc i
 }
 
 // mergeCodexGroups puts each shipped group of nothing but gc's own lines among
-// the groups of a work folder's Codex hook file, and returns the other shipped
-// groups as rest: one with another line in it is a pack's and replaces a group
-// as in any other file.
+// the groups of a work folder's Codex hook file, and returns the shipped groups
+// that are left to mergeHookArray.
 //
-// A group of gc's replaces only gc's lines. Whatever else is in the group that
-// holds them is a person's and stays, behind gc's. Where no group with its
-// matcher holds a line of gc's, it gets a place of its own behind gc's other
-// group, or at the end.
+// Such a group replaces gc's lines in the last group that has its matcher and
+// holds any. Whatever else is in that group is a person's and stays, behind
+// gc's. Without one it gets a place of its own behind gc's last group, or at the
+// end. A group without a line of gc's is passed over.
+//
+// A group with another line in it is a pack's and replaces a group as in any
+// other file. When it is there already, from the start before, it stays, and the
+// group of gc's that this start put beside it goes.
 //
 // Codex files a decision about a hook under the places of its group and its
 // line, and a start is refused when a line of gc's comes to a place with another
-// decision. So gc's lines keep the places that they have without a person's. The
-// start records a decision for none but gc's own text, so a call of gc that a
-// person changed is one of theirs, and gc's line stands beside it.
+// decision. So a file without a person's lines is the one that mergeHookArray
+// makes, and a person's lines come behind gc's in a group. The start records a
+// decision for none but gc's own text, so a call of gc that a person changed is
+// one of theirs, and gc's line stands beside it.
 func mergeCodexGroups(groups, shipped []any, gcs *regexp.Regexp) (merged, rest []any) {
 	merged = slices.Clone(groups)
 	for _, entry := range shipped {
 		own := toMapStringAny(entry)
+		key, hasKey := hookEntryKey(own)
 		if persons, gc := personsLines(own, gcs); gc == 0 || len(persons) > 0 {
-			rest = append(rest, entry)
-			continue
-		}
-		key, _ := hookEntryKey(own)
-		placed, next := false, len(merged)
-		for i := range merged {
-			group := toMapStringAny(merged[i])
-			persons, gc := personsLines(group, gcs)
-			if gc == 0 {
+			if !hasKey || !slices.ContainsFunc(merged, func(there any) bool { return reflect.DeepEqual(there, entry) }) {
+				rest = append(rest, entry)
 				continue
 			}
-			next = i + 1
-			if held, _ := hookEntryKey(group); held == key {
-				lines, _ := toSliceAny(own["hooks"])
-				group = maps.Clone(group)
-				maps.Copy(group, own)
-				group["hooks"] = slices.Concat(lines, persons)
-				merged[i], placed = group, true
-				break
+			merged = slices.DeleteFunc(merged, func(there any) bool {
+				group := toMapStringAny(there)
+				held, _ := hookEntryKey(group)
+				persons, gc := personsLines(group, gcs)
+				return held == key && gc > 0 && len(persons) == 0
+			})
+			continue
+		}
+		at, next := -1, len(merged)
+		for i := range merged {
+			group := toMapStringAny(merged[i])
+			if _, gc := personsLines(group, gcs); gc > 0 {
+				next = i + 1
+				if held, _ := hookEntryKey(group); held == key {
+					at = i
+				}
 			}
 		}
-		if !placed {
+		if at < 0 {
 			merged = slices.Insert(merged, next, entry)
+			continue
 		}
+		group := maps.Clone(toMapStringAny(merged[at]))
+		persons, _ := personsLines(group, gcs)
+		lines, _ := toSliceAny(own["hooks"])
+		maps.Copy(group, own)
+		group["hooks"] = slices.Concat(lines, persons)
+		merged[at] = group
 	}
 	return merged, rest
 }
