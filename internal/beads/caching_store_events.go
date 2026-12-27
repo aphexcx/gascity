@@ -515,6 +515,11 @@ func mergeCacheEventPatch(base, patch Bead, fields map[string]json.RawMessage) B
 		merged.Title = patch.Title
 	}
 	if hasCacheEventField(fields, "status") {
+		if patch.Status != merged.Status {
+			// "open" over "open" says nothing new: gc's own snapshots carry the
+			// three-state status.
+			merged.CollapsedStatus = ""
+		}
 		merged.Status = patch.Status
 		merged.IndefinitelyDeferred = patch.IndefinitelyDeferred
 	}

@@ -271,9 +271,15 @@ func (c *CachingStore) cachedReadyCompleteOnly(ctx context.Context, query ReadyQ
 		if query.Assignee != "" && b.Assignee != query.Assignee {
 			continue
 		}
-		if c.readyProjectionUnknownLocked(b.ID) || (edgeFree && !c.edgeFreeVerdictKnownLocked(b)) {
+		held, sure := c.heldBesidesLinksLocked(b, now)
+		if c.readyProjectionUnknownLocked(b.ID) || (edgeFree && !held && (!sure || !c.edgeFreeVerdictKnownLocked(b))) {
+			// A held row whose verdict is lost counts here too: the rows below it
+			// cannot be judged without it.
 			c.mu.RUnlock()
 			return nil, fmt.Errorf("reading complete ready projection for %s from cache: %w", b.ID, ErrCacheUnavailable)
+		}
+		if held {
+			continue
 		}
 		openBeads = append(openBeads, cloneBead(b))
 	}
@@ -292,6 +298,43 @@ func (c *CachingStore) cachedReadyCompleteOnly(ctx context.Context, query ReadyQ
 	return cachedReadyRows(ctx, query, statusByID, workOutcomeByID, openBeads, depsByID, true, true)
 }
 
+// heldBesidesLinksLocked reports whether bd leaves the open row b out of its ready
+// work for another reason than a link: its own status, or a parent put off to a
+// later date. sure is false for a status the ledger's users made up, because bd
+// offers some of those and not others. Caller must hold c.mu.
+func (c *CachingStore) heldBesidesLinksLocked(b Bead, now time.Time) (held, sure bool) {
+	if _, overBd := c.backing.(*BdStore); !overBd {
+		return false, true
+	}
+	switch b.CollapsedStatus {
+	case bdStatusBlocked, bdStatusHooked, bdStatusPinned:
+		return true, true
+	}
+	for _, dep := range c.deps[b.ID] {
+		if dep.Type != "parent-child" {
+			continue
+		}
+		if until := c.beads[dep.DependsOnID].DeferUntil; until != nil && until.After(now) {
+			return true, true
+		}
+	}
+	return false, b.CollapsedStatus == ""
+}
+
+// cachedCandidateLocked returns the open row b as the reads that hand out work
+// judge it: a row bd holds back besides its links counts as blocked, so it is left
+// out and every other reason to decline still stands. ok is false when an edge-free
+// ledger cannot say whether bd holds the row; any other one keeps the answer it
+// gives without this. Caller must hold c.mu.
+func (c *CachingStore) cachedCandidateLocked(b Bead, now time.Time) (row Bead, ok bool) {
+	row = cloneBead(b)
+	held, sure := c.heldBesidesLinksLocked(b, now)
+	if held && c.state == cacheLive {
+		row.IsBlocked = &held
+	}
+	return row, sure || !c.edgeFreeLocked()
+}
+
 // edgeFreeVerdictKnownLocked reports whether b's readiness is known on an
 // edge-free ledger. bd's own verdict settles it. A row bd has not judged since it
 // appeared or changed can be blocked through its parent alone, so it is settled
@@ -302,27 +345,32 @@ func (c *CachingStore) edgeFreeVerdictKnownLocked(b Bead) bool {
 		_, edgesKnown := c.edgeFreeDepsLocked(b.ID)
 		return edgesKnown
 	}
-	return c.edgeFreeRowIsFreeLocked(b.ID, edgeFreeParentDepth)
+	visits := edgeFreeParentVisits
+	return c.edgeFreeRowIsFreeLocked(b.ID, &visits)
 }
 
-// edgeFreeParentDepth is how far up a row's parents are asked. It only has to be
-// deeper than real nesting; a row nested deeper, or in a cycle, is not settled.
-const edgeFreeParentDepth = 16
+// edgeFreeParentVisits is how many rows are asked to settle one. Real nesting is a
+// few levels deep; a row with more ancestors, or in a cycle, is not settled.
+const edgeFreeParentVisits = 64
 
 // edgeFreeRowIsFreeLocked reports whether the row is known not to be blocked on an
-// edge-free ledger: by bd's verdict, or by its known edges and free parents.
-// Caller must hold c.mu.
-func (c *CachingStore) edgeFreeRowIsFreeLocked(id string, depth int) bool {
+// edge-free ledger: by bd's verdict, or by its known edges and free parents. Each
+// row it asks costs one of visits. Caller must hold c.mu.
+func (c *CachingStore) edgeFreeRowIsFreeLocked(id string, visits *int) bool {
+	if *visits == 0 {
+		return false
+	}
+	*visits--
 	row, held := c.beads[id]
 	deps, edgesKnown := c.edgeFreeDepsLocked(id)
-	if _, lost := c.readyProjectionLost[id]; lost || !held || !edgesKnown || depth == 0 {
+	if _, lost := c.readyProjectionLost[id]; lost || !held || !edgesKnown {
 		return false
 	}
 	if row.IsBlocked != nil {
 		return !*row.IsBlocked
 	}
 	for _, dep := range deps {
-		if dep.Type == "parent-child" && !c.edgeFreeRowIsFreeLocked(dep.DependsOnID, depth-1) {
+		if dep.Type == "parent-child" && !c.edgeFreeRowIsFreeLocked(dep.DependsOnID, visits) {
 			return false
 		}
 	}
@@ -363,7 +411,11 @@ func (c *CachingStore) cachedReadyLocked(query ReadyQuery) ([]Bead, error) {
 		if c.readyProjectionUnknownLocked(b.ID) {
 			return nil, fmt.Errorf("reading ready beads for %s from cache: %w", b.ID, ErrCacheUnavailable)
 		}
-		openBeads = append(openBeads, cloneBead(b))
+		row, ok := c.cachedCandidateLocked(b, now)
+		if !ok {
+			return nil, fmt.Errorf("reading ready beads for %s with status %q from cache: %w", b.ID, b.CollapsedStatus, ErrCacheUnavailable)
+		}
+		openBeads = append(openBeads, row)
 	}
 	return cachedReadyRows(
 		context.Background(), query, statusByID, workOutcomeByID, openBeads, c.deps, c.depsComplete, c.state == cacheLive,

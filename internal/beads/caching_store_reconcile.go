@@ -367,6 +367,13 @@ func (c *CachingStore) runReconciliation() {
 	edgeNotedMeanwhile := c.blockingEdgeNotes != edgeNotes
 	res := c.mergeSnapshotLocked(freshByID, confirmedClosed, unread, depMap, useFreshDeps, startSeq, now)
 	c.settleBlockingEdgesLocked(edgeNotedMeanwhile, freshByID)
+	if c.edgeFreeLocked() {
+		for _, n := range res.notifications {
+			if n.eventType == "bead.updated" {
+				c.noteMutationLocked(n.bead.ID) // see fenceReadRowLocked
+			}
+		}
+	}
 	durMs := float64(time.Since(start).Microseconds()) / 1000.0
 	c.stats.LastReconcileMs = durMs
 	c.recordReconcileLatencyLocked(bdLatency)

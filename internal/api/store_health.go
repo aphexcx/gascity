@@ -16,7 +16,7 @@ import (
 // long-lived city, so keep the interval above the worst observed scan.
 const storeHealthCacheTTL = 3 * time.Minute
 
-// ledgerCountTimeout bounds one bd count of a whole ledger (countLedgerRows). It
+// ledgerCountTimeout bounds one count of a whole ledger by bd (countLedgerRows). It
 // is wider than statusStoreReadTimeout: with 52,000 closed records the count took
 // 0.3 to 0.9 seconds and more on a loaded machine. Only the first status build
 // waits for it in a request; later ones run in the background, and a count that

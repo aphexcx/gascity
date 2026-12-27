@@ -24,11 +24,11 @@ type Counter interface {
 }
 
 // RetainedRowCounter is an optional Store capability: the number of beads the
-// whole ledger retains, closed ones included, read as one number.
+// whole ledger retains, read as one number. It must be the number of rows a
+// closed-inclusive List over both tiers returns; a store that cannot give exactly
+// that reports ErrCountUnsupported.
 //
-// It is not Counter. The backend's own count may leave out rows List returns
-// (bd count skips gate and template beads), so it serves only callers that
-// need the size of a ledger and not a cardinality equal to List's. It takes no
+// It is narrower than Counter, which answers any query shape. It takes no
 // context: a caller with a deadline reads through a clone bound to it.
 type RetainedRowCounter interface {
 	CountRetainedRows() (int, error)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -567,6 +568,224 @@ func TestEdgeFreeReadyDeclinesAfterAFailedCreateRefresh(t *testing.T) {
 	}
 }
 
+// TestStrictReadyLeavesOutWhatBdHoldsForOtherReasons: bd's ready also leaves a row
+// out for its own status, a pin, or a parent put off to a later date. Those rows
+// read "open" here, and the status page counted them as ready.
+func TestStrictReadyLeavesOutWhatBdHoldsForOtherReasons(t *testing.T) {
+	later, past := time.Now().Add(24*time.Hour), time.Now().Add(-time.Hour)
+	under := func(id, parent string) []Dep {
+		return []Dep{{IssueID: id, DependsOnID: parent, Type: "parent-child"}}
+	}
+	rows := func(more ...bdLedgerRow) *fakeBdLedger {
+		return &fakeBdLedger{rows: append([]bdLedgerRow{
+			{id: "bd-1"},
+			{id: "bd-blocked", status: "blocked"},
+			{id: "bd-hooked", status: "hooked"},
+			{id: "bd-pinned", status: "pinned"},
+			{id: "bd-pinned-flag", pinned: true},
+			{id: "bd-later", deferUntil: &later},
+			{id: "bd-later.1", deps: under("bd-later.1", "bd-later")},
+			{id: "bd-past", deferUntil: &past},
+			{id: "bd-past.1", deps: under("bd-past.1", "bd-past")},
+		}, more...)}
+	}
+	serves := func(t *testing.T, cache *CachingStore, want ...string) {
+		t.Helper()
+		got, err := cache.ReadyContext(context.Background())
+		if err != nil || !equalIDs(sortedIDs(got), wantReadyIDs(want...)) {
+			t.Fatalf("ReadyContext = %v, %v, want %v", sortedIDs(got), err, want)
+		}
+	}
+
+	t.Run("no blocking edge", func(t *testing.T) {
+		cache, _ := primedBdCache(t, rows())
+		serves(t, cache, "bd-1", "bd-past", "bd-past.1")
+	})
+	t.Run("with a blocking edge", func(t *testing.T) {
+		cache, _ := primedBdCache(t, rows(bdLedgerRow{id: "bd-waits", blocked: true, deps: []Dep{{IssueID: "bd-waits", DependsOnID: "bd-1", Type: "blocks"}}}))
+		serves(t, cache, "bd-1", "bd-past", "bd-past.1")
+	})
+	t.Run("gc's own snapshot says open", func(t *testing.T) {
+		cache, _ := primedBdCache(t, rows())
+		cache.ApplyEventSnapshot("bead.updated", []byte(`{"id":"bd-blocked","title":"new","status":"open","issue_type":"task","created_at":"2026-01-01T00:00:00Z"}`))
+		serves(t, cache, "bd-1", "bd-past", "bd-past.1")
+	})
+	t.Run("bd opens it again", func(t *testing.T) {
+		ledger := rows()
+		cache, _ := primedBdCache(t, ledger)
+		if err := ledger.mutate("bd-blocked", func(r *bdLedgerRow) { r.status = "" }); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cache.List(ListQuery{Status: "open", Live: true, TierMode: TierBoth}); err != nil {
+			t.Fatal(err)
+		}
+		serves(t, cache, "bd-1", "bd-blocked", "bd-past", "bd-past.1")
+	})
+	t.Run("a status of the ledger's own", func(t *testing.T) {
+		cache, _ := primedBdCache(t, rows(bdLedgerRow{id: "bd-custom", status: "triage"}))
+		if got, err := cache.ReadyContext(context.Background()); !errors.Is(err, ErrCacheUnavailable) {
+			t.Fatalf("ReadyContext = %v, %v, want ErrCacheUnavailable: bd offers some custom statuses and not others", sortedIDs(got), err)
+		}
+	})
+}
+
+// TestCachedReadyLeavesOutWhatBdHoldsForOtherReasons: the reads that hand out work
+// decline where the edges are unknown and go live, and bd leaves held rows out. A
+// ledger that keeps its verdicts answers more often from the cache, so the cache
+// must leave them out itself.
+func TestCachedReadyLeavesOutWhatBdHoldsForOtherReasons(t *testing.T) {
+	later := time.Now().Add(24 * time.Hour)
+	held := []bdLedgerRow{
+		{id: "bd-1"},
+		{id: "bd-blocked", status: "blocked"},
+		{id: "bd-hooked", status: "hooked"},
+		{id: "bd-later", deferUntil: &later},
+		{id: "bd-later.1", deps: []Dep{{IssueID: "bd-later.1", DependsOnID: "bd-later", Type: "parent-child"}}},
+	}
+	cache, _ := primedBdCache(t, &fakeBdLedger{rows: held})
+	want := wantReadyIDs("bd-1")
+	if rows, ok := cache.CachedReady(); !ok || !equalIDs(sortedIDs(rows), want) {
+		t.Fatalf("CachedReady = %v, %v, want %v", sortedIDs(rows), ok, want)
+	}
+	if rows, err := cache.Handles().Cached.Ready(ReadyQuery{TierMode: TierBoth, Limit: 5}); err != nil || !equalIDs(sortedIDs(rows), want) {
+		t.Fatalf("Cached.Ready = %v, %v, want %v", sortedIDs(rows), err, want)
+	}
+
+	cache, _ = primedBdCache(t, &fakeBdLedger{rows: append(held, bdLedgerRow{id: "bd-custom", status: "triage"})})
+	if rows, ok := cache.CachedReady(); ok {
+		t.Fatalf("CachedReady = %v, want it to decline: bd may hold bd-custom back", sortedIDs(rows))
+	}
+}
+
+// TestHeldRowWithALostVerdictStillDeclines: a held row is no candidate, but its
+// lost verdict is what tells the read that the rows below it cannot be judged.
+func TestHeldRowWithALostVerdictStillDeclines(t *testing.T) {
+	cache, _ := primedBdCache(t, &fakeBdLedger{rows: []bdLedgerRow{
+		{id: "bd-1"},
+		{id: "bd-gate", status: "hooked", blocked: true, deps: []Dep{
+			{IssueID: "bd-gate", DependsOnID: "bd-1", Type: "blocks"},
+			{IssueID: "bd-gate", DependsOnID: "bd-gone", Type: "parent-child"},
+		}},
+	}})
+	cache.mu.Lock()
+	cache.clearReadyProjectionLocked("bd-gate")
+	cache.markReadyProjectionLostLocked("bd-gate")
+	cache.mu.Unlock()
+	if rows, err := cache.ReadyContext(context.Background()); !errors.Is(err, ErrCacheUnavailable) {
+		t.Fatalf("ReadyContext = %v, %v, want ErrCacheUnavailable", sortedIDs(rows), err)
+	}
+	if rows, ok := cache.CachedReady(); ok {
+		t.Fatalf("CachedReady = %v, want it to decline", sortedIDs(rows))
+	}
+}
+
+// TestEdgeFreeNeedsLabels: bookkeeping rows are told from work by a label, so a
+// store that scans without labels keeps to the live read.
+func TestEdgeFreeNeedsLabels(t *testing.T) {
+	store := NewBdStore(t.TempDir(), edgeFreeLedger().run, WithBdStoreListSkipLabels(true))
+	cache := NewCachingStoreForTest(store, nil)
+	if err := cache.Prime(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := cache.ReadyContext(context.Background()); !errors.Is(err, ErrCacheUnavailable) {
+		t.Fatalf("ReadyContext = %v, %v, want ErrCacheUnavailable", sortedIDs(rows), err)
+	}
+}
+
+// TestLateReadDoesNotOfferAClaimedRowAgain: a list that began before a claim ends
+// after a newer read has shown it. When another bead closes in between, a ledger
+// with unknown edges drops every verdict and fences every row by that; one without
+// a blocking edge keeps its verdicts and must fence the row by itself.
+func TestLateReadDoesNotOfferAClaimedRowAgain(t *testing.T) {
+	liveList := func(t *testing.T, cache *CachingStore) {
+		t.Helper()
+		if _, err := cache.List(ListQuery{Status: "open", Live: true, TierMode: TierBoth}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, newer := range map[string]func(*testing.T, *CachingStore){
+		"a live list": liveList,
+		"a scan":      func(_ *testing.T, cache *CachingStore) { cache.runReconciliation() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			ledger := edgeFreeLedger()
+			cache, store := primedBdCache(t, ledger)
+			read := store.runner
+			store.runner = func(dir, bd string, args ...string) ([]byte, error) {
+				out, err := read(dir, bd, args...)
+				if args[0] != "list" {
+					return out, err
+				}
+				store.runner = read
+				if mErr := ledger.mutate("bd-2", func(r *bdLedgerRow) { r.status = "in_progress" }); mErr != nil {
+					t.Fatal(mErr)
+				}
+				newer(t, cache)
+				if cErr := cache.Close("bd-1"); cErr != nil {
+					t.Fatal(cErr)
+				}
+				return out, err
+			}
+			liveList(t, cache)
+
+			if row, err := cache.Get("bd-2"); err != nil || row.Status != "in_progress" {
+				t.Fatalf("bd-2 = %q, %v, want the claim the newer read showed", row.Status, err)
+			}
+			if rows, ok := cache.CachedReady(); ok && containsID(sortedIDs(rows), "bd-2") {
+				t.Fatalf("CachedReady = %v: bd-2 is claimed", sortedIDs(rows))
+			}
+		})
+	}
+}
+
+// TestEdgeFreeEndsWithABlockerDepListShowed: DepList goes through to bd while the
+// cache does not know all edges, and what it brings back counts.
+func TestEdgeFreeEndsWithABlockerDepListShowed(t *testing.T) {
+	ledger := edgeFreeLedger()
+	cache, _ := primedBdCache(t, ledger)
+	if err := ledger.mutate("bd-2", func(r *bdLedgerRow) {
+		r.deps = []Dep{{IssueID: "bd-2", DependsOnID: "bd-1", Type: "waits-for"}}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if deps, err := cache.DepList("bd-2", "down"); err != nil || len(deps) != 1 {
+		t.Fatalf("DepList = %v, %v, want the new link", deps, err)
+	}
+	if rows, err := cache.ReadyContext(context.Background()); !errors.Is(err, ErrCacheUnavailable) {
+		t.Fatalf("ReadyContext = %v, %v, want ErrCacheUnavailable", sortedIDs(rows), err)
+	}
+}
+
+// TestEdgeFreeParentWalkIsBounded: rows that share their parents on every level
+// have more ways up than any read could follow under the cache's lock.
+func TestEdgeFreeParentWalkIsBounded(t *testing.T) {
+	const levels, width = 40, 4
+	ledger := &fakeBdLedger{}
+	for level := range levels {
+		for i := range width {
+			row := bdLedgerRow{id: fmt.Sprintf("bd-%02d-%d", level, i)}
+			for p := range width {
+				if level > 0 {
+					row.deps = append(row.deps, Dep{IssueID: row.id, DependsOnID: fmt.Sprintf("bd-%02d-%d", level-1, p), Type: "parent-child"})
+				}
+			}
+			ledger.rows = append(ledger.rows, row)
+		}
+	}
+	cache, _ := primedBdCache(t, ledger)
+	cache.mu.Lock()
+	for id, row := range cache.beads {
+		row.IsBlocked = nil
+		cache.beads[id] = row
+	}
+	visits := edgeFreeParentVisits
+	free := cache.edgeFreeRowIsFreeLocked(fmt.Sprintf("bd-%02d-0", levels-1), &visits)
+	cache.mu.Unlock()
+	if free || visits != 0 {
+		t.Fatalf("free = %v with %d visits left, want an unsettled row and the budget spent", free, visits)
+	}
+}
+
 // TestBdStoreCountRetainedRows pins the one-row count and its refusals.
 func TestBdStoreCountRetainedRows(t *testing.T) {
 	for _, tc := range []struct {
@@ -576,17 +795,19 @@ func TestBdStoreCountRetainedRows(t *testing.T) {
 		want    int
 		wantErr string
 	}{
-		{name: "count", out: `{"count": 52069, "schema_version": 1}`, want: 52069},
-		{name: "empty ledger", out: `{"count": 0, "schema_version": 1}`, want: 0},
-		{name: "no count in the answer", out: `{"schema_version": 1}`, wantErr: "no count"},
-		{name: "negative", out: `{"count": -1}`, wantErr: "no count"},
+		{name: "count", out: `[{"retained_rows": 52069}]`, want: 52069},
+		{name: "a server that sends text", out: `[{"retained_rows": "52069"}]`, want: 52069},
+		{name: "empty ledger", out: `[{"retained_rows": 0}]`, want: 0},
+		{name: "no count in the answer", out: `[{"other": 1}]`, wantErr: "no count"},
+		{name: "negative", out: `[{"retained_rows": -1}]`, wantErr: "no count"},
+		{name: "no row", out: `[]`, wantErr: "0 rows"},
 		{name: "not JSON", out: `52069`, wantErr: "parsing"},
-		{name: "bd refuses", err: errors.New("unknown flag: --include-infra"), wantErr: "unknown flag"},
+		{name: "bd refuses", err: errors.New("'bd sql' is not yet supported in embedded mode"), wantErr: "not yet supported"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var calls []string
+			var calls [][]string
 			store := NewBdStore(t.TempDir(), func(_, name string, args ...string) ([]byte, error) {
-				calls = append(calls, name+" "+strings.Join(args, " "))
+				calls = append(calls, append([]string{name}, args...))
 				return []byte(tc.out), tc.err
 			})
 			got, err := store.CountRetainedRows()
@@ -597,9 +818,25 @@ func TestBdStoreCountRetainedRows(t *testing.T) {
 			} else if err != nil || got != tc.want {
 				t.Fatalf("CountRetainedRows = %d, %v, want %d", got, err, tc.want)
 			}
-			if want := "bd count --include-infra --json"; len(calls) != 1 || calls[0] != want {
-				t.Fatalf("calls = %s, want one %q", fmt.Sprint(calls), want)
+			// Both tables whole and each id once: bd count leaves gates and
+			// templates out, and the list this stands in for does not.
+			if want := []string{"bd", "sql", retainedRowsSQL, "--json"}; len(calls) != 1 || !slices.Equal(calls[0], want) {
+				t.Fatalf("calls = %q, want one %q", calls, want)
 			}
 		})
+	}
+}
+
+// TestBdStoreCountRetainedRowsNeedsTheSQLDoor: a backend gc does not implement
+// gets no bd sql, and the caller lists instead.
+func TestBdStoreCountRetainedRowsNeedsTheSQLDoor(t *testing.T) {
+	scope := t.TempDir()
+	writeScopeMetadata(t, scope, map[string]any{"database": "dolt", "backend": "postgres", "dolt_mode": "server"})
+	store := NewBdStore(scope, func(_, _ string, args ...string) ([]byte, error) {
+		t.Errorf("bd %v started", args)
+		return nil, errors.New("not supported")
+	})
+	if _, err := store.CountRetainedRows(); !errors.Is(err, ErrCountUnsupported) {
+		t.Fatalf("error = %v, want ErrCountUnsupported", err)
 	}
 }

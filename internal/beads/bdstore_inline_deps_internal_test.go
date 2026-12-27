@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 // bdLedgerRow is one row of the fake bd ledger below: the issue fields the
@@ -18,6 +19,10 @@ type bdLedgerRow struct {
 	closed    bool
 	assignee  string
 	deps      []Dep
+	// status is bd's own, for a row that is neither plain open nor closed.
+	status     string
+	pinned     bool
+	deferUntil *time.Time
 	// offscope marks a row bd's ledger HOLDS but this scope's cache never
 	// receives: gc routes relocated classes (the `gcg-` graph beads) to another
 	// store, so `bd list` and `bd query` for this scope do not hand it over.
@@ -69,7 +74,7 @@ func (f *fakeBdLedger) run(_, name string, args ...string) ([]byte, error) {
 	case args[0] == "ready":
 		// bd ready filters is_blocked = 0 (sqlbuild.ReadyWhere). This is the
 		// backing's own verdict, the one the cache may never exceed.
-		return f.renderRows(func(r bdLedgerRow) bool { return !r.blocked && !r.closed })
+		return f.renderRows(func(r bdLedgerRow) bool { return !r.blocked && !r.closed && r.status == "" && !r.pinned })
 	case args[0] == "blocked":
 		return f.renderBlocked()
 	case args[0] == "show":
@@ -156,6 +161,9 @@ func (f *fakeBdLedger) renderRows(keep func(bdLedgerRow) bool) ([]byte, error) {
 			continue
 		}
 		status := "open"
+		if row.status != "" {
+			status = row.status
+		}
 		if row.closed {
 			status = "closed"
 		}
@@ -167,6 +175,12 @@ func (f *fakeBdLedger) renderRows(keep func(bdLedgerRow) bool) ([]byte, error) {
 		}
 		if row.ephemeral {
 			issue["ephemeral"] = true
+		}
+		if row.pinned {
+			issue["pinned"] = true
+		}
+		if row.deferUntil != nil {
+			issue["defer_until"] = row.deferUntil
 		}
 		if row.assignee != "" {
 			issue["assignee"] = row.assignee

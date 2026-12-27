@@ -188,7 +188,8 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   tickets hold no blocking dependency, and "store health: ... list timed out"
   once some thousands of closed order records were in the store; idle agents
   read "unknown (partial status)" beside them. The ready count now comes from
-  bd's own verdict on each ticket, and the size of the store from one `bd count`.
+  bd's own verdict on each ticket, without the ones bd holds back for their
+  status, and the size of the store from one count inside bd.
   The first note still shows while a ticket waits for another by a link other
   than `blocks`, and until the cache's next refresh after such a link is gone.
 

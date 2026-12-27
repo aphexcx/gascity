@@ -1583,14 +1583,26 @@ type listDependencyCompletenessStore interface {
 // know what it was not told.
 //
 // bd's count speaks for the rows bd listed, so it holds only for a cache right
-// over the BdStore, not over a store that embeds one and lists elsewhere. Caller
-// must hold c.mu.
+// over the BdStore, not over a store that embeds one and lists elsewhere. A store
+// that scans without labels cannot tell bookkeeping from work, so it keeps to the
+// live read. Caller must hold c.mu.
 func (c *CachingStore) edgeFreeLocked() bool {
 	if c.state != cacheLive || c.depsComplete || c.blockingEdgeNotes != c.blockingEdgesSettled {
 		return false
 	}
 	backing, ok := c.backing.(*BdStore)
-	return ok && backing.listProvesNoBlockingEdges()
+	return ok && !backing.ListSkipLabelsEnabled() && backing.listProvesNoBlockingEdges()
+}
+
+// fenceReadRowLocked keeps a read that began earlier from putting its older row
+// over one that a later read has just changed. On any other ledger the next change
+// of a row does that for every row with a verdict (clearAllReadyProjectionsLocked);
+// an edge-free one keeps its verdicts, so the changed row is fenced by itself.
+// previous is the row as it was cached. Caller must hold c.mu in write mode.
+func (c *CachingStore) fenceReadRowLocked(previous Bead, cached bool) {
+	if cached && c.edgeFreeLocked() && beadChanged(previous, c.beads[previous.ID], false) {
+		c.noteMutationLocked(previous.ID)
+	}
 }
 
 // noteBlockingEdgesLocked records that the cache was told of deps, whether or not
