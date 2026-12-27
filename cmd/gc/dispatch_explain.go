@@ -300,26 +300,32 @@ func explainAlreadyRouted(in dispatchExplainInput, base dispatchExplanation, ses
 func explainStartFailure(b beads.Bead, base dispatchExplanation, now time.Time) (dispatchExplanation, bool) {
 	deferReason, until, deferred := workStartDeferral(b, now)
 	failures, _ := strconv.Atoi(strings.TrimSpace(b.Metadata[beadmeta.StartFailuresMetadataKey]))
-	errText := strings.TrimSpace(b.Metadata[beadmeta.StartFailureMetadataKey])
 	if !deferred && failures <= 0 {
 		return dispatchExplanation{}, false
 	}
-	countWord := formatFailureCount(failures)
-	msg := errText
+	msg := strings.TrimSpace(b.Metadata[beadmeta.StartFailureMetadataKey])
+	var tail string
+	switch {
+	case deferReason == TraceReasonParked:
+		// Parking moves the count into its own key. Its reason begins with the last
+		// failure and names the one before it when that said something else.
+		if parked, err := strconv.Atoi(strings.TrimSpace(b.Metadata[beadmeta.ParkFailuresMetadataKey])); err == nil && failures <= 0 {
+			failures = parked
+		}
+		if why := strings.TrimSpace(b.Metadata[beadmeta.ParkReasonMetadataKey]); why != "" {
+			msg = why
+		}
+		tail = "; parked"
+	case !until.IsZero():
+		tail = "; next try " + until.UTC().Format(time.RFC3339)
+	}
 	if msg == "" {
 		msg = "unknown error"
 	}
 	base.Reason = dispatchReasonStartFailed
 	base.ExitCode = 3
 	base.Action = "inspect start error"
-	switch {
-	case deferReason == TraceReasonParked:
-		base.Line = fmt.Sprintf("not claimed: %s start failed %s: %s; parked", b.ID, countWord, msg)
-	case !until.IsZero():
-		base.Line = fmt.Sprintf("not claimed: %s start failed %s: %s; next try %s", b.ID, countWord, msg, until.UTC().Format(time.RFC3339))
-	default:
-		base.Line = fmt.Sprintf("not claimed: %s start failed %s: %s", b.ID, countWord, msg)
-	}
+	base.Line = fmt.Sprintf("not claimed: %s start failed %s: %s%s", b.ID, formatFailureCount(failures), msg, tail)
 	return base, true
 }
 

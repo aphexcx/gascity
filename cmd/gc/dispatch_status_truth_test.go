@@ -153,6 +153,40 @@ func TestDispatchStatusListsAWorkflowRootByItsRunTarget(t *testing.T) {
 		"not claimed after 600 s: gc-1 (lane rig/worker-a is asleep; no live session)")
 }
 
+// The words say what was found.
+
+func TestDispatchStatusWordsAreTrue(t *testing.T) {
+	parked := func(meta map[string]string) beads.Bead {
+		all := map[string]string{beadmeta.ParkedAtMetadataKey: truthNow.Add(-time.Minute).Format(time.RFC3339)}
+		maps.Copy(all, meta)
+		return truthTicket("gc-1", "rig/worker-a", all)
+	}
+	for _, tc := range []struct {
+		name  string
+		store beads.Store
+		want  string
+	}{
+		{
+			"a parked ticket",
+			truthStore(parked(map[string]string{
+				beadmeta.ParkFailuresMetadataKey: "3", beadmeta.StartFailureMetadataKey: "exit 1",
+				beadmeta.ParkReasonMetadataKey: "exit 1 (the start before it: no such worktree)",
+			})),
+			"not claimed: gc-1 start failed 3 times: exit 1 (the start before it: no such worktree); parked",
+		},
+		{
+			"a parked ticket with the reason alone",
+			truthStore(parked(map[string]string{beadmeta.ParkReasonMetadataKey: "no such worktree", beadmeta.ParkFailuresMetadataKey: "3"})),
+			"not claimed: gc-1 start failed 3 times: no such worktree; parked",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := truthConfig(truthLane("worker-a"))
+			requireStatusLines(t, truthStatus(t, truthOptions(t, cfg, tc.store)), tc.want)
+		})
+	}
+}
+
 // The mail verbs answer about mail, and only from what they could read.
 
 func TestMailStatusRefusesABeadThatIsNoMail(t *testing.T) {
