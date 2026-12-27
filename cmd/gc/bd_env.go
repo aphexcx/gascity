@@ -1815,8 +1815,8 @@ func bdTransportRecoverableError(cityPath, scopeRoot string, env map[string]stri
 // it answers "circuit breaker is open", which is no recoverable transport
 // error. bd gives a strict --readonly open no breaker, so such a read reports
 // the server unreachable every time. Its recovers take the cooldown the health
-// check uses, which all gc processes of the city share. gc writes the flag
-// first (BdStore's readOnlyArgs and Ping).
+// check uses (reserveProviderRecover). gc writes the flag first (BdStore's
+// readOnlyArgs and Ping).
 func managedBDRecoveryDue(cityPath string, args []string) bool {
 	if len(args) == 0 || args[0] != "--readonly" {
 		return true

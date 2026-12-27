@@ -82,6 +82,18 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
 
 ### Fixed
 
+- **A repair of the managed Dolt server no longer ends the healthy server it has
+  just started.** gc took a warning of the dolt client for a part of its answer.
+  The client writes one for each folder below its working directory that it may
+  not read, so every repair failed for a gc started in a directory with such a
+  folder. gc now reads the answer alone, and an answer it cannot parse no longer
+  counts against the server.
+
+- **After a repair that failed, any other gc process may repair the managed Dolt
+  server at once.** The pause of 30 seconds that all processes share now protects
+  a server that lives. It also held, for every process, when no server ran. The
+  process that made the repair still waits 30 seconds before its next one.
+
 - **Chat rooms of a configured named session outlive a failed start.** gc closed
   the rooms bound to the session, or joined by it, when its start failed, and
   the next session of the name did not get them back. They now wait for that
