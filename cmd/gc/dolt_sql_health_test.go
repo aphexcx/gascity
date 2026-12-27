@@ -757,7 +757,11 @@ func TestManagedDoltErrorHoldsBothOutputs(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			putWarningDoltOnPath(t, "/home/alice/closed", "warn\necho 'half an answer'\n"+tc.body)
-			out, err := runManagedDoltSQLWithin(t.Context(), 2*time.Second, "127.0.0.1", "3307", "root", "-q", "SELECT 1")
+			limit := hangBudget
+			if tc.wantTime {
+				limit = managedDoltSQLCommandTimeout
+			}
+			out, err := runManagedDoltSQLWithin(t.Context(), limit, "127.0.0.1", "3307", "root", "-q", "SELECT 1")
 			if out != "" || err == nil || !strings.Contains(err.Error(), "half an answer") || !strings.Contains(err.Error(), closedFolderWarning("/home/alice/closed")) {
 				t.Fatalf("got %q, %v, want an error with the words of both outputs", out, err)
 			}
@@ -789,9 +793,6 @@ case "$*" in
 *) `+tc.write+` ;;
 esac
 `)
-			oldLimit := managedDoltSQLCommandTimeout
-			managedDoltSQLCommandTimeout = 2 * time.Second
-			t.Cleanup(func() { managedDoltSQLCommandTimeout = oldLimit })
 			state, err := managedDoltReadOnlyState("127.0.0.1", "3307", "root")
 			if state != tc.want || isManagedDoltWriteError(err) != (tc.want == "unknown") {
 				t.Fatalf("read-only state = %q, %v, want %q", state, err, tc.want)
