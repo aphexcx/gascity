@@ -244,7 +244,8 @@ func resolveIdempotentShortCircuit(opts SlingOpts, a config.Agent, deps SlingDep
 	if shouldReopenForReassign(opts) {
 		// The release above stands even though the route does not change, so the
 		// ticket is free for a new worker now and the controller has to hear it.
-		result.BeadWarnings = append(result.BeadWarnings, releasedKeepingMolecule(opts.BeadOrFormula, a))
+		result.ReleasedKept = []string{opts.BeadOrFormula}
+		result.BeadWarnings = append(result.BeadWarnings, ReleasedKeptLine(opts.BeadOrFormula, a.QualifiedName()))
 		if !opts.SkipPoke && deps.Notify != nil {
 			deps.Notify.PokeController(deps.CityPath)
 		}
@@ -422,10 +423,10 @@ func ReassignsPlainRoute(opts SlingOpts) bool {
 	return opts.Reassign && !opts.IsFormula && !usesFormulaBackedRoute(opts)
 }
 
-// releasedKeepingMolecule says that a --reassign released a ticket whose
-// formula-backed route it leaves alone.
-func releasedKeepingMolecule(beadID string, a config.Agent) string {
-	return fmt.Sprintf("released %s; its route to %s is kept and no new molecule is attached", beadID, a.QualifiedName())
+// ReleasedKeptLine says that a --reassign released one of
+// SlingResult.ReleasedKept, whose formula-backed route to target it left alone.
+func ReleasedKeptLine(beadID, target string) string {
+	return fmt.Sprintf("released %s; its route to %s is kept and no new molecule is attached", beadID, target)
 }
 
 // releaseStands reports whether a ticket a --reassign released is still free after
@@ -609,7 +610,7 @@ func undeliverableHandoffWarning(querier BeadQuerier, deps SlingDeps, beadID str
 		return "", false
 	}
 	target := agentutil.RoutedToIdentity(&a)
-	claimedByOwnPoolSession := agentutil.IsMultiSessionAgent(&a) && assigneeIsOwnPoolSession(holder.Assignee, target, querier, deps.Store)
+	claimedByOwnPoolSession := agentutil.IsMultiSessionAgent(&a) && assigneeIsOwnPoolSession(deps.Cfg, holder.Assignee, target, querier, deps.Store)
 	if holder.Assignee == target || claimedByOwnPoolSession {
 		return "", false
 	}
@@ -2159,7 +2160,7 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 			}
 			released[child.ID] = true
 			if idempotentChild && !ReassignsPlainRoute(opts) {
-				batchResult.BeadWarnings = append(batchResult.BeadWarnings, releasedKeepingMolecule(child.ID, a))
+				batchResult.BeadWarnings = append(batchResult.BeadWarnings, ReleasedKeptLine(child.ID, a.QualifiedName()))
 				childResult.Skipped = true
 				batchResult.Children = append(batchResult.Children, childResult)
 				idempotent++
@@ -2245,7 +2246,12 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 	}
 
 	for _, child := range batchResult.Children {
-		if child.Failed && released[child.BeadID] && releaseStands(child.BeadID, deps) {
+		if child.Routed || !released[child.BeadID] {
+			continue
+		}
+		if child.Skipped {
+			batchResult.ReleasedKept = append(batchResult.ReleasedKept, child.BeadID)
+		} else if releaseStands(child.BeadID, deps) {
 			batchResult.Released = append(batchResult.Released, child.BeadID)
 		}
 	}
