@@ -528,6 +528,8 @@ func prepareStepInjectionForPrompt(target nudgeTarget, targetID, hookFormat stri
 // SessionStart, it appends a fresh trailing tag and (when recordPending is
 // true) returns an afterDelivery callback that seeds .step.json so the first
 // UserPromptSubmit can confirm the SessionStart copy and skip repeating it.
+// Otherwise a Claude Code SessionStart gets the step's pointer as short too, for
+// the startup mail to go behind.
 func preparePrimeStepInjection(cityPath string, hookContext primeHookContext, recordPending bool) primeHookContextInjection {
 	b := resolveWispStepForInjection(cityPath)
 	if b == nil {
@@ -539,6 +541,9 @@ func preparePrimeStepInjection(cityPath string, hookContext primeHookContext, re
 	}
 	sctx, enabled := resolveInjectShownSessionContext(cityPath, "")
 	if !enabled {
+		if hookTextLimited(cityPath) {
+			defaultOut.short = formatWispStepPointer(b)
+		}
 		return defaultOut
 	}
 	tag, tagHash, ok := newInjectHookTag()

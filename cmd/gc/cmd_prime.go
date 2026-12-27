@@ -298,7 +298,7 @@ func doPrimeWithHookFormatOpts(args []string, stdout, stderr io.Writer, hookMode
 		// Explicit `gc prime` (no --hook) is untouched: a human asking for the
 		// prompt still gets it.
 		if len(args) == 0 && !hookHasManagedIdentity() {
-			writePrimePromptWithFormat(stdout, "", "", "", hookMode, hookFormat, false, "", nil)
+			writePrimePromptWithFormat(stdout, "", "", "", hookMode, hookFormat, false, primeHookContextInjection{})
 			return 0, nil
 		}
 	}
@@ -323,15 +323,15 @@ func doPrimeWithHookFormatOpts(args []string, stdout, stderr io.Writer, hookMode
 			return 1, nil
 		}
 		if hookMode && primeHookSessionStart(hookContext) {
-			writePrimePromptWithFormat(stdout, "", "", "", hookMode, hookFormat, false, "", nil)
+			writePrimePromptWithFormat(stdout, "", "", "", hookMode, hookFormat, false, primeHookContextInjection{})
 			return 0, nil
 		}
 		injection := primeHookContextSuffix("", hookMode, hookContext, stderr, consumeHandoff)
-		writePrimePromptWithFormat(stdout, "", "", defaultPrimePrompt, hookMode, hookFormat, suppressHookPrompt, injection.text, injection.afterDelivery)
+		writePrimePromptWithFormat(stdout, "", "", defaultPrimePrompt, hookMode, hookFormat, suppressHookPrompt, injection)
 		return 0, nil
 	}
 	if hookMode && primeHookSessionStart(hookContext) && !primeHookHasLiveManagedSession(cityPath) {
-		writePrimePromptWithFormat(stdout, "", "", "", hookMode, hookFormat, false, "", nil)
+		writePrimePromptWithFormat(stdout, "", "", "", hookMode, hookFormat, false, primeHookContextInjection{})
 		return 0, nil
 	}
 	if !strictMode && primeHookSessionStart(hookContext) {
@@ -344,7 +344,7 @@ func doPrimeWithHookFormatOpts(args []string, stdout, stderr io.Writer, hookMode
 			return 1, nil
 		}
 		injection := primeHookContextSuffix(cityPath, hookMode, hookContext, stderr, consumeHandoff)
-		writePrimePromptWithFormat(stdout, "", "", defaultPrimePrompt, hookMode, hookFormat, suppressHookPrompt, injection.text, injection.afterDelivery)
+		writePrimePromptWithFormat(stdout, "", "", defaultPrimePrompt, hookMode, hookFormat, suppressHookPrompt, injection)
 		return 0, nil
 	}
 	resolveRigPaths(cityPath, cfg.Rigs)
@@ -464,7 +464,7 @@ func doPrimeWithHookFormatOpts(args []string, stdout, stderr io.Writer, hookMode
 					}
 				}
 				injection := primeHookContextSuffix(cityPath, hookMode, hookContext, stderr, consumeHandoff)
-				writePrimePromptWithFormat(stdout, cityName, ctx.AgentName, prompt, hookMode, hookFormat, suppressHookPrompt, injection.text, injection.afterDelivery)
+				writePrimePromptWithFormat(stdout, cityName, ctx.AgentName, prompt, hookMode, hookFormat, suppressHookPrompt, injection)
 				return 0, budget
 			}
 			// File is present but rendered empty. Treat as a legitimate
@@ -497,7 +497,7 @@ func doPrimeWithHookFormatOpts(args []string, stdout, stderr io.Writer, hookMode
 				if content != "" {
 					content += laneContext
 					injection := primeHookContextSuffix(cityPath, hookMode, hookContext, stderr, consumeHandoff)
-					writePrimePromptWithFormat(stdout, cityName, ctx.AgentName, content, hookMode, hookFormat, suppressHookPrompt, injection.text, injection.afterDelivery)
+					writePrimePromptWithFormat(stdout, cityName, ctx.AgentName, content, hookMode, hookFormat, suppressHookPrompt, injection)
 					return 0, nil
 				}
 			}
@@ -509,7 +509,7 @@ func doPrimeWithHookFormatOpts(args []string, stdout, stderr io.Writer, hookMode
 	// worker prompt — a supported config shape, so the default prompt is
 	// the correct output even under --strict.
 	injection := primeHookContextSuffix(cityPath, hookMode, hookContext, stderr, consumeHandoff)
-	writePrimePromptWithFormat(stdout, cityName, agentName, defaultPrimePrompt+laneContext, hookMode, hookFormat, suppressHookPrompt, injection.text, injection.afterDelivery)
+	writePrimePromptWithFormat(stdout, cityName, agentName, defaultPrimePrompt+laneContext, hookMode, hookFormat, suppressHookPrompt, injection)
 	return 0, nil
 }
 
@@ -685,7 +685,7 @@ func primeHookHasLiveManagedSession(cityPath string) bool {
 	}
 }
 
-func writePrimePromptWithFormat(stdout io.Writer, cityName, agentName, prompt string, hookMode bool, hookFormat string, suppressPrompt bool, hookContextSuffix string, afterDelivery func()) {
+func writePrimePromptWithFormat(stdout io.Writer, cityName, agentName, prompt string, hookMode bool, hookFormat string, suppressPrompt bool, injection primeHookContextInjection) {
 	if hookMode && suppressPrompt {
 		// Managed sessions receive the rendered startup prompt through the
 		// launch payload or nudge path. SessionStart hooks add context only.
@@ -696,19 +696,19 @@ func writePrimePromptWithFormat(stdout io.Writer, cityName, agentName, prompt st
 		// The step reminder is hook-only context, not the startup prompt, so it
 		// survives suppression — managed SessionStart hooks still carry it. Folded
 		// into the single write below to keep exactly one provider hook context.
-		prompt += hookContextSuffix
+		prompt += injection.behind(len(prompt))
 		noteHookOutput(prompt)
 	}
 	if hookMode && hookFormat != "" {
-		if err := writeProviderHookContextForEvent(stdout, hookFormat, "SessionStart", prompt); err == nil && afterDelivery != nil {
+		if err := writeProviderHookContextForEvent(stdout, hookFormat, "SessionStart", prompt); err == nil && injection.afterDelivery != nil {
 			endHookOutput(stdout)
-			afterDelivery()
+			injection.afterDelivery()
 		}
 		return
 	}
-	if _, err := fmt.Fprint(stdout, prompt); err == nil && afterDelivery != nil { //nolint:errcheck // best-effort stdout
+	if _, err := fmt.Fprint(stdout, prompt); err == nil && injection.afterDelivery != nil { //nolint:errcheck // best-effort stdout
 		endHookOutput(stdout)
-		afterDelivery()
+		injection.afterDelivery()
 	}
 }
 
