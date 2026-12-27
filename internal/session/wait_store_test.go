@@ -276,7 +276,7 @@ func TestClearIdleWaitHoldPreservesOtherIntents(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := waitStoreOver(mem).ClearIdleWaitHold(b.ID); err != nil {
+			if _, err := waitStoreOver(mem).ClearIdleWaitHold(b.ID); err != nil {
 				t.Fatal(err)
 			}
 			got, err := mem.Get(b.ID)
@@ -322,10 +322,10 @@ func TestClearIdleWaitHoldRejectsConcurrentSuspension(t *testing.T) {
 	store := &waitHoldConcurrentSuspendStore{MemStore: mem, sessionID: b.ID, suspend: true}
 	front := waitStoreOver(store)
 	var conflict *beads.PreconditionFailedError
-	if err := front.ClearIdleWaitHold(b.ID); !errors.As(err, &conflict) {
+	if _, err := front.ClearIdleWaitHold(b.ID); !errors.As(err, &conflict) {
 		t.Fatalf("want revision conflict, got %v", err)
 	}
-	if err := front.ClearIdleWaitHold(b.ID); err != nil {
+	if _, err := front.ClearIdleWaitHold(b.ID); err != nil {
 		t.Fatal(err)
 	}
 	got, err := mem.Get(b.ID)
@@ -342,7 +342,7 @@ func TestClearIdleWaitHoldRequiresConditionalWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := waitStoreOver(waitHoldUnconditionalStore{Store: mem}).ClearIdleWaitHold(b.ID); !errors.Is(err, beads.ErrConditionalWriteUnsupported) {
+	if _, err := waitStoreOver(waitHoldUnconditionalStore{Store: mem}).ClearIdleWaitHold(b.ID); !errors.Is(err, beads.ErrConditionalWriteUnsupported) {
 		t.Fatalf("want unsupported conditional write, got %v", err)
 	}
 	got, err := mem.Get(b.ID)
