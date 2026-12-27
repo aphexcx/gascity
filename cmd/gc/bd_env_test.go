@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -4642,6 +4643,216 @@ func TestBDCommandRunnerManagedRetry_RetryDelayApplied(t *testing.T) {
 	}
 	if sleepCalled != bdCommandRetryBaseDelay {
 		t.Fatalf("bdCommandRetrySleep called with %v, want %v", sleepCalled, bdCommandRetryBaseDelay)
+	}
+}
+
+// managedDoltOutage stands in for a city whose managed Dolt server refuses
+// connections: every bd run fails with bd's own unreachable text until the
+// store is back, and each recover is counted instead of run.
+type managedDoltOutage struct {
+	cityPath string
+	storeUp  atomic.Bool
+	// recoverWorks brings the store back on the next recover.
+	recoverWorks bool
+	bdRuns       int
+	recovers     int
+	retryWaits   int
+	now          time.Time
+}
+
+func newManagedDoltOutage(t *testing.T) *managedDoltOutage {
+	t.Helper()
+	t.Setenv("GC_BEADS", "bd")
+	o := &managedDoltOutage{cityPath: t.TempDir(), now: time.Unix(1_700_000_000, 0).UTC()}
+
+	origRunner, origRecover := beadsExecCommandRunnerWithEnv, recoverManagedBDCommand
+	origSleep, origNow := bdCommandRetrySleep, providerRecoverNow
+	t.Cleanup(func() {
+		beadsExecCommandRunnerWithEnv, recoverManagedBDCommand = origRunner, origRecover
+		bdCommandRetrySleep, providerRecoverNow = origSleep, origNow
+	})
+	beadsExecCommandRunnerWithEnv = func(map[string]string) beads.CommandRunner {
+		return func(string, string, ...string) ([]byte, error) {
+			o.bdRuns++
+			if !o.storeUp.Load() {
+				return nil, errors.New("Dolt server unreachable at 127.0.0.1:3307: dial tcp 127.0.0.1:3307: connect: connection refused")
+			}
+			return []byte("[]"), nil
+		}
+	}
+	recoverManagedBDCommand = func(string) error {
+		o.recovers++
+		if o.recoverWorks {
+			o.storeUp.Store(true)
+		}
+		return nil
+	}
+	bdCommandRetrySleep = func(time.Duration) { o.retryWaits++ }
+	providerRecoverNow = func() time.Time { return o.now }
+	return o
+}
+
+// run sends one bd command through a runner of its own, so nothing but the
+// city on disk carries over from one command to the next. That is how the
+// reads of separate gc processes meet.
+func (o *managedDoltOutage) run(args ...string) error {
+	runner := bdCommandRunnerWithManagedRetry(o.cityPath, func(string) map[string]string {
+		return map[string]string{"GC_DOLT_PORT": "3307"}
+	})
+	_, err := runner(o.cityPath, "bd", args...)
+	return err
+}
+
+// startOtherRecover takes the city's managed Dolt lifecycle lock, as another
+// process does for the length of its recover.
+func (o *managedDoltOutage) startOtherRecover(t *testing.T) *os.File {
+	t.Helper()
+	layout, err := resolveManagedDoltRuntimeLayoutStrict(o.cityPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := openManagedDoltLifecycleLockAt(layout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if locked, err := tryManagedDoltLifecycleLock(lock); err != nil || !locked {
+		t.Fatalf("taking the lifecycle lock = %t, %v", locked, err)
+	}
+	return lock
+}
+
+// bd gives a --readonly open no circuit breaker, so in an outage every such
+// read comes back unreachable. Their recovers are bounded by the city's
+// recover cooldown, and no read waits for it.
+func TestReadOnlyBdReadsInAnOutageRecoverOncePerCooldown(t *testing.T) {
+	o := newManagedDoltOutage(t)
+	reads := [][]string{
+		{"--readonly", "show", "--json", "gc-1"},
+		{"--readonly", "query", "--json", "ephemeral=true", "--limit", "1"},
+	}
+	const manyReads = 20
+	for i := range manyReads {
+		if err := o.run(reads[i%len(reads)]...); err == nil || !strings.Contains(err.Error(), "connection refused") {
+			t.Fatalf("read %d in the outage = %v, want bd's own transport failure", i, err)
+		}
+		o.now = o.now.Add(time.Second)
+	}
+	if o.recovers != 1 {
+		t.Fatalf("%d read-only reads within one cooldown started %d recovers, want 1", manyReads, o.recovers)
+	}
+	if reserveProviderRecover(o.cityPath) {
+		t.Fatal("the health check could start its own recover inside the cooldown a read holds")
+	}
+
+	// The outage outlives the cooldown: recovery is tried again.
+	o.now = o.now.Add(providerRecoverCooldown())
+	if err := o.run(reads[0]...); err == nil {
+		t.Fatal("read succeeded while the store was still down")
+	}
+	if o.recovers != 2 {
+		t.Fatalf("recovers after the cooldown = %d, want 2", o.recovers)
+	}
+
+	// The store is back while the cooldown still runs: the next read simply works.
+	o.storeUp.Store(true)
+	runs, waits := o.bdRuns, o.retryWaits
+	if err := o.run(reads[0]...); err != nil {
+		t.Fatalf("read after the store came back = %v, want success", err)
+	}
+	if o.bdRuns != runs+1 || o.retryWaits != waits || o.recovers != 2 {
+		t.Fatalf("read after the store came back took %d bd runs, %d waits, %d recovers, want 1, 0, 0",
+			o.bdRuns-runs, o.retryWaits-waits, o.recovers-2)
+	}
+}
+
+func TestReadOnlyBdReadRecoversOnASingleFailure(t *testing.T) {
+	o := newManagedDoltOutage(t)
+	o.recoverWorks = true
+	if err := o.run("--readonly", "show", "--json", "gc-1"); err != nil {
+		t.Fatalf("read across a recovered outage = %v, want the retry's success", err)
+	}
+	if o.recovers != 1 || o.bdRuns != 2 {
+		t.Fatalf("recovers = %d, bd runs = %d, want one recover and one retry", o.recovers, o.bdRuns)
+	}
+}
+
+// A loaded server can miss one dial while it is healthy. The cooldown holds
+// back the recover, not the retry that answers such a read.
+func TestReadOnlyBdReadInsideTheCooldownIsStillRetried(t *testing.T) {
+	o := newManagedDoltOutage(t)
+	if !reserveProviderRecover(o.cityPath) {
+		t.Fatal("a fresh city refused its first recover")
+	}
+	bdCommandRetrySleep = func(time.Duration) { o.storeUp.Store(true) }
+	if err := o.run("--readonly", "show", "--json", "gc-1"); err != nil {
+		t.Fatalf("read across one missed dial = %v, want the retry's success", err)
+	}
+	if o.recovers != 0 || o.bdRuns != 2 {
+		t.Fatalf("recovers = %d, bd runs = %d, want no recover and one retry", o.recovers, o.bdRuns)
+	}
+}
+
+// While another process recovers the store, a read waits for that recover to end
+// and is then answered. It adds no recover of its own.
+func TestReadOnlyBdReadWaitsForARecoverInFlight(t *testing.T) {
+	o := newManagedDoltOutage(t)
+	lock := o.startOtherRecover(t)
+	finished := make(chan struct{})
+	bdCommandRetrySleep = func(time.Duration) {
+		// The other recover ends only once the read is past its own delay.
+		time.AfterFunc(300*time.Millisecond, func() {
+			defer close(finished)
+			o.storeUp.Store(true)
+			releaseManagedDoltLifecycleLock(lock)
+		})
+	}
+	err := o.run("--readonly", "show", "--json", "gc-1")
+	<-finished
+	if err != nil {
+		t.Fatalf("read during another process's recover = %v, want success once it ended", err)
+	}
+	if o.recovers != 0 {
+		t.Fatalf("recovers = %d, want none beside the one in flight", o.recovers)
+	}
+}
+
+// A recover can outlast the wait while the server answers again, for example
+// one whose health check queues behind another writer. The read still gets its
+// retry.
+func TestReadOnlyBdReadIsRetriedWhenTheRecoverOutlastsTheWait(t *testing.T) {
+	o := newManagedDoltOutage(t)
+	origCooldown := providerRecoverCooldown
+	providerRecoverCooldown = func() time.Duration { return 50 * time.Millisecond }
+	t.Cleanup(func() { providerRecoverCooldown = origCooldown })
+	defer releaseManagedDoltLifecycleLock(o.startOtherRecover(t))
+
+	bdCommandRetrySleep = func(time.Duration) { o.storeUp.Store(true) }
+	if err := o.run("--readonly", "show", "--json", "gc-1"); err != nil {
+		t.Fatalf("read of an answering store beside a long recover = %v, want the retry's success", err)
+	}
+	if o.recovers != 0 || o.bdRuns != 2 {
+		t.Fatalf("recovers = %d, bd runs = %d, want no recover and one retry", o.recovers, o.bdRuns)
+	}
+}
+
+// Every other command has bd's own breaker to end its recovers, so the
+// cooldown is neither asked nor taken for it.
+func TestBdCommandsWithABreakerDoNotUseTheRecoverCooldown(t *testing.T) {
+	o := newManagedDoltOutage(t)
+	for _, args := range [][]string{
+		{"show", "--json", "gc-1"},
+		{"list", "--json", "--limit", "0"},
+		{"update", "gc-1", "--title", "--readonly"},
+	} {
+		if err := o.run(args...); err == nil {
+			t.Fatalf("bd %v succeeded in the outage", args)
+		}
+	}
+	if o.recovers != 3 {
+		t.Fatalf("recovers = %d, want one for each of the 3 commands", o.recovers)
+	}
+	if !reserveProviderRecover(o.cityPath) {
+		t.Fatal("a command with a breaker took the recover cooldown")
 	}
 }
 
