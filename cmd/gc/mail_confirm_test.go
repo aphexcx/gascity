@@ -696,6 +696,201 @@ func TestDispatchTickAsksTheTurnOfMailItStores(t *testing.T) {
 	})
 }
 
+// ticketMailRoads are the three ways mail gets to the holder of a ticket and not
+// to a reader it names. Each runs in a city that has the ended session
+// sess-old, whose last ticket is ticketID, and returns what its sender reads.
+var ticketMailRoads = map[string]func(t *testing.T, env *commentNoticeTestEnv, ticketID string) string{
+	"sent to the ticket": func(_ *testing.T, _ *commentNoticeTestEnv, ticketID string) string {
+		_, stderr, _ := runMailTestCommand("mail", "send", "--ticket", ticketID, "-s", "ruling", "-m", "adjust the plan")
+		return stderr
+	},
+	"sent to a reader that has ended": func(*testing.T, *commentNoticeTestEnv, string) string {
+		_, stderr, _ := runMailTestCommand("mail", "send", "sess-old", "-s", "ruling", "-m", "adjust the plan")
+		return stderr
+	},
+	"a reply to a sender that has ended": func(t *testing.T, env *commentNoticeTestEnv, ticketID string) string {
+		env.addMail(t, "gc-70", "question", "sess-old", "sess-caller", map[string]string{"mail.sender_session": "sess-old", "mail.sender_ticket": ticketID})
+		_, stderr, _ := runMailTestCommand("mail", "reply", "gc-70", "-s", "ruling", "-m", "adjust the plan")
+		return stderr
+	},
+	"passed on by the dispatch check": func(t *testing.T, env *commentNoticeTestEnv, ticketID string) string {
+		env.addMail(t, "gc-70", "ruling", "sess-caller", "sess-old", map[string]string{
+			"mail.notify": "true", "mail.sender_session": "sess-caller", "mail.reader_session": "sess-old", "mail.reader_ticket": ticketID, "mail.sent_at": "2026-12-10T03:42:00Z",
+		})
+		_, stderr, code := runMailTestCommand("dispatch", "tick")
+		if code != 0 {
+			t.Fatalf("dispatch tick = %d; stderr=%q", code, stderr)
+		}
+		for _, m := range env.messageBeads(t) {
+			if strings.HasPrefix(m.Title, "RETURNED ") {
+				return m.Description
+			}
+		}
+		return stderr
+	},
+}
+
+// addMail stores an open message.
+func (e *commentNoticeTestEnv) addMail(t *testing.T, id, subject, from, to string, metadata map[string]string) {
+	t.Helper()
+	state := e.loadState(t)
+	state.Beads[id] = testFakeBdRecord{
+		ID: id, Title: subject, Status: "open", IssueType: "message", From: from, Assignee: to, Description: "adjust the plan",
+		CreatedAt: "2026-12-10T03:42:00Z", UpdatedAt: "2026-12-10T03:42:00Z", Labels: []string{"thread:thread-70"}, Metadata: metadata,
+	}
+	writeFakeBdState(t, e.statePath, state)
+}
+
+// readyForTicketMail gives a city the sessions ticketMailRoads needs and makes the
+// rest of the test run as sess-caller.
+func (e *commentNoticeTestEnv) readyForTicketMail(t *testing.T, ticketID string) {
+	t.Helper()
+	state := e.loadState(t)
+	old := makeFakeSessionRecord("sess-old", "old", "worker", "closed", ticketID)
+	old.Status = "closed"
+	state.Beads["sess-old"] = old
+	state.Beads["sess-caller"] = makeFakeSessionRecord("sess-caller", "asker", "reviewer", "active", "")
+	writeFakeBdState(t, e.statePath, state)
+	t.Setenv("GC_SESSION_ID", "sess-caller")
+	t.Setenv("GC_ALIAS", "asker")
+	t.Setenv("GC_AGENT", "asker")
+}
+
+// mailFor returns the open mail of a session.
+func (e *commentNoticeTestEnv) mailFor(t *testing.T, sessionID string) []testFakeBdRecord {
+	t.Helper()
+	return slices.DeleteFunc(e.messageBeads(t), func(m testFakeBdRecord) bool {
+		return m.Status != "open" || (m.Assignee != sessionID && m.Metadata["mail.to_session_id"] != sessionID && m.Metadata["mail.reader_session"] != sessionID)
+	})
+}
+
+// TestMailForAnotherCitysTicketStaysAway sends mail by a ticket that another city's
+// session holds under a name a session of this city has too.
+func TestMailForAnotherCitysTicketStaysAway(t *testing.T) {
+	ticket := func(session string, labels ...string) testFakeBdRecord {
+		rec := makeFakeWorkRecord("t-far", "in_progress", "worker", session)
+		rec.Labels = labels
+		return rec
+	}
+	sharedRig := func(rec testFakeBdRecord, identity string) func(*testing.T) *commentNoticeTestEnv {
+		return func(t *testing.T) *commentNoticeTestEnv {
+			near, _, _ := setupSharedRig(t, rec)
+			if identity != "" {
+				near.setIdentity(t, identity)
+			}
+			return near
+		}
+	}
+	for name, setup := range map[string]func(*testing.T) *commentNoticeTestEnv{
+		"claimed by a session of the other city":   sharedRig(ticket("sess-worker"), ""),
+		"with the other city's owner label":        sharedRig(ticket("", "owner:far"), "near"),
+		"with an owner label, a city without name": sharedRig(ticket("", "owner:far"), ""),
+		"found by a prefix route": func(t *testing.T) *commentNoticeTestEnv {
+			near, far := setupHandClaimedElsewhere(t)
+			near.routeTo(t, far.cityDir)
+			return near
+		},
+		"found by a route, with the session that claimed it": func(t *testing.T) *commentNoticeTestEnv {
+			near, far := setupHandClaimedElsewhere(t)
+			near.routeTo(t, far.cityDir)
+			state := far.loadState(t)
+			state.Beads["t-far"].Metadata[beadmeta.SessionIDMetadataKey] = "sess-worker"
+			writeFakeBdState(t, far.statePath, state)
+			return near
+		},
+	} {
+		for road, send := range ticketMailRoads {
+			t.Run(name+"/"+road, func(t *testing.T) {
+				near := setup(t)
+				near.readyForTicketMail(t, "t-far")
+				said := send(t, near, "t-far")
+				if got := near.mailFor(t, "sess-near-worker"); len(got) != 0 {
+					t.Errorf("this city's session of that name got %+v", got)
+				}
+				if !strings.Contains(said, "t-far may be held in another city") {
+					t.Errorf("the sender reads %q, want that the ticket may be held in another city", said)
+				}
+			})
+		}
+	}
+}
+
+// TestMailForATicketOfThisCityReachesItsHolder keeps the three roads open.
+func TestMailForATicketOfThisCityReachesItsHolder(t *testing.T) {
+	inRig := func(rec testFakeBdRecord, identity string) func(*testing.T) *commentNoticeTestEnv {
+		return func(t *testing.T) *commentNoticeTestEnv {
+			near, _, _ := setupSharedRig(t, rec)
+			if identity != "" {
+				near.setIdentity(t, identity)
+			}
+			return near
+		}
+	}
+	labeled := makeFakeWorkRecord("t-1", "in_progress", "worker", "")
+	labeled.Labels = []string{"owner:near"}
+	for name, tc := range map[string]struct {
+		setup          func(*testing.T) *commentNoticeTestEnv
+		ticket, holder string
+	}{
+		"claimed by a session here": {inRig(makeFakeWorkRecord("t-1", "in_progress", "worker", "sess-near-worker"), ""), "t-1", "sess-near-worker"},
+		"claimed by hand in a rig":  {inRig(makeFakeWorkRecord("t-1", "in_progress", "worker", ""), ""), "t-1", "sess-near-worker"},
+		"with its own owner label":  {inRig(labeled, "near"), "t-1", "sess-near-worker"},
+		"in its own ledger":         {func(t *testing.T) *commentNoticeTestEnv { return setupHandClaimedHere(t) }, "t-here", "sess-worker"},
+		"in a rig a route leads to": {setupOwnRigByRoute, "t-rig", "sess-worker"},
+	} {
+		for road, send := range ticketMailRoads {
+			t.Run(name+"/"+road, func(t *testing.T) {
+				env := tc.setup(t)
+				env.readyForTicketMail(t, tc.ticket)
+				said := send(t, env, tc.ticket)
+				if got := env.mailFor(t, tc.holder); len(got) != 1 {
+					t.Errorf("mail for the holder = %+v, want one; the sender reads %q", got, said)
+				}
+			})
+		}
+	}
+}
+
+// TestTicketIsThisCitysThoughOneStoreDoesNotAnswer has the city's own store fail
+// while the rig that has the ticket answers.
+func TestTicketIsThisCitysThoughOneStoreDoesNotAnswer(t *testing.T) {
+	env := setupOwnRigByRoute(t)
+	cfg, err := loadCityConfig(env.cityDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := openMailTestStore(t, env.cityDir)
+	ticket, err := store.Get("t-rig")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BD_TEST_FAIL", "list-ids in "+filepath.Base(env.cityDir))
+	if why, err := outsideCityStores(cfg, env.cityDir, store, nil)(ticket); why != "" || err != nil {
+		t.Errorf("outside = %q, %v; want the ticket known to be this city's", why, err)
+	}
+}
+
+// TestMailWaitsWhileItsTicketsCityIsUnknown takes away what says where a ticket
+// lies. The check must not take that for a ticket nobody holds.
+func TestMailWaitsWhileItsTicketsCityIsUnknown(t *testing.T) {
+	for road, send := range ticketMailRoads {
+		t.Run(road, func(t *testing.T) {
+			env := setupHandClaimedHere(t)
+			env.readyForTicketMail(t, "t-here")
+			t.Setenv("BD_TEST_FAIL", "list-ids")
+			said := send(t, env, "t-here")
+			if strings.Contains(said, "another city") || !strings.Contains(said, "injected failure: list-ids") {
+				t.Errorf("the sender reads %q, want the fault", said)
+			}
+			for _, m := range env.messageBeads(t) {
+				if m.ID != "gc-70" || m.Status != "open" {
+					t.Errorf("message %s (%s, %s) while it is not known who holds the ticket; want the original alone, open", m.ID, m.Title, m.Status)
+				}
+			}
+		})
+	}
+}
+
 // A graph step's ticket lives in the store of its class on a split city. The
 // stores of the rigs being open already changes nothing about that.
 func TestDispatchTickForwardsMailForATicketInAnyStore(t *testing.T) {

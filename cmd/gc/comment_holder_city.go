@@ -25,7 +25,7 @@ type heldElsewhereError struct {
 }
 
 func (e *heldElsewhereError) Error() string {
-	return fmt.Sprintf("%s may be held in another city: %s. Nobody was sent a notice; tell its holder in that city", e.ticketID, e.why)
+	return fmt.Sprintf("%s may be held in another city: %s", e.ticketID, e.why)
 }
 
 // ticketCity decides whether the holder of a ticket is to be looked for among
@@ -213,6 +213,16 @@ func bdSelectorsNameStore(selectors []string) (store, database bool) {
 	return directory || database, database
 }
 
+// noNoticeElsewhere tells a commenter what a *heldElsewhereError means for its
+// comment, and returns any other error as it is.
+func noNoticeElsewhere(err error) error {
+	var elsewhere *heldElsewhereError
+	if errors.As(err, &elsewhere) {
+		return fmt.Errorf("%w. Nobody was sent a notice; tell its holder in that city", err)
+	}
+	return err
+}
+
 // holders returns the live sessions of this city that hold a ticket, and a
 // *heldElsewhereError when the ticket is not known to be this city's.
 func (l *commentLedger) holders(front *sessionpkg.Store, ticket beads.Bead) ([]sessionpkg.Info, error) {
@@ -221,7 +231,7 @@ func (l *commentLedger) holders(front *sessionpkg.Store, ticket beads.Bead) ([]s
 		return nil, err
 	}
 	if err := l.city.check(front, ticket, holders...); err != nil {
-		return nil, err
+		return nil, noNoticeElsewhere(err)
 	}
 	return holders, nil
 }

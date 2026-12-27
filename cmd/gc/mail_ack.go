@@ -729,34 +729,34 @@ func formatEndedTimestamp(info sessionpkg.Info) string {
 // be in a rig that is suspended or did not open, so that rig is asked last.
 //
 // found is false only when no store has the ticket. A store that could not be
-// read leaves that open, and is an error.
-func lookupTicketBead(cfg *config.City, cityPath string, cityStore beads.Store, rigStores map[string]beads.Store, ticketID string) (ticket beads.Bead, found bool, err error) {
+// read leaves that open, and is an error. bound says that a class binding has it.
+func lookupTicketBead(cfg *config.City, cityPath string, cityStore beads.Store, rigStores map[string]beads.Store, ticketID string) (ticket beads.Bead, found, bound bool, err error) {
 	ticketID = strings.TrimSpace(ticketID)
 	if ticketID == "" {
-		return beads.Bead{}, false, nil
+		return beads.Bead{}, false, false, nil
 	}
 	if cityPath != "" {
 		owner, bound, err := cliByIDBindingOwner(cityPath, ticketID)
 		if err != nil {
-			return beads.Bead{}, false, err
+			return beads.Bead{}, false, false, err
 		}
 		if bound {
 			b, err := beadForOwner(owner, ticketID)
-			return b, err == nil, err
+			return b, err == nil, true, err
 		}
 	}
 	var unread error
 	for _, ws := range collectDispatchWorkStores(cityStore, rigStores) {
 		b, err := ws.Get(ticketID)
 		if err == nil {
-			return b, true, nil
+			return b, true, false, nil
 		}
 		if !errors.Is(err, beads.ErrNotFound) {
 			unread = errors.Join(unread, err)
 		}
 	}
 	if unread != nil || cfg == nil || cityPath == "" {
-		return beads.Bead{}, false, unread
+		return beads.Bead{}, false, false, unread
 	}
 	resolveRigPaths(cityPath, cfg.Rigs)
 	var opened []beads.Store
@@ -776,9 +776,33 @@ func lookupTicketBead(cfg *config.City, cityPath string, cityStore beads.Store, 
 		ticket, err = owner.Get(ticketID)
 	}
 	if errors.Is(err, beads.ErrNotFound) {
-		return beads.Bead{}, false, nil
+		return beads.Bead{}, false, false, nil
 	}
-	return ticket, err == nil, err
+	return ticket, err == nil, false, err
+}
+
+// outsideCityStores is ticketCity's outside for a ticket read from the city's own
+// stores: any of them answers for a ticket of another city that a prefix route
+// leads to.
+func outsideCityStores(cfg *config.City, cityPath string, cityStore beads.Store, rigStores map[string]beads.Store) func(beads.Bead) (string, error) {
+	return func(ticket beads.Bead) (string, error) {
+		var unread error
+		for _, ws := range collectDispatchWorkStores(cityStore, rigStores) {
+			here, err := storeHolds(ws, ticket)
+			if here {
+				return "", nil
+			}
+			unread = errors.Join(unread, err)
+		}
+		here, err := cityStoreHolds(cityPath, cfg, ticket)
+		if here {
+			return "", nil
+		}
+		if err = errors.Join(unread, err); err != nil {
+			return "", err
+		}
+		return reachedByRoute, nil
+	}
 }
 
 // findLiveHolderForTicket finds a live session currently holding ticketID in
@@ -786,7 +810,9 @@ func lookupTicketBead(cfg *config.City, cityPath string, cityStore beads.Store, 
 // The ticket's own record says who holds it (ticketHoldersAmong). A session's note
 // of its last claim is not asked: it outlives a release and the end of the work,
 // and a claim made without gc leaves none. An error means the ticket or the
-// sessions could not be read, which is not the same as nobody holding it.
+// sessions could not be read, which is not the same as nobody holding it, or it is
+// a *heldElsewhereError: the ticket is not known to be this city's, so whoever has
+// its assignee's name here does not hold it.
 func findLiveHolderForTicket(
 	cfg *config.City,
 	cityPath string,
@@ -800,7 +826,7 @@ func findLiveHolderForTicket(
 	if ticketID == "" || sessStore == nil {
 		return sessionpkg.Info{}, false, false, nil
 	}
-	ticket, ok, err := lookupTicketBead(cfg, cityPath, cityStore, rigStores, ticketID)
+	ticket, ok, bound, err := lookupTicketBead(cfg, cityPath, cityStore, rigStores, ticketID)
 	if err != nil {
 		return sessionpkg.Info{}, false, false, fmt.Errorf("reading ticket %s: %w", ticketID, err)
 	}
@@ -813,13 +839,25 @@ func findLiveHolderForTicket(
 	if !strings.EqualFold(strings.TrimSpace(ticket.Status), "in_progress") {
 		return sessionpkg.Info{}, false, false, nil
 	}
+	if strings.TrimSpace(ticket.Assignee) == "" {
+		return sessionpkg.Info{}, false, false, nil
+	}
+	city := &ticketCity{cfg: cfg, outside: outsideCityStores(cfg, cityPath, cityStore, rigStores)}
+	if bound {
+		city.outside = func(beads.Bead) (string, error) { return "", nil }
+	}
+	front := sessionFrontDoor(sessStore)
 	if sessions == nil {
-		sessions, err = sessionFrontDoor(sessStore).List("", "")
+		sessions, err = front.List("", "")
 		if err != nil {
 			return sessionpkg.Info{}, false, false, fmt.Errorf("listing the sessions: %w", err)
 		}
 	}
-	for _, s := range ticketHoldersAmong(sessions, ticket) {
+	holders := ticketHoldersAmong(sessions, ticket)
+	if err := city.check(front, ticket, holders...); err != nil {
+		return sessionpkg.Info{}, false, false, err
+	}
+	for _, s := range holders {
 		if excludeSessionID != "" && s.ID == excludeSessionID {
 			continue
 		}
@@ -939,7 +977,10 @@ func (s *mailSendConfirmState) redirectToTicketHolder(cityPath string, cfg *conf
 		return fmt.Sprintf("not sent: %s ended %s and held no ticket", ended.ID, endedAt)
 	}
 	holder, held, closed, err := findLiveHolderForTicket(cfg, cityPath, cityStore, sessStore, nil, nil, ticket, s.senderSessionID)
+	var elsewhere *heldElsewhereError
 	switch {
+	case errors.As(err, &elsewhere):
+		return fmt.Sprintf("not sent: %s ended %s, and its ticket %v", ended.ID, endedAt, elsewhere)
 	case err != nil:
 		return fmt.Sprintf("not sent: %s ended %s, and the holder of its ticket could not be looked up: %v", ended.ID, endedAt, err)
 	case closed:
@@ -1140,7 +1181,10 @@ func cmdMailSendByTicket(args []string, notify bool, from, ticketID, subject, me
 	holder, found, closed, err := findLiveHolderForTicket(cfg, cityPath, cityStore, sessStore, nil, nil, ticketID, "")
 	if !found {
 		var msg string
+		var elsewhere *heldElsewhereError
 		switch {
+		case errors.As(err, &elsewhere):
+			msg = fmt.Sprintf("not sent: ticket %v", elsewhere)
 		case err != nil:
 			msg = fmt.Sprintf("not sent: the holder of ticket %s could not be looked up: %v", ticketID, err)
 		case closed:
