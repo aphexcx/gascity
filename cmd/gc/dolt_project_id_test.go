@@ -140,7 +140,7 @@ func startPasswordedDoltServer(t *testing.T, repoDir string, setupQueries ...str
 	t.Setenv("GC_DOLT_PASSWORD", "secret")
 	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
-		if err := managedDoltQueryProbeDirect("127.0.0.1", fmt.Sprintf("%d", port), "root"); err == nil {
+		if err := managedDoltQueryProbeDirect("127.0.0.1", fmt.Sprintf("%d", port), "root", managedDoltSQLCommandTimeout); err == nil {
 			cleanup := func() {
 				if cmd.Process != nil {
 					_ = cmd.Process.Kill()
@@ -174,7 +174,7 @@ func TestManagedDoltHealthCheckWithPasswordUsesDirectHelpersAgainstRealServer(t 
 	_, port, _, cleanup := startPasswordedDoltServer(t, "")
 	defer cleanup()
 
-	report, err := managedDoltHealthCheck("0.0.0.0", fmt.Sprintf("%d", port), "root", true, true)
+	report, err := managedDoltHealthCheck("0.0.0.0", fmt.Sprintf("%d", port), "root", true)
 	if err != nil {
 		t.Fatalf("managedDoltHealthCheck() error = %v", err)
 	}

@@ -1,6 +1,7 @@
 package convergence
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 )
@@ -42,41 +43,48 @@ type CreateResult struct {
 	FirstWispID string
 }
 
+// Validate returns the error CreateHandler refuses p with before it creates
+// anything, or nil.
+func (p CreateParams) Validate() error {
+	if p.Formula == "" {
+		return fmt.Errorf("formula is required")
+	}
+	if p.Target == "" {
+		return fmt.Errorf("target is required")
+	}
+	if p.MaxIterations <= 0 {
+		return fmt.Errorf("max_iterations must be positive")
+	}
+	if _, err := ParseGateConfig(map[string]string{
+		FieldGateMode:          cmp.Or(p.GateMode, GateModeManual),
+		FieldGateCondition:     p.GateCondition,
+		FieldGateTimeout:       p.GateTimeout,
+		FieldGateTimeoutAction: p.GateTimeoutAction,
+	}); err != nil {
+		return err
+	}
+	_, err := p.triggerConfig()
+	return err
+}
+
+func (p CreateParams) triggerConfig() (TriggerConfig, error) {
+	return ParseTriggerConfig(map[string]string{
+		FieldTrigger:          p.Trigger,
+		FieldTriggerCondition: p.TriggerCondition,
+	})
+}
+
 // CreateHandler creates a new convergence loop: root bead, metadata, first
 // wisp, and ConvergenceCreated event.
 //
 // Callers are responsible for concurrency/deadlock checks
 // (CheckConcurrencyLimits, CheckNestedConvergence) BEFORE calling this.
 func (h *Handler) CreateHandler(_ context.Context, params CreateParams) (CreateResult, error) {
-	if params.Formula == "" {
-		return CreateResult{}, fmt.Errorf("formula is required")
-	}
-	if params.Target == "" {
-		return CreateResult{}, fmt.Errorf("target is required")
-	}
-	if params.MaxIterations <= 0 {
-		return CreateResult{}, fmt.Errorf("max_iterations must be positive")
-	}
-	if params.GateMode == "" {
-		params.GateMode = GateModeManual
-	}
-
-	// Validate gate config before creating any state.
-	gateMeta := map[string]string{
-		FieldGateMode:          params.GateMode,
-		FieldGateCondition:     params.GateCondition,
-		FieldGateTimeout:       params.GateTimeout,
-		FieldGateTimeoutAction: params.GateTimeoutAction,
-	}
-	if _, err := ParseGateConfig(gateMeta); err != nil {
+	if err := params.Validate(); err != nil {
 		return CreateResult{}, err
 	}
-
-	// Validate trigger config before creating any state.
-	triggerConfig, err := ParseTriggerConfig(map[string]string{
-		FieldTrigger:          params.Trigger,
-		FieldTriggerCondition: params.TriggerCondition,
-	})
+	params.GateMode = cmp.Or(params.GateMode, GateModeManual)
+	triggerConfig, err := params.triggerConfig()
 	if err != nil {
 		return CreateResult{}, err
 	}
