@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -224,7 +225,14 @@ func (s *Server) execSling(ctx context.Context, body slingBody, _ string) (*slin
 	// the caller gets the batch result (as gc sling prints it) rather than a
 	// bare error; a source-workflow conflict keeps its dedicated 409.
 	partial := false
+	var released []string
+	for _, id := range result.Released {
+		released = append(released, sling.ReleasedLine(id))
+	}
 	if err != nil {
+		if len(released) > 0 {
+			err = fmt.Errorf("%w; %s", err, strings.Join(released, "; "))
+		}
 		var conflictErr *sourceworkflow.ConflictError
 		if errors.As(err, &conflictErr) {
 			return nil, http.StatusConflict, "conflict", err.Error(), conflictErr
@@ -252,13 +260,13 @@ func (s *Server) execSling(ctx context.Context, body slingBody, _ string) (*slin
 		return nil, http.StatusBadRequest, "invalid", err.Error(), nil
 	}
 
-	// Surface both the domain's non-fatal metadata errors and the tolerated
-	// source-workflow scan warnings to the caller. The scan messages reach only
-	// the server log otherwise, leaving a remote caller blind to degraded
-	// cross-store conflict coverage.
+	// Surface the domain's non-fatal metadata errors, the tolerated
+	// source-workflow scan warnings and the released children to the caller.
+	// The scan messages reach only the server log otherwise, leaving a remote
+	// caller blind to degraded cross-store conflict coverage.
 	warnings := result.MetadataErrors
-	if len(sourceWorkflowScanMessages) > 0 {
-		warnings = append(append([]string(nil), result.MetadataErrors...), sourceWorkflowScanMessages...)
+	if len(sourceWorkflowScanMessages) > 0 || len(released) > 0 {
+		warnings = slices.Concat(result.MetadataErrors, sourceWorkflowScanMessages, released)
 	}
 	resp := &slingResponse{
 		Status:     SlingStatusSlung,

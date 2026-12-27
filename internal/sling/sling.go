@@ -59,7 +59,9 @@ type SlingOpts struct {
 	Force         bool
 	DryRun        bool
 	// Reassign releases held work before routing: it clears the assignee,
-	// reopens deferred or blocked beads, and clears prior work outcomes.
+	// reopens deferred or blocked beads, and clears a park and the ended run's
+	// record (RunRecordMetadataKeys), whose old values it keeps in
+	// beadmeta.ReassignLogMetadataKey.
 	// An in_progress claim must be released by its owner first.
 	Reassign bool
 	// InlineText is set only by the CLI path for ad-hoc task text. API
@@ -234,6 +236,7 @@ type SlingResult struct {
 	AutoBurned     []string // IDs of auto-burned stale molecules
 	MetadataErrors []string // non-fatal metadata write failures
 	BeadWarnings   []string // pre-flight bead state warnings
+	Released       []string // tickets a --reassign released although their sling then failed
 	Deprecations   []string // deprecated formula constructs (graph.v2 issue alias)
 
 	// Batch fields (populated by DoSlingBatch).
@@ -309,7 +312,7 @@ type FormulaOpts struct {
 	// formula paths honor the wire no_convoy/owned fields.
 	NoConvoy bool
 	Owned    bool
-	// Reassign clears any existing human assignee before routing. Meaningful
+	// Reassign releases held work before routing, as SlingOpts.Reassign. Meaningful
 	// on AttachFormula (an existing bead may be claimed, and the attach route
 	// is !IsFormula); a guaranteed no-op on a fresh LaunchFormula, whose
 	// IsFormula route is skipped by shouldReopenForReassign so the formula name
