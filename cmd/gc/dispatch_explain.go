@@ -327,12 +327,12 @@ func describeGoneHolder(in dispatchExplainInput, holder sessionpkg.Info, found b
 // holder only when its record names this ticket, with one exception: gc keeps the
 // sessions it starts for a rig in the city's store, so one of those is taken for
 // the holder of a rig's ticket when the rig's store has no session of that id and
-// had none.
+// had none. Of two sessions of one id the ticket means the one whose name it records.
 func (in dispatchExplainInput) findHolder(sessions []dispatchSession, key string) (dispatchSession, dispatchClaim, bool) {
 	home := in.home()
 	var own, others []dispatchSession
 	for _, s := range sessions {
-		if !dispatchSessionAnswersTo(s.Info, key) {
+		if !dispatchSessionAnswersTo(s.Info, key) || in.namesOther(in.Bead, s) {
 			continue
 		}
 		if s.scope == "" || dispatchHome(s.scope) == home {
@@ -360,7 +360,7 @@ func (in dispatchExplainInput) findHolder(sessions []dispatchSession, key string
 	if i < 0 {
 		return dispatchSession{}, dispatchClaim{}, false
 	}
-	if dispatchStoreHasSession(in.WorkStore, key) { // it has ended
+	if in.meansItsOwn(dispatchLookup{work: in.Bead, home: home}, others[i]) { // that one has ended
 		return dispatchSession{}, dispatchClaim{}, false
 	}
 	return others[i], claims[i], true
@@ -870,9 +870,12 @@ func detectWorkspaceBoundSession(in dispatchExplainInput, s dispatchSession, cur
 // confirm = "on" only.
 func dispatchNotReadyCause(in dispatchExplainInput, b beads.Bead, now time.Time) (string, error) {
 	reader := in.readyReader()
-	blocker, err := dispatchBlockedBy(in, reader, b, now)
-	if blocker == "" && in.BeforeRoute {
-		blocker, err = slingRefusedByEdge(in, reader, b), nil
+	var blocker string
+	var err error
+	if in.BeforeRoute {
+		blocker = slingRefusedByEdge(in, reader, b)
+	} else {
+		blocker, err = dispatchBlockedBy(in, reader, b, now)
 	}
 	if err != nil {
 		return "", err

@@ -122,6 +122,19 @@ type bdReadyProjectionRow struct {
 }
 
 func (s *BdStore) enrichReadyProjectionForCache(items []Bead) ([]Bead, error) {
+	return s.enrichReadyProjection(items, plainBdArgs)
+}
+
+// readBlockedVerdict fills the column as the cache's enrichment does, by reads that
+// open the store for reading alone.
+func (s *BdStore) readBlockedVerdict(items []Bead) ([]Bead, error) {
+	return s.enrichReadyProjection(items, s.readOnlyArgs)
+}
+
+func plainBdArgs(args ...string) []string { return args }
+
+// enrichReadyProjection asks bd with the arguments that bdArgs makes of each call.
+func (s *BdStore) enrichReadyProjection(items []Bead, bdArgs func(...string) []string) ([]Bead, error) {
 	if len(items) == 0 {
 		return items, nil
 	}
@@ -154,7 +167,7 @@ func (s *BdStore) enrichReadyProjectionForCache(items []Bead) ([]Bead, error) {
 		return items, nil
 	}
 
-	projection, err := s.fetchReadyProjection(door, ids)
+	projection, err := s.fetchReadyProjection(door, ids, bdArgs)
 	if err != nil {
 		return items, err
 	}
@@ -396,7 +409,7 @@ func (s *BdStore) latchReadyProjectionUnsupported(cause error) {
 	s.disableReadyProjectionLocked(cause)
 }
 
-func (s *BdStore) fetchReadyProjection(door readyProjectionDoor, ids []string) (map[string]bool, error) {
+func (s *BdStore) fetchReadyProjection(door readyProjectionDoor, ids []string, bdArgs func(...string) []string) (map[string]bool, error) {
 	wanted := make(map[string]struct{}, len(ids))
 	for _, id := range ids {
 		if id == "" {
@@ -429,7 +442,7 @@ func (s *BdStore) fetchReadyProjection(door readyProjectionDoor, ids []string) (
 	}
 
 	if door == readyProjectionDoorBlocked {
-		return s.projectViaBlockedDoor(wanted, nil)
+		return s.projectViaBlockedDoor(wanted, nil, bdArgs)
 	}
 	result := make(map[string]bool, len(wanted))
 
@@ -441,7 +454,7 @@ func (s *BdStore) fetchReadyProjection(door readyProjectionDoor, ids []string) (
 	// this fetch drops out of the projection; the reconciler preserves its last
 	// cached is_blocked (preserveCachedReadyProjectionLocked) so the absence
 	// does not flap a spurious bead.updated.
-	out, err := s.runner(s.dir, "bd", "sql", readyProjectionSQL(), "--json")
+	out, err := s.runner(s.dir, "bd", bdArgs("sql", readyProjectionSQL(), "--json")...)
 	if err != nil {
 		if isBdSQLUnsupportedInEmbeddedMode(err) {
 			// Belt-and-braces to the backend gate: a scope whose metadata does
@@ -457,7 +470,7 @@ func (s *BdStore) fetchReadyProjection(door readyProjectionDoor, ids []string) (
 			// re-spent this failing 6-16s subprocess on every prime and every
 			// reconcile, indefinitely.
 			s.switchToBlockedDoor()
-			return s.projectViaBlockedDoor(wanted, err)
+			return s.projectViaBlockedDoor(wanted, err, bdArgs)
 		}
 		return nil, fmt.Errorf("bd sql ready projection: %w", err)
 	}
@@ -499,8 +512,8 @@ func readyProjectionSQL() string {
 // once instead of one. A caller that arrived here from the backend gate passes
 // nil and the gate's reason is read back below — on the failure path only, so
 // the healthy path costs no metadata read per cycle.
-func (s *BdStore) projectViaBlockedDoor(wanted map[string]struct{}, withheld error) (map[string]bool, error) {
-	projection, err := s.fetchReadyProjectionViaBlocked(wanted)
+func (s *BdStore) projectViaBlockedDoor(wanted map[string]struct{}, withheld error, bdArgs func(...string) []string) (map[string]bool, error) {
+	projection, err := s.fetchReadyProjectionViaBlocked(wanted, bdArgs)
 	if err == nil {
 		return projection, nil
 	}
@@ -603,8 +616,8 @@ type bdBlockedRow struct {
 // live: 2.9s, against a `bd sql` that costs 6.5s there and then fails. What it
 // buys is every readiness read between reconciles, which today each spend a
 // live `bd ready` at ~2.5-4.4s.
-func (s *BdStore) fetchReadyProjectionViaBlocked(wanted map[string]struct{}) (map[string]bool, error) {
-	out, err := s.runner(s.dir, "bd", "blocked", "--json")
+func (s *BdStore) fetchReadyProjectionViaBlocked(wanted map[string]struct{}, bdArgs func(...string) []string) (map[string]bool, error) {
+	out, err := s.runner(s.dir, "bd", bdArgs("blocked", "--json")...)
 	if err != nil {
 		return nil, fmt.Errorf("bd blocked ready projection: %w", err)
 	}

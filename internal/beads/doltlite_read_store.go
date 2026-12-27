@@ -832,6 +832,14 @@ func (s *DoltliteReadStore) enrichReadyProjectionForCache(items []Bead) ([]Bead,
 	return items, nil
 }
 
+// readBlockedVerdict and the two reads below keep the embedded BdStore from judging
+// by bd's rule: this store's own Ready goes by the status of an edge's target alone.
+func (s *DoltliteReadStore) readBlockedVerdict(items []Bead) ([]Bead, error) { return items, nil }
+
+func (s *DoltliteReadStore) edgeRowsByID([]string) ([]edgeRow, error) { return nil, nil }
+
+func (s *DoltliteReadStore) edgeRowsOfChildren(string) ([]edgeRow, error) { return nil, nil }
+
 func (s *DoltliteReadStore) queryDeps(where, value string) ([]Dep, error) {
 	var deps []Dep
 	for _, table := range []string{"dependencies", "wisp_dependencies"} {

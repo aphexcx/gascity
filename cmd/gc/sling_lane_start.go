@@ -180,13 +180,23 @@ func laneShapeOf(cfg *config.City, template config.Agent, assignedTo string, own
 	return shape
 }
 
+// ownNameAlone reports whether the route is a named session's own name, and that
+// session is the lane's one seat.
+func (s laneShape) ownNameAlone() bool {
+	return s.counted && s.slots == 0 && len(s.named) == 1 && s.named[0] == s.route
+}
+
 // serves reports whether an open session of the template takes the work of the
 // lane or holds a place of it. An always-on named session that is no seat does
 // neither. An on-demand one takes only what is routed to its own name; but in a
-// one-session lane its session holds the one place.
+// one-session lane its session holds the one place. Where the session of the route's
+// own name is the only seat, no record under another name or none serves: the work query
+// gives the route to nobody else (its self-route rule).
 func (s laneShape) serves(info session.Info) bool {
 	identity := namedSessionIdentityInfo(info)
 	switch {
+	case s.ownNameAlone() && !s.only:
+		return identity == s.route || strings.TrimSpace(info.Alias) == s.route
 	case s.only || slices.Contains(s.named, identity):
 		return slices.Contains(s.named, identity)
 	case slices.Contains(s.always, identity):
