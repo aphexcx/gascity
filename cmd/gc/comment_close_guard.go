@@ -57,7 +57,7 @@ func (l *commentLedger) guardClose(bdArgs, env []string, stderr io.Writer) ([]st
 		return withEnvValue(env, bdLastTouchedFallbackEnv, "0"), false
 	}
 	l.prefetch(closing.ids)
-	caller := commentCaller{cityPath: l.cityPath, cfg: l.cfg, id: callerID}
+	caller := commentCaller{cityPath: l.cityPath, cfg: l.cfg, city: l.city, id: callerID}
 	defer caller.close()
 	refused := false
 	for _, id := range closing.ids {

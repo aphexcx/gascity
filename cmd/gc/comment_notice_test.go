@@ -267,6 +267,7 @@ args = []
 json_out = False
 actor_flag = ""
 readonly = False
+chosen_dir = False
 i = 0
 while i < len(raw_args):
     a = raw_args[i]
@@ -282,6 +283,7 @@ while i < len(raw_args):
         if a == "--db":
             state_path = raw_args[i]
         else:
+            chosen_dir = True
             state_path = os.path.join(raw_args[i], ".beads", "bd-state.json")
     elif a in ("--database", "--dolt-auto-commit") and i + 1 < len(raw_args):
         i += 1
@@ -335,6 +337,15 @@ if cmd == "show":
 
 if cmd == "query":
     print("[]")
+    sys.exit(0)
+
+if cmd == "where":
+    fail_if("where")
+    print(json.dumps({"path": os.path.dirname(state_path) if chosen_dir else beads_dir}))
+    sys.exit(0)
+
+if args[:2] == ["dolt", "show"]:
+    print(json.dumps({"backend": "dolt", "database": "beads"}))
     sys.exit(0)
 
 if cmd == "list":

@@ -870,6 +870,33 @@ echo "bd:$*"
 		}
 	})
 
+	t.Run("bd comments add and close on another city's ticket switch off", func(t *testing.T) {
+		far := setupCommentNoticeCity(t, false, heldTicketState("t-far", commentBy("t-far", "c-1", "reviewer", "switch off unseen comment")))
+		far.ownLedgerFile(t)
+		near := setupSecondCity(t, far)
+		for _, args := range [][]string{{"-C", far.cityDir, "comments", "add", "t-far", "note"}, {"-C", far.cityDir, "close", "t-far"}} {
+			assertSwitchOffBdBytes(t, "sess-near-worker", args, "bd:"+strings.Join(args, " ")+"\n")
+		}
+		if got := far.loadState(t).Beads["t-far"]; got.Status != "closed" || len(near.messageBeads(t))+len(far.messageBeads(t)) != 0 {
+			t.Errorf("the ticket after a switch-off close = %+v, notices = %v and %v", got, near.messageBeads(t), far.messageBeads(t))
+		}
+		for _, env := range []*commentNoticeTestEnv{near, far} {
+			for _, rec := range env.loadState(t).Beads {
+				for _, k := range forbiddenMetaKeys {
+					if v := strings.TrimSpace(rec.Metadata[k]); v != "" {
+						t.Errorf("bead %s gained dispatch metadata %s=%q with switch off", rec.ID, k, v)
+					}
+				}
+			}
+			assertNoDispatchArtifacts(t, env.cityDir, nil, nil)
+			for _, ev := range readCityEventTypes(t, env.cityDir) {
+				if forbiddenEventTypes[ev.Type] {
+					t.Errorf("switch-off emitted forbidden event %q", ev.Type)
+				}
+			}
+		}
+	})
+
 	t.Run("sling with switch off and no lane groups preserves exact base bytes and errors", func(t *testing.T) {
 		f := setupSlingGroupTestCity(t, false, false, false, "")
 		bead := f.createTask(t, "plain switch-off bead", "open", "", nil)
@@ -913,6 +940,18 @@ echo "bd:$*"
 			}
 		}
 	})
+}
+
+// assertSwitchOffBdBytes runs one gc bd command as a session and compares every
+// byte it prints with bd's own answer.
+func assertSwitchOffBdBytes(t *testing.T, sessionID string, args []string, want string) {
+	t.Helper()
+	t.Setenv("GC_SESSION_ID", sessionID)
+	t.Setenv("BEADS_ACTOR", "worker")
+	var stdout, stderr bytes.Buffer
+	if code := doBd(args, &stdout, &stderr); code != 0 || stdout.String() != want || stderr.Len() != 0 {
+		t.Errorf("switch-off gc bd %q = %d, stdout %q, stderr %q; want 0, %q and nothing", args, code, stdout.String(), stderr.String(), want)
+	}
 }
 
 type dispatchDoctorCountingStore struct {

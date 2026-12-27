@@ -87,39 +87,14 @@ func queuedNudgeSessions(t *testing.T, cityPath string) []string {
 func TestCommentNoticeWakesOnlyTheTicketsOwnCity(t *testing.T) {
 	far := setupCommentNoticeCity(t, true, heldTicketState("t-far"))
 	useRealCommentNoticeWake(t)
-	farState := filepath.Join(far.cityDir, ".beads", "bd-state.json")
-	writeFakeBdState(t, farState, far.loadState(t))
-	far.statePath = farState
-
-	near := t.TempDir()
-	toml, err := os.ReadFile(filepath.Join(far.cityDir, "city.toml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(near, "city.toml"), toml, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.CopyFS(filepath.Join(near, "agents"), os.DirFS(filepath.Join(far.cityDir, "agents"))); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(near, ".gc"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	writeBuiltinImportsFixture(t, near, "core", "bd")
-	writeFakeBdState(t, filepath.Join(near, ".beads", "bd-state.json"), testFakeBdState{Beads: map[string]testFakeBdRecord{
-		"sess-near-worker": makeFakeSessionRecord("sess-near-worker", "worker", "worker", "active", ""),
-		"sess-near-caller": makeFakeSessionRecord("sess-near-caller", "reviewer", "reviewer", "active", ""),
-	}})
-	setCwd(t, near)
-	cityFlag = near
-	t.Setenv("GC_CITY", near)
-	t.Setenv("GC_CITY_PATH", near)
+	far.ownLedgerFile(t)
+	near := setupSecondCity(t, far)
 
 	code, stderr := far.bdAs(t, "sess-near-caller", "reviewer", "--city", far.cityDir, "comments", "add", "t-far", "review note")
 	if code != 0 {
 		t.Fatalf("comment exit = %d; stderr=%q", code, stderr)
 	}
-	if got := queuedNudgeSessions(t, near); len(got) != 0 {
+	if got := queuedNudgeSessions(t, near.cityDir); len(got) != 0 {
 		t.Errorf("the caller's city was asked to wake %v for another city's mail", got)
 	}
 	if got := queuedNudgeSessions(t, far.cityDir); len(got) != 1 || got[0] != "sess-worker" {

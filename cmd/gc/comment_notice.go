@@ -109,7 +109,11 @@ func (a *commentAdd) tellHolders(stderr io.Writer) error {
 		return keep(err)
 	}
 	defer release()
-	holders, err := liveTicketHolders(front, ticket.Bead)
+	holders, err := a.ledger.holders(front, ticket.Bead)
+	var elsewhere *heldElsewhereError
+	if errors.As(err, &elsewhere) {
+		return err // nothing is kept either: this city has nobody to send it to
+	}
 	if err != nil {
 		return keep(err)
 	}
@@ -559,7 +563,7 @@ func sendPendingNoticesOf(opts dispatchScanOptions, item pendingCommentTicket, s
 		return err
 	}
 	defer release()
-	holders, err := liveTicketHolders(front, ticket.Bead)
+	holders, err := ledger.holders(front, ticket.Bead)
 	if err != nil || len(holders) == 0 {
 		return err
 	}
