@@ -281,6 +281,59 @@ func TestSessionHoldRefusedEmptyHeaderKeepsHold(t *testing.T) {
 	}
 }
 
+// TestHoldWaitingDuringRelease: a line that waited elsewhere goes to the place of its
+// time, but never into the part that a running release has taken: the release cuts
+// off as many lines as it sent, from the front.
+func TestHoldWaitingDuringRelease(t *testing.T) {
+	const id = "s-1"
+	now := time.Now()
+	line := func(message string, at time.Duration) HeldDelivery {
+		return HeldDelivery{SessionID: id, Source: "chat", Key: message, Message: message, CreatedAt: now.Add(at)}
+	}
+	for _, during := range []bool{false, true} {
+		city := t.TempDir()
+		if err := SetSessionHold(city, id, "pause", now); err != nil {
+			t.Fatal(err)
+		}
+		if held, err := HoldDelivery(city, line("later", time.Second)); err != nil || !held {
+			t.Fatalf("held=%t err=%v", held, err)
+		}
+		waiting := func() {
+			if held, err := HoldWaiting(city, id, []HeldDelivery{line("earlier", 0)}, time.Second); err != nil || !held {
+				t.Fatalf("held=%t err=%v", held, err)
+			}
+		}
+		if !during {
+			waiting()
+		}
+		var sent []string
+		release := func() {
+			err := ReleaseSessionHold(city, id, now, func(turn ReplayTurn) error {
+				if turn.Header {
+					if during && len(sent) == 0 {
+						waiting()
+					}
+					return nil
+				}
+				sent = append(sent, turn.Message)
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		release()
+		release() // what came while the first one ran
+		want := "earlier later"
+		if during {
+			want = "later earlier"
+		}
+		if got := strings.Join(sent, " "); got != want {
+			t.Errorf("during a release: %t: sent %q, want %q, each once", during, got, want)
+		}
+	}
+}
+
 func TestSessionHoldReleaseCheckpoint(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Now().UTC()
