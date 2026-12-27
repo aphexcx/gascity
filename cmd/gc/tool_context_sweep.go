@@ -175,12 +175,12 @@ func (s *toolContextSweeper) settle(id string, now time.Time, seenIdle bool) err
 		}
 		item := newQueuedNudgeWithOptions(owner, text, firstNonEmpty(msg.Source, "session"), now, opts)
 		item.Seat = seat
+		// The queue gives its items in the order in which they were sent. How long
+		// one may wait there counts from now.
+		item.CreatedAt, item.QueuedAt = msg.CreatedAt.UTC(), now.UTC()
 		if msg.Source != "mail" {
-			// A hold of the session knows a room line by these.
+			// A hold of the session knows a room line by this and its time.
 			item.HoldKey = msg.Key
-			if !msg.CreatedAt.IsZero() {
-				item.CreatedAt = msg.CreatedAt.UTC()
-			}
 		}
 		// One message keeps one id, so a try that was cut off after the queue
 		// had it does not queue it twice.

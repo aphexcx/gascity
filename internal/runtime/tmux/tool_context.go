@@ -190,6 +190,9 @@ func OfferToolContext(city, id string, msg ToolContextMessage, idle func() (bool
 	if blocks, n := toolContextBlocks(msg.Message); len(toolContextHead(n))+len(blocks) > toolContextWholeBytes {
 		return false, nil
 	}
+	if msg.CreatedAt.IsZero() {
+		msg.CreatedAt = time.Now()
+	}
 	data, err := json.Marshal(msg)
 	if err != nil {
 		return false, err

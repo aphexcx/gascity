@@ -53,7 +53,9 @@ type ToolBoundary struct {
 	Source string `json:"source,omitempty"`
 	// Key is the mail's id, or the room line's key in its conversation.
 	Key string `json:"key,omitempty"`
-	// CreatedAt is when a room line came in.
+	// CreatedAt is when a room line came in or a mail's reminder was written. A
+	// message without it counts from its offer. It keeps the order of messages
+	// that wait together, and says nothing about what they are.
 	CreatedAt time.Time `json:"created_at,omitzero"`
 }
 

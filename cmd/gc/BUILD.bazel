@@ -1778,6 +1778,7 @@ go_test(
         "tool_context_follow_test.go",
         "tool_context_hold_test.go",
         "tool_context_idle_test.go",
+        "tool_context_order_test.go",
         "tool_context_seat_test.go",
         "tool_context_sweep_test.go",
         "transcriptmeta_reconcile_test.go",

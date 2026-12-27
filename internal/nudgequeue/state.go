@@ -64,6 +64,10 @@ type Item struct {
 	// is gone, only another one of exactly this name may take the item. An item
 	// without a Seat goes by the name in Agent.
 	Seat string `json:"seat,omitempty"`
+	// QueuedAt is when the queue got a message that had waited somewhere else
+	// since CreatedAt. CreatedAt keeps its place among the others, and the time in
+	// the queue counts from QueuedAt.
+	QueuedAt time.Time `json:"queued_at,omitzero"`
 	// PossibleRepeat marks an item whose claim ran out with no outcome
 	// recorded. Its text may have reached the session, so the next delivery
 	// says that it may be a repeat.
