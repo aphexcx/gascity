@@ -315,7 +315,7 @@ func TestCommentOnTheWorkCopyOfAClassTicket(t *testing.T) {
 	}
 	// comment adds a comment through the rig's ledger, as gc bd --rig own does once
 	// the class door has left the command to bd.
-	comment := func(t *testing.T, f fixture, caller string, add *commentAdd) string {
+	comment := func(t *testing.T, caller string, add *commentAdd) string {
 		t.Helper()
 		t.Setenv("GC_SESSION_ID", caller)
 		if _, err := add.ledger.run("comments", "add", id, "review notes"); err != nil {
@@ -371,7 +371,7 @@ func TestCommentOnTheWorkCopyOfAClassTicket(t *testing.T) {
 					}
 					ledger := ledgerOfRig(t, f)
 					add := ledger.watchCommentAdd([]string{"comments", "add", id, "review notes"})
-					stderr := comment(t, f, caller, add)
+					stderr := comment(t, caller, add)
 
 					row, err := f.classStore.Get(id)
 					if err != nil {
