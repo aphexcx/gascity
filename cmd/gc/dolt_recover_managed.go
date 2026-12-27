@@ -43,7 +43,7 @@ func defaultManagedDoltRecoveryOps() managedDoltRecoveryOps {
 	return managedDoltRecoveryOps{
 		queryProbe: managedDoltQueryProbe,
 		healthCheck: func(host, port, user string) (managedDoltSQLHealthReport, error) {
-			return managedDoltHealthCheck(host, port, user, true)
+			return managedDoltHealthCheck(host, port, user, true, false)
 		},
 		stop: func(cityPath, port string) (managedDoltStopReport, error) {
 			return stopManagedDoltProcessWithOptions(cityPath, port, false)
@@ -195,20 +195,27 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 	// fault: it says that it is read-only, or its port refuses. Any other error
 	// is unproven and gets the busy minute, but for an error of this client's.
 	unproven := func() bool { return !healthy() && !readOnly() && !managedDoltClientFault(probeErr) }
+	deferrable := recorded.PID > 0 && unproven() && !managedDoltPortRefuses(ctx, host, port)
 	// Once the recovery's own time is over, only a healthy or a read-only answer
 	// still counts. Any other may be cut off by that end, not slow, and neither
-	// starts the busy minute nor ends it.
-	outOfTime := func() bool { return ctx.Err() != nil && !healthy() && !readOnly() }
-	alive := func() bool { return answered && !outOfTime() && (!unproven() || recoveryProbeTimedOut(probeErr)) }
-	busy := recorded.PID > 0 && unproven() && !managedDoltPortRefuses(ctx, host, port) && !outOfTime()
-	if busy && !alive() && managedDoltBusyExpired(layout) {
+	// starts the busy minute nor ends it. That end can come at any moment, so
+	// one look at the time judges both alive and busy.
+	judge := func() (alive, busy bool) {
+		outOfTime := ctx.Err() != nil && !healthy() && !readOnly()
+		alive = answered && !outOfTime && (!unproven() || recoveryProbeTimedOut(probeErr))
+		busy = deferrable && !outOfTime && unproven()
+		return alive, busy
+	}
+	alive, busy := judge()
+	if busy && !alive && managedDoltBusyExpired(layout) {
 		// Nothing records the answers a server gives between two recovers,
 		// so the streak can be older than all of them. Ask once more. A server
-		// that answered the query is here for a health check that failed, not
-		// one that was slow. It can be too slow to fail twice in one recovery,
-		// so this probe then ends while the recovery can still decide.
+		// whose write check failed, not one that was slow, can be too slow to
+		// fail it twice in one recovery, so this probe then ends while the
+		// recovery can still decide. After any other answer it has all the time.
 		lastCtx := ctx
-		if deadline, ok := ctx.Deadline(); ok && answered {
+		writeCheckFailed := probeErr != nil && health.QueryReady
+		if deadline, ok := ctx.Deadline(); ok && writeCheckFailed {
 			var cancelLast context.CancelFunc
 			lastCtx, cancelLast = context.WithDeadline(ctx, deadline.Add(-managedDoltDecisionReserve))
 			defer cancelLast()
@@ -219,9 +226,10 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 		if cutOff := lastCtx.Err() != nil && recoveryProbeTimedOut(lastErr); !cutOff {
 			answered, health, probeErr = lastAnswered, lastHealth, lastErr
 		}
-		busy = unproven() && alive()
+		alive, busy = judge()
+		busy = busy && alive
 	}
-	if alive() {
+	if alive {
 		clearManagedDoltBusy(layout)
 	}
 	switch {
@@ -380,8 +388,8 @@ func recoveryProbeTimedOut(err error) bool {
 const managedDoltBusyLimit = time.Minute
 
 // managedDoltDecisionReserve is what the last probe before a stop leaves of the
-// recovery's time. It covers the decision alone: the stop and the start have
-// limits of their own.
+// recovery's time after a failed write check. It covers the decision alone: the
+// stop and the start have limits of their own.
 const managedDoltDecisionReserve = 2 * time.Second
 
 func managedDoltBusyPath(layout managedDoltRuntimeLayout) string {

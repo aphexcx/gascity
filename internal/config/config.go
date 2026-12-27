@@ -1603,7 +1603,8 @@ type SessionConfig struct {
 	// bead after max_start_failures consecutive failed starts. No default: when
 	// empty, or when the send fails, the bead is parked all the same and the
 	// park stamps gc.park_mail_failed on it plus one loud supervisor-log line.
-	// The park never depends on the mail.
+	// The park never depends on the mail. The same identity receives one mail
+	// when a proxy_process service has not been ready for five minutes.
 	ParkAlertTo string `toml:"park_alert_to,omitempty"`
 	// NudgeReadyTimeout is how long to wait for the agent to be ready before
 	// sending nudge text. Duration string. Defaults to "10s".
@@ -3629,7 +3630,8 @@ type Agent struct {
 	// at config load time.
 	DependsOn []string `toml:"depends_on,omitempty"`
 	// MailWakeFrom lists agents whose local mail requests a reminder. The
-	// reserved entry human includes local commands sent as human. Defaults to empty.
+	// reserved entry human includes local commands sent as human and mail that
+	// exec orders send as order:<name>. Defaults to empty.
 	MailWakeFrom []string `toml:"mail_wake_from,omitempty"`
 	// MailWakeStart allows listed mail to start an eligible named session
 	// when a managed controller is available. Defaults to false.

@@ -1548,9 +1548,10 @@ func upgradeClaudeHookEntry(event string, entry map[string]any) bool {
 	return changed
 }
 
-// canonicalGCPathPrefix is the env-setup prefix gc prepends to every
-// managed hook command. Legacy command bodies always appear either bare
-// or with this prefix; user-wrapped variants never have this exact prefix.
+// canonicalGCPathPrefix is the env-setup prefix gc prepended to its managed
+// hook commands before canonicalGCPathPrefixAppend. Legacy command bodies
+// always appear either bare or with this prefix; user-wrapped variants never
+// have this exact prefix.
 const canonicalGCPathPrefix = `export PATH="$HOME/go/bin:$HOME/.local/bin:$PATH" && `
 
 // canonicalGCPathPrefixAppend is the current-form env-setup prefix: it

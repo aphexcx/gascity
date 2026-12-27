@@ -18,7 +18,7 @@ import (
 )
 
 // newDispatchCmd creates the "gc dispatch" command group for inspecting
-// dispatch confirmation health and running the read-only health tick.
+// dispatch confirmation health and running the dispatch check.
 func newDispatchCmd(stdout, stderr io.Writer) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "dispatch",
@@ -28,8 +28,9 @@ func newDispatchCmd(stdout, stderr io.Writer) *cobra.Command {
 Use "gc dispatch status" to read the health file freshness and explain every
 open routed ticket that is not currently claimed by a live session.
 
-Use "gc dispatch tick" to refresh .gc/dispatch/never-silent-health.json when
-[dispatch] confirm = "on" is enabled in city.toml.`,
+Use "gc dispatch tick" to follow up notified mail and refresh
+.gc/dispatch/never-silent-health.json when [dispatch] confirm = "on" is enabled
+in city.toml.`,
 		Args: cobra.ArbitraryArgs,
 		RunE: func(_ *cobra.Command, args []string) error {
 			if len(args) == 0 {
@@ -67,10 +68,23 @@ in-progress tickets whose holding session is no longer live). Read-only.`,
 func newDispatchTickCmd(stdout, stderr io.Writer) *cobra.Command {
 	return &cobra.Command{
 		Use:   "tick",
-		Short: "Write the dispatch confirmation health file",
-		Long: `Run one read-only dispatch confirmation check and atomically write
-.gc/dispatch/never-silent-health.json. When [dispatch] confirm is not "on",
-tick exits 0 without writing any file.`,
+		Short: "Follow up notified mail and write the dispatch health file",
+		Long: `Run one dispatch confirmation check. It writes to the city's mail and sessions:
+
+- Notified mail whose reader has ended before acknowledging it: forwards it to
+  the live session that holds the reader's ticket now, or else returns it to its
+  sender ([session] park_alert_to when the sender has ended too), archives the
+  original, and asks for a turn of whoever gets it.
+- Notified mail a live Claude session has not acknowledged after two minutes:
+  pastes one reminder into the session's prompt while it is idle.
+- Ticket comments whose notice could not be sent before: mails the notice to the
+  session that holds the ticket.
+
+It also atomically writes .gc/dispatch/never-silent-health.json, which lists the
+routed tickets and notified mail that are queued or overdue.
+
+When [dispatch] confirm is not "on", tick exits 0, sends nothing and writes no
+file. Use "gc dispatch status" for a check that only reads.`,
 		Args: cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
 			if cmdDispatchTick(stdout, stderr) != 0 {
@@ -170,6 +184,11 @@ func loadDispatchCLIOptions(cmdLabel string, exitEarlyIfOff bool, stderr io.Writ
 		MailStore:        mailStore,
 		Events:           cliFactoryEventsRecorder(cityPath, cfg),
 		SessionIdleProbe: buildDispatchIdleProbe(cfg, cityPath),
+		MailTurnFunc: func(recipient, sender, messageID string) error {
+			return askMailTurnInCity(cityPath, cfg, sender, messageID, func(sessions beads.Store, sp runtime.Provider) (nudgeTarget, error) {
+				return resolveNudgeTargetInCity(cityPath, cfg, sessions, recipient, sp)
+			})
+		},
 	}
 	return opts, cleanup, 0
 }
@@ -229,9 +248,10 @@ func runDispatchStatus(opts dispatchScanOptions, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// runDispatchTick computes the read-only dispatch health snapshot and writes
-// .gc/dispatch/never-silent-health.json atomically by rename. When [dispatch]
-// confirm is not "on", it does nothing and returns 0.
+// runDispatchTick follows up notified mail and owed comment notices, computes
+// the dispatch health snapshot and writes .gc/dispatch/never-silent-health.json
+// atomically by rename. When [dispatch] confirm is not "on", it does nothing and
+// returns 0.
 func runDispatchTick(opts dispatchScanOptions, _, stderr io.Writer) int {
 	if opts.Cfg == nil || !opts.Cfg.Dispatch.ConfirmEnabled() {
 		return 0
@@ -242,7 +262,8 @@ func runDispatchTick(opts dispatchScanOptions, _, stderr io.Writer) int {
 	}
 	opts.Now = now
 
-	if err := runDispatchMailTick(opts, stderr); err != nil {
+	turns, err := runDispatchMailTick(opts, stderr)
+	if err != nil {
 		fmt.Fprintf(stderr, "gc dispatch tick: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
@@ -261,5 +282,6 @@ func runDispatchTick(opts dispatchScanOptions, _, stderr io.Writer) int {
 	}
 	emitDispatchOverdueTransitions(opts, prevHealth, hadPrevHealth, health)
 	sendPendingCommentNotices(opts, owed, stderr)
+	askDispatchMailTurns(opts, turns, stderr)
 	return 0
 }

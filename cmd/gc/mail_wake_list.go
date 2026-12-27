@@ -232,7 +232,11 @@ func (p localMailWakePolicy) sender(address, resolved, stamped string) mailWakeS
 	if address == controllerMailIdentity {
 		return mailWakeSender{}
 	}
-	if address == "human" && resolved == "" {
+	// An order of the city is no agent a list can name. Its mail counts as a
+	// local command's, which a list names with human. When the orders cannot be
+	// read, the sender stays unknown and asks for no turn.
+	order, _ := isCityOrderSender(p.cityPath, p.cfg, address)
+	if (address == "human" || order) && resolved == "" {
 		return mailWakeSender{"human", "human"}
 	}
 	id := firstNonEmpty(resolved, stamped)
