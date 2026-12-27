@@ -135,9 +135,14 @@ func laneShapeOf(cfg *config.City, template config.Agent, assignedTo string, own
 		}
 	}
 	// An always-on named session replaces the default pool demand; a scale check or
-	// a minimum of the template's own still starts pool slots beside it.
+	// a minimum of the template's own still starts pool slots beside it. An on-demand
+	// session of the route's own name takes the route itself (the work query's
+	// self-route rule), and then it is not for those of other names.
 	if len(shape.always) > 0 && strings.TrimSpace(template.ScaleCheck) == "" && template.EffectiveMinActiveSessions() == 0 {
 		shape.counted, shape.named = true, shape.always
+		if slices.Contains(shape.onDemand, qualified) {
+			shape.named = []string{qualified}
+		}
 		return shape
 	}
 	// Beside pool slots, a named session takes routed work only where the route
@@ -161,9 +166,8 @@ func laneShapeOf(cfg *config.City, template config.Agent, assignedTo string, own
 
 // serves reports whether an open session of the template takes the work of the
 // lane or holds a place of it. An always-on named session that is no seat does
-// neither. An on-demand one takes only what is routed to its own name, and nothing
-// where always-on seats serve the template; but in a one-session lane its session
-// holds the one place.
+// neither. An on-demand one takes only what is routed to its own name; but in a
+// one-session lane its session holds the one place.
 func (s laneShape) serves(info session.Info) bool {
 	identity := namedSessionIdentityInfo(info)
 	switch {

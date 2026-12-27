@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -131,6 +132,15 @@ func TestSlingNamesALaneThatCannotStart(t *testing.T) {
 			blocked:  notClaimable("www/worker-e", 5, now),
 		},
 		{name: "always-on named session", target: lane, named: named("always"), runs: []run{{"www--worker-e", 10, old}}, blocked: notClaimable("www/worker-e", 10, old)},
+		{
+			name: "on-demand named session failing beside an always-on one of another name", target: lane, named: slices.Concat(desk("always"), named("on_demand")),
+			runs: []run{{"www--worker-e", 10, old}}, blocked: notClaimable("www/worker-e", 10, old),
+		},
+		{
+			// The route is the on-demand session's own name, so the other's failures say nothing.
+			name: "on-demand named session healthy beside a failing always-on one of another name", target: lane, named: slices.Concat(desk("always"), named("on_demand")),
+			runs: []run{{"www--desk", 10, old}},
+		},
 		{
 			name: "always-on named session failing beside pool slots", target: scaled, named: named("always"), runs: []run{{"www--worker-e", 10, old}},
 			stderr: warning("www/worker-e", 10, old),

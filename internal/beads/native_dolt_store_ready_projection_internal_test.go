@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	beadslib "github.com/steveyegge/beads"
+
+	"github.com/gastownhall/gascity/internal/beadmeta"
 )
 
 // nativeBlockedColumnStorage is a native beadslib backing that carries the one
@@ -429,4 +431,48 @@ func idsBeyond(got, want []string) []string {
 	}
 	sort.Strings(extra)
 	return extra
+}
+
+// The verdict on a bead's edges is the store's, also where another mark keeps the
+// bead from Ready and wrappers stand before the store.
+func TestReadBlockedVerdictAsksTheStoreBehindItsWrappers(t *testing.T) {
+	storage := &nativeBlockedColumnStorage{nativeDoltMemStorage: newNativeDoltMemStorage(), blocked: map[string]bool{}}
+	native := newNativeDoltStoreForTest(storage)
+	blocked, met := true, false
+	var rows []Bead
+	for _, title := range []string{"let through", "kept back", "with a verdict of its own"} {
+		b, err := native.Create(Bead{Type: "task", Title: title, Metadata: map[string]string{beadmeta.WorkOutcomeMetadataKey: beadmeta.WorkOutcomeShipped}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b.IsBlocked != nil {
+			t.Fatalf("the row of %s carries a verdict: %v", b.ID, *b.IsBlocked)
+		}
+		rows = append(rows, b)
+	}
+	storage.blocked[rows[1].ID], storage.blocked[rows[2].ID] = true, true
+	rows[2].IsBlocked = &met
+
+	for name, store := range map[string]Store{
+		"native": native,
+		"typed":  WorkStore{native},
+		"cached": WorkStore{NewCachingStoreForTest(WorkStore{native}, nil)},
+	} {
+		got, err := ReadBlockedVerdict(store, rows)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, want := range []*bool{&met, &blocked, &met} {
+			if got[i].IsBlocked == nil || *got[i].IsBlocked != *want {
+				t.Errorf("%s: the verdict on %q = %v, want %v", name, rows[i].Title, got[i].IsBlocked, *want)
+			}
+		}
+	}
+	if rows[0].IsBlocked != nil {
+		t.Error("the caller's own rows were changed")
+	}
+	// A store that judges edges by the state of their targets alone has no verdict.
+	if got, err := ReadBlockedVerdict(WorkStore{NewMemStoreFrom(0, rows, nil)}, rows[:1]); err != nil || got[0].IsBlocked != nil {
+		t.Errorf("a store in memory answers %+v, %v; want the row as it was", got, err)
+	}
 }

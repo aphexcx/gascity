@@ -215,6 +215,146 @@ func TestDispatchStatusDoesNotTakeAnotherStoresSessionForTheHolder(t *testing.T)
 	}
 }
 
+// A trigger says what a session was started for, in a store it may not name. It is
+// no word on a ticket of the same id in another store.
+func TestDispatchStatusDoesNotLetATriggerSpeakForAnotherStoresTicket(t *testing.T) {
+	cfg := truthConfig(truthLane("worker-a"), truthLane("worker-b"))
+	cfg.Rigs = []config.Rig{{Name: "beta", Path: "/tmp/beta"}}
+	const gone = "holder_gone: gc-2 in progress under gc-1 (not live) after 600 s"
+	// Each store gives its session the id gc-1 and its ticket the id gc-2.
+	asleep := func(t *testing.T, store beads.Store) {
+		truthCreate(t, store, makeDispatchSessionBead("", "rig/worker-a", "asleep", nil))
+		truthCreate(t, store, truthClaimed("", "rig/worker-a", "gc-1"))
+	}
+	live := func(ticket *beads.Bead) func(*testing.T, beads.Store) {
+		return func(t *testing.T, store beads.Store) {
+			truthCreate(t, store, makeDispatchSessionBead("", "rig/worker-b", "active", map[string]string{beadmeta.TriggerBeadIDMetadataKey: "gc-2"}))
+			if ticket != nil {
+				truthCreate(t, store, *ticket)
+			}
+		}
+	}
+	held, waiting := truthClaimed("", "", "gc-1"), beads.Bead{Title: "its own", Type: "task"}
+	for _, tc := range []struct {
+		name      string
+		city, rig func(*testing.T, beads.Store)
+	}{
+		{"the rig's session holds its own", asleep, live(&held)},
+		{"the rig's session has not claimed its own", asleep, live(&waiting)},
+		{"the rig's own is gone", asleep, live(nil)},
+		{"the city's session holds its own", live(&held), asleep},
+		{"the city's session has not claimed its own", live(&waiting), asleep},
+		{"the city's own is gone", live(nil), asleep},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			city := truthFileStore(t, filepath.Join(dir, "city", "beads.json"))
+			rig := truthFileStore(t, filepath.Join(dir, "rig", "beads.json"))
+			tc.city(t, city)
+			time.Sleep(time.Millisecond) // two rows of one id and one time are one row read twice
+			tc.rig(t, rig)
+			opts := truthOptions(t, cfg, city)
+			opts.RigStores = map[string]beads.Store{"beta": rig}
+			requireStatusLines(t, truthStatus(t, opts), gone)
+		})
+	}
+
+	// gc keeps the sessions it starts for a rig in the city's store, and an older one
+	// names no store for its trigger.
+	t.Run("the city's session is the only one of that id", func(t *testing.T) {
+		started := makeDispatchSessionBead("gc-1", "rig/worker-a", "active", map[string]string{beadmeta.TriggerBeadIDMetadataKey: "gc-2"})
+		for _, cfg.Dispatch.Confirm = range []string{"", config.DispatchConfirmOn} {
+			opts := truthOptions(t, cfg, truthStore(started, waiting))
+			opts.RigStores = map[string]beads.Store{"beta": truthStore(truthClaimed("gc-2", "rig/worker-a", "gc-1"))}
+			requireStatusLines(t, truthStatus(t, opts))
+		}
+	})
+}
+
+// A session of a rig can hold a ticket of the city. The rig's own ticket of that id
+// says nothing against the one that names the session.
+func TestDispatchStatusFindsTheRigSessionACityTicketNames(t *testing.T) {
+	cfg := truthConfig(truthLane("worker-a"))
+	cfg.Rigs = []config.Rig{{Name: "beta", Path: "/tmp/beta"}, {Name: "delta", Path: "/tmp/delta"}}
+	filler, unrelated := beads.Bead{Title: "done", Type: "task", Status: "closed"}, beads.Bead{Title: "unrelated", Type: "task"}
+	for _, tc := range []struct {
+		name    string
+		trigger string // the id the session was started for
+	}{{"noted", ""}, {"noted, and started for it", "gc-2"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			city := truthFileStore(t, filepath.Join(dir, "city", "beads.json"))
+			rig := truthFileStore(t, filepath.Join(dir, "rig", "beads.json"))
+			truthCreate(t, city, filler)
+			truthCreate(t, city, truthClaimed("", "rig/worker-a", "gc-1"))
+			time.Sleep(time.Millisecond)
+			truthCreate(t, rig, makeDispatchSessionBead("", "rig/worker-a", "active", map[string]string{
+				beadmeta.CurrentClaimBeadIDMetadataKey: "gc-2", beadmeta.TriggerBeadIDMetadataKey: tc.trigger,
+			}))
+			truthCreate(t, rig, unrelated)
+			for _, cfg.Dispatch.Confirm = range []string{"", config.DispatchConfirmOn} {
+				opts := truthOptions(t, cfg, city)
+				opts.RigStores = map[string]beads.Store{"beta": rig}
+				requireStatusLines(t, truthStatus(t, opts))
+			}
+		})
+	}
+}
+
+// Where two stores have a ticket that names the session, none of them is its ticket
+// for being read first.
+func TestDispatchStatusTakesNoTicketForTheOrderOfTheStores(t *testing.T) {
+	noted := makeDispatchSessionBead("gc-1", "rig/worker-a", "active", map[string]string{beadmeta.CurrentClaimBeadIDMetadataKey: "gc-2"})
+	mine := truthClaimed("gc-2", "rig/worker-b", "gc-1")
+	byHand := beads.Bead{ID: "gc-2", Title: "claimed by hand", Type: "task", Status: "in_progress", Assignee: "gc-1"}
+	somebodys := beads.Bead{ID: "gc-2", Title: "another", Type: "task", Status: "in_progress", Assignee: "somebody"}
+	released := beads.Bead{ID: "gc-2", Title: "released", Type: "task", Status: "open"}
+	done := beads.Bead{ID: "gc-2", Title: "done", Type: "task", Status: "closed"}
+	drained := makeDispatchSessionBead("gc-1", "rig/worker-a", "drained", map[string]string{beadmeta.CurrentClaimBeadIDMetadataKey: "gc-2"})
+	waiting := truthTicket("gc-9", "rig/worker-a", nil)
+	const (
+		gone  = "holder_gone: gc-2 in progress under gc-1 (not live) after 600 s"
+		other = "holder_gone: gc-2 in progress under gc-1 (live, but its record names gc-2, which more than one store has) after 600 s"
+		idle  = "not claimed after 600 s: gc-9 (gc-1 is active and has not run its claim)"
+	)
+	for _, tc := range []struct {
+		name        string
+		confirm     string
+		city        []beads.Bead
+		beta, delta []beads.Bead
+		want        []string
+	}{
+		{"a rig's session and two others' tickets", "", []beads.Bead{mine}, []beads.Bead{noted}, []beads.Bead{mine}, []string{gone + " [city]", gone + " [rig delta]"}},
+		{"the city's session and two rigs' tickets", config.DispatchConfirmOn, []beads.Bead{noted}, []beads.Bead{mine}, []beads.Bead{mine}, []string{other + " [rig beta]", other + " [rig delta]"}},
+		{"a lane behind them", "", []beads.Bead{noted, waiting}, []beads.Bead{mine}, []beads.Bead{mine}, []string{"queued: gc-9 behind gc-2 (in more than one store) on gc-1"}},
+		{"two rigs' tickets that do not name it", "", []beads.Bead{noted, waiting}, []beads.Bead{somebodys}, []beads.Bead{released}, []string{idle}},
+		{"one of them names it", "", []beads.Bead{noted, waiting}, []beads.Bead{somebodys}, []beads.Bead{mine}, []string{"queued: gc-9 behind gc-2 (in progress) on gc-1"}},
+		{"a drained session of one that is done or released", "", []beads.Bead{drained, waiting}, []beads.Bead{done}, []beads.Bead{released}, []string{"not claimed after 600 s: gc-9 (gc-1 is asleep; no wake requested)"}},
+		{"one of them names it for its assignee", "", []beads.Bead{noted, waiting}, []beads.Bead{released}, []beads.Bead{byHand}, []string{"queued: gc-9 behind gc-2 (in progress) on gc-1"}},
+	} {
+		for _, swapped := range []bool{false, true} {
+			name := tc.name
+			names := []string{"beta", "delta"}
+			if swapped {
+				name += ", the rigs the other way round"
+				names = []string{"delta", "beta"}
+			}
+			t.Run(name, func(t *testing.T) {
+				cfg := truthConfig(truthLane("worker-a"), truthLane("worker-b"))
+				cfg.Dispatch.Confirm = tc.confirm
+				for _, rig := range names {
+					cfg.Rigs = append(cfg.Rigs, config.Rig{Name: rig, Path: "/tmp/" + rig})
+				}
+				opts := truthOptions(t, cfg, truthStore(tc.city...))
+				opts.RigStores = map[string]beads.Store{"beta": truthStore(tc.beta...), "delta": truthStore(tc.delta...)}
+				got := truthStatus(t, opts)
+				slices.Sort(got)
+				requireStatusLines(t, got, tc.want...)
+			})
+		}
+	}
+}
+
 // The note of a session's last claim is an id alone.
 func TestDispatchStatusFindsTheTicketASessionsNoteMeans(t *testing.T) {
 	cfg := truthConfig(truthLane("worker-a"))
@@ -1071,6 +1211,34 @@ func TestDispatchStatusLeavesAnOnDemandSessionOutOfTheLane(t *testing.T) {
 	})
 }
 
+// A session's own name wins: work routed to it is its own, also where the route is
+// the name of a template that an always-on session of another name serves.
+func TestDispatchStatusNamesTheSessionWhoseOwnNameIsTheRoute(t *testing.T) {
+	cfg := truthConfig(config.Agent{Name: "pool", Dir: "rig", MaxActiveSessions: intPtr(2)})
+	cfg.NamedSessions = []config.NamedSession{
+		{Name: "front", Template: "pool", Dir: "rig", Mode: "always"},
+		{Name: "pool", Template: "pool", Dir: "rig", Mode: "on_demand"},
+	}
+	held := truthNamed("sess-front", "rig/front", "asleep", map[string]string{"held_until": truthNow.Add(time.Hour).Format(time.RFC3339)})
+	idle := truthNamed("sess-front", "rig/front", "active", nil)
+	asleep := truthNamed("sess-own", "rig/pool", "asleep", nil)
+	own := truthNamed("sess-own", "rig/pool", "active", map[string]string{beadmeta.CurrentClaimBeadIDMetadataKey: "held-own"})
+	for _, tc := range []struct {
+		name string
+		rows []beads.Bead
+		want string
+	}{
+		{"the other is held", []beads.Bead{held, asleep}, "not claimed after 600 s: gc-1 (sess-own is asleep; no wake requested)"},
+		{"the other is idle", []beads.Bead{idle, asleep}, "not claimed after 600 s: gc-1 (sess-own is asleep; no wake requested)"},
+		{"it works", []beads.Bead{held, own, truthClaimed("held-own", "", "sess-own")}, "queued: gc-1 behind held-own (in progress) on sess-own"},
+		{"it has no record", []beads.Bead{held}, "not claimed after 600 s: gc-1 (lane rig/pool is asleep; no live session)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requireStatusLines(t, truthStatus(t, truthOptions(t, cfg, truthStore(append(tc.rows, truthTicket("gc-1", "rig/pool", nil))...))), tc.want)
+		})
+	}
+}
+
 // The status and the start check of gc sling count the same seats.
 func TestDispatchStatusCountsTheSeatsTheStartCheckCounts(t *testing.T) {
 	named := func(name, mode string) config.NamedSession {
@@ -1086,6 +1254,13 @@ func TestDispatchStatusCountsTheSeatsTheStartCheckCounts(t *testing.T) {
 		{"pool slots alone", config.Agent{MaxActiveSessions: intPtr(3)}, nil, nil, 3},
 		{"pool slots and an on-demand session", config.Agent{MaxActiveSessions: intPtr(2)}, []config.NamedSession{named("desk", "on_demand")}, nil, 2},
 		{"always-on sessions alone", config.Agent{MaxActiveSessions: intPtr(5)}, []config.NamedSession{named("front", "always"), named("back", "always"), named("desk", "on_demand")}, nil, 2},
+		{
+			"an on-demand session under the name of the route beside an always-on one",
+			config.Agent{MaxActiveSessions: intPtr(2)},
+			[]config.NamedSession{named("front", "always"), named("pool", "on_demand")},
+			[]beads.Bead{truthClaimed("held-sess-own", "", "sess-own"), truthNamed("sess-own", "rig/pool", "active", map[string]string{beadmeta.CurrentClaimBeadIDMetadataKey: "held-sess-own"})},
+			1,
+		},
 		{"beside a minimum", config.Agent{MinActiveSessions: intPtr(1), MaxActiveSessions: intPtr(2)}, []config.NamedSession{named("pool", "always")}, nil, 3},
 		{"beside a scale check", config.Agent{ScaleCheck: "echo 1", MaxActiveSessions: intPtr(2)}, []config.NamedSession{named("pool", "always")}, nil, 3},
 		{"beside a minimum, under a name of its own", config.Agent{MinActiveSessions: intPtr(1), MaxActiveSessions: intPtr(2)}, []config.NamedSession{named("front", "always"), named("desk", "on_demand")}, nil, 2},

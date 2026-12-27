@@ -289,3 +289,23 @@ func ReopenedWorkRecordReset(prior Bead) map[string]string {
 		beadmeta.WorkCommitMetadataKey:  "",
 	}
 }
+
+// ReadBlockedVerdict returns items with the store's own verdict on their blocking
+// dependencies in IsBlocked, for the items whose row does not carry one. That is
+// bd's is_blocked: a gate the store has opened and a pinned blocker do not count,
+// a held parent does. No other mark of a bead is part of it, so it also answers for
+// one that Ready leaves out because it is shipped or deferred.
+//
+// IsBlocked stays nil where the store has no verdict beside the state of the
+// blockers themselves: file, memory and DoltLite stores. It only reads. On an error
+// the items come back as they were.
+func ReadBlockedVerdict(store Store, items []Bead) ([]Bead, error) {
+	store = followConditionalWritesResolveTarget(store)
+	if cache, ok := store.(*CachingStore); ok {
+		store = followConditionalWritesResolveTarget(cache.Backing())
+	}
+	if reader, ok := store.(readyProjectionEnrichmentStore); ok {
+		return reader.enrichReadyProjectionForCache(items)
+	}
+	return items, nil
+}

@@ -311,6 +311,8 @@ func describeGoneHolder(in dispatchExplainInput, holder sessionpkg.Info, found b
 		return fmt.Sprintf("live, but it holds %s [%s] now", claim.id, claim.lookup.home)
 	case claim.state == dispatchClaimHeld:
 		return fmt.Sprintf("live, but it holds %s now", claim.id)
+	case claim.state == dispatchClaimUnsettled:
+		return fmt.Sprintf("live, but its record names %s, which more than one store has", claim.id)
 	case claim.state == dispatchClaimLost:
 		return fmt.Sprintf("live, but its record names %s (%s)", claim.id, claim.lookup.absence())
 	case claim.state == dispatchClaimGivenUp:
@@ -529,8 +531,8 @@ func explainTargetLaneSessions(in dispatchExplainInput, base dispatchExplanation
 			for _, bs := range liveBusy {
 				heldIDs = append(heldIDs, bs.claim.id)
 				name := bs.claim.id
-				if bs.claim.unread() {
-					name += " (" + bs.claim.lookup.absence() + ")"
+				if doubt := bs.claim.doubt(); doubt != "" {
+					name += " (" + doubt + ")"
 				}
 				names = append(names, name)
 			}
@@ -547,8 +549,8 @@ func explainTargetLaneSessions(in dispatchExplainInput, base dispatchExplanation
 		}
 		bs := liveBusy[0]
 		sinceDesc := "in progress"
-		if bs.claim.unread() {
-			sinceDesc = bs.claim.lookup.absence()
+		if doubt := bs.claim.doubt(); doubt != "" {
+			sinceDesc = doubt
 		} else if bs.claim.lookup.found {
 			if since := workClaimedTime(bs.claim.lookup.work); !since.IsZero() {
 				sinceDesc = fmt.Sprintf("in progress since %s", since.UTC().Format("15:04Z"))
@@ -845,9 +847,9 @@ func detectWorkspaceBoundSession(in dispatchExplainInput, s dispatchSession, cur
 		return dispatchBoundSession{}, false
 	}
 	trigger := strings.TrimSpace(s.TriggerBeadID)
-	oldID := in.stampedClaim(s)
+	oldID, claimOf := in.stampedClaim(s), in.notedClaim
 	if oldID == "" {
-		oldID = trigger
+		oldID, claimOf = trigger, in.startedClaim
 	}
 	var home string
 	if oldID == trigger {
@@ -856,20 +858,21 @@ func detectWorkspaceBoundSession(in dispatchExplainInput, s dispatchSession, cur
 	if oldID == "" || oldID == currentBeadID && (home == "" || home == in.home()) {
 		return dispatchBoundSession{}, false
 	}
-	old := lookupDispatchWork(in, oldID, home)
-	if old.found && old.work.Status != "closed" {
+	old := claimOf(s, oldID, home)
+	if old.state == dispatchClaimUnsettled || old.lookup.found && old.lookup.work.Status != "closed" {
 		return dispatchBoundSession{}, false
 	}
-	return dispatchBoundSession{info: s.Info, oldID: oldID, old: old}, true
+	return dispatchBoundSession{info: s.Info, oldID: oldID, old: old.lookup}, true
 }
 
 // dispatchNotReadyCause says why an open ticket is not ready, empty when it is.
 // A hold label, a deferral and a blocked status are named with [dispatch]
 // confirm = "on" only.
 func dispatchNotReadyCause(in dispatchExplainInput, b beads.Bead, now time.Time) (string, error) {
-	blocker, err := dispatchBlockedBy(in, b, now)
+	reader := in.readyReader()
+	blocker, err := dispatchBlockedBy(in, reader, b, now)
 	if blocker == "" && in.BeforeRoute {
-		blocker, err = slingRefusedByEdge(in, b), nil
+		blocker, err = slingRefusedByEdge(in, reader, b, now), nil
 	}
 	if err != nil {
 		return "", err
