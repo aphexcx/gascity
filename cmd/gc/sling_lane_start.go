@@ -385,8 +385,9 @@ func slingRuntimeProbe(deps slingDeps, template config.Agent) *dispatchRuntimePr
 // the one named session assignedTo when the ticket is assigned to it. Failures that
 // leave the ticket a chance, on one slot of several or within what a single ticket
 // can cause, are a warning on stderr. The one session a ticket is assigned to needs
-// no start while it runs. The recorded error text is never printed: provider errors
-// can carry credentials (see startupHealthEpisodesCheck.Run).
+// no start while it runs, and a pool session gets none for a parked ticket. The
+// recorded error text is never printed: provider errors can carry credentials (see
+// startupHealthEpisodesCheck.Run).
 func slingCannotStartLine(template config.Agent, assignedTo string, deps slingDeps, ticket beads.Bead, stderr io.Writer) (string, bool) {
 	if deps.StartRecords == nil || deps.Cfg == nil {
 		return "", false
@@ -394,6 +395,7 @@ func slingCannotStartLine(template config.Agent, assignedTo string, deps slingDe
 	records, err := startRecordsWithin(slingStartRecordsTimeout, deps.StartRecords)
 	var seats []laneSeat
 	perTicket := template.EffectiveMaxStartFailures()
+	parked := false
 	if err == nil && assignedTo == "" {
 		// Before the lane's seats are chosen: they leave out a named session that
 		// takes no routed work, and an operator's.
@@ -406,6 +408,11 @@ func slingCannotStartLine(template config.Agent, assignedTo string, deps slingDe
 				seats = []laneSeat{{identity: assignedTo, names: []laneEpisodeName{episode}, sessions: []session.Info{info}, assigned: true}}
 				// It tries this session again after each hold, so an old run blocks nothing.
 				perTicket = 0
+				// But a pool session gets no start for a parked ticket, however old the run.
+				// One opened by hand is started again without any ticket, unless an idle
+				// policy or a drain keeps it down.
+				reason, _, _ := workStartDeferral(ticket, time.Now())
+				parked = reason == TraceReasonParked && !isManualSessionInfoForAgent(info, &template)
 			}
 		}
 	}
@@ -439,7 +446,7 @@ func slingCannotStartLine(template config.Agent, assignedTo string, deps slingDe
 			}
 		}
 	}
-	if assignedTo != "" && len(runs) > 0 {
+	if assignedTo != "" && (parked || len(runs) > 0) {
 		live, known := seats[0].live(slingRuntimeProbe(deps, template))
 		if live {
 			return "", false
@@ -447,6 +454,16 @@ func slingCannotStartLine(template config.Agent, assignedTo string, deps slingDe
 		if !known {
 			fmt.Fprintf(stderr, "gc sling: routed %s but could not read whether %s is running\n", ticket.ID, assignedTo) //nolint:errcheck // best-effort stderr
 			blocking = nil
+		}
+		if parked && blocking == nil {
+			redispatch, inPlace := parkReleaseCommands(template.QualifiedName(), ticket.ID)
+			cause := fmt.Sprintf("%s is parked after failed starts, so %q is not started for it; to re-dispatch: %s; to release it in place: %s",
+				ticket.ID, ticket.Assignee, redispatch, inPlace)
+			if known {
+				return "NOT CLAIMABLE: " + cause, true
+			}
+			fmt.Fprintf(stderr, "warning: %s\n", cause) //nolint:errcheck // best-effort stderr
+			return "", false
 		}
 	}
 	if blocking != nil && blocked == len(seats) && assignedTo != "" {

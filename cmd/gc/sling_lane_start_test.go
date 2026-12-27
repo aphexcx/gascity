@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -109,11 +110,19 @@ func TestSlingNamesALaneThatCannotStart(t *testing.T) {
 		return "warning: " + seat + " has " + strconv.Itoa(n) + " failed starts in a row, the last at " + at(last) + held(last) +
 			"; wk-free waits if its next start fails too\n"
 	}
+	parkedAfter := func(failures int) map[string]string {
+		return map[string]string{beadmeta.ParkedAtMetadataKey: at(old), beadmeta.ParkFailuresMetadataKey: strconv.Itoa(failures), beadmeta.ParkReasonMetadataKey: "auth failed: " + laneStartSecret}
+	}
+	parked := func(assignee string) string {
+		return "wk-free is parked after failed starts, so " + strconv.Quote(assignee) + " is not started for it; to re-dispatch: gc sling --reassign www/worker-e wk-free; to release it in place: " +
+			"gc bd update wk-free --unset-metadata gc.parked_at --unset-metadata gc.park_reason --unset-metadata gc.park_failures --unset-metadata gc.park_mail_failed"
+	}
 	cases := []struct {
 		name     string
 		target   config.Agent
-		route    string // the sling's target when it is not the agent itself
-		assignee string // of a ticket that is routed to the target already
+		route    string            // the sling's target when it is not the agent itself
+		assignee string            // of a ticket that is routed to the target already
+		ticket   map[string]string // what else such a ticket carries
 		named    []config.NamedSession
 		runs     []run
 		sessions []map[string]string
@@ -306,6 +315,61 @@ func TestSlingNamesALaneThatCannotStart(t *testing.T) {
 			stderr:   warning("sess-1", 5, old),
 		},
 		{
+			name: "parked after two, assigned by session id to a pool session whose slot's hold is over", target: parksAfterTwo, assignee: "sess-1", ticket: parkedAfter(2), runs: []run{{laneKey, 5, old}},
+			sessions: []map[string]string{{"pool_managed": "true", "session_name": "worker-e-sess-1"}},
+			blocked:  "NOT CLAIMABLE: " + parked("sess-1"),
+		},
+		{
+			name: "parked, assigned by session id to a pool session whose slot's hold is over", target: lane, assignee: "sess-1", ticket: parkedAfter(5), runs: []run{{laneKey, 10, old}},
+			sessions: []map[string]string{{"pool_managed": "true", "session_name": "worker-e-sess-1"}},
+			blocked:  "NOT CLAIMABLE: " + parked("sess-1"),
+		},
+		{
+			name: "parked, assigned by session id to a pool session with one ticket's failures", target: lane, assignee: "sess-1", ticket: parkedAfter(5), runs: []run{{laneKey, 6, old}},
+			sessions: []map[string]string{{"pool_managed": "true", "session_name": "worker-e-sess-1"}},
+			blocked:  "NOT CLAIMABLE: " + parked("sess-1"),
+		},
+		{
+			// Two failures park the ticket before they are a run of the slot's.
+			name: "parked after two, assigned by session id to a pool session below the threshold", target: parksAfterTwo, assignee: "sess-1", ticket: parkedAfter(2), runs: []run{{laneKey, 2, old}},
+			sessions: []map[string]string{{"pool_managed": "true", "session_name": "worker-e-sess-1"}},
+			blocked:  "NOT CLAIMABLE: " + parked("sess-1"),
+		},
+		{
+			// The controller starts a session opened by hand again without any ticket.
+			name: "parked, assigned by its alias to a manual session", target: lane, assignee: "www/mine", ticket: parkedAfter(5),
+			sessions: []map[string]string{{"session_origin": "manual", "alias": "www/mine"}},
+		},
+		{
+			// A live session needs no start, so the park keeps nothing from it.
+			name: "parked, assigned by session id to a pool session resumed by hand", target: lane, assignee: "sess-1", ticket: parkedAfter(5), runs: []run{{laneKey, 10, old}},
+			sessions: []map[string]string{{"pool_managed": "true", "session_name": "worker-e-sess-1"}},
+			runtime:  func(t *testing.T, deps *slingDeps) { resumeByHand(t, deps) },
+		},
+		{
+			name: "parked, assigned by session id to a pool session, the runtime does not say", target: lane, assignee: "sess-1", ticket: parkedAfter(5), runs: []run{{laneKey, 10, old}},
+			sessions: []map[string]string{{"pool_managed": "true", "session_name": "worker-e-sess-1"}},
+			runtime:  func(_ *testing.T, deps *slingDeps) { deps.SP = &probeRuntime{listErr: errors.New("timed out")} },
+			stderr:   "gc sling: routed wk-free but could not read whether sess-1 is running\nwarning: " + parked("sess-1") + "\n",
+		},
+		{
+			name: "parked, assigned by session id to a pool session whose slot is held", target: lane, assignee: "sess-1", ticket: parkedAfter(5), runs: []run{{laneKey, 5, now}},
+			sessions: []map[string]string{{"pool_managed": "true", "session_name": "worker-e-sess-1"}},
+			blocked:  assignedNotClaimable("sess-1", 5, now),
+		},
+		{
+			// The controller starts a named session for a ticket assigned to its name, a parked one too.
+			name: "parked, assigned to a named session with one ticket's failures", target: lane, named: desk("on_demand"), assignee: "www/desk", ticket: parkedAfter(5), runs: []run{{"www--desk", 6, old}},
+			stderr: warning("www/desk", 6, old),
+		},
+		{
+			// A backoff ends by itself.
+			name: "backed off, assigned by session id to a pool session whose slot's hold is over", target: lane, assignee: "sess-1", runs: []run{{laneKey, 10, old}},
+			ticket:   map[string]string{beadmeta.StartBackoffUntilMetadataKey: at(now.Add(time.Hour)), beadmeta.StartFailuresMetadataKey: "4"},
+			sessions: []map[string]string{{"pool_managed": "true", "session_name": "worker-e-sess-1"}},
+			stderr:   warning("sess-1", 10, old),
+		},
+		{
 			name: "assigned by its runtime name to a pool session whose slot is held", target: lane, assignee: "worker-e-sess-1", runs: []run{{laneKey, 5, now}},
 			sessions: []map[string]string{{"pool_managed": "true", "session_name": "worker-e-sess-1"}},
 			blocked:  assignedNotClaimable("worker-e-sess-1", 5, now),
@@ -367,9 +431,9 @@ func TestSlingNamesALaneThatCannotStart(t *testing.T) {
 				target = resolved
 			}
 			if tc.assignee != "" {
-				if err := deps.Store.Update("wk-free", beads.UpdateOpts{
-					Assignee: &tc.assignee, Metadata: map[string]string{beadmeta.RoutedToMetadataKey: tc.target.QualifiedName()},
-				}); err != nil {
+				meta := map[string]string{beadmeta.RoutedToMetadataKey: tc.target.QualifiedName()}
+				maps.Copy(meta, tc.ticket)
+				if err := deps.Store.Update("wk-free", beads.UpdateOpts{Assignee: &tc.assignee, Metadata: meta}); err != nil {
 					t.Fatal(err)
 				}
 			}
