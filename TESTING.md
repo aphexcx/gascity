@@ -1217,7 +1217,7 @@ command in the foreground is cut at its limit, so run it again in the
 background. The commit is refused, with one line that names what changed, when
 one of these changed during the wait:
 
-- `HEAD` or the index.
+- `HEAD`, the branch that it names, or the index.
 - A Go file of the commit, in the folder. The formatter stages it whole.
 - When the commit runs a generator, whatever the generators read or write in the
   folder: any Go file, `go.mod`, `go.sum`, the `Makefile`, anything below

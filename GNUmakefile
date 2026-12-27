@@ -12,12 +12,12 @@ HEAVY_LONG := check check-all test test-mac test-%-parallel test-cmd-gc-process%
 	test-worker-% test-cover% cover
 HEAVY_MINUTES = $(if $(filter $(HEAVY_LONG),$(MAKECMDGOALS)),120,30)
 
-# What is wrong already ends at once and does not wait. A goal that matches a
-# pattern above and has no rule goes to the Makefile, where Make refuses it. The
-# number of a shard is checked first, by the runner's own check.
+# What is wrong already ends at once and does not wait: Make refuses a goal that
+# matches a pattern above and has no rule, and the runner a wrong shard number.
 HEAVY_LISTED = $(filter $(HEAVY_SHORT) $(HEAVY_LONG),$(or $(MAKECMDGOALS),build))
 HEAVY_WITH_RULE = $(if $(HEAVY_LISTED),$(filter $(shell sed -n 's/^\([a-z][^:=]*\):.*/\1/p' Makefile),$(HEAVY_LISTED)))
-HEAVY_NUMBERED = $(filter test-cmd-gc-process-shard test-cover-cmdgc-shard,$(MAKECMDGOALS))
+HEAVY_FIRST = $(strip $(filter-out $(HEAVY_WITH_RULE),$(HEAVY_LISTED)) \
+	$(addprefix check-,$(filter test-cmd-gc-process-shard test-cover-cmdgc-shard,$(MAKECMDGOALS))))
 
 # A run below another one has its answer already. Hosted CI has no slots, and
 # -n, -q and -t run nothing.
@@ -35,6 +35,6 @@ else
 $(or $(MAKECMDGOALS),build): heavy-slot-run
 	@:
 heavy-slot-run:
-	$(if $(HEAVY_NUMBERED),@$(MAKE) --no-print-directory -f Makefile $(HEAVY_NUMBERED:%=check-%))
+	$(if $(HEAVY_FIRST),@$(MAKE) --no-print-directory -f Makefile $(HEAVY_FIRST))
 	@scripts/with-heavy-slot $(HEAVY_MINUTES) -- $(MAKE) --no-print-directory -f Makefile $(MAKECMDGOALS)
 endif

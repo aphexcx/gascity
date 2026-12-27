@@ -99,7 +99,7 @@ say_wait() {
       fi
       if [ -n "$place" ]; then
         told=1
-        echo "pre-commit: this commit has to wait for a heavy slot: it is number $place in the queue, and its place is kept for an hour. A command run in the foreground is cut at its limit, so run this commit again in the background and it will finish by itself. Nothing is formatted or staged yet. Leave its files and every Go file as they are until the commit is made: a change during the wait refuses it"
+        echo "pre-commit: this commit has to wait for a heavy slot: it is number $place in the queue, and its place is kept for an hour. A command run in the foreground is cut at its limit, so run this commit again in the background and it will finish by itself. Nothing is formatted or staged yet. Leave its files and all code as they are until the commit is made: a change during the wait to anything that it takes in refuses it (TESTING.md, Heavy slots)"
       fi
     fi
     printf '%s%s\n' "$opening" "$line"
@@ -119,7 +119,8 @@ commit_state() (
   # -p: by the time of the index Git knows a file that was saved right after it.
   cp -p "$(git rev-parse --git-path index)" "$scratch/index"
   export GIT_INDEX_FILE="$scratch/index"
-  head=$(git rev-parse --quiet --verify HEAD || echo none)
+  # The commit goes to the branch that HEAD names, if it names one.
+  head=$(git rev-parse --quiet --verify HEAD || echo none):$(git symbolic-ref --quiet HEAD || true)
   index=$(git write-tree)
   folder_files | git update-index -z --add --remove --stdin
   folder=$(git write-tree)
@@ -578,8 +579,10 @@ if [ "$mode" = range ]; then
 fi
 
 if [ -n "$asked_on" ]; then
+  # Bash left the pipe to say_wait on 63 too. A step that leaves a program behind
+  # must not keep it open.
   if { : >&9; } 2>/dev/null; then
-    exec 2>&9 9>&-
+    exec 2>&9 9>&- 63>&-
   fi
   refuse_changes_since "$asked_on"
 else

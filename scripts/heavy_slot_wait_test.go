@@ -190,6 +190,9 @@ func TestHeavySlotWaitingCommitRefusesAChange(t *testing.T) {
 			file: "alpha/alpha.go", change: saves("alpha/new.go"), names: "alpha/new.go",
 			env: []string{"PLANT_AT=genspec", "PLANT_DO=cat alpha/new.go > " + hookModeSpec},
 		},
+		"full, HEAD names another branch": {file: "alpha/alpha.go", names: "HEAD", change: func(t *testing.T, f *hookModeFixture) {
+			f.git(t, "switch", "-q", "-c", "other")
+		}},
 		"full, HEAD moves": {file: "alpha/alpha.go", names: "HEAD", change: func(t *testing.T, f *hookModeFixture) {
 			f.git(t, "update-ref", "HEAD", f.git(t, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "another"))
 		}},
@@ -270,6 +273,10 @@ func TestHeavySlotWaitingCommitRunsEachStepOnce(t *testing.T) {
 		"full, the beads chain stages": {
 			file: "alpha/alpha.go", steps: full, want: askedContent, more: "ledger.txt",
 			env: []string{"PLANT_AT=" + callBeads, "PLANT_DO=echo entry > ledger.txt; git add ledger.txt"},
+		},
+		"full, a step finds no pipe of the wait": {
+			file: "alpha/alpha.go", steps: full, want: askedContent,
+			env: []string{"PLANT_AT=" + callVet, "PLANT_DO=if [ -e /dev/fd/63 ]; then exit 1; fi"},
 		},
 		"full, all changes":  {file: "alpha/alpha.go", args: []string{"-a"}, steps: full, saved: []string{"README.md"}, want: askedContent},
 		"full, a named path": {file: "alpha/alpha.go", args: []string{"--", "alpha/alpha.go"}, steps: full, saved: []string{"README.md"}, want: askedContent},
@@ -411,7 +418,7 @@ func TestHeavySlotWaitingCommitSaysWhatToDo(t *testing.T) {
 		f.git(t, "add", "-A")
 		f.reset(t)
 		index := f.indexTree(t)
-		run := startSlotRun(t, f.repo, append(append(slices.Clone(f.env), q.env(t)...), "GC_PRECOMMIT="+mode), "git", "commit", "-qm", "change")
+		run := startSlotRun(t, f.repo, append(append(slices.Clone(f.env), q.env(t)...), "GC_PRECOMMIT="+mode, "GC_WORKTREE_BEAD_ID=ex-lane"+strconv.Itoa(place+1)), "git", "commit", "-qm", "change")
 		run.waits(t)
 		said := line.FindAllString(run.said(t), -1)
 		if len(said) != 1 || !strings.HasPrefix(run.said(t), said[0]) {
@@ -444,7 +451,7 @@ func TestHeavySlotWaitingCommitSaysWhatToDo(t *testing.T) {
 	if code, out := runs[1].result(t); code != 0 {
 		t.Errorf("exit %d\n%s", code, out)
 	}
-	q.requireOne(t, "ex-lane1")
+	q.requireOne(t, "ex-lane2")
 
 	// With a free slot nobody waits, and nobody says so.
 	fixtures[0].reset(t)
@@ -655,6 +662,7 @@ func TestHeavySlotWrongGoalDoesNotWait(t *testing.T) {
 		{number, []string{"test-cmd-gc-process-shard", "CMD_GC_PROCESS_TOTAL=six"}},
 		{index + "0 of 6", []string{"test-cover-cmdgc-shard", "CMD_GC_COVER_SHARD=0"}},
 		{"No rule to make target", []string{"lint-missing"}},
+		{"No rule to make target", []string{"vet", "lint-missing"}},
 		{"No rule to make target", []string{"test-missing-parallel"}},
 	} {
 		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
