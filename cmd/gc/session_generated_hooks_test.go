@@ -235,9 +235,9 @@ type hookRollCity struct {
 
 const hookRollConversation = "conversation-1"
 
-// newHookRollCity starts the session under the hook files of overlayDir. It has a
-// saved conversation.
-func newHookRollCity(t *testing.T, provider string, install bool, overlayDir string) *hookRollCity {
+// newHookRollCity starts the session under the hook files of overlayDir, in a city
+// with the given changes. It has a saved conversation.
+func newHookRollCity(t *testing.T, provider string, install bool, overlayDir string, changes ...func(*config.City)) *hookRollCity {
 	t.Helper()
 	// The provider still has the saved conversation on its disk.
 	prevProbe := staleResumeKeyProbe
@@ -260,6 +260,9 @@ func newHookRollCity(t *testing.T, provider string, install bool, overlayDir str
 		Agents:          []config.Agent{agent},
 		NamedSessions:   []config.NamedSession{{Template: "worker", Mode: "always"}},
 		PackOverlayDirs: []string{overlayDir},
+	}
+	for _, change := range changes {
+		change(c.env.cfg)
 	}
 	c.name = config.NamedSessionRuntimeName("test-city", c.env.cfg.Workspace, "worker")
 	log := c.pass()
@@ -578,6 +581,278 @@ func TestAsleepNamedSessionKeepsConversationForEveryHookFile(t *testing.T) {
 					}
 				})
 			}
+		}
+	}
+}
+
+// underOwnName gives the session a provider that has the name of its hook slot.
+// Such a name in install_agent_hooks adds nothing to the slots a fingerprint
+// holds, so the fingerprint does not see it come or go. Only Kimi's start command
+// changes with it.
+func underOwnName(provider string) func(*config.City) {
+	return func(city *config.City) {
+		city.Providers = map[string]config.ProviderSpec{provider: city.Providers["seat"]}
+		city.Agents[0].Provider = provider
+	}
+}
+
+// installHooks sets the agent's install_agent_hooks, as an edit of the city's
+// configuration does.
+func (c *hookRollCity) installHooks(providers ...string) {
+	c.env.cfg.Agents[0].InstallAgentHooks = providers
+}
+
+// Somebody switches on install_agent_hooks for the session's own provider while it
+// sleeps. The next pass binds the hook file to the city, and the file then holds
+// just what gc writes. That is still a change of the session's configuration: the
+// session starts afresh, as after any other.
+func TestAsleepNamedSessionStartsAfreshAfterHookInstallIsSwitchedOn(t *testing.T) {
+	const rel = ".codex/hooks.json"
+	c := newHookRollCity(t, "codex", false, hookOverlay(t, "codex", rel, bundledHookTemplate(t, "codex", rel)), underOwnName("codex"))
+	started := c.hookFile(rel)
+	c.sleep()
+
+	c.installHooks("codex")
+	log := c.pass()
+
+	if c.hookFile(rel) == started {
+		t.Fatal("the pass did not install the hook file")
+	}
+	c.wantReset(log)
+	for range 3 {
+		log += c.pass()
+	}
+	if !c.env.sp.IsRunning(c.name) {
+		t.Fatalf("the session did not wake: %s", log)
+	}
+	if got := c.env.sp.LastStartConfig(c.name).Command; strings.Contains(got, hookRollConversation) {
+		t.Errorf("the wake ran %q, want a start without the earlier conversation", got)
+	}
+}
+
+// A release changes a hook template and somebody switched install_agent_hooks on
+// or off for the session's own provider since its start. Where a pass rewrites the
+// file, the session is reset. Where it leaves the file alone nothing happens, and
+// with the same setting the conversation is kept.
+func TestAsleepNamedSessionHookChangeWithChangedInstall(t *testing.T) {
+	for _, provider := range orderedWorkDirHookProviders {
+		rel := provider.relPaths[0]
+		for _, installs := range [][2]bool{{false, true}, {true, false}, {false, false}, {true, true}} {
+			changed := installs[0] != installs[1]
+			if !changed && provider.name != "codex" && provider.name != "pi" {
+				continue // one file gc merges and one it writes whole
+			}
+			t.Run(fmt.Sprintf("%s/install=%t then %t", provider.name, installs[0], installs[1]), func(t *testing.T) {
+				bundled := bundledHookTemplate(t, provider.name, rel)
+				earlier := earlierHookText(t, rel, bundled)
+				c := newHookRollCity(t, provider.name, installs[0], hookOverlay(t, provider.name, rel, earlier), underOwnName(provider.name))
+				c.sleep()
+				c.startedOn(rel, earlier)
+				startedHash := c.metadata("started_config_hash")
+
+				c.installHooks()
+				if installs[1] {
+					c.installHooks(provider.name)
+				}
+				c.env.cfg.PackOverlayDirs = []string{hookOverlay(t, provider.name, rel, bundled)}
+				log := c.pass()
+
+				rewritten := c.hookFile(rel) != string(earlier)
+				// A pass writes a file gc merges only through its install. From these
+				// earlier texts it leaves Gemini's and Copilot's to the session's start.
+				want := !overlay.IsMergeablePath(rel) || installs[1] && provider.name != "gemini" && provider.name != "copilot"
+				if rewritten != want {
+					t.Fatalf("the pass rewrote the file: %t, want %t", rewritten, want)
+				}
+				if changed && rewritten {
+					c.wantReset(log)
+					return
+				}
+				if got := c.metadata("session_key"); got != hookRollConversation {
+					t.Errorf("session_key = %q, want %q: %s", got, hookRollConversation, log)
+				}
+				if moved := c.metadata("started_config_hash") != startedHash; moved != rewritten {
+					t.Errorf("the stored hash moved: %t, want %t: %s", moved, rewritten, log)
+				}
+			})
+		}
+	}
+}
+
+const piHookFile = ".pi/extensions/gc-hooks.js"
+
+// earlierPiRelease writes the overlay of a release that shipped Pi's hook file some
+// versions before today's.
+func earlierPiRelease(t *testing.T, versions int) string {
+	t.Helper()
+	text := bundledHookTemplate(t, "pi", piHookFile)
+	for range versions {
+		text = earlierHookText(t, piHookFile, text)
+	}
+	return hookOverlay(t, "pi", piHookFile, text)
+}
+
+// A session can sleep through several releases. Each repair keeps the record of
+// the start for the next one: the same setting keeps the conversation again, and a
+// changed one still resets the session.
+func TestAsleepNamedSessionHookInstallIsRememberedOverRepairs(t *testing.T) {
+	for _, switched := range []bool{false, true} {
+		t.Run("switched on="+strconv.FormatBool(switched), func(t *testing.T) {
+			c := newHookRollCity(t, "pi", false, earlierPiRelease(t, 3), underOwnName("pi"))
+			c.sleep()
+			var log string
+			for versions := 2; versions > 0; versions-- {
+				c.env.cfg.PackOverlayDirs = []string{earlierPiRelease(t, versions)}
+				log += c.pass()
+			}
+			if got := strings.Count(log, "rebaselined generated hooks for "+c.name); got != 2 || c.metadata("session_key") != hookRollConversation {
+				t.Fatalf("%d repairs in two releases, session_key %q: %s", got, c.metadata("session_key"), log)
+			}
+
+			if switched {
+				c.installHooks("pi")
+			}
+			c.env.cfg.PackOverlayDirs = []string{earlierPiRelease(t, 0)}
+			log = c.pass()
+
+			if switched {
+				c.wantReset(log)
+				return
+			}
+			c.wantResume(log)
+		})
+	}
+}
+
+// The setting can name several providers, and the workspace can set it for every
+// agent. The same names in another order are no change, one name less is.
+func TestAsleepNamedSessionHookChangeWithSeveralInstalls(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		today []string
+		reset bool
+	}{
+		{name: "other order", today: []string{"pi", "codex"}},
+		{name: "one less", today: []string{"codex"}, reset: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			release := earlierPiRelease(t, 0)
+			c := newHookRollCity(t, "pi", false, release, underOwnName("pi"), func(city *config.City) {
+				city.Workspace.InstallAgentHooks = []string{"codex", "pi"}
+			})
+			c.sleep()
+			c.startedOn(piHookFile, earlierHookText(t, piHookFile, []byte(c.hookFile(piHookFile))))
+
+			c.env.cfg.Workspace.InstallAgentHooks = tc.today
+			log := c.pass()
+
+			if tc.reset {
+				c.wantReset(log)
+				return
+			}
+			log = c.wantResume(log)
+			if got := strings.Count(log, "rebaselined generated hooks for "+c.name); got != 1 {
+				t.Errorf("%d repairs, want 1: %s", got, log)
+			}
+		})
+	}
+}
+
+// startedByEarlierRelease makes the session one that a gc started which did not
+// record the installs yet.
+func (c *hookRollCity) startedByEarlierRelease() {
+	c.t.Helper()
+	var breakdown map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(c.metadata("core_hash_breakdown")), &breakdown); err != nil {
+		c.t.Fatal(err)
+	}
+	delete(breakdown, "install_agent_hooks")
+	data, err := json.Marshal(breakdown)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	c.set(map[string]string{"core_hash_breakdown": string(data)})
+}
+
+// Nobody can say which installs a session was started with when the gc that
+// started it did not record them. It keeps its conversation over gc's own rewrite
+// of its hook file until its next start, also when a repair came between, and
+// every other change resets it as before.
+func TestAsleepNamedSessionHookChangeWithoutInstallRecord(t *testing.T) {
+	start := func(t *testing.T, versions int) *hookRollCity {
+		c := newHookRollCity(t, "pi", false, earlierPiRelease(t, versions), underOwnName("pi"))
+		c.sleep()
+		c.startedByEarlierRelease()
+		return c
+	}
+	t.Run("rewritten twice", func(t *testing.T) {
+		c := start(t, 2)
+		c.env.cfg.PackOverlayDirs = []string{earlierPiRelease(t, 1)}
+		log := c.pass()
+		if got := hookInstallRecord(t, c.metadata("core_hash_breakdown")); got != "" {
+			t.Errorf("the repair recorded installs %s that nobody saw at the start", got)
+		}
+		c.installHooks("pi")
+		c.env.cfg.PackOverlayDirs = []string{earlierPiRelease(t, 0)}
+		log = c.wantResume(log + c.pass())
+		if got := strings.Count(log, "rebaselined generated hooks for "+c.name); got != 2 {
+			t.Errorf("%d repairs, want 2: %s", got, log)
+		}
+	})
+	t.Run("rewritten beside another change", func(t *testing.T) {
+		c := start(t, 2)
+		c.env.cfg.PackOverlayDirs = []string{earlierPiRelease(t, 1)}
+		c.wantReset(c.pass(func(tp *TemplateParams) { tp.Command += " --changed" }))
+	})
+	t.Run("person's edit of a current file", func(t *testing.T) {
+		c := start(t, 0)
+		file := filepath.Join(c.workDir, piHookFile)
+		if err := os.WriteFile(file, []byte(c.hookFile(piHookFile)+"// a line of the operator's own\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		c.wantReset(c.pass())
+	})
+}
+
+// Every start records the installs it was made with, and none is a record too.
+func TestSessionStartRecordsHookInstalls(t *testing.T) {
+	const rel = ".codex/hooks.json"
+	for install, want := range map[bool]string{false: `[]`, true: `["codex"]`} {
+		c := newHookRollCity(t, "codex", install, hookOverlay(t, "codex", rel, bundledHookTemplate(t, "codex", rel)), underOwnName("codex"))
+		if got := hookInstallRecord(t, c.metadata("core_hash_breakdown")); got != want {
+			t.Errorf("install=%t: the start recorded %q, want %q", install, got, want)
+		}
+	}
+}
+
+// hookInstallRecord returns the record of a stored breakdown, "" when it has none.
+func hookInstallRecord(t *testing.T, breakdown string) string {
+	t.Helper()
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(breakdown), &fields); err != nil {
+		t.Fatal(err)
+	}
+	return string(fields["install_agent_hooks"])
+}
+
+// A repair stores a new breakdown, but it is no start: the installs stay those of
+// the start, and unrecorded ones stay unrecorded.
+func TestGeneratedHookRepairKeepsHookInstallRecord(t *testing.T) {
+	repair, err := sessionHashRebaselineMetadata(runtime.Config{ProviderName: "codex", InstallAgentHooks: []string{"codex"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, record := range []string{``, `[]`, `["pi"]`} {
+		stored := `{"version":"` + runtime.FingerprintVersion + `"}`
+		if record != "" {
+			stored = `{"version":"` + runtime.FingerprintVersion + `","install_agent_hooks":` + record + `}`
+		}
+		patch := maps.Clone(repair)
+		if err := preserveGeneratedHookSourceBaseline(patch, stored); err != nil {
+			t.Fatal(err)
+		}
+		if got := hookInstallRecord(t, patch["core_hash_breakdown"]); got != record {
+			t.Errorf("a repair of a session with the record %q left %q", record, got)
 		}
 	}
 }

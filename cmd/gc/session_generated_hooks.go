@@ -93,6 +93,11 @@ func unguardedCodexHookHash(entry runtime.CopyEntry, workDir string) (string, bo
 // session that is not running: such a session has none of the old files loaded,
 // and its next start reads the present ones. What a running session loaded
 // cannot be told from the files, so generatedHookFilesAdded stays its only test.
+//
+// An install switched on or off since the start leaves gc's own text as well. That
+// is a change of the configuration, and the fingerprint does not see each of them,
+// so the installs recorded at the start have to be today's too.
+//
 // An error means that hook files are the whole difference and that nobody could
 // tell whether they are gc's own.
 func generatedHookFilesRewritten(storedHash, storedJSON string, current runtime.Config, cityPath string, providers map[string]config.ProviderSpec) (bool, error) {
@@ -120,6 +125,11 @@ func generatedHookFilesRewritten(storedHash, storedJSON string, current runtime.
 		before.CopyFiles[i].ContentHash = startedHash
 	}
 	if len(rewritten) == 0 || runtime.CoreFingerprint(before) != storedHash {
+		return false, nil
+	}
+	// No record means that an earlier gc started the session. What was selected
+	// then is unknown, so the other checks decide alone until its next start.
+	if stored.InstallAgentHooks != nil && !slices.Equal(stored.InstallAgentHooks, runtime.HookInstallSelection(current)) {
 		return false, nil
 	}
 	return hookFilesAreGenerated(rewritten, current, cityPath, providers)
@@ -163,19 +173,22 @@ func hookFilesAreGenerated(files map[string]string, cfg runtime.Config, cityPath
 }
 
 // preserveGeneratedHookSourceBaseline keeps the actual startup evidence across
-// successive repairs. Another source may have changed before its first probe.
+// successive repairs. Another source may have changed before its first probe, and
+// today's hook installs may not be those of the start. What the start did not
+// record stays unrecorded.
 func preserveGeneratedHookSourceBaseline(patch map[string]string, storedJSON string) error {
 	var stored, updated runtime.BreakdownV1
 	if err := json.Unmarshal([]byte(storedJSON), &stored); err != nil {
-		return fmt.Errorf("reading startup overlay sources: %w", err)
+		return fmt.Errorf("reading startup evidence: %w", err)
 	}
 	if err := json.Unmarshal([]byte(patch["core_hash_breakdown"]), &updated); err != nil {
 		return fmt.Errorf("reading repaired hash breakdown: %w", err)
 	}
 	updated.OverlaySources = stored.OverlaySources
+	updated.InstallAgentHooks = stored.InstallAgentHooks
 	data, err := json.Marshal(updated)
 	if err != nil {
-		return fmt.Errorf("preserving startup overlay sources: %w", err)
+		return fmt.Errorf("preserving startup evidence: %w", err)
 	}
 	patch["core_hash_breakdown"] = string(data)
 	return nil
