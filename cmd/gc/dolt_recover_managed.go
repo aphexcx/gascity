@@ -465,8 +465,9 @@ func clearManagedDoltBusyIfIdle(layout managedDoltRuntimeLayout) {
 var managedDoltPresenceDialer = net.Dialer{Timeout: 250 * time.Millisecond}
 
 // recordedManagedDolt returns the city's own living server in its runtime
-// state, one on the requested port before any other, or the zero state without
-// one. An error means that this client cannot read a state file that is there.
+// state, or the zero state without one. A server on the requested port, if one
+// is named, comes before any other. An error means that this client cannot read
+// a state file that is there.
 func recordedManagedDolt(ctx context.Context, cityPath, requestedPort string, layout managedDoltRuntimeLayout, serverOwned func(int, managedDoltRuntimeLayout) (bool, error)) (doltRuntimeState, error) {
 	var other doltRuntimeState
 	for _, path := range []string{layout.StateFile, managedDoltStatePath(cityPath)} {
@@ -483,7 +484,7 @@ func recordedManagedDolt(ctx context.Context, cityPath, requestedPort string, la
 		} else if !owned {
 			continue
 		}
-		if strconv.Itoa(state.Port) == requestedPort {
+		if requestedPort == "" || strconv.Itoa(state.Port) == requestedPort {
 			return state, nil
 		}
 		if other.PID == 0 {

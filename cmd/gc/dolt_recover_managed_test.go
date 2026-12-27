@@ -2251,3 +2251,28 @@ fi
 		t.Fatalf("calls=%q report=%+v err=%v, want the new server kept, not judged", calls, report, err)
 	}
 }
+
+// The provider's record and the published one name the same server. Each look at
+// a process costs a ps and lsof, up to seconds on a loaded machine.
+func TestManagedDoltServerLivesLooksOnce(t *testing.T) {
+	city := setupRecoveryTestCity(t)
+	layout, err := resolveManagedDoltRuntimeLayoutStrict(city)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeRecoveryRuntimeState(t, city, os.Getpid(), reserveRandomTCPPort(t))
+	record, err := os.ReadFile(providerManagedDoltStatePath(city))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(managedDoltStatePath(city), record, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	looks := fakePS(t, 0, "dolt sql-server --config "+layout.ConfigFile)
+	if !managedDoltServerLives(city, layout) {
+		t.Fatal("the recorded living server was not found")
+	}
+	if got := looks(); got != 1 {
+		t.Errorf("the process was looked at %d times, want once", got)
+	}
+}
