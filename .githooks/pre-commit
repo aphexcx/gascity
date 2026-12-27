@@ -10,6 +10,12 @@ set -euo pipefail
 
 repo_root="$(git rev-parse --show-toplevel)"
 
+in_slot=
+if [ "${1-}" = --in-slot ]; then
+  in_slot=1
+  shift
+fi
+
 mode=full
 base=
 if [ "${1-}" = --range ]; then
@@ -43,6 +49,15 @@ run_beads_chain() {
   # .githooks owns core.hooksPath, so this call is the only thing keeping
   # beads' own pre-commit alive.
   "$repo_root/.githooks/lib/beads-chain.sh" pre-commit ${1+"$@"}
+}
+
+# The Go part of a run takes one of this Mac's heavy slots, once, and keeps it
+# to the end. Where a slot is needed this starts the hook again inside it, and
+# does not return. Call it before the first slow step.
+take_heavy_slot() {
+  # shellcheck source=../scripts/lib/heavy-slot.sh disable=SC1091
+  source "$repo_root/scripts/lib/heavy-slot.sh"
+  gc_heavy_slot_enter 60 "$repo_root/.githooks/pre-commit" --in-slot ${1+"$@"}
 }
 
 find_changes() {
@@ -236,12 +251,15 @@ run_light() {
   fi
 
   find_mac_only_files
+  schema_sources=$(git diff "${against[@]}" --name-only -- 'internal/supervisor/*.go' 'internal/docgen/*.go' 'cmd/genschema/*.go' 'docs/reference/schema/supervisor-schema.*' ':(exclude)*_test.go')
+  if [ -n "$mac_only_files$schema_sources" ]; then
+    take_heavy_slot
+  fi
   if [ -n "$(git diff "${against[@]}" --name-only -- scripts/check-inventories.py scripts/test_check_inventories.py scripts/test-integration-shard)" ]; then
     echo "pre-commit: light: the inventory check itself changed, and no hosted check runs all of it: running it" >&2
     check_inventories
   fi
 
-  schema_sources=$(git diff "${against[@]}" --name-only -- 'internal/supervisor/*.go' 'internal/docgen/*.go' 'cmd/genschema/*.go' 'docs/reference/schema/supervisor-schema.*' ':(exclude)*_test.go')
   if [ -n "$mac_only_files$schema_sources" ]; then
     prepare_go
   fi
@@ -269,6 +287,9 @@ run_light() {
 }
 
 run_full() {
+  if [ -n "$changed_go_files" ]; then
+    take_heavy_slot
+  fi
   if [ -n "$changed_inventories" ]; then
     check_inventories
   fi
@@ -378,6 +399,10 @@ run_range() {
     current_step=inventories
     refuse_range "bazel is not on PATH, and without it the BUILD files cannot be compared. Install it (bazelisk works under the name bazel), or run this on a machine that has it"
   fi
+  if [ -n "$changed_go_files" ]; then
+    current_step="heavy slot"
+    take_heavy_slot --range "$base"
+  fi
 
   # Repairs come first, so a change they make costs no slow check.
   step "beads chain" run_beads_chain
@@ -430,7 +455,9 @@ if [ "$mode" = range ]; then
 fi
 
 # Beads runs first so a bead-validation rejection short-circuits before the
-# expensive codegen below.
-run_beads_chain ${1+"$@"}
+# expensive codegen below. Inside the slot it has run already.
+if [ -z "$in_slot" ]; then
+  run_beads_chain ${1+"$@"}
+fi
 find_changes
 "run_$mode"

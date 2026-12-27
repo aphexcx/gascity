@@ -49,7 +49,7 @@ func newHookModeFixture(t *testing.T) *hookModeFixture {
 		"HOME="+filepath.Join(dir, "home"), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
 		"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.invalid",
 		"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.invalid",
-		"CALLS="+f.log, "REAL_GO="+realGo, "UNAME=Darwin",
+		"CALLS="+f.log, "REAL_GO="+realGo, "UNAME=Darwin", "GC_HEAVY_SLOT=none",
 		// The fixture's go.mod names a language version, not a toolchain.
 		"GOTOOLCHAIN=local",
 	)
@@ -77,6 +77,7 @@ case "$name $*" in *"${PLANT_AT:-no such call}"*) eval "$PLANT_DO" ;; esac
 		}
 		writeExecutable(t, filepath.Join(f.repo, path), string(body))
 	}
+	copyHeavySlotFiles(t, f.repo)
 	f.write(t, "scripts/lib/go-toolchain.sh", "gc_go_toolchain() { :; }\n")
 	f.write(t, "go.mod", "module example.com/fixture\n\ngo 1.23\n")
 	for _, path := range []string{

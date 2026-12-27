@@ -110,6 +110,7 @@ run_in_test_env() {
     GOVCS="${GOVCS-}" \
     GOWORK="${GOWORK-}" \
     GC_FAST_UNIT="${GC_FAST_UNIT:-0}" \
+    GC_HEAVY_SLOT="${GC_HEAVY_SLOT:-none}" \
     CGO_CPPFLAGS="${cgo_cppflags}" \
     CGO_CFLAGS="${CGO_CFLAGS-}" \
     CGO_CXXFLAGS="${CGO_CXXFLAGS-}" \

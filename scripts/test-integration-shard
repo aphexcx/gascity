@@ -75,6 +75,7 @@ run_go() {
     GC_BEADS="${GC_BEADS-}" \
     GC_FAST_UNIT=0 \
     GC_TEST_BD="${GC_TEST_BD-}" \
+    GC_HEAVY_SLOT="${GC_HEAVY_SLOT:-none}" \
     CGO_CPPFLAGS="${cgo_cppflags}" \
     CGO_LDFLAGS="${cgo_ldflags}" \
     go "$@"

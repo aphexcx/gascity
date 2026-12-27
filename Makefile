@@ -536,6 +536,10 @@ vet:
 ## city-wide (ga-w2kh1r). Do not add them. For a bare `go test` that bypasses
 ## this wrapper, internal/testenv scrubs these vars at test-binary init in every
 ## covered package (enforced by TestRequiresDedicatedTestenvImportFile).
+##
+## GC_HEAVY_SLOT is always set below this line. A whole run has its heavy slot
+## by now (GNUmakefile), and a short one needs none. A Make target or a hook
+## that a test starts must not ask for another: scripts/lib/heavy-slot.sh.
 GOPATH_VAL    := $(shell $(GO_TOOLCHAIN_ENV) go env GOPATH)
 GOCACHE_VAL   := $(shell $(GO_TOOLCHAIN_ENV) go env GOCACHE)
 GOMODCACHE_VAL := $(shell $(GO_TOOLCHAIN_ENV) go env GOMODCACHE)
@@ -553,6 +557,7 @@ TEST_ENV = env -i \
 	OBSERVABLE_TEST_LOG="$${OBSERVABLE_TEST_LOG-}" \
 	OBSERVABLE_FAILURE_LINES="$${OBSERVABLE_FAILURE_LINES-}" \
 	GC_TEST_NO_SLICE="$${GC_TEST_NO_SLICE-}" \
+	GC_HEAVY_SLOT="$${GC_HEAVY_SLOT:-none}" \
 	GC_TEST_BD="$${GC_TEST_BD-}" \
 	XDG_RUNTIME_DIR="$$XDG_RUNTIME_DIR" \
 	GOPATH="$(GOPATH_VAL)" \

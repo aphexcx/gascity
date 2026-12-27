@@ -367,6 +367,7 @@ func TestGoTestShardWithoutTimingPreservesDirectProductContract(t *testing.T) {
 		"RUNNER_OS=ignored-control",
 		"SHOULD_NOT_LEAK=ignored-control",
 		"GC_TEST_BD=/test/pinned-bd",
+		"GC_HEAVY_SLOT=held",
 		"CGO_ENABLED=0",
 		"CGO_CFLAGS=-O1",
 		"CGO_CXXFLAGS=-I/manual/include",
@@ -391,7 +392,7 @@ func TestGoTestShardWithoutTimingPreservesDirectProductContract(t *testing.T) {
 		"GOROOT": filepath.Join(fixture.tmpDir, "goroot"), "GOENV": "", "GOFLAGS": "", "GO111MODULE": "",
 		"GOTOOLCHAIN":  "go1.26.6",
 		"GOEXPERIMENT": "", "GOPROXY": "", "GOPRIVATE": "", "GONOPROXY": "", "GONOSUMDB": "",
-		"GOSUMDB": "", "GOINSECURE": "", "GOVCS": "", "GOWORK": "", "GC_FAST_UNIT": "0",
+		"GOSUMDB": "", "GOINSECURE": "", "GOVCS": "", "GOWORK": "", "GC_FAST_UNIT": "0", "GC_HEAVY_SLOT": "held",
 		"CGO_CPPFLAGS": "", "CGO_LDFLAGS": "", "GC_TEST_SHARD_INDEX": "1", "GC_TEST_SHARD_TOTAL": "2",
 		"CGO_ENABLED": "0", "CGO_CFLAGS": "-O1", "CGO_CXXFLAGS": "-I/manual/include",
 	}
