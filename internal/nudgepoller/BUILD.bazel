@@ -4,6 +4,7 @@ go_library(
     name = "nudgepoller",
     srcs = [
         "lock.go",
+        "log.go",
         "poller.go",
     ],
     importpath = "github.com/gastownhall/gascity/internal/nudgepoller",
@@ -18,6 +19,7 @@ go_test(
     name = "nudgepoller_test",
     srcs = [
         "lock_test.go",
+        "log_test.go",
         "poller_test.go",
         "testenv_import_test.go",
     ],

@@ -747,13 +747,11 @@ func ensureSessionSubmitPoller(cityPath, agentName, sessionName string) error {
 		}
 		cmd := exec.Command(exe, nudgepoller.CommandArgs(cityPath, sessionName, agentName)...)
 		cmd.Env = execenv.WithUsageMetricsDisabled(os.Environ())
-		logFile, err := os.OpenFile(sessionSubmitPollerLogPath(cityPath, sessionName, agentName), os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		releaseLog, err := nudgepoller.AttachLog(cmd, pidPath)
+		defer releaseLog()
 		if err != nil {
-			return err
+			log.Printf("session: the log of the nudge poller of %q: %v", sessionName, err)
 		}
-		defer logFile.Close() //nolint:errcheck
-		cmd.Stdout = logFile
-		cmd.Stderr = logFile
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		// The poller outlives this call. StartDetached still waits on it, so a
 		// long-running caller (the supervisor's session manager) reaps it when
@@ -771,10 +769,6 @@ func ensureSessionSubmitPoller(cityPath, agentName, sessionName string) error {
 
 func sessionSubmitPollerPIDPath(cityPath, sessionName, agentName string) string {
 	return citylayout.RuntimePath(cityPath, "nudges", "pollers", nudgepoller.PollerFileStem(sessionName, agentName)+".pid")
-}
-
-func sessionSubmitPollerLogPath(cityPath, sessionName, agentName string) string {
-	return citylayout.RuntimePath(cityPath, "nudges", "pollers", nudgepoller.PollerFileStem(sessionName, agentName)+".log")
 }
 
 func existingSessionSubmitPollerPID(pidPath, cityPath, sessionName, agentName string) (bool, error) {

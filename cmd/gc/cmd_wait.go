@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -978,6 +979,13 @@ func (c *roundOpenWaits) remove(waitID string) {
 	}
 }
 
+// hasUnended reports whether the session has a wait that has not ended yet.
+func (c *roundOpenWaits) hasUnended(sessionID string) bool {
+	return c != nil && slices.ContainsFunc(c.bySession[sessionID], func(wait sessionpkg.WaitInfo) bool {
+		return !isWaitTerminal(wait.State)
+	})
+}
+
 func (c *roundOpenWaits) forOpenSessions(sessionBeads *sessionBeadSnapshot) []sessionpkg.WaitInfo {
 	if c == nil || sessionBeads == nil || len(c.bySession) == 0 {
 		return nil
@@ -1223,6 +1231,7 @@ func prepareWaitWakeStateWithWaits(cityPath string, sessFront *sessionpkg.Store,
 	if err != nil {
 		return nil, nil, err
 	}
+	endLeftWaitHolds(sessFront, sessionBeads, waitCache)
 	waits := append([]sessionpkg.WaitInfo(nil), waitCache.all...)
 	readyWaitSet := make(map[string]bool)
 	for _, wait := range waits {
@@ -1536,14 +1545,49 @@ func finalizeReadyWaitFromNudge(sessFront *sessionpkg.Store, nudges beads.Nudges
 // ended. No copy of the markers is kept, so when the wait failed a line says
 // which ones were cleared.
 func clearFinalizedWaitHold(sessFront *sessionpkg.Store, wait sessionpkg.WaitInfo, failed bool) error {
-	cleared, err := clearSessionWaitHoldIfIdle(sessFront, wait.SessionID)
+	hold, err := clearSessionWaitHoldIfIdle(sessFront, wait.SessionID)
 	if err != nil {
 		return err
 	}
-	if failed && len(cleared) > 0 && nudgeWarningWriter != nil {
-		fmt.Fprintf(nudgeWarningWriter, "gc wait: wait %q failed, its reminder is dead; %s\n", wait.ID, clearedHoldText(wait.SessionID, cleared)) //nolint:errcheck
+	switch {
+	case !failed || nudgeWarningWriter == nil:
+	case hold.unread != nil:
+		fmt.Fprintf(nudgeWarningWriter, "gc wait: wait %q failed, its reminder is dead; session %q: its hold markers were emptied, and what they held before could not be read: %s\n", wait.ID, wait.SessionID, strings.Join(strings.Fields(hold.unread.Error()), " ")) //nolint:errcheck
+	case len(hold.cleared) > 0:
+		writeDeadReminderHoldLine(wait, hold.cleared)
 	}
 	return nil
+}
+
+func writeDeadReminderHoldLine(wait sessionpkg.WaitInfo, cleared []string) {
+	fmt.Fprintf(nudgeWarningWriter, "gc wait: wait %q failed, its reminder is dead; %s\n", wait.ID, clearedHoldText(wait.SessionID, cleared)) //nolint:errcheck
+}
+
+// endLeftWaitHolds ends the holds that earlier passes left behind. Such a pass
+// closed a wait and then could not clear its session's markers, and no list of
+// open waits leads back to a closed one. The markers themselves do: only a wait
+// sets wait_hold, so a session that has it and no open wait was left with it. A
+// store that still refuses is asked again by the next pass and holds up no other
+// wait.
+func endLeftWaitHolds(sessFront *sessionpkg.Store, sessionBeads *sessionBeadSnapshot, openWaits *roundOpenWaits) {
+	for _, info := range sessionBeads.OpenInfos() {
+		if info.WaitHold == "" || openWaits.hasUnended(info.ID) {
+			continue
+		}
+		wait, cleared, err := sessFront.ClearEndedWaitHold(info.ID)
+		if err != nil {
+			log.Printf("gc wait: session %s: ending the hold its ended wait left: %v; the next pass tries again", info.ID, err)
+			continue
+		}
+		if len(cleared) == 0 || nudgeWarningWriter == nil {
+			continue
+		}
+		if wait.State == waitStateFailed && wait.NudgeID != "" {
+			writeDeadReminderHoldLine(wait, cleared)
+			continue
+		}
+		fmt.Fprintf(nudgeWarningWriter, "gc wait: wait %q ended (%s), and a later pass ended its hold; %s\n", wait.ID, wait.State, clearedHoldText(info.ID, cleared)) //nolint:errcheck
+	}
 }
 
 func cancelWaitsForSession(sessFront *sessionpkg.Store, sessionID string) error {
@@ -1564,43 +1608,53 @@ func cancelWaitsForSession(sessFront *sessionpkg.Store, sessionID string) error 
 	return err
 }
 
-// clearSessionWaitHold empties the session's wait-hold markers. cleared names
-// those that held a value when they were read just before the write.
-func clearSessionWaitHold(sessFront *sessionpkg.Store, sessionID string) (cleared []string, err error) {
+// endedHold tells what is known of a session's wait-hold markers from before the
+// write that emptied them.
+type endedHold struct {
+	cleared []string // the markers that held a value
+	unread  error    // why it is not known which did
+}
+
+// clearSessionWaitHold empties the session's wait-hold markers. It reads them
+// just before the write, and writes all the same when that read fails.
+func clearSessionWaitHold(sessFront *sessionpkg.Store, sessionID string) (endedHold, error) {
+	var hold endedHold
 	if sessionID == "" {
-		return nil, nil
+		return hold, nil
 	}
 	batch := map[string]string{
 		"wait_hold":    "",
 		"sleep_intent": "",
 	}
 	if sessFront != nil {
-		if markers, err := sessFront.PersistedMarkers(sessionID); err == nil {
+		markers, err := sessFront.PersistedMarkers(sessionID)
+		hold.unread = err
+		if err == nil {
 			if markers.WaitHold != "" {
-				cleared = append(cleared, "wait_hold")
+				hold.cleared = append(hold.cleared, "wait_hold")
 			}
 			if markers.SleepIntent != "" {
-				cleared = append(cleared, "sleep_intent")
+				hold.cleared = append(hold.cleared, "sleep_intent")
 			}
 			if markers.SleepReason == string(sessionpkg.SleepReasonWaitHold) {
 				batch["sleep_reason"] = ""
-				cleared = append(cleared, "sleep_reason")
+				hold.cleared = append(hold.cleared, "sleep_reason")
 			}
 		}
 	}
 	if err := sessFront.ApplyPatch(sessionID, batch); err != nil {
-		return nil, err
+		return endedHold{}, err
 	}
-	return cleared, nil
+	return hold, nil
 }
 
-func clearSessionWaitHoldIfIdle(sessFront *sessionpkg.Store, sessionID string) (cleared []string, err error) {
+func clearSessionWaitHoldIfIdle(sessFront *sessionpkg.Store, sessionID string) (endedHold, error) {
 	hasWaits, err := hasNonTerminalWaits(sessFront, sessionID)
 	if err != nil {
-		return nil, err
+		return endedHold{}, err
 	}
 	if hasWaits {
-		return nil, nil
+		return endedHold{}, nil
 	}
 	return clearSessionWaitHold(sessFront, sessionID)
 }
