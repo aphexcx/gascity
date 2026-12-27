@@ -10,13 +10,13 @@ version = 2
 [[audit_baseline]]
 scope = "all"
 resource = "subprocess"
-baseline_calls = 738
-baseline_files = 217
+baseline_calls = 739
+baseline_files = 218
 reported_calls = 495
 reported_files = 135
 owner_bead = "ga-cp3hwi"
 invariant = "tracked test source totals remain visible as audit evidence"
-resource_owner = "ga-cp3hwi owns this point-in-time source census; gf-jzn owns the tagged private tmux client ownership proof; gf-6fw9 owns the tagged cross-process import-cache validation proof"
+resource_owner = "ga-cp3hwi owns this point-in-time source census; gf-jzn owns the tagged private tmux client ownership proof; gf-6fw9 owns the tagged cross-process import-cache validation proof; gf-x3gai owns the tagged two-process nudge lock proof"
 migration_target = "P0.4a"
 expires = "2026-12-31"
 
