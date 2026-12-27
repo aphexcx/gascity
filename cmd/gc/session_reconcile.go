@@ -38,6 +38,10 @@ type wakeEvaluation struct {
 	Policy           resolvedSessionSleepPolicy
 	ConfigSuppressed bool
 	HasAssignedWork  bool
+	// Unresolved marks a session whose template the pass could not resolve. The
+	// pass looked neither at its attachment nor at its pending interaction, so
+	// Reasons can lack what would cancel its drain, and the drain waits.
+	Unresolved bool
 }
 
 const (
@@ -424,6 +428,25 @@ func checkSessionExit(info sessionpkg.Info, cfg *config.City, facts sessionpkg.E
 	return info, exit
 }
 
+// checkLateSessionExit is checkSessionExit for a run that an earlier pass left
+// unjudged for want of a template (drainTracker.noteUnresolvedRun). The age of
+// such an exit is the age of the pass that judges it: one that would have counted
+// as a rapid crash can fall into the churn band, and one that would have counted
+// as churn can look productive. So churn empties the session key here only as a
+// rapid crash does, not while its transcript is still on disk, and a run that
+// looks productive leaves the churn count as it is.
+func checkLateSessionExit(info sessionpkg.Info, cfg *config.City, facts sessionpkg.ExitFacts, sessFront *sessionpkg.Store, clk clock.Clock) (sessionpkg.Info, sessionpkg.ExitOutcome) {
+	exit := sessionpkg.DecideSessionExit(facts)
+	if exit == sessionpkg.ExitProductiveDeath {
+		return info, exit
+	}
+	if exit != sessionpkg.ExitChurn || !wakeFailureKeepsConversation(info) {
+		return checkSessionExit(info, cfg, facts, sessFront, clk)
+	}
+	info = accrueChurn(info, sessFront, clk, sessionAgentMetricIdentityInfo(info, cfg))
+	return clearLastWokeAt(info, sessFront), exit
+}
+
 // checkRateLimitStability runs the provider-screen lane of the
 // exit-classification decider for a dead crash candidate. It peeks the
 // session's provider screen and records, without counting an ordinary crash:
@@ -696,8 +719,6 @@ func isDeliberateSleepReason(reason string) bool {
 //
 // agentIdentity is the start-path-joinable agent label for gc.agent.quarantines.total.
 func recordChurn(info sessionpkg.Info, sessFront *sessionpkg.Store, clk clock.Clock, agentIdentity string) sessionpkg.Info {
-	count, _ := strconv.Atoi(info.ChurnCount)
-
 	// Always clear session_key on churn — context exhaustion means the
 	// conversation itself is the problem. A fresh conversation avoids
 	// re-hitting the same wall. Best-effort store write (error ignored, as
@@ -707,7 +728,12 @@ func recordChurn(info sessionpkg.Info, sessFront *sessionpkg.Store, clk clock.Cl
 		_ = sessFront.ApplyPatch(info.ID, reset)
 		info = info.ApplyPatch(reset)
 	}
+	return accrueChurn(info, sessFront, clk, agentIdentity)
+}
 
+// accrueChurn is recordChurn without the reset of the conversation.
+func accrueChurn(info sessionpkg.Info, sessFront *sessionpkg.Store, clk clock.Clock, agentIdentity string) sessionpkg.Info {
+	count, _ := strconv.Atoi(info.ChurnCount)
 	accrual := sessionpkg.ChurnAccrualPatch(count, defaultMaxChurnCycles, clk.Now().Add(defaultQuarantineDuration))
 	if accrual.Quarantined {
 		if next, err := sessFront.ApplyPatchInfo(info, accrual.Patch); err == nil {

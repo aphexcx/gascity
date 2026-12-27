@@ -2,10 +2,16 @@ package main
 
 import (
 	"context"
+	"errors"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/config"
@@ -166,6 +172,448 @@ func TestPhase0ConfigDrift_IdleNamedSessionRestartsInPlaceWithoutCapVacancy(t *t
 	}
 	if got := all[0].Metadata["continuation_reset_pending"]; got != "" {
 		t.Fatalf("continuation_reset_pending = %q, want cleared after same-tick wake", got)
+	}
+}
+
+// TestPhase0ConfigDrift_UnresolvedNamedSessionIsLeftAsItIs holds that a pass that
+// cannot read the city's Claude settings leaves a named session alone: with no
+// template there is nothing to compare its hashes with. A folder in the place of
+// hooks/claude.json gives a read error that lasts on every system.
+func TestPhase0ConfigDrift_UnresolvedNamedSessionIsLeftAsItIs(t *testing.T) {
+	const identity = "worker"
+	for _, tc := range []struct {
+		name     string
+		mode     string
+		running  bool
+		meta     map[string]string
+		draining bool
+		// once the file can be read again
+		stops    int
+		started  int
+		resets   []string // the metadata an ordinary pass does not keep
+		restarts bool     // a changed configuration restarts it
+	}{
+		{name: "running, detached and idle", mode: "always", running: true, restarts: true},
+		{name: "asleep", mode: "always", started: 1},
+		{name: "asleep, on demand", mode: "on_demand"},
+		{
+			name: "ended by itself, on demand", mode: "on_demand", meta: map[string]string{"state": "active"},
+			resets: []string{"session_key", "started_config_hash"},
+		},
+		{
+			name: "a restart was asked for", mode: "always", running: true, meta: map[string]string{"restart_requested": "true"},
+			stops: 1, started: 1, resets: []string{"session_key"},
+		},
+		{
+			name: "suspended, its drain past the deadline", mode: "always", running: true, draining: true,
+			meta: map[string]string{"sleep_intent": "user-hold", "held_until": "2099-01-01T00:00:00Z"}, stops: 1,
+		},
+		{
+			name: "in the queue for its start, for longer than a create may age", mode: "always", started: 1,
+			meta: map[string]string{
+				"state": "start-pending", "pending_create_claim": "true",
+				"pending_create_started_at": "2026-03-08T11:49:00Z", "start_queued_at": "2026-03-08T11:49:00Z",
+			},
+		},
+		{
+			name: "ended while its stop was pending", mode: "always",
+			meta: map[string]string{"state": "draining", "state_reason": sessionpkg.DrainAckStopPendingReason},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probe := staleResumeKeyProbe
+			staleResumeKeyProbe = func(string, string, string) (bool, bool) { return true, true }
+			t.Cleanup(func() { staleResumeKeyProbe = probe })
+			t.Setenv("GC_CONVERGE_SHADOW", "1")
+			shadow := convergeShadowMetrics
+			t.Cleanup(func() { convergeShadowMetrics = shadow })
+			env := newReconcilerTestEnv()
+			env.cfg = &config.City{
+				Workspace:     config.Workspace{Name: "test-city"},
+				Providers:     map[string]config.ProviderSpec{"claude": {Command: "echo", PromptMode: "arg"}},
+				Agents:        []config.Agent{{Name: identity, Provider: "claude", MaxActiveSessions: intPtr(1)}},
+				NamedSessions: []config.NamedSession{{Template: identity, Mode: tc.mode}},
+			}
+			cityPath := t.TempDir()
+			hookFile := filepath.Join(cityPath, "hooks", "claude.json")
+			sessionName := config.NamedSessionRuntimeName(env.cfg.Workspace.Name, env.cfg.Workspace, identity)
+			session := env.createSessionBead(sessionName, identity)
+			env.setSessionMetadata(&session, map[string]string{
+				namedSessionMetadataKey:      "true",
+				namedSessionIdentityMetadata: identity,
+				namedSessionModeMetadata:     tc.mode,
+				"session_key":                "own-conversation",
+			})
+			if tc.running {
+				env.markSessionActive(&session)
+				if err := env.sp.Start(t.Context(), sessionName, runtime.Config{Command: "echo"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			env.setSessionMetadata(&session, tc.meta)
+			if tc.draining {
+				now := env.clk.Now()
+				env.dt.set(session.ID, &drainState{reason: "user-hold", generation: 1, startedAt: now.Add(-time.Hour), deadline: now.Add(-time.Minute)})
+			}
+
+			resolve := func() TemplateParams {
+				t.Helper()
+				info := env.sessionInfo(session.ID)
+				tp, _, err := resolvePreservedConfiguredNamedSessionTemplate(cityPath, "", env.cfg, env.sp, env.store, []sessionpkg.Info{info}, info, env.clk, &env.stderr)
+				if err != nil {
+					t.Fatalf("resolving the template: %v", err)
+				}
+				return tp
+			}
+			started := sessionCoreConfigForHashInfo(resolve(), env.sessionInfo(session.ID))
+			env.setSessionMetadata(&session, map[string]string{
+				"started_config_hash": runtime.CoreFingerprint(started),
+				"started_live_hash":   runtime.LiveFingerprint(started),
+			})
+			row := func() beads.Bead {
+				t.Helper()
+				got, err := env.store.Get(session.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return got
+			}
+			pass := func() {
+				env.stderr.Reset()
+				reconcileSessionBeadsAtPath(t.Context(), cityPath, []beads.Bead{row()}, env.desiredState,
+					configuredSessionNames(env.cfg, "", env.store), env.cfg, env.sp, env.store, newDrainOps(env.sp), nil, nil, nil, env.dt,
+					nil, false, nil, "", nil, env.clk, env.rec, 0, 0, &env.stdout, &env.stderr, env.startOptions...)
+			}
+
+			if err := os.MkdirAll(hookFile, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			before, starts := row(), env.sp.CountCalls("Start", sessionName)
+			for range 2 {
+				convergeShadowMetrics = newConvergeShadowCounters()
+				pass()
+				if snap := convergeShadowMetrics.snapshot(); snap.SessionsEvaluated != 0 || snap.survivingDivergences() != 0 {
+					t.Errorf("the shadow compared a session the pass decided nothing about: %s", snap.operatorSummary())
+				}
+				if got := env.sp.CountCalls("Stop", sessionName); got != 0 {
+					t.Fatalf("a pass without a template stopped the session %d times\n%s", got, env.stderr.String())
+				}
+				if got := env.sp.CountCalls("Start", sessionName); got != starts {
+					t.Fatalf("a pass without a template started the session\n%s", env.stderr.String())
+				}
+				if after := row(); after.Status != before.Status || !maps.Equal(after.Metadata, before.Metadata) {
+					t.Fatalf("a pass without a template changed the session\nbefore: %v\nafter:  %v\n%s", before.Metadata, after.Metadata, env.stderr.String())
+				}
+				if got := strings.Count(env.stderr.String(), "resolve preserved named session "+sessionName+": "); got != 1 {
+					t.Fatalf("the error of the resolve is in the log %d times, want once\n%s", got, env.stderr.String())
+				}
+				if ds := env.dt.get(session.ID); (ds != nil) != tc.draining {
+					t.Fatalf("drain = %+v, want it as it was", ds)
+				}
+			}
+
+			if err := os.Remove(hookFile); err != nil {
+				t.Fatal(err)
+			}
+			env.desiredState[sessionName] = resolve()
+			pass()
+			after := row()
+			if after.ID != before.ID || after.Status != "open" {
+				t.Fatalf("session %s is %s once the file can be read, want the same open one", after.ID, after.Status)
+			}
+			if got := env.sp.CountCalls("Stop", sessionName); got != tc.stops {
+				t.Errorf("%d stops once the file can be read, want %d\n%s", got, tc.stops, env.stderr.String())
+			}
+			if got := env.sp.CountCalls("Start", sessionName) - starts; got != tc.started {
+				t.Errorf("%d starts once the file can be read, want %d\n%s", got, tc.started, env.stderr.String())
+			}
+			for _, key := range []string{"session_key", "started_config_hash"} {
+				if same := after.Metadata[key] == before.Metadata[key]; same == slices.Contains(tc.resets, key) {
+					t.Errorf("%s: %q before, %q once the file can be read\n%s", key, before.Metadata[key], after.Metadata[key], env.stderr.String())
+				}
+			}
+			if !tc.restarts {
+				return
+			}
+
+			env.cfg.Agents[0].Args = []string{"--changed"}
+			env.desiredState[sessionName] = resolve()
+			pass()
+			if env.sp.CountCalls("Stop", sessionName) != 1 || !env.sp.IsRunning(sessionName) || row().Metadata["started_config_hash"] == before.Metadata["started_config_hash"] {
+				t.Errorf("a changed configuration did not restart the session\n%s", env.stderr.String())
+			}
+		})
+	}
+}
+
+// keptNamedSession is a configured named session that no desired set names, as
+// when its agent is suspended. Its template resolves only while the city's Claude
+// settings can be read.
+type keptNamedSession struct {
+	*reconcilerTestEnv
+	cityPath string
+	name     string
+	id       string
+}
+
+func newKeptNamedSession(t *testing.T, running bool, meta map[string]string) keptNamedSession {
+	t.Helper()
+	const identity = "worker"
+	env := newReconcilerTestEnv()
+	env.cfg = &config.City{
+		Workspace:     config.Workspace{Name: "test-city"},
+		Providers:     map[string]config.ProviderSpec{"claude": {Command: "echo", PromptMode: "arg"}},
+		Agents:        []config.Agent{{Name: identity, Provider: "claude", MaxActiveSessions: intPtr(1)}},
+		NamedSessions: []config.NamedSession{{Template: identity, Mode: "always"}},
+	}
+	name := config.NamedSessionRuntimeName(env.cfg.Workspace.Name, env.cfg.Workspace, identity)
+	session := env.createSessionBead(name, identity)
+	env.setSessionMetadata(&session, map[string]string{
+		namedSessionMetadataKey:      "true",
+		namedSessionIdentityMetadata: identity,
+		namedSessionModeMetadata:     "always",
+	})
+	env.setSessionMetadata(&session, meta)
+	if running {
+		if err := env.sp.Start(t.Context(), name, runtime.Config{Command: "echo"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return keptNamedSession{reconcilerTestEnv: env, cityPath: t.TempDir(), name: name, id: session.ID}
+}
+
+func (s keptNamedSession) row(t *testing.T) beads.Bead {
+	t.Helper()
+	got, err := s.store.Get(s.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return got
+}
+
+func (s keptNamedSession) resolve(t *testing.T) TemplateParams {
+	t.Helper()
+	info := s.sessionInfo(s.id)
+	tp, _, err := resolvePreservedConfiguredNamedSessionTemplate(s.cityPath, "", s.cfg, s.sp, s.store, []sessionpkg.Info{info}, info, s.clk, &s.stderr)
+	if err != nil {
+		t.Fatalf("resolving the template: %v", err)
+	}
+	return tp
+}
+
+func (s keptNamedSession) pass(t *testing.T, sp runtime.Provider, store beads.Store) {
+	t.Helper()
+	s.stderr.Reset()
+	reconcileSessionBeadsAtPath(t.Context(), s.cityPath, []beads.Bead{s.row(t)}, s.desiredState,
+		configuredSessionNames(s.cfg, "", s.store), s.cfg, sp, store, newDrainOps(sp), nil, nil, nil, s.dt,
+		nil, false, nil, "", nil, s.clk, s.rec, 0, 0, &s.stdout, &s.stderr, s.startOptions...)
+}
+
+// unlistedStore is a store that answers every read but a list.
+type unlistedStore struct{ beads.Store }
+
+func (unlistedStore) List(beads.ListQuery) ([]beads.Bead, error) {
+	return nil, errors.New("the list is not to be had")
+}
+
+// TestPhase0NamedSession_TriggerMarkOutlivesAPassThatEndsEarly holds when a pass
+// empties the trigger mark of a named session whose ticket is blocked: never in a
+// pass that ends before it acts on the template, and always before a start, which
+// then carries nothing of the mark.
+func TestPhase0NamedSession_TriggerMarkOutlivesAPassThatEndsEarly(t *testing.T) {
+	const parent = "parent-conversation"
+	marks := []string{beadmeta.TriggerBeadIDMetadataKey, beadmeta.TriggerBeadStoreRefMetadataKey, beadmeta.BrainParentSIDMetadataKey}
+	for _, tc := range []struct {
+		name     string
+		running  bool
+		unseen   bool // the runtime does not say whether it runs
+		unlisted bool // the start cannot look its template up again
+		meta     map[string]string
+		stderr   string // the words of the exit
+		status   string
+		emptied  bool
+		started  int
+	}{
+		{
+			name: "its stop is pending and its process still runs", running: true, status: "open",
+			meta: map[string]string{"state": "draining", "state_reason": sessionpkg.DrainAckStopPendingReason},
+		},
+		{
+			name: "the look at its process fails", running: true, unseen: true, status: "open",
+			meta: map[string]string{"state": "active"}, stderr: "liveness observation failed",
+		},
+		{
+			name: "its start has expired and is rolled back", status: "closed", stderr: "rolling back pending create",
+			meta: map[string]string{
+				"state": "creating", "pending_create_claim": "true",
+				"pending_create_started_at": "2026-03-08T11:40:00Z", "last_woke_at": "2026-03-08T11:40:00Z",
+			},
+		},
+		{name: "it runs", running: true, meta: map[string]string{"state": "active"}, status: "open", emptied: true},
+		{name: "it is started", status: "open", emptied: true, started: 1},
+		{
+			name: "it is started from the first look at its template", unlisted: true, status: "open", emptied: true, started: 1,
+			stderr: "the list is not to be had",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newKeptNamedSession(t, tc.running, tc.meta)
+			blocked := true
+			ticket, err := s.store.Create(beads.Bead{Title: "blocked work", Status: "open", IsBlocked: &blocked})
+			if err != nil {
+				t.Fatal(err)
+			}
+			session := s.row(t)
+			s.setSessionMetadata(&session, map[string]string{
+				beadmeta.TriggerBeadIDMetadataKey:       ticket.ID,
+				beadmeta.TriggerBeadStoreRefMetadataKey: "city:test-city",
+				beadmeta.BrainParentSIDMetadataKey:      parent,
+			})
+			before, starts := s.row(t), s.sp.CountCalls("Start", s.name)
+			var sp runtime.Provider = s.sp
+			if tc.unseen {
+				sp = &startUnavailableLivenessProvider{Fake: s.sp}
+			}
+			store := s.store
+			if tc.unlisted {
+				store = unlistedStore{s.store}
+			}
+
+			s.pass(t, sp, store)
+
+			after := s.row(t)
+			if after.Status != tc.status || !strings.Contains(s.stderr.String(), tc.stderr) {
+				t.Fatalf("the session is %s, want %s, and the log holds %q\n%s", after.Status, tc.status, tc.stderr, s.stderr.String())
+			}
+			for _, key := range marks {
+				want := before.Metadata[key]
+				if tc.emptied {
+					want = ""
+				}
+				if got := after.Metadata[key]; got != want {
+					t.Errorf("%s = %q after the pass, want %q", key, got, want)
+				}
+			}
+			if got := s.sp.CountCalls("Start", s.name) - starts; got != tc.started {
+				t.Fatalf("%d starts, want %d\n%s", got, tc.started, s.stderr.String())
+			}
+			if tc.started == 0 {
+				return
+			}
+			launch := s.sp.LastStartConfig(s.name)
+			if launch == nil {
+				t.Fatal("no start on record")
+			}
+			for key, value := range launch.Env {
+				if value == ticket.ID || value == parent || strings.HasPrefix(key, "GC_TRIGGER_") && value != "" {
+					t.Errorf("the start carries %s=%s of the emptied mark", key, value)
+				}
+			}
+			if strings.Contains(launch.Command, parent) {
+				t.Errorf("the start goes on from the parent conversation: %s", launch.Command)
+			}
+		})
+	}
+}
+
+// TestPhase0NamedSession_LateJudgedExitLooksForTheConversation holds that an exit
+// a pass could not judge, for want of a template, does not cost the session a
+// conversation that is still on disk, nor its churn count, because a later pass
+// judges it. Every other exit in the churn band empties the key as before, and
+// every other productive run ends the count.
+func TestPhase0NamedSession_LateJudgedExitLooksForTheConversation(t *testing.T) {
+	const conversation = "own-conversation"
+	for _, tc := range []struct {
+		name          string
+		skipped       bool // ten seconds after the wake a pass cannot read the settings
+		gone          bool // the transcript
+		seenAlive     bool // between the skipped pass and the end
+		wokenAgain    bool // between the skipped pass and the end
+		newController bool // started after the wake
+		productive    bool // by its age in the pass that judges it
+		kept          bool
+	}{
+		{name: "a pass was skipped", skipped: true, kept: true},
+		{name: "a pass was skipped, the transcript is gone", skipped: true, gone: true},
+		{name: "no pass was skipped"},
+		{name: "a pass was skipped, then the session was seen alive", skipped: true, seenAlive: true},
+		{name: "a pass was skipped, then the session was woken again", skipped: true, wokenAgain: true},
+		{name: "a pass was skipped, then a new controller came", skipped: true, newController: true, kept: true},
+		{name: "a pass was skipped, then the run looks productive", skipped: true, productive: true, kept: true},
+		{name: "no pass was skipped, the run was productive", productive: true, kept: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probe := staleResumeKeyProbe
+			staleResumeKeyProbe = func(_, _, key string) (bool, bool) { return key == conversation && !tc.gone, true }
+			t.Cleanup(func() { staleResumeKeyProbe = probe })
+			s := newKeptNamedSession(t, tc.seenAlive, map[string]string{
+				"session_key": conversation, "work_dir": t.TempDir(), "churn_count": "1",
+			})
+			session := s.row(t)
+			s.markSessionActive(&session)
+			started := sessionCoreConfigForHashInfo(s.resolve(t), s.sessionInfo(s.id))
+			s.setSessionMetadata(&session, map[string]string{
+				"started_config_hash": runtime.CoreFingerprint(started),
+				"started_live_hash":   runtime.LiveFingerprint(started),
+			})
+			woke := s.clk.Now()
+
+			s.clk.Time = woke.Add(10 * time.Second)
+			if tc.skipped {
+				hookFile := filepath.Join(s.cityPath, "hooks", "claude.json")
+				if err := os.MkdirAll(hookFile, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				s.pass(t, s.sp, s.store)
+				if !strings.Contains(s.stderr.String(), "resolve preserved named session "+s.name+": ") {
+					t.Fatalf("the template resolved, want a pass without one\n%s", s.stderr.String())
+				}
+				if err := os.Remove(hookFile); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s.desiredState[s.name] = s.resolve(t)
+			if tc.seenAlive {
+				s.clk.Time = woke.Add(20 * time.Second)
+				s.pass(t, s.sp, s.store)
+				if err := s.sp.Stop(s.name); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.wokenAgain {
+				session = s.row(t)
+				s.setSessionMetadata(&session, map[string]string{
+					"generation": "2", "instance_token": "second-token", "state": "active",
+					"last_woke_at": woke.Add(15 * time.Second).Format(time.RFC3339),
+				})
+			}
+			if tc.newController {
+				s.dt = newDrainTracker()
+				s.startOptions = append(s.startOptions, withControllerStartedAt(woke.Add(40*time.Second)))
+			}
+
+			s.clk.Time = woke.Add(time.Minute)
+			if tc.productive {
+				s.clk.Time = woke.Add(churnProductivityThreshold + 10*time.Second)
+			}
+			s.pass(t, s.sp, s.store)
+
+			after := s.row(t).Metadata
+			if got := after["session_key"] == conversation; got != tc.kept {
+				t.Errorf("session_key = %q, want it kept: %t\n%s", after["session_key"], tc.kept, s.stderr.String())
+			}
+			if tc.productive {
+				want := "0"
+				if tc.skipped {
+					want = "1"
+				}
+				if after["churn_count"] != want {
+					t.Errorf("churn_count = %q, want %q", after["churn_count"], want)
+				}
+			} else if !tc.newController && after["churn_count"] != "2" && after["wake_attempts"] != "1" {
+				t.Errorf("churn_count = %q and wake_attempts = %q, want the exit counted", after["churn_count"], after["wake_attempts"])
+			}
+		})
 	}
 }
 

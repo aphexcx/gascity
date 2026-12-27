@@ -622,6 +622,9 @@ func advanceSessionDrainsWithSessionsTraced(
 			dt.remove(id)
 			continue
 		}
+		if wakeEvals[id].Unresolved {
+			continue
+		}
 		// The whole scan runs off the typed Info: decision reads (session_name,
 		// generation, template), the drain-complete write (completeDrain → store),
 		// the cancel checks (cancelSessionDrainFor*Info), verifiedStop, and the
