@@ -2989,7 +2989,7 @@
         },
         "park_alert_to": {
           "type": "string",
-          "description": "ParkAlertTo is the agent identity (as `gc mail send` addresses it, e.g.\n\"mayor\") that receives ONE mail each time the pool parks a routed work\nbead after max_start_failures consecutive failed starts. No default: when\nempty, or when the send fails, the bead is parked all the same and the\npark stamps gc.park_mail_failed on it plus one loud supervisor-log line.\nThe park never depends on the mail."
+          "description": "ParkAlertTo is the agent identity (as `gc mail send` addresses it, e.g.\n\"mayor\") that receives ONE mail each time the pool parks a routed work\nbead after max_start_failures consecutive failed starts. No default: when\nempty, or when the send fails, the bead is parked all the same and the\npark stamps gc.park_mail_failed on it plus one loud supervisor-log line.\nThe park never depends on the mail. The same identity receives one mail\nwhen a proxy_process service has not been ready for five minutes."
         },
         "nudge_ready_timeout": {
           "type": "string",
