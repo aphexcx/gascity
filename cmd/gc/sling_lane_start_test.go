@@ -43,6 +43,20 @@ func slingLaneDeps(t *testing.T, cfg *config.City) (slingDeps, *bytes.Buffer, *b
 	return deps, stdout, stderr
 }
 
+// resumeByHand starts sess-1 as gc session attach does, so its record is the one a
+// direct resume leaves: active, with no new start on it.
+func resumeByHand(t *testing.T, deps *slingDeps) string {
+	t.Helper()
+	info, err := session.NewStore(beads.SessionStore{Store: deps.Store}).Get("sess-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := session.NewManagerWithOptions(deps.Store, deps.SP).Attach(t.Context(), "sess-1", "agent", runtime.Config{}); err != nil {
+		t.Fatal(err)
+	}
+	return info.SessionName
+}
+
 func TestSlingNamesALaneThatCannotStart(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	old := now.Add(-26 * time.Hour)
@@ -57,6 +71,11 @@ func TestSlingNamesALaneThatCannotStart(t *testing.T) {
 	scaled.MaxActiveSessions = intPtr(2)
 	pool := config.Agent{Name: "worker", Dir: "www", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(2)}
 	uncapped := config.Agent{Name: "worker", Dir: "www", MinActiveSessions: intPtr(0)}
+	parksAfterTwo := lane
+	parksAfterTwo.MaxStartFailures = intPtr(2)
+	watched := lane
+	watched.StartCommand = "agent"
+	watched.ProcessNames = []string{"agent"}
 	floored := lane
 	floored.MinActiveSessions = intPtr(1)
 	named := func(mode string) []config.NamedSession {
@@ -97,7 +116,8 @@ func TestSlingNamesALaneThatCannotStart(t *testing.T) {
 		named    []config.NamedSession
 		runs     []run
 		sessions []map[string]string
-		blocked  string // the NOT CLAIMABLE line; empty means the ticket is slung
+		runtime  func(*testing.T, *slingDeps) // what became of the session's runtime; nil means nothing runs
+		blocked  string                       // the NOT CLAIMABLE line; empty means the ticket is slung
 		stderr   string
 	}{
 		{name: "two tickets' worth of failures", target: lane, runs: []run{{laneKey, 10, old}}, blocked: notClaimable("www/worker-e", 10, old)},
@@ -235,6 +255,47 @@ func TestSlingNamesALaneThatCannotStart(t *testing.T) {
 			blocked:  assignedNotClaimable("sess-1", 5, now),
 		},
 		{
+			name: "assigned by session id to a pool session whose slot is held, resumed by hand", target: lane, assignee: "sess-1", runs: []run{{laneKey, 5, now}},
+			sessions: []map[string]string{{"pool_managed": "true", "session_name": "worker-e-sess-1"}},
+			runtime:  func(t *testing.T, deps *slingDeps) { resumeByHand(t, deps) },
+		},
+		{
+			// The record still says active.
+			name: "assigned by session id to a pool session whose slot is held, resumed by hand and gone", target: lane, assignee: "sess-1", runs: []run{{laneKey, 5, now}},
+			sessions: []map[string]string{{"pool_managed": "true", "session_name": "worker-e-sess-1"}},
+			runtime: func(t *testing.T, deps *slingDeps) {
+				if err := deps.SP.Stop(resumeByHand(t, deps)); err != nil {
+					t.Fatal(err)
+				}
+			},
+			blocked: assignedNotClaimable("sess-1", 5, now),
+		},
+		{
+			// Its terminal is left. The controller starts such a session again.
+			name: "assigned by session id to a pool session whose slot is held, its agent process ended", target: watched, assignee: "sess-1", runs: []run{{laneKey, 5, now}},
+			sessions: []map[string]string{{"pool_managed": "true", "session_name": "worker-e-sess-1"}},
+			runtime: func(t *testing.T, deps *slingDeps) {
+				deps.SP.(*runtime.Fake).Zombies[resumeByHand(t, deps)] = true
+			},
+			blocked: assignedNotClaimable("sess-1", 5, now),
+		},
+		{
+			name: "assigned by session id to a pool session whose slot is held, the runtime does not say", target: lane, assignee: "sess-1", runs: []run{{laneKey, 5, now}},
+			sessions: []map[string]string{{"pool_managed": "true", "session_name": "worker-e-sess-1"}},
+			runtime:  func(_ *testing.T, deps *slingDeps) { deps.SP = &probeRuntime{listErr: errors.New("timed out")} },
+			stderr:   "gc sling: routed wk-free but could not read whether sess-1 is running\n" + warning("sess-1", 5, now),
+		},
+		{
+			name: "assigned by session id to a pool session whose slot's hold is over", target: lane, assignee: "sess-1", runs: []run{{laneKey, 10, old}},
+			sessions: []map[string]string{{"pool_managed": "true", "session_name": "worker-e-sess-1"}},
+			stderr:   warning("sess-1", 10, old),
+		},
+		{
+			name: "assigned by session id to a pool session whose slot's hold is over, a ticket parks after two", target: parksAfterTwo, assignee: "sess-1", runs: []run{{laneKey, 5, old}},
+			sessions: []map[string]string{{"pool_managed": "true", "session_name": "worker-e-sess-1"}},
+			stderr:   warning("sess-1", 5, old),
+		},
+		{
 			name: "assigned by its runtime name to a pool session whose slot is held", target: lane, assignee: "worker-e-sess-1", runs: []run{{laneKey, 5, now}},
 			sessions: []map[string]string{{"pool_managed": "true", "session_name": "worker-e-sess-1"}},
 			blocked:  assignedNotClaimable("worker-e-sess-1", 5, now),
@@ -246,10 +307,25 @@ func TestSlingNamesALaneThatCannotStart(t *testing.T) {
 		{
 			name: "assigned by session id to a pool session that started since its slot failed", target: lane, assignee: "sess-1", runs: []run{{laneKey, 5, now}},
 			sessions: []map[string]string{{"pool_managed": "true", "session_name": "worker-e-sess-1", "creation_complete_at": at(now.Add(time.Second))}},
+			blocked:  assignedNotClaimable("sess-1", 5, now),
+		},
+		{
+			name: "assigned by session id to a pool session that started since its slot failed, hold over", target: lane, assignee: "sess-1", runs: []run{{laneKey, 10, old}},
+			sessions: []map[string]string{{"pool_managed": "true", "session_name": "worker-e-sess-1", "creation_complete_at": at(old.Add(time.Second))}},
 		},
 		{
 			name: "assigned by session id to a named session that started since its last failure", target: lane, named: desk("on_demand"), assignee: "sess-1", runs: []run{{"www--desk", 5, now}},
 			sessions: []map[string]string{{"configured_named_session": "true", "configured_named_identity": "www/desk", "alias": "www/desk", "creation_complete_at": at(now.Add(time.Second))}},
+			blocked:  assignedNotClaimable("sess-1", 5, now),
+		},
+		{
+			name: "assigned by session id to a named session that started since its last failure, hold over", target: lane, named: desk("on_demand"), assignee: "sess-1", runs: []run{{"www--desk", 10, old}},
+			sessions: []map[string]string{{"configured_named_session": "true", "configured_named_identity": "www/desk", "alias": "www/desk", "creation_complete_at": at(old.Add(time.Second))}},
+		},
+		{
+			name: "assigned to a named session that is held, resumed by hand", target: lane, named: desk("on_demand"), assignee: "www/desk", runs: []run{{"www--desk", 10, now}},
+			sessions: []map[string]string{{"configured_named_session": "true", "configured_named_identity": "www/desk", "alias": "www/desk", "session_name": "www--desk"}},
+			runtime:  func(t *testing.T, deps *slingDeps) { resumeByHand(t, deps) },
 		},
 		{
 			name: "a rate-limited session", target: lane,
@@ -268,6 +344,9 @@ func TestSlingNamesALaneThatCannotStart(t *testing.T) {
 				if _, err := deps.Store.Create(makeDispatchSessionBead("sess-1", tc.target.QualifiedName(), "asleep", meta)); err != nil {
 					t.Fatal(err)
 				}
+			}
+			if tc.runtime != nil {
+				tc.runtime(t, &deps)
 			}
 			target := tc.target
 			if tc.route != "" {
