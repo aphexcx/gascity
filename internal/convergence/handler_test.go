@@ -27,6 +27,7 @@ type fakeStore struct {
 
 	// PourWispFunc can be set to simulate sling failures.
 	PourWispFunc             func(parentID, formula, idempotencyKey string, vars map[string]string, evaluatePrompt string) (string, error)
+	CheckPourFunc            func(formula string) error
 	PourSpeculativeWispFunc  func(parentID, formula, idempotencyKey string, vars map[string]string, evaluatePrompt string) (string, error)
 	FindByIdempotencyKeyFunc func(key string) (string, bool, error)
 	ActivateWispFunc         func(id string) error
@@ -180,6 +181,13 @@ func (s *fakeStore) PourWisp(parentID, formula, idempotencyKey string, vars map[
 		return s.PourWispFunc(parentID, formula, idempotencyKey, vars, evaluatePrompt)
 	}
 	return s.pourWisp(parentID, idempotencyKey)
+}
+
+func (s *fakeStore) CheckPour(formula string, _ map[string]string, _ string) error {
+	if s.CheckPourFunc != nil {
+		return s.CheckPourFunc(formula)
+	}
+	return nil
 }
 
 func (s *fakeStore) PourSpeculativeWisp(parentID, formula, idempotencyKey string, vars map[string]string, evaluatePrompt string) (string, error) {

@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -944,6 +946,132 @@ func TestConvergence_RetryRoutesToRigScope(t *testing.T) {
 	}
 	if bead.Metadata[convergence.FieldRig] != "gascity-prod" {
 		t.Errorf("retry bead rig = %q, want %q", bead.Metadata[convergence.FieldRig], "gascity-prod")
+	}
+}
+
+// TestConvergence_IterateKeepsToTheLimit takes a loop that a person judges, and
+// its operator's iterate commands, to the iteration limit. The closed iterations
+// count: the second is numbered 2 and is judged when it closes, and a third is
+// refused without a wisp for it.
+func TestConvergence_IterateKeepsToTheLimit(t *testing.T) {
+	for _, limit := range []int{1, 2} {
+		t.Run(fmt.Sprintf("limit %d", limit), func(t *testing.T) {
+			cr, store := setupConvergenceRuntime(t)
+			reply := sendAndReceive(t, cr, convergenceRequest{Command: "create", Params: map[string]string{
+				"formula": "test-formula", "target": "test-agent", "max_iterations": strconv.Itoa(limit),
+			}})
+			var created convergence.CreateResult
+			if err := json.Unmarshal(reply.Result, &created); err != nil {
+				t.Fatalf("create answered (%q, %s): %v", reply.Error, reply.Result, err)
+			}
+			if err := hqScope(t, cr).adapter.populateIndex(); err != nil {
+				t.Fatalf("populateIndex: %v", err)
+			}
+			iterate := func() convergenceReply {
+				return sendAndReceive(t, cr, convergenceRequest{Command: "iterate", BeadID: created.BeadID, User: "someone"})
+			}
+			wisp := created.FirstWispID
+			for iteration := 1; iteration <= limit; iteration++ {
+				if iteration > 1 {
+					reply := iterate()
+					var iterated convergence.HandlerResult
+					if err := json.Unmarshal(reply.Result, &iterated); err != nil {
+						t.Fatalf("iterate %d answered (%q, %s): %v", iteration, reply.Error, reply.Result, err)
+					}
+					if iterated.Iteration != iteration {
+						t.Errorf("iterate began iteration %d, want %d", iterated.Iteration, iteration)
+					}
+					wisp = iterated.NextWispID
+				}
+				if err := store.Close(wisp); err != nil {
+					t.Fatalf("closing the wisp of iteration %d: %v", iteration, err)
+				}
+				cr.convergenceTick(t.Context())
+				loop, err := store.Get(created.BeadID)
+				if err != nil {
+					t.Fatalf("reading the loop: %v", err)
+				}
+				got := fmt.Sprintf("%s after %s, last judged %s", loop.Metadata[convergence.FieldState],
+					loop.Metadata[convergence.FieldIteration], loop.Metadata[convergence.FieldLastProcessedWisp])
+				if want := fmt.Sprintf("%s after %d, last judged %s", convergence.StateWaitingManual, iteration, wisp); got != want {
+					t.Errorf("the loop is %s, want %s", got, want)
+				}
+			}
+
+			before := beadLines(t, store)
+			if reply, want := iterate(), fmt.Sprintf("at max iterations (%d/%d)", limit, limit); !strings.Contains(reply.Error, want) {
+				t.Errorf("iterate at the limit answered (%q, %s), want an error with %q", reply.Error, reply.Result, want)
+			}
+			if after := beadLines(t, store); !slices.Equal(after, before) {
+				t.Errorf("iterate at the limit changed the store:\n got %s\nwant %s", strings.Join(after, "\n     "), strings.Join(before, "\n     "))
+			}
+		})
+	}
+}
+
+// TestConvergence_RefusedLoopIsNotMade is a create or a retry, in a running
+// city, that is wrong in itself. It is refused for that, also when its agent is
+// at the limit too, and no loop is made for it.
+func TestConvergence_RefusedLoopIsNotMade(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		req  convergenceRequest
+		want string
+	}{
+		{"create, formula not there", convergenceRequest{Command: "create", Params: map[string]string{
+			"formula": "no-such-formula", "target": "idle",
+		}}, "no-such-formula"},
+		{"retry, formula not there", convergenceRequest{Command: "retry", BeadID: "gc-failed-no-formula"}, "no-such-formula"},
+		{"create, unknown gate mode, agent at its limit", convergenceRequest{Command: "create", Params: map[string]string{
+			"formula": "test-formula", "target": "busy", "gate_mode": "guess",
+		}}, `"guess"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cr, _ := setupConvergenceRuntime(t)
+			store := seedQueuedCommandLoops(t)
+			useConvergenceStore(t, cr, store)
+			before := beadLines(t, store)
+			if reply := sendAndReceive(t, cr, tc.req); !strings.Contains(reply.Error, tc.want) {
+				t.Errorf("answered (%q, %s), want an error with %q", reply.Error, reply.Result, tc.want)
+			}
+			if after := beadLines(t, store); !slices.Equal(after, before) {
+				t.Errorf("the refused command changed the store:\n got %s\nwant %s", strings.Join(after, "\n     "), strings.Join(before, "\n     "))
+			}
+		})
+	}
+}
+
+// TestConvergence_BurntWispKeepsItsClosedSteps is a loop that ends while the
+// wisp of its next iteration is ready. That wisp is deleted with its open
+// steps. A step of it that somebody has closed stays.
+func TestConvergence_BurntWispKeepsItsClosedSteps(t *testing.T) {
+	loop, wisp := dueConvergenceLoop(t, "gc-loop", "3", convergence.GateModeCondition)
+	loop.Metadata[convergence.FieldPendingNextWisp] = "gc-next"
+	under := func(id, status, parent string) beads.Bead {
+		b := makeGCBeadWithMetadata(id, time.Now(), status, "task", nil)
+		b.ParentID = parent
+		return b
+	}
+	next := under("gc-next", "open", loop.ID)
+	next.Metadata = map[string]string{"idempotency_key": convergence.IdempotencyKey(loop.ID, 2)}
+	store := beads.NewMemStoreFrom(0, []beads.Bead{
+		loop, wisp, next, under("gc-next-open", "open", next.ID), under("gc-next-closed", "closed", next.ID),
+	}, nil)
+	cr, _ := setupConvergenceRuntime(t)
+	useConvergenceStore(t, cr, store)
+
+	cr.convergenceTick(t.Context())
+	if got, want := judgedAs(t, store, loop.ID), "closed "+convergence.TerminalApproved; got != want {
+		t.Fatalf("the tick left the loop %q, want %q", got, want)
+	}
+	var left []string
+	for _, id := range []string{wisp.ID, next.ID, "gc-next-open", "gc-next-closed"} {
+		if _, err := store.Get(id); err == nil {
+			left = append(left, id)
+		}
+	}
+	if want := []string{wisp.ID, "gc-next-closed"}; !slices.Equal(left, want) {
+		t.Errorf("the ended loop left %v, want %v", left, want)
 	}
 }
 

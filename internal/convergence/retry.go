@@ -1,6 +1,7 @@
 package convergence
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 )
@@ -12,16 +13,6 @@ type RetryResult struct {
 	Iteration   int // always 1
 }
 
-// CheckRetry returns the error RetryHandler refuses sourceBeadID with in its
-// present state, or nil if it would act. It only reads the store.
-func (h *Handler) CheckRetry(sourceBeadID string, maxIterations int) error {
-	params, err := h.retryParams(sourceBeadID, maxIterations)
-	if err != nil {
-		return err
-	}
-	return params.Validate()
-}
-
 // RetryHandler creates a new convergence loop from a terminated one.
 // It copies configuration (formula, gate settings, template variables)
 // from the source bead and pours the first wisp of the new loop.
@@ -29,7 +20,7 @@ func (h *Handler) CheckRetry(sourceBeadID string, maxIterations int) error {
 // The source bead must be in terminated state with a terminal_reason
 // other than "approved" (approved loops cannot be retried).
 func (h *Handler) RetryHandler(ctx context.Context, sourceBeadID, _ string, maxIterations int) (RetryResult, error) {
-	params, err := h.retryParams(sourceBeadID, maxIterations)
+	params, err := h.RetryParams(sourceBeadID, maxIterations)
 	if err != nil {
 		return RetryResult{}, err
 	}
@@ -49,9 +40,10 @@ func (h *Handler) RetryHandler(ctx context.Context, sourceBeadID, _ string, maxI
 	}, nil
 }
 
-// retryParams returns the parameters of the loop that retries sourceBeadID, or
-// the error a source that cannot be retried is refused with.
-func (h *Handler) retryParams(sourceBeadID string, maxIterations int) (CreateParams, error) {
+// RetryParams returns the parameters of the loop that retries sourceBeadID, or
+// the error a source that cannot be retried is refused with. With maxIterations
+// 0 the retry gets the source's limit. It only reads the store.
+func (h *Handler) RetryParams(sourceBeadID string, maxIterations int) (CreateParams, error) {
 	// Step 1: Read source bead metadata.
 	meta, err := h.Store.GetMetadata(sourceBeadID)
 	if err != nil {
@@ -86,6 +78,11 @@ func (h *Handler) retryParams(sourceBeadID string, maxIterations int) (CreatePar
 	}
 	if _, err := ParseGateConfig(gateMeta); err != nil {
 		return CreateParams{}, fmt.Errorf("source bead %q has invalid gate config: %w", sourceBeadID, err)
+	}
+
+	if maxIterations == 0 {
+		sourceLimit, _ := DecodeInt(meta[FieldMaxIterations])
+		maxIterations = cmp.Or(sourceLimit, DefaultMaxIterations)
 	}
 
 	// Step 5: Map the source configuration onto CreateParams. Trigger fields

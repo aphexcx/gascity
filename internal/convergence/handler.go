@@ -88,12 +88,17 @@ type Store interface {
 	// speculative wisps so they are not counted as completed iterations.
 	DeleteBead(id string) error
 
-	// Children returns child beads of a parent.
+	// Children returns the child beads of a parent, closed ones included: a
+	// closed wisp is an iteration the loop has had.
 	Children(parentID string) ([]BeadInfo, error)
 
 	// PourWisp creates a new convergence wisp with an idempotency key.
 	// If a wisp with this key already exists, returns the existing wisp's ID.
 	PourWisp(parentID, formula, idempotencyKey string, vars map[string]string, evaluatePrompt string) (string, error)
+
+	// CheckPour returns the error PourWisp refuses to make a wisp from formula
+	// with, or nil. It reads the formula and asks nothing of the beads.
+	CheckPour(formula string, vars map[string]string, evaluatePrompt string) error
 
 	// PourSpeculativeWisp creates a hidden/unassigned convergence wisp that can
 	// be activated after a nonterminal gate outcome adopts it.
@@ -929,12 +934,17 @@ func (h *Handler) burnSpeculativeWisp(rootBeadID, speculativeWispID string) erro
 	return nil
 }
 
+// deleteBeadSubtree deletes a bead and what is open below it. A closed bead
+// below it stays, with all it has below: it records work that somebody did.
 func (h *Handler) deleteBeadSubtree(id string) error {
 	children, err := h.Store.Children(id)
 	if err != nil {
 		return fmt.Errorf("listing children for delete %q: %w", id, err)
 	}
 	for _, child := range children {
+		if child.Status == "closed" {
+			continue
+		}
 		if err := h.deleteBeadSubtree(child.ID); err != nil {
 			return err
 		}
