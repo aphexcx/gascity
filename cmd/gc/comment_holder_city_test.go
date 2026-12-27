@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/events"
 )
 
@@ -70,6 +71,40 @@ func (e *commentNoticeTestEnv) bindRig(t *testing.T, dir string) {
 	appendToFile(t, filepath.Join(e.cityDir, ".gc", "site.toml"), fmt.Sprintf("[[rig]]\nname = \"shared\"\npath = %q\n", dir))
 }
 
+// setupSharedRig makes two cities that work on one rig with a ledger of its own,
+// and in that ledger ticket. The shell is near's.
+func setupSharedRig(t *testing.T, ticket testFakeBdRecord) (near, far, rig *commentNoticeTestEnv) {
+	t.Helper()
+	state := heldTicketState(ticket.ID)
+	delete(state.Beads, ticket.ID)
+	far = setupCommentNoticeCity(t, true, state)
+	far.ownLedgerFile(t)
+	near = setupSecondCity(t, far)
+	rig = &commentNoticeTestEnv{cityDir: filepath.Join(t.TempDir(), "shared")}
+	rig.statePath = filepath.Join(rig.cityDir, ".beads", "bd-state.json")
+	writeFakeBdState(t, rig.statePath, testFakeBdState{Beads: map[string]testFakeBdRecord{ticket.ID: ticket}})
+	far.bindRig(t, rig.cityDir)
+	near.bindRig(t, rig.cityDir)
+	return near, far, rig
+}
+
+// setIdentity gives a city a name of its own for owner labels.
+func (e *commentNoticeTestEnv) setIdentity(t *testing.T, identity string) {
+	t.Helper()
+	appendToFile(t, filepath.Join(e.cityDir, "city.toml"), fmt.Sprintf("\n[federation]\nidentity = %q\n", identity))
+}
+
+// routeTo sends what a city's own ledger lacks, tickets named t-* and sessions
+// named sess-*, to the ledger below dir, the way bd's prefix routes do.
+func (e *commentNoticeTestEnv) routeTo(t *testing.T, dir string) {
+	t.Helper()
+	path, err := filepath.Rel(e.cityDir, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendToFile(t, filepath.Join(e.cityDir, ".beads", "routes.jsonl"), fmt.Sprintf("{\"prefix\":\"t-\",\"path\":%q}\n{\"prefix\":\"sess-\",\"path\":%q}\n", path, path))
+}
+
 // TestCommentHolderIsLookedForInTheTicketsCity adds a comment from one city to a
 // ticket a session of another city holds. Both cities have a live session that
 // answers to "worker", the ticket's assignee.
@@ -92,16 +127,7 @@ func TestCommentHolderIsLookedForInTheTicketsCity(t *testing.T) {
 	// sharedRig is one rig both cities work on, with a ledger of its own.
 	sharedRig := func(t *testing.T, ticket testFakeBdRecord) cities {
 		t.Helper()
-		state := heldTicketState("t-far")
-		delete(state.Beads, "t-far")
-		far := setupCommentNoticeCity(t, true, state)
-		far.ownLedgerFile(t)
-		near := setupSecondCity(t, far)
-		rig := &commentNoticeTestEnv{cityDir: filepath.Join(t.TempDir(), "shared")}
-		rig.statePath = filepath.Join(rig.cityDir, ".beads", "bd-state.json")
-		writeFakeBdState(t, rig.statePath, testFakeBdState{Beads: map[string]testFakeBdRecord{"t-far": ticket}})
-		far.bindRig(t, rig.cityDir)
-		near.bindRig(t, rig.cityDir)
+		near, far, rig := setupSharedRig(t, ticket)
 		return cities{near: near, far: far, ledger: rig, flags: []string{"--rig", "shared"}}
 	}
 	held := makeFakeWorkRecord("t-far", "in_progress", "worker", "sess-worker")
@@ -113,6 +139,7 @@ func TestCommentHolderIsLookedForInTheTicketsCity(t *testing.T) {
 	// claim still names it, and near still has its record.
 	givenBack := makeFakeWorkRecord("t-far", "in_progress", "worker", "sess-near-former")
 	givenBack.Labels = labeled.Labels
+	stale := makeFakeWorkRecord("t-far", "in_progress", "worker", "sess-near-former")
 	formerHere := func(t *testing.T, c cities) {
 		state := c.near.loadState(t)
 		state.Beads["sess-near-former"] = makeFakeSessionRecord("sess-near-former", "former", "worker", "active", "")
@@ -130,6 +157,7 @@ func TestCommentHolderIsLookedForInTheTicketsCity(t *testing.T) {
 		"by this city's session of that name":    {overThere, held, nowhere, "sess-near-worker"},
 		"on a shared rig, by that session":       {sharedRig, held, nowhere, "sess-near-worker"},
 		"with -C, and no session on the claim":   {overThere, byHand, nowhere, "sess-near-caller"},
+		"with -C, once claimed here":             {overThere, stale, formerHere, "sess-near-caller"},
 		"with an owner label, city without name": {sharedRig, labeled, nowhere, "sess-near-caller"},
 		"with an owner label, once claimed here": {sharedRig, givenBack, formerHere, "sess-near-caller"},
 		"once claimed here, by the namesake":     {sharedRig, givenBack, formerHere, "sess-near-worker"},
@@ -336,6 +364,126 @@ func TestCommentThroughAFlagForAnotherLedger(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestCommentOnATicketAPrefixRouteLeadsTo comments on a ticket that only the
+// other city's ledger has. bd finds it from near's own by near's prefix route.
+func TestCommentOnATicketAPrefixRouteLeadsTo(t *testing.T) {
+	for name, flags := range map[string]func(near string) []string{
+		"--db with this city's path": func(near string) []string { return []string{"--db", near + "/.beads"} },
+		"-C on this city":            func(near string) []string { return []string{"-C", near} },
+		"no flag":                    func(string) []string { return nil },
+	} {
+		for run, tc := range map[string]struct{ caller, claimed string }{
+			"by the reviewer":                         {"sess-near-caller", ""},
+			"by the session of the name":              {"sess-near-worker", ""},
+			"claimed with a session":                  {"sess-near-caller", "sess-worker"},
+			"claimed with a session, by the namesake": {"sess-near-worker", "sess-worker"},
+		} {
+			caller := tc.caller
+			t.Run(name+", "+run, func(t *testing.T) {
+				near, far := setupHandClaimedElsewhere(t)
+				near.routeTo(t, far.cityDir)
+				if tc.claimed != "" {
+					state := far.loadState(t)
+					state.Beads["t-far"].Metadata[beadmeta.SessionIDMetadataKey] = tc.claimed
+					writeFakeBdState(t, far.statePath, state)
+				}
+				with := func(args ...string) []string { return append(flags(near.cityDir), args...) }
+				code, stderr := near.bdAs(t, caller, "somebody", with("comments", "add", "t-far", "for the holder only")...)
+				if code != 0 {
+					t.Fatalf("comment exit = %d; stderr=%q", code, stderr)
+				}
+				requireCommentToldNobody(t, near, far, far, stderr)
+				if code, stderr := near.bdAs(t, caller, "worker", with("close", "t-far")...); code != 0 {
+					t.Errorf("close exit = %d, want it to pass like any other session's; stderr=%q", code, stderr)
+				}
+				if got := far.shownRecord(t, "t-far"); got != "" {
+					t.Errorf("gc.comments_shown = %q: the holder's record was written for a session of another city", got)
+				}
+			})
+		}
+	}
+	t.Run("a rig of this city has another ticket of that ID", func(t *testing.T) {
+		near, far := setupHandClaimedElsewhere(t)
+		near.routeTo(t, far.cityDir)
+		rig := filepath.Join(t.TempDir(), "own")
+		own := makeFakeWorkRecord("t-far", "in_progress", "worker", "")
+		own.Title = "another piece of work"
+		writeFakeBdState(t, filepath.Join(rig, ".beads", "bd-state.json"), testFakeBdState{Beads: map[string]testFakeBdRecord{"t-far": own}})
+		near.bindRig(t, rig)
+		_, stderr := near.bdAs(t, "sess-near-caller", "somebody", "--city", near.cityDir, "comments", "add", "t-far", "for the holder only")
+		requireCommentToldNobody(t, near, far, far, stderr)
+	})
+	t.Run("bd cannot say where it lies", func(t *testing.T) {
+		near, far := setupHandClaimedElsewhere(t)
+		near.routeTo(t, far.cityDir)
+		t.Setenv("BD_TEST_FAIL", "list-ids")
+		code, stderr := near.bdAs(t, "sess-near-caller", "somebody", "--db", near.cityDir+"/.beads", "comments", "add", "t-far", "for the holder only")
+		if code != 0 || strings.Contains(stderr, "another city") || !strings.Contains(stderr, "gc tries again") {
+			t.Errorf("comment exit = %d, stderr = %q; want the fault, and that gc tries again", code, stderr)
+		}
+		if msgs := near.messageBeads(t); len(msgs) != 0 {
+			t.Errorf("notices = %+v, want none while it is not known whose ticket it is", msgs)
+		}
+		if code, stderr := near.bdAs(t, "sess-near-worker", "worker", "--db", near.cityDir+"/.beads", "close", "t-far"); code == 0 || !strings.Contains(stderr, "could not check t-far") {
+			t.Errorf("close = %d, want a refusal that names the fault; stderr=%q", code, stderr)
+		}
+	})
+}
+
+// TestCommentOnAnOwnRigsTicketAPrefixRouteLeadsTo reaches a ticket in a rig of the
+// city from the city's own ledger, by a route to that rig.
+func TestCommentOnAnOwnRigsTicketAPrefixRouteLeadsTo(t *testing.T) {
+	for name, flags := range map[string]func(city string) []string{
+		"--city":                func(city string) []string { return []string{"--city", city} },
+		"--db, the city's path": func(city string) []string { return []string{"--city", city, "--db", city + "/.beads"} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := setupOwnRigByRoute(t)
+			with := func(args ...string) []string { return append(flags(env.cityDir), args...) }
+			code, stderr := env.bdAs(t, "sess-reviewer", "reviewer", with("comments", "add", "t-rig", "for you")...)
+			if msgs := env.messageBeads(t); code != 0 || stderr != "" || len(msgs) != 1 || msgs[0].Metadata["mail.reader_session"] != "sess-worker" {
+				t.Errorf("exit = %d, stderr = %q, notices = %+v; want one to sess-worker", code, stderr, msgs)
+			}
+			if len(env.notifyCalls) != 1 || env.notifyCalls[0].recipient != "worker" {
+				t.Errorf("asked to wake %+v, want the holder", env.notifyCalls)
+			}
+			if code, stderr := env.bdAs(t, "sess-worker", "worker", with("close", "t-rig")...); code == 0 || !strings.Contains(stderr, "for you") {
+				t.Errorf("first close = %d, want a refusal that prints the comment; stderr=%q", code, stderr)
+			}
+		})
+	}
+}
+
+// TestCommentWhileAnOwnStoreCannotSayWhatItHolds follows the same route while the
+// rig's store does not answer: the ticket can be this city's or not.
+func TestCommentWhileAnOwnStoreCannotSayWhatItHolds(t *testing.T) {
+	env := setupOwnRigByRoute(t)
+	t.Setenv("BD_TEST_FAIL", "list-ids in own")
+	code, stderr := env.bdAs(t, "sess-reviewer", "reviewer", "--city", env.cityDir, "--db", env.cityDir+"/.beads", "comments", "add", "t-rig", "for you")
+	if code != 0 || strings.Contains(stderr, "another city") || !strings.Contains(stderr, "injected failure") || !strings.Contains(stderr, "gc tries again") {
+		t.Errorf("comment exit = %d, stderr = %q; want the fault, and that gc tries again", code, stderr)
+	}
+	if msgs := env.messageBeads(t); len(msgs) != 0 || len(env.notifyCalls) != 0 {
+		t.Errorf("notices = %+v, wakes = %+v; want none while it is not known whose ticket it is", msgs, env.notifyCalls)
+	}
+}
+
+// setupOwnRigByRoute makes one city with a rig of its own, a prefix route to it in
+// the city's ledger, and in the rig t-rig, claimed by hand by sess-worker.
+func setupOwnRigByRoute(t *testing.T) *commentNoticeTestEnv {
+	t.Helper()
+	state := heldTicketState("t-rig")
+	delete(state.Beads, "t-rig")
+	env := setupCommentNoticeCity(t, true, state)
+	env.ownLedgerFile(t)
+	rig := filepath.Join(t.TempDir(), "own")
+	ticket := makeFakeWorkRecord("t-rig", "in_progress", "worker", "")
+	writeFakeBdState(t, filepath.Join(rig, ".beads", "bd-state.json"), testFakeBdState{Beads: map[string]testFakeBdRecord{"t-rig": ticket}})
+	env.bindRig(t, rig)
+	env.routeTo(t, rig)
+	return env
 }
 
 // TestCommentWhileBdCannotNameItsDatabase takes away the one answer that follows

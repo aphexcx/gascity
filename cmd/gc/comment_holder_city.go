@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
@@ -30,9 +32,9 @@ func (e *heldElsewhereError) Error() string {
 // this city's sessions. Nil is for a ticket that is known to be this city's.
 type ticketCity struct {
 	cfg *config.City
-	// otherLedger reports whether the command's own flags took it to a ledger
-	// that is not known to be this city's.
-	otherLedger func() (bool, error)
+	// outside says why a ticket is not known to lie in a store of this city, and
+	// "" for one that does.
+	outside func(ticket beads.Bead) (why string, err error)
 }
 
 // check returns a *heldElsewhereError for a ticket that is not known to be this
@@ -42,19 +44,17 @@ type ticketCity struct {
 // the session the claim recorded, when it holds the ticket here now. In a city
 // without an identity any owner label comes next: it cannot have written one, so
 // the ticket is another city's, whoever here claimed it before. Then the recorded
-// session is asked again, by whether this city has a record of it. A ticket
-// claimed without gc's hook records none, and is this city's unless it was
-// reached in a ledger the command named itself.
+// session is asked again: a session this city has no record of is another city's.
+// Any other ticket is this city's when it lies in a store of this city (outside).
 //
 // known are sessions of this city the caller has already read.
 func (c *ticketCity) check(front *sessionpkg.Store, ticket beads.Bead, known ...sessionpkg.Info) error {
 	if c == nil {
 		return nil
 	}
-	elsewhere := func(why string) error { return &heldElsewhereError{ticketID: ticket.ID, why: why} }
 	identity, owners := federationIdentity(c.cfg), strings.Join(federation.Owners(ticket.Labels), ", ")
 	if ok, _ := federation.MayClaim(ticket.Labels, identity); !ok {
-		return elsewhere("its owner label names " + owners)
+		return &heldElsewhereError{ticketID: ticket.ID, why: "its owner label names " + owners}
 	}
 	if holderIndex(known, strings.TrimSpace(ticket.Assignee)) >= 0 {
 		return nil
@@ -64,26 +64,115 @@ func (c *ticketCity) check(front *sessionpkg.Store, ticket beads.Bead, known ...
 		return nil
 	}
 	if identity == "" && owners != "" {
-		return elsewhere("its owner label names " + owners + ", and this city has no identity")
+		return &heldElsewhereError{ticketID: ticket.ID, why: "its owner label names " + owners + ", and this city has no identity"}
 	}
 	if claimed != "" {
-		_, err := front.Get(claimed)
-		if errors.Is(err, beads.ErrNotFound) || errors.Is(err, sessionpkg.ErrSessionNotFound) {
-			return elsewhere("this city has no session " + claimed + ", which claimed it")
-		}
+		session, found, err := rowOf(front.Store().Store, claimed)
 		if err != nil {
 			return fmt.Errorf("reading session %s, which claimed %s: %w", claimed, ticket.ID, err)
 		}
-		return nil
+		if !found || !sessionpkg.IsSessionBeadOrRepairable(session) {
+			return &heldElsewhereError{ticketID: ticket.ID, why: "this city has no session " + claimed + ", which claimed it"}
+		}
 	}
-	other, err := c.otherLedger()
+	why, err := c.outside(ticket)
 	if err != nil {
-		return fmt.Errorf("comparing the ledger the command named with this city's: %w", err)
+		return err
 	}
-	if other {
-		return elsewhere("it is in a ledger the command named, and its claim recorded no session")
+	if why != "" {
+		return &heldElsewhereError{ticketID: ticket.ID, why: why}
 	}
 	return nil
+}
+
+// reachedByRoute is why a ticket is not this city's when bd answered for it from
+// a store that is not.
+const reachedByRoute = "bd found it by a prefix route, in a store that is not this city's"
+
+// rowOf returns the row that a store itself has of an ID. A read by ID does not
+// say whose the row is: for one the store does not have, bd follows the prefix
+// routes in its routes.jsonl to another store. A list by ID follows none.
+func rowOf(store beads.Store, id string) (row beads.Bead, found bool, err error) {
+	rows, err := beads.HandlesFor(store).Live.List(beads.ListQuery{IDs: []string{id}, IncludeClosed: true, TierMode: beads.TierBoth})
+	if err != nil {
+		return beads.Bead{}, false, fmt.Errorf("looking %s up in one store: %w", id, err)
+	}
+	i := slices.IndexFunc(rows, func(b beads.Bead) bool { return b.ID == id })
+	if i < 0 {
+		return beads.Bead{}, false, nil
+	}
+	return rows[i], true, nil
+}
+
+// storeHolds reports whether a store holds a ticket itself. The row is compared,
+// since two stores can each hold a ticket of one ID.
+func storeHolds(store beads.Store, ticket beads.Bead) (bool, error) {
+	row, found, err := rowOf(store, ticket.ID)
+	return found && row.Title == ticket.Title && row.CreatedAt.Truncate(time.Second).Equal(ticket.CreatedAt.Truncate(time.Second)), err
+}
+
+// cityStoreHolds reports whether a ticket that was reached through another store
+// lies in one of the city's own. A route can lead to a rig of this city as well as
+// to another city, and says nothing of whose store it leads to: which stores are
+// the city's own is read from its configuration. One that cannot be asked leaves
+// the answer open, and is an error.
+func cityStoreHolds(cityPath string, cfg *config.City, ticket beads.Bead) (bool, error) {
+	if cfg == nil || cityPath == "" {
+		return false, nil
+	}
+	resolveRigPaths(cityPath, cfg.Rigs)
+	scopes := []execStoreTarget{bdCityScopeTarget(cityPath, cfg)}
+	for _, rig := range cfg.Rigs {
+		if strings.TrimSpace(rig.Path) == "" {
+			continue
+		}
+		scope := bdRigScopeTarget(cityPath, rig)
+		if strings.EqualFold(scope.Prefix, beadPrefix(cfg, ticket.ID)) {
+			scopes = slices.Insert(scopes, 0, scope) // the likeliest first
+		} else {
+			scopes = append(scopes, scope)
+		}
+	}
+	var unread error
+	for _, scope := range scopes {
+		store, err := openStoreAtForCityWithConfig(scope.ScopeRoot, cityPath, cfg)
+		if err != nil {
+			unread = errors.Join(unread, fmt.Errorf("opening the %s store to look for %s: %w", scopeLabel(scope), ticket.ID, err))
+			continue
+		}
+		here, err := storeHolds(store, ticket)
+		_ = closeBeadStoreHandle(store)
+		if here {
+			return true, nil
+		}
+		unread = errors.Join(unread, err)
+	}
+	return false, unread
+}
+
+// outside is ticketCity's for a ticket this ledger answered for. A ticket a class
+// binding of the city holds is the city's, whatever the ledger has of it.
+func (l *commentLedger) outside(ticket beads.Bead) (why string, err error) {
+	here := l.bound[ticket.ID]
+	if !here {
+		if here, err = storeHolds(l.store, ticket); err != nil {
+			return "", err
+		}
+	}
+	if !here {
+		if here, err = cityStoreHolds(l.cityPath, l.cfg, ticket); err != nil || here {
+			return "", err
+		}
+		return reachedByRoute, nil
+	}
+	other, err := l.otherLedger()
+	if err != nil {
+		return "", fmt.Errorf("comparing the ledger the command named with this city's: %w", err)
+	}
+	if other {
+		return "it is in a ledger the command named, which is not this city's", nil
+	}
+	return "", nil
 }
 
 // bdSelectorsNameAnotherLedger reports whether the selectors the ledger runs

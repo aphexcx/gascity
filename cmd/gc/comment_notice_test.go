@@ -36,6 +36,8 @@ type testFakeBdRecord struct {
 	Parent      string            `json:"parent,omitempty"`
 	Ephemeral   bool              `json:"ephemeral,omitempty"`
 	Description string            `json:"description,omitempty"`
+	Pinned      bool              `json:"pinned,omitempty"`
+	BlockedBy   []string          `json:"blocked_by,omitempty"`
 	Labels      []string          `json:"labels,omitempty"`
 	Metadata    map[string]string `json:"metadata,omitempty"`
 }
@@ -279,6 +281,9 @@ def emit(answer):
     print(json.dumps(answer))
 
 raw_args = sys.argv[1:]
+if os.environ.get("BD_TEST_LOG"):
+    with open(os.environ["BD_TEST_LOG"], "a", encoding="utf-8") as f:
+        f.write(json.dumps(raw_args) + "\n")
 args = []
 json_out = False
 actor_flag = ""
@@ -329,14 +334,17 @@ db = chosen.get("--db", "")
 if db and "/" not in db and not os.path.exists(db):
     database = db
 elif db:
+    if os.path.basename(db) in ("embeddeddolt", "dolt"):
+        db = os.path.dirname(db)
     state_path = os.path.join(db, "bd-state.json") if os.path.isdir(db) else db
     where_dir = os.path.dirname(state_path)
 
 # where and dolt show open no store: they follow a path, and answer for the
-# configured database when a flag gives only the name of one.
+# configured database when a flag gives only the name of one. A relative path
+# comes back in "path" as it was given.
 if cmd == "where":
     fail_if("where")
-    emit({"path": where_dir, "database_path": os.path.join(where_dir, "embeddeddolt" if store_mode == "embedded" else "dolt")})
+    emit({"path": where_dir, "database_path": os.path.abspath(os.path.join(where_dir, "embeddeddolt" if store_mode == "embedded" else "dolt"))})
     sys.exit(0)
 
 if args[:2] == ["dolt", "show"]:
@@ -353,6 +361,13 @@ elif database and store_mode != "proxied":
 if database.lower() not in ("", "beads"):
     state_path = os.path.join(os.path.dirname(state_path), f"bd-state-{database}.json")
 
+# A migration's freeze stops every command that is not on bd's list of reads,
+# and sql is not on it.
+writes = cmd in ("close", "update", "create", "comment", "duplicate", "supersede") or args[:2] == ["comments", "add"]
+if os.environ.get("BD_TEST_FROZEN") and (writes or cmd == "sql"):
+    sys.stderr.write(f"ERROR: workspace is frozen for migration. bd {cmd} is blocked by the freeze marker\n")
+    sys.exit(14)
+
 if cmd == "sql":
     fail_if("sql")
     if store_mode == "embedded":
@@ -363,7 +378,6 @@ if cmd == "sql":
     sys.exit(0)
 
 st = load()
-writes = cmd in ("close", "update", "create", "comment") or args[:2] == ["comments", "add"]
 if readonly and writes:
     sys.stderr.write(f"Error: operation '{cmd}' is not allowed in read-only mode\n")
     sys.exit(1)
@@ -373,6 +387,59 @@ def resolve(bid):
         return bid
     found = [k for k in st["beads"] if bid in k]
     return found[0] if len(found) == 1 else bid
+
+# A ticket the opened store does not have is looked for in the store its prefix
+# is routed to (.beads/routes.jsonl). A proxied store follows no routes, and list
+# none on any store. The stand-in follows one for a command's first ticket, so a
+# command on tickets of two stores is not one it can play.
+def follow_route(bid):
+    global st, state_path
+    routes_path = os.path.join(where_dir, "routes.jsonl")
+    if store_mode == "proxied" or resolve(bid) in st["beads"] or not os.path.exists(routes_path):
+        return
+    with open(routes_path, encoding="utf-8") as f:
+        routes = [json.loads(line) for line in f if line.strip()]
+    routes = sorted((r for r in routes if r["prefix"].endswith("-") and bid.startswith(r["prefix"])), key=lambda r: len(r["prefix"]))
+    if routes and routes[-1]["path"] != ".":
+        local, state_path = state_path, os.path.join(os.path.dirname(os.path.abspath(where_dir)), routes[-1]["path"], ".beads", "bd-state.json")
+        if os.path.exists(state_path) and bid in load()["beads"]:
+            st = load()
+        else:
+            state_path = local
+
+if cmd in ("show", "comments", "comment", "update", "close", "duplicate", "supersede"):
+    for a in args[2:] if args[:2] == ["comments", "add"] else args[1:]:
+        if not a.startswith("-"):
+            follow_route(a)
+            break
+
+def open_children(bid):
+    parent = st["beads"][bid].get("parent")
+    return [k for k, r in st["beads"].items() if r.get("parent") == bid and r["status"] != "closed" and k != parent]
+
+def live_blockers(bid):
+    return [b for b in st["beads"][bid].get("blocked_by") or [] if st["beads"].get(b, {}).get("status", "closed") != "closed"]
+
+# What bd's close policy says of a ticket, "" for nothing.
+def close_refusal(bid):
+    children, blockers = open_children(bid), live_blockers(bid)
+    if children:
+        return f"cannot close {bid}: {len(children)} open child issue(s); close children first or use --force to override"
+    if blockers:
+        return f"cannot close blocked issue: {bid} is blocked by [{' '.join(blockers)}] (use --force to override)"
+    return ""
+
+if cmd == "blocked":
+    fail_if("blocked")
+    out = []
+    for bid, rec in st["beads"].items():
+        by = live_blockers(bid)
+        if not by and rec.get("parent") in st["beads"] and live_blockers(rec["parent"]):
+            by = [rec["parent"]]  # blocked through its parent, which stops no close
+        if by and rec["status"] != "closed":
+            out.append({**rec, "blocked_by": by, "blocked_by_count": len(by)})
+    print(json.dumps(out))
+    sys.exit(0)
 
 if cmd == "show":
     fail_if("show")
@@ -386,6 +453,8 @@ if cmd == "show":
         if rec is None:
             sys.stderr.write(f"issue {bid} not found\n")
             sys.exit(1)
+        if rec.get("blocked_by"):
+            rec = {**rec, "dependencies": [{**st["beads"].get(b, {}), "id": b, "dependency_type": "blocks"} for b in rec["blocked_by"]]}
         out.append(rec)
     if json_out:
         print(json.dumps(out))
@@ -402,6 +471,7 @@ if cmd == "list":
     want_assignee = ""
     want_status = ""
     want_type = ""
+    want_ids = []
     include_all = False
     meta_filters = {}
     j = 1
@@ -434,6 +504,10 @@ if cmd == "list":
             j += 1
             if k == "mail.dedup_key" or k.endswith("dedup_key"):
                 fail_if("mail-lookup")
+        elif a == "--id" and j + 1 < len(args):
+            fail_if("list-ids")
+            fail_if("list-ids in " + os.path.basename(os.path.dirname(os.path.abspath(where_dir))))
+            want_ids = args[j + 1].split(","); j += 1
         elif a in ("--limit", "--parent", "--created-before") and j + 1 < len(args):
             if a == "--parent":
                 fail_if("list-steps")
@@ -445,6 +519,8 @@ if cmd == "list":
     for bid in sorted(st["beads"].keys()):
         rec = st["beads"][bid]
         if not include_all and want_status == "" and rec.get("status") == "closed":
+            continue
+        if want_ids and bid not in want_ids:
             continue
         if want_status and rec.get("status") != want_status:
             continue
@@ -526,12 +602,15 @@ if cmd == "update":
     unset_meta = []
     add_labels = []
     claim = False
+    force = False
     guards = {}
     j = 1
     while j < len(args):
         a = args[j]
         if a == "--claim":
             claim = True
+        elif a in ("--force", "-f"):
+            force = True
         elif a in ("--if-status", "--if-assignee") and j + 1 < len(args):
             guards[a[5:]] = args[j + 1]; j += 1
         elif a.startswith(("--if-status=", "--if-assignee=", "--if-revision=")):
@@ -575,6 +654,9 @@ if cmd == "update":
         if stale:
             sys.stderr.write(json.dumps({"error": "1 of 1 issues failed to update", "failed": [{"id": bid, "guard_mismatch": True}]}) + "\n")
             sys.exit(13)
+        if status == "closed" and rec["status"] != "closed" and not force and close_refusal(bid):
+            sys.stderr.write(f"Error updating {bid}: {close_refusal(bid)}\n")
+            sys.exit(1)
         if claim:
             rec["assignee"] = os.environ.get("BEADS_ACTOR", "")
             rec["status"] = "in_progress"
@@ -599,20 +681,25 @@ if cmd == "update":
     sys.exit(0)
 
 if cmd in ("duplicate", "supersede"):
-    args = [cmd, args[1]]
+    args = [cmd, args[1], "--force"]  # they close without the close policy
     cmd = "close"
 
 if cmd == "close":
     ids = []
     reason = False
+    reasons = []
+    given = set()
     j = 1
     while j < len(args):
         a = args[j]
-        if a in ("--reason", "-r", "--session", "-m", "--message", "--comment", "--resolution") and j + 1 < len(args):
-            reason = reason or a != "--session"
+        if a in ("--reason", "-r", "--session", "-m", "--message", "--comment", "--resolution", "--reason-file", "--if-revision") and j + 1 < len(args):
+            if a in ("--reason", "-r"):
+                reasons.append(args[j + 1])
+            reason = reason or a not in ("--session", "--if-revision")
+            given.add(a)
             j += 1
         elif a.startswith("-"):
-            pass
+            given.add(a.split("=", 1)[0] if a.split("=", 1)[-1] != "false" else "")
         else:
             ids.append(a)
         j += 1
@@ -623,10 +710,36 @@ if cmd == "close":
         ids = [st["last_touched"]]
     if args[0] == "done" and not reason and len(ids) > 1:
         ids = ids[:-1]
+    if len(reasons) > 1 and len(reasons) != len(ids):
+        refuse(f"got {len(reasons)} close reasons for {len(ids)} issue IDs; provide exactly one shared reason or one reason per issue")
+    if "--reason-file" in given and given & {"--reason", "-r", "-m", "--message", "--comment", "--resolution"}:
+        refuse("cannot specify both --reason-file and --reason/--resolution/--message/--comment")
+    if "--if-revision" in given and len(ids) > 1:
+        refuse(f"--if-revision guards one issue only; {len(ids)} ids were given")
+    if "--if-revision" in given and given & {"--continue", "--suggest-next", "--claim-next"}:
+        refuse("--if-revision does not support --continue, --suggest-next, or --claim-next")
+    for flag in ("--continue", "--suggest-next"):
+        if flag in given and len(ids) > 1:
+            refuse(f"{flag} only works when closing a single issue")
     ids = [resolve(bid) for bid in ids]
+    forced, failed = bool(given & {"--force", "-f"}), 0
+    actor = actor_flag or os.environ.get("BEADS_ACTOR", "")
     for bid in ids:
-        if bid in st["beads"]:
-            st["beads"][bid]["status"] = "closed"
+        rec = st["beads"].get(bid)
+        if rec is None:
+            continue
+        refusal = "" if forced or rec["status"] == "closed" else close_refusal(bid)
+        if not forced and rec.get("pinned"):
+            refusal = f"cannot close {bid}: issue is pinned"
+        # Many tests close under a name that is nobody's, so bd's rule on the
+        # assignee is one a test asks for.
+        if os.environ.get("BD_TEST_ASSIGNEE_RULE") and not forced and rec.get("assignee", "") not in ("", actor):
+            refusal = f'cannot close {bid}: assignee is "{rec["assignee"]}", actor is "{actor}"; reclaim or use --force to override'
+        if refusal:
+            sys.stderr.write(refusal + "\n")
+            failed += 1
+            continue
+        rec["status"] = "closed"
     if args[0] in ("close", "done"):
         # Both bd routes close the root of a molecule in the same transaction as
         # its last step (issueops.CloseRequest.AutoCloseMolecule).
@@ -641,9 +754,11 @@ if cmd == "close":
                 continue
             epic, template = top["issue_type"] == "epic", "template" in (top.get("labels") or [])
             by_itself = top["issue_type"] == "molecule" or (epic and template) or (top.get("ephemeral") and (epic or template))
-            if by_itself and steps_closed(top["id"]):
+            if by_itself and steps_closed(top["id"]) and not live_blockers(top["id"]) and not top.get("pinned"):
                 top["status"] = "closed"
     save(st)
+    if failed:
+        sys.exit(1)
     if json_out:
         print(json.dumps([st["beads"][bid] for bid in ids if bid in st["beads"]]))
     else:

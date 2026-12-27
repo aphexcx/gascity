@@ -38,6 +38,10 @@ type commentLedger struct {
 	store    *beads.BdStore
 	run      func(args ...string) ([]byte, error)
 	fetched  map[string]beads.Bead // rows prefetch has read, each used once
+	bound    map[string]bool       // tickets ticket found in a class binding of the city
+	// otherLedger reports whether the command's own flags took it to a ledger
+	// that is not known to be this city's.
+	otherLedger func() (bool, error)
 }
 
 // newCommentLedger binds a ledger to a resolved bd invocation. It returns nil,
@@ -57,18 +61,21 @@ func newCommentLedger(cityPath string, cfg *config.City, target execStoreTarget,
 		defer cancel()
 		return beads.ExecCommandRunnerWithExactEnvContext(ctx, childEnv)(dir, name, slices.Concat(selectors, args)...)
 	}
-	return &commentLedger{
+	ledger := &commentLedger{
 		cityPath: cityPath,
 		cfg:      cfg,
-		city: &ticketCity{cfg: cfg, otherLedger: func() (bool, error) {
-			return bdSelectorsNameAnotherLedger(cityPath, target, bdPath, selectors, env)
-		}},
-		env:   childEnv,
-		store: beads.NewBdStore(target.ScopeRoot, runner),
+		env:      childEnv,
+		store:    beads.NewBdStore(target.ScopeRoot, runner),
 		run: func(args ...string) ([]byte, error) {
 			return runner(target.ScopeRoot, "bd", args...)
 		},
+		bound: map[string]bool{},
+		otherLedger: func() (bool, error) {
+			return bdSelectorsNameAnotherLedger(cityPath, target, bdPath, selectors, env)
+		},
 	}
+	ledger.city = &ticketCity{cfg: cfg, outside: ledger.outside}
+	return ledger
 }
 
 // openCommentLedger binds a ledger to a scope no bd invocation was resolved
@@ -302,6 +309,7 @@ func (l *commentLedger) ticket(ticketID string) (commentTicket, error) {
 		}
 		if resolution.Found {
 			ticket := classCommentTicket(door, resolution.Bead)
+			l.bound[ticket.ID] = true
 			left, err := l.store.Get(ticketID)
 			if err != nil && !absentFromLedger(err) {
 				return commentTicket{}, err
