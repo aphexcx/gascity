@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
@@ -162,7 +161,7 @@ func buildDispatchHealth(opts dispatchScanOptions) (dispatchHealth, []dispatchEx
 				if b.Type == "session" || b.Type == "message" {
 					continue
 				}
-				if strings.TrimSpace(b.Metadata[beadmeta.RoutedToMetadataKey]) == "" {
+				if dispatchRouteOf(b) == "" {
 					continue
 				}
 				if _, exists := routedByID[b.ID]; !exists {

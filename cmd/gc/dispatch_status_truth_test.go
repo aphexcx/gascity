@@ -129,6 +129,30 @@ func (s *failingReadStore) Get(id string) (beads.Bead, error) {
 	return s.Store.Get(id)
 }
 
+// An older workflow root names its lane in gc.run_target.
+
+func TestDispatchStatusListsAWorkflowRootByItsRunTarget(t *testing.T) {
+	root := func(id string, meta map[string]string) beads.Bead {
+		all := map[string]string{
+			beadmeta.KindMetadataKey:      beadmeta.KindWorkflow,
+			beadmeta.RunTargetMetadataKey: "rig/worker-a",
+			beadmeta.RoutedToMetadataKey:  "",
+		}
+		maps.Copy(all, meta)
+		return truthTicket(id, "", all)
+	}
+	opts := truthOptions(t, truthConfig(truthLane("worker-a")), truthStore(
+		root("gc-1", nil),
+		// No worker can claim these.
+		root("gc-2", map[string]string{beadmeta.WorkflowExpandedMetadataKey: "true"}),
+		root("gc-3", map[string]string{beadmeta.InstantiatingMetadataKey: "true"}),
+		root("gc-4", map[string]string{beadmeta.DeferredRoutedToMetadataKey: "rig/worker-a"}),
+		root("gc-5", map[string]string{beadmeta.KindMetadataKey: "scope"}),
+	))
+	requireStatusLines(t, truthStatus(t, opts),
+		"not claimed after 600 s: gc-1 (lane rig/worker-a is asleep; no live session)")
+}
+
 // The mail verbs answer about mail, and only from what they could read.
 
 func TestMailStatusRefusesABeadThatIsNoMail(t *testing.T) {

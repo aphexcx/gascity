@@ -105,7 +105,7 @@ func explainDispatch(in dispatchExplainInput) dispatchExplanation {
 		now = time.Now().UTC()
 	}
 	b := in.Bead
-	target := strings.TrimSpace(b.Metadata[beadmeta.RoutedToMetadataKey])
+	target := dispatchRouteOf(b)
 	if confirmEnabled {
 		if override := strings.TrimSpace(in.TargetOverride); override != "" {
 			target = override
