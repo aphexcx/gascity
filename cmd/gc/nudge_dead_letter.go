@@ -131,12 +131,13 @@ func repairNudgeTombstoneWaitReference(cityPath string, tombstone nudgequeue.Tom
 	if wait.Status == "closed" || session.IsWaitTerminalState(wait.State) {
 		// A prior pass may have persisted the wait but failed to release its
 		// idle hold. Finish that half before expiring the repair receipt.
+		var cleared []string
 		if wait.NudgeID == tombstone.ID {
-			if err := sessFront.ClearIdleWaitHold(wait.SessionID); err != nil {
+			if cleared, err = sessFront.ClearIdleWaitHold(wait.SessionID); err != nil {
 				return "", err
 			}
 		}
-		return "terminal wait reference", nil
+		return "terminal wait reference; " + clearedHoldText(wait.SessionID, cleared), nil
 	}
 	if !atCeiling {
 		return "", nil
@@ -154,10 +155,20 @@ func repairNudgeTombstoneWaitReference(cityPath string, tombstone nudgequeue.Tom
 	if err := sessFront.FailWaitFromNudge(wait.ID, now, nudgeID, tombstone.TerminalReason, ""); err != nil {
 		return "", err
 	}
-	if err := sessFront.ClearIdleWaitHold(wait.SessionID); err != nil {
+	cleared, err := sessFront.ClearIdleWaitHold(wait.SessionID)
+	if err != nil {
 		return "", err
 	}
-	return "seven-day missing-shadow ceiling; wait finalized", nil
+	return "seven-day missing-shadow ceiling; wait finalized; " + clearedHoldText(wait.SessionID, cleared), nil
+}
+
+// clearedHoldText names a session and the hold markers that were cleared on it.
+func clearedHoldText(sessionID string, cleared []string) string {
+	text := fmt.Sprintf("session %q", sessionID)
+	if len(cleared) > 0 {
+		text += ": cleared " + strings.Join(cleared, ", ")
+	}
+	return text
 }
 
 // Only the transaction that adds an item to Dead calls this seam. Notifications
