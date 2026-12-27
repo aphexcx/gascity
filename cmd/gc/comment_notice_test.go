@@ -242,13 +242,25 @@ import sys
 
 state_path = os.environ["BD_TEST_STATE"]
 
+# With BD_DEBUG_ROUTING bd says which redirects and which route it follows.
+def say_routing(line):
+    if os.environ.get("BD_DEBUG_ROUTING"):
+        sys.stderr.write(f"[routing] {line}\n")
+
 # A .beads directory can hold the path of another in its place. bd follows it from
-# BEADS_DIR, from -C and from a route, and not from --db.
+# BEADS_DIR, from -C and from a route, and not from --db. A relative one starts at
+# the parent of the directory as bd was given it: for BEADS_DIR that is where its
+# links end, for a route it is the path that the route names.
 def redirected(d):
     path = os.path.join(d, "redirect")
-    return os.path.join(os.path.dirname(d), open(path).read().strip()) if os.path.exists(path) else d
+    if not os.path.exists(path):
+        return d
+    to = os.path.realpath(os.path.normpath(os.path.join(os.path.dirname(d), open(path).read().strip())))
+    say_routing(f"Followed redirect from {d} -> {to}")
+    return to
 
-beads_dir = redirected(os.environ.get("BEADS_DIR", ""))
+beads_dir = os.environ.get("BEADS_DIR", "")
+beads_dir = redirected(os.path.realpath(beads_dir)) if beads_dir else ""
 scoped_state = os.path.join(beads_dir, "bd-state.json")
 if beads_dir and os.path.exists(scoped_state):
     # A scope with a ledger of its own. When that ledger is on a server of its
@@ -346,18 +358,47 @@ elif db:
     state_path = os.path.join(db, "bd-state.json") if os.path.isdir(db) else db
     where_dir = os.path.dirname(state_path)
 
+# What a .beads directory says of its database, unless the environment says it.
+def setting(d, name, variable, default):
+    path = os.path.join(d, name)
+    return os.environ.get(variable) or (open(path).read().strip() if os.path.exists(path) else default)
+
+def own_database(d):
+    return setting(d, "dolt-database", "", "beads")
+
+# Where a client of the store in d finds its server. The config.yaml that has a say is
+# that of the workspace bd runs for: for a store at the end of a route that is not d.
+def endpoint(d, workspace):
+    config = os.path.join(workspace, "config.yaml")
+    keys = dict(line.strip().split(": ", 1) for line in open(config) if ": " in line) if os.path.exists(config) else {}
+    return {
+        "host": setting(d, "dolt-server.host", "BEADS_DOLT_SERVER_HOST", keys.get("dolt.host", "127.0.0.1")),
+        "port": int(setting(d, "dolt-server.port", "BEADS_DOLT_SERVER_PORT", keys.get("dolt.port", "3307"))),
+        "socket": setting(d, "dolt-server.socket", "BEADS_DOLT_SERVER_SOCKET", ""),
+    }
+
+bd_version = os.environ.get("BD_TEST_VERSION", "1.4")
+
 # where and dolt show open no store: they follow a path, and answer for the
 # configured database when a flag gives only the name of one. A relative path
-# comes back in "path" as it was given.
+# comes back in "path" as it was given. An inherited BEADS_DB or BD_DB comes before
+# BEADS_DIR and -C for these two, and for no command that opens a store.
+if cmd in ("where", "dolt") and (not db or database == db):
+    where_dir = os.environ.get("BEADS_DB") or os.environ.get("BD_DB") or where_dir
+
 if cmd == "where":
     fail_if("where")
     emit({"path": where_dir, "database_path": os.path.abspath(os.path.join(where_dir, "embeddeddolt" if store_mode == "embedded" else "dolt"))})
     sys.exit(0)
 
 if args[:2] == ["dolt", "show"]:
-    port_path = os.path.join(where_dir, "dolt-server.port")
-    port = {} if store_mode == "embedded" else {"port": int(open(port_path).read()) if os.path.exists(port_path) else 3307}
-    emit({"backend": "dolt", "database": "beads", "embedded": store_mode == "embedded", **port})
+    fail_if("dolt-show")
+    fail_if("dolt-show in " + os.path.basename(os.path.dirname(os.path.abspath(where_dir))))
+    at = {} if store_mode == "embedded" else endpoint(where_dir, where_dir)
+    if at and (not at["socket"] or bd_version == "1.3"):
+        del at["socket"]  # bd 1.3 names no socket
+    name = os.environ.get("BEADS_DOLT_SERVER_DATABASE") or own_database(where_dir)
+    emit({"backend": "dolt", "database": name, "embedded": store_mode == "embedded", **at})
     sys.exit(0)
 
 # Every other command opens the database that was named, where its mode has one.
@@ -367,7 +408,11 @@ if use_global:
     database = "beads_global"
 elif database and store_mode != "proxied":
     refuse("--database (or a --db value naming a database) is only supported in proxied-server mode")
-if database.lower() not in ("", "beads"):
+elif not database:
+    database = os.environ.get("BEADS_DOLT_SERVER_DATABASE", "")
+    if store_mode == "embedded" and database.lower() not in ("", own_database(where_dir)):
+        refuse(f"failed to open database: database not found: {database}")
+if database.lower() not in ("", own_database(where_dir)):
     state_path = os.path.join(os.path.dirname(state_path), f"bd-state-{database}.json")
 
 # A migration's freeze stops every command that is not on bd's list of reads,
@@ -383,7 +428,7 @@ if cmd == "sql":
         refuse("'bd sql' is not yet supported in embedded mode")
     if args[1:] != ["SELECT DATABASE() AS name"]:
         refuse(f"the stand-in knows no such query: {args[1:]}")
-    emit([{"name": database or "beads"}])
+    emit([{"name": database or own_database(where_dir)}])
     sys.exit(0)
 
 st = load()
@@ -397,25 +442,48 @@ def resolve(bid):
     found = [k for k in st["beads"] if bid in k]
     return found[0] if len(found) == 1 else bid
 
+# The state of the database that a client reaches for the store in d. A server that
+# the client's environment names in place of the store's own can have another
+# database of that name: bd-state-at-HOST.json, or -at- and the name of its socket.
+def state_at(d):
+    server = {} if store_mode == "embedded" else endpoint(d, where_dir)
+    at = os.path.basename(server["socket"]) or server["host"] if server else ""
+    there = os.path.join(d, f"bd-state-at-{at}.json")
+    return there if at and os.path.exists(there) else os.path.join(d, "bd-state.json")
+
 # A ticket the opened store does not have is looked for in the store its prefix
-# is routed to (.beads/routes.jsonl). A proxied store follows no routes, and list
-# none on any store. The stand-in follows one for a command's first ticket, so a
-# command on tickets of two stores is not one it can play.
+# is routed to (.beads/routes.jsonl): bd 1.4 takes the route with the longest
+# prefix, bd 1.3 the one up to the ID's first dash, and both the first of two for
+# one prefix. A proxied store follows no routes, and list none on any store. The
+# stand-in follows one for a command's first ticket, so a command on tickets of two
+# stores is not one it can play.
 def follow_route(bid):
     global st, state_path
     routes_path = os.path.join(where_dir, "routes.jsonl")
     if store_mode == "proxied" or resolve(bid) in st["beads"] or not os.path.exists(routes_path):
         return
     with open(routes_path, encoding="utf-8") as f:
-        routes = [json.loads(line) for line in f if line.strip()]
-    routes = sorted((r for r in routes if r["prefix"].endswith("-") and bid.startswith(r["prefix"])), key=lambda r: len(r["prefix"]))
-    if routes and routes[-1]["path"] != ".":
-        target = redirected(os.path.join(os.path.dirname(os.path.abspath(where_dir)), routes[-1]["path"], ".beads"))
-        local, state_path = state_path, os.path.join(target, "bd-state.json")
-        if os.path.exists(state_path) and bid in load()["beads"]:
-            st = load()
-        else:
-            state_path = local
+        routes = [route for route in map(read_route, f) if route]
+    routes = [r for r in routes if r["prefix"].endswith("-") and bid.startswith(r["prefix"])]
+    if bd_version == "1.3":
+        routes = [r for r in routes if r["prefix"] == bid.split("-")[0] + "-"]
+    route = max(routes, key=lambda r: len(r["prefix"]), default={"path": "."})
+    if route["path"] == ".":
+        return
+    target = redirected(os.path.normpath(os.path.dirname(os.path.abspath(where_dir)) + "/" + route["path"] + "/.beads"))
+    local, state_path = state_path, state_at(target)
+    if os.path.exists(state_path) and bid in load()["beads"]:
+        st = load()
+        if "route" not in failing:
+            say_routing(f"Resolved {bid} via prefix route to {route['path']} (database: {own_database(target)})")
+    else:
+        state_path = local
+
+def read_route(line):
+    try:
+        return json.loads(line)
+    except ValueError:
+        return None  # bd skips a line it cannot read
 
 if cmd in ("show", "comments", "comment", "update", "close", "duplicate", "supersede"):
     for a in args[2:] if args[:2] == ["comments", "add"] else args[1:]:
@@ -525,6 +593,10 @@ if cmd == "list":
         j += 1
     if "gc:session" in raw_args or "--type=session" in raw_args or want_type == "session" or want_label == "gc:session":
         fail_if("session-list")
+    # directory.labels of bd's config: a list below a directory that is named there
+    # shows only what has its label, unless the command asks for one. It hides a
+    # ticket from a list by ID too.
+    dir_labels = [] if want_label else [label for below, label in json.loads(os.environ.get("BD_DIRECTORY_LABELS") or "{}").items() if "/" + below in os.getcwd()]
     res = []
     for bid in sorted(st["beads"].keys()):
         rec = st["beads"][bid]
@@ -539,6 +611,8 @@ if cmd == "list":
         if want_assignee and rec.get("assignee", "") != want_assignee:
             continue
         if want_label and want_label not in (rec.get("labels") or []):
+            continue
+        if dir_labels and not set(dir_labels) & set(rec.get("labels") or []):
             continue
         rmeta = rec.get("metadata") or {}
         if any(rmeta.get(k) != v for k, v in meta_filters.items()):

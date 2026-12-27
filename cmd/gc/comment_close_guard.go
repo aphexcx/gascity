@@ -306,6 +306,9 @@ func refuseClassOwnedClose(door bdByIDClassDoor, bdArgs []string, row beads.Bead
 		} else if err != nil {
 			return nil, err
 		}
+		if why, err := ledger.outside(row); err != nil || why != "" {
+			return nil, err // another city's ticket of that ID, so no comment on this one
+		}
 		return ledger.comments(row.ID)
 	}
 	return caller.refuseUnseen(classCommentTicket(door, row), read, nil, closeAgainLater, stderr)

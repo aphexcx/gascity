@@ -1135,6 +1135,7 @@ go_test(
         "comment_notice_delivery_test.go",
         "comment_notice_seam_test.go",
         "comment_notice_test.go",
+        "comment_ticket_routes_test.go",
         "completion_command_test.go",
         "completion_test.go",
         "completions_lane_test.go",

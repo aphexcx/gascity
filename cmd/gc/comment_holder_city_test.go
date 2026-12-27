@@ -506,11 +506,11 @@ func TestCommentOnAnOwnRigsTicketAPrefixRouteLeadsTo(t *testing.T) {
 	}
 }
 
-// TestCommentWhileAnOwnStoreCannotSayWhatItHolds follows the same route while the
-// rig's store does not answer: the ticket can be this city's or not.
-func TestCommentWhileAnOwnStoreCannotSayWhatItHolds(t *testing.T) {
+// TestCommentWhileAnOwnStoreCannotSayWhatItIs follows the same route while bd does not
+// say what the rig's database is: the ticket can be this city's or not.
+func TestCommentWhileAnOwnStoreCannotSayWhatItIs(t *testing.T) {
 	env := setupOwnRigByRoute(t)
-	t.Setenv("BD_TEST_FAIL", "list-ids in own")
+	t.Setenv("BD_TEST_FAIL", "dolt-show in own")
 	code, stderr := env.bdAs(t, "sess-reviewer", "reviewer", "--city", env.cityDir, "--db", env.cityDir+"/.beads", "comments", "add", "t-rig", "for you")
 	if code != 0 || strings.Contains(stderr, "another city") || !strings.Contains(stderr, "injected failure") || !strings.Contains(stderr, "gc tries again") {
 		t.Errorf("comment exit = %d, stderr = %q; want the fault, and that gc tries again", code, stderr)
@@ -528,8 +528,11 @@ func TestCommentWhileItIsUnknownWhichStoreAnswered(t *testing.T) {
 		"bd names no store": func(_, _ *commentNoticeTestEnv) (string, string) {
 			return "where", "injected failure: where"
 		},
-		"the store the route leads to does not answer": func(_, far *commentNoticeTestEnv) (string, string) {
-			failing := "list-ids in " + filepath.Base(far.cityDir)
+		"bd names no route": func(_, _ *commentNoticeTestEnv) (string, string) {
+			return "route", "bd named 0 prefix routes to it"
+		},
+		"bd does not say what the database there is": func(_, far *commentNoticeTestEnv) (string, string) {
+			failing := "dolt-show in " + filepath.Base(far.cityDir)
 			return failing, "injected failure: " + failing
 		},
 	} {
@@ -615,10 +618,16 @@ func TestTicketRoutesLeadHome(t *testing.T) {
 		"to the ledger itself":           {"t-far", func(string, string) string { return routeLine("t-", ".") }, unknown},
 		"none":                           {"t-far", func(string, string) string { return "" }, unknown},
 		"to a store without the ticket":  {"t-other", func(far, _ string) string { return routeLine("t-", far) }, unknown},
-		"two prefixes, both lead to it":  {"t-x-1", func(far, own string) string { return routeLine("t-", far) + routeLine("t-x-", own) }, unknown},
+		"to a link, redirected from it":  {"t-far", func(string, string) string { return routeLine("t-", "linked") }, "another city's"},
+		"two prefixes, both lead to it":  {"t-x-1", func(far, own string) string { return routeLine("t-", far) + routeLine("t-x-", own) }, "this city's"},
 		"two prefixes, one store has it": {"t-x-2", func(far, own string) string { return routeLine("t-", far) + routeLine("t-x-", own) }, "this city's"},
+		"both lead to it, bd 1.3":        {"t-x-1", func(far, own string) string { return routeLine("t-", far) + routeLine("t-x-", own) }, "another city's"},
+		"one store has it, bd 1.3":       {"t-x-2", func(far, own string) string { return routeLine("t-", far) + routeLine("t-x-", own) }, unknown},
 	} {
 		t.Run(name, func(t *testing.T) {
+			if strings.HasSuffix(name, "bd 1.3") {
+				t.Setenv("BD_TEST_VERSION", "1.3")
+			}
 			near, far, rig := setupCopiedLedger(t)
 			for _, env := range []*commentNoticeTestEnv{far, rig} {
 				state := env.loadState(t)
@@ -635,15 +644,21 @@ func TestTicketRoutesLeadHome(t *testing.T) {
 				}
 				return path
 			}
-			for name, to := range map[string]string{"to-far": far.cityDir, "to-own": rig.cityDir} {
-				dir := filepath.Join(near.cityDir, name, ".beads")
-				if err := os.MkdirAll(dir, 0o700); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(filepath.Join(dir, "redirect"), []byte(filepath.Join(to, ".beads")+"\n"), 0o600); err != nil {
+			appendRedirect(t, filepath.Join(near.cityDir, "to-far"), filepath.Join(far.cityDir, ".beads"))
+			appendRedirect(t, filepath.Join(near.cityDir, "to-own"), filepath.Join(rig.cityDir, ".beads"))
+			// A directory reached by a link, with a relative redirect in it. From the link
+			// that leads to the other city, and from where the link ends to the rig.
+			workspace := filepath.Join(t.TempDir(), "workspace")
+			for link, to := range map[string]string{
+				filepath.Join(near.cityDir, "linked"):           workspace,
+				filepath.Join(near.cityDir, "there"):            far.cityDir,
+				filepath.Join(filepath.Dir(workspace), "there"): rig.cityDir,
+			} {
+				if err := os.Symlink(to, link); err != nil {
 					t.Fatal(err)
 				}
 			}
+			appendRedirect(t, workspace, "../there/.beads")
 			lines := tc.routes(relative(far.cityDir), relative(rig.cityDir))
 			if err := os.WriteFile(filepath.Join(near.cityDir, ".beads", "routes.jsonl"), []byte(lines), 0o600); err != nil {
 				t.Fatal(err)
@@ -667,6 +682,15 @@ func TestTicketRoutesLeadHome(t *testing.T) {
 			}
 		})
 	}
+}
+
+// appendRedirect makes a workspace whose .beads directory only names another.
+func appendRedirect(t *testing.T, workspace, to string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(workspace, ".beads"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	appendToFile(t, filepath.Join(workspace, ".beads", "redirect"), to+"\n")
 }
 
 func routeLine(prefix, path string) string {

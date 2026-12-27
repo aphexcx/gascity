@@ -609,15 +609,19 @@ func bdOwnerLabelDatabaseOverride(bdArgs, env []string, directoryMatchesScope bo
 	}
 	for _, entry := range env {
 		name, value, _ := strings.Cut(entry, "=")
-		switch name {
-		case "BEADS_DB", "BD_DB", "BEADS_DOLT_SERVER_DATABASE":
-			if value != "" {
-				return true
-			}
+		if value != "" && slices.Contains(bdDatabaseSelectorEnv, name) {
+			return true
 		}
 	}
 	return false
 }
+
+// bdServerDatabaseEnv chooses a database by name on the server that bd is sent to.
+const bdServerDatabaseEnv = "BEADS_DOLT_SERVER_DATABASE"
+
+// bdDatabaseSelectorEnv are the variables that choose a store or a database for bd,
+// beside the BEADS_DIR that gc sets. gc passes on what its caller has in them.
+var bdDatabaseSelectorEnv = []string{"BEADS_DB", "BD_DB", bdServerDatabaseEnv}
 
 // bdBeadIDRE is the shape of a bead id — <prefix>-<suffix>, with an optional
 // class or wisp segment, and bd's dotted hierarchical children (ci-root.1);
