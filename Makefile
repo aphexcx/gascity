@@ -736,6 +736,13 @@ CMD_GC_COVER_SHARD ?= 1
 test-cmd-gc-process-shard:
 	$(TEST_ENV) GC_FAST_UNIT=0 GO_TEST_COUNT=1 GO_TEST_TIMEOUT=20m ./scripts/test-go-test-shard ./cmd/gc $(CMD_GC_PROCESS_SHARD) $(CMD_GC_PROCESS_TOTAL)
 
+# The shard number alone. GNUmakefile asks for it before the goal waits.
+.PHONY: check-test-cmd-gc-process-shard check-test-cover-cmdgc-shard
+check-test-cmd-gc-process-shard:
+	@./scripts/test-go-test-shard --check-only ./cmd/gc $(CMD_GC_PROCESS_SHARD) $(CMD_GC_PROCESS_TOTAL)
+check-test-cover-cmdgc-shard:
+	@./scripts/test-go-test-shard --check-only ./cmd/gc $(CMD_GC_COVER_SHARD) $(CMD_GC_COVER_TOTAL)
+
 ## test-cmd-gc-process-parallel: run all cmd/gc process shards concurrently
 test-cmd-gc-process-parallel:
 	LOCAL_TEST_JOBS=$(LOCAL_TEST_JOBS) CMD_GC_PROCESS_TOTAL=$(CMD_GC_PROCESS_TOTAL) ./scripts/test-local-parallel cmd-gc-process

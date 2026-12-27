@@ -773,6 +773,7 @@ func TestGoTestShardPreservesAcceptanceAuthEnv(t *testing.T) {
 		"PATH=" + os.Getenv("PATH"),
 		"HOME=" + t.TempDir(),
 		"GO_TEST_TIMEOUT=1m",
+		"GC_HEAVY_SLOT=none",
 		"ANTHROPIC_AUTH_TOKEN=synthetic-token",
 		// Isolated HOME redirects GOMODCACHE into t.TempDir(); a toolchain
 		// download there defeats TempDir cleanup (read-only module files).
@@ -805,6 +806,7 @@ func TestGoTestShardRunsWithoutPreservedProviderEnv(t *testing.T) {
 		"PATH=" + os.Getenv("PATH"),
 		"HOME=" + t.TempDir(),
 		"GO_TEST_TIMEOUT=1m",
+		"GC_HEAVY_SLOT=none",
 		// Keep toolchain downloads out of the isolated HOME; its read-only
 		// module files would defeat t.TempDir cleanup.
 		"GOMODCACHE=" + filepath.Join(os.TempDir(), "gc-shard-test-gomodcache"),

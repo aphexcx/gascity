@@ -36,18 +36,25 @@ done
 shift
 [ -n "$ticket" ] && [ "$minutes" -gt 10 ] && [ -n "$lane" ] || exit 64
 [ -z "${STAND_IN_RESULT-}" ] || exit "$STAND_IN_RESULT"
-told= slot=
+told= slot= place="$HEAVY_SLOTS_BASE-queue/waits.$$"
+echo "heavy-slot: asked for a slot" >&2
+mkdir -p "$HEAVY_SLOTS_BASE-queue"
+trap 'rm -f "$place"; exit 143' TERM INT HUP
 while [ -z "$slot" ]; do
+  kill -0 $PPID 2>/dev/null || { rm -f "$place"; exit 129; }
   for n in ${HEAVY_SLOTS:-1 2}; do
     if mkdir "$HEAVY_SLOTS_BASE-$n.lock" 2>/dev/null; then slot=$n; break; fi
   done
   if [ -z "$slot" ]; then
-    [ -n "$told" ] || echo "heavy-slot: 0 ahead of you, both slots are taken" >&2
-    told=1
+    if [ -z "$told" ]; then
+      told=$(find "$HEAVY_SLOTS_BASE-queue" -name 'waits.*' | wc -l)
+      if [ "$told" -eq 0 ]; then echo "heavy-slot: you are the first in line"; else echo "heavy-slot: $((told)) ahead of you"; fi >&2
+      : > "$place"
+    fi
     sleep 0.05
   fi
 done
-mkdir -p "$HEAVY_SLOTS_BASE-queue"
+rm -f "$place"
 echo "TAKEN slot $slot: $ticket, $lane" >> "$HEAVY_SLOTS_BASE-queue/log.txt"
 exec 3<&0
 "$@" <&3 &
@@ -723,7 +730,7 @@ func TestHeavySlotTicket(t *testing.T) {
 func TestHeavySlotMakeTargets(t *testing.T) {
 	t.Parallel()
 	heavy := []string{
-		"", "build", "install", "check-self-contained", "check", "check-all", "vet",
+		"", "build", "install", "check-self-contained", "check-native-dependency-surface", "check", "check-all", "vet",
 		"lint", "lint-full", "lint-new", "lint-changed", "lint-affected", "lint-fix",
 		"test", "test-mac", "test-fast-parallel", "test-local-full-parallel",
 		"test-cmd-gc-process", "test-cmd-gc-process-shard", "test-cmd-gc-process-parallel",
@@ -757,7 +764,7 @@ func TestHeavySlotMakeTargets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	whole := regexp.MustCompile(`\bgo build -[^\n]*\./cmd/gc|\bgo vet |\$\(GOLANGCI_LINT\) run|lint-affected "|scripts/test-(integration-shard|go-test-shard|local-parallel)|\bgo test [^\n]*(\$\$pkgs|\$\$\{?pkgs|/\.\.\.)|go-test-observable [^\n]*\$\$pkgs`)
+	whole := regexp.MustCompile(`\bgo build -[^\n]*\./cmd/gc|\bgo vet |\$\(GOLANGCI_LINT\) run|lint-affected "|scripts/test-(integration-shard|go-test-shard|local-parallel) [^-]|\bgo test [^\n]*(\$\$pkgs|\$\$\{?pkgs|/\.\.\.)|go-test-observable [^\n]*\$\$pkgs`)
 	recipes, needs := map[string]string{}, map[string][]string{}
 	var current []string
 	for line := range strings.Lines(strings.ReplaceAll(string(body), "\\\n", " ")) {

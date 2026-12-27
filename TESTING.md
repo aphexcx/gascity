@@ -1194,9 +1194,11 @@ One slot covers the whole hook or the whole `make` call, whatever it starts:
   commit takes one only when it lints a file that only a Mac builds, or
   generates the supervisor schema.
 - `pre-push` when a Go file changed.
-- Builds of `gc`, vet, every lint target, and every suite or shard of one. The
-  list is in `GNUmakefile`, which Make reads before the `Makefile`.
-- `scripts/test-local-parallel` when started directly.
+- Builds of `gc` (`make check-native-dependency-surface` makes one), vet, every
+  lint target, and every suite or shard of one. The list is in `GNUmakefile`,
+  which Make reads before the `Makefile`.
+- `scripts/test-local-parallel`, `scripts/test-go-test-shard` and
+  `scripts/test-integration-shard` when started directly.
 
 `make test-pkg`, `go test` on one named package, and formatting take none.
 
@@ -1206,15 +1208,38 @@ shows each run under its ticket: `GC_HEAVY_SLOT_TICKET` if set, else the ID in
 the branch name, else the bead the lane was started for. Without any of these
 the run ends with one line that asks for `GC_HEAVY_SLOT_TICKET`.
 
+A Make goal without a rule and a wrong shard number do not wait: they are
+refused at once.
+
+A commit that has to wait says so in one line, before anything is formatted or
+staged: its place in the queue, that the place is kept for an hour, and that a
+command in the foreground is cut at its limit, so run it again in the
+background. The commit is refused, with one line that names what changed, when
+one of these changed during the wait:
+
+- `HEAD` or the index.
+- A Go file of the commit, in the folder. The formatter stages it whole.
+- When the commit runs a generator, whatever the generators read or write in the
+  folder: any Go file, `go.mod`, `go.sum`, the `Makefile`, anything below
+  `scripts`, `cmd`, `examples`, `internal`, `pkg`, `schemas` and
+  `docs/reference/schema`, and `cli.md` and `config.md` in `docs/reference`.
+  Every full commit with a Go file runs them, and a light one with the
+  supervisor schema.
+
+Any other file can change while a commit waits, a document of the commit too:
+the commit holds what was staged. Once it has its slot, an edit is taken in as
+it is without a queue. `make check-range` is refused when `HEAD` or any file
+changed during its wait.
+
 A whole run typed by hand (`go test ./...`, `go vet ./...`, a test binary made
 with `go test -c`) goes through the tool too:
 `heavy-slot.py run --ticket ID --minutes N -- CMD`. From this checkout,
 `scripts/with-heavy-slot N -- CMD` finds the tool and the ticket by itself. Name
 more than 10 minutes: the tool ends a run that names less.
 
-`scripts/lib/heavy-slot.sh` has the rules and `scripts/heavy_slot_test.go` the
-tests, which use a queue of their own. To run them against a real tool, set
-`GC_TEST_HEAVY_SLOT_TOOL` to its path.
+`scripts/lib/heavy-slot.sh` has the rules, and `scripts/heavy_slot_test.go` and
+`scripts/heavy_slot_wait_test.go` the tests, which use a queue of their own. To
+run them against a real tool, set `GC_TEST_HEAVY_SLOT_TOOL` to its path.
 
 #### Cross-invocation concurrency bound via push-gate slots
 

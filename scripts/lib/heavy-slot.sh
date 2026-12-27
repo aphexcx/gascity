@@ -4,13 +4,17 @@
 # A Mac that many lanes share can have one queue for the heavy runs of all its
 # repositories, kept by a tool outside this one. A build of gc, a whole-module
 # vet, a lint, a test suite or a shard of one, and the Go part of both Git
-# hooks go through it. TESTING.md has the list. Three places ask: GNUmakefile
-# for the Make targets, .githooks for the hooks, scripts/test-local-parallel.
+# hooks go through it. TESTING.md has the list. These ask: GNUmakefile for the
+# Make targets, .githooks for the hooks, and each runner that a lane can start
+# directly: scripts/test-local-parallel, scripts/test-go-test-shard and
+# scripts/test-integration-shard.
 #
 # The setting is `git config gascity.heavySlotTool`:
 #   an absolute path   the tool. It is called as
 #                      TOOL run --ticket ID --minutes N -- CMD...
-#                      waits, says so, runs CMD, and ends with CMD's result.
+#                      waits, runs CMD, and ends with CMD's result. When a run
+#                      has to wait, it says on stderr "N ahead of you" or "you
+#                      are the first in line".
 #   none               this Mac has no such tool. The push gate of
 #                      scripts/push-gate-lock-lib.sh stays in force.
 # A Mac without the setting refuses to run: two queues that do not know each
@@ -18,11 +22,12 @@
 # take no slot.
 #
 # GC_HEAVY_SLOT is the answer, for everything that a run starts: `held` or
-# `none`. Only this file sets it. TEST_ENV and scripts/test-local-parallel hand
-# it through their `env -i`, so nothing below them asks again. Two runs that
-# each hold a slot and wait for a second one would wait for ever.
+# `none`. Only this file sets it. TEST_ENV and the runners hand it through their
+# `env -i`, so nothing below them asks again. Two runs that each hold a slot and
+# wait for a second one would wait for ever.
 #
-# Works with bash 3.2, as its callers do. Tests: scripts/heavy_slot_test.go.
+# Works with bash 3.2, as its callers do. Tests: scripts/heavy_slot_test.go and
+# scripts/heavy_slot_wait_test.go.
 
 # EX_CONFIG of sysexits.h. The tool ends with 64, 70 and 75 when nothing ran.
 GC_HEAVY_SLOT_UNSET=78
@@ -40,8 +45,19 @@ gc_heavy_slot_refuse() {
 # lane asks again after its shell ended: no temporary names. The tool ends a
 # run that names 10 minutes or less, so name more.
 gc_heavy_slot_enter() {
-  local minutes="$1" tool ticket lane=()
+  gc_heavy_slot_find "$1"
   shift
+  [ "${#gc_heavy_slot_ask[@]}" -eq 0 ] || exec "${gc_heavy_slot_ask[@]}" "$@"
+}
+
+# gc_heavy_slot_find MINUTES
+#
+# The first half of gc_heavy_slot_enter, for a caller with something to do
+# before it waits. Sets gc_heavy_slot_ask to the words that start the tool, up
+# to its `--`, or to nothing when the caller can go on by itself.
+gc_heavy_slot_find() {
+  local minutes="$1" tool ticket lane=()
+  gc_heavy_slot_ask=()
   [ -z "${GC_HEAVY_SLOT-}" ] || return 0
   if [ "${GITHUB_ACTIONS-}" = true ] || [ "$(uname -s)" != Darwin ]; then
     export GC_HEAVY_SLOT=none
@@ -71,11 +87,20 @@ gc_heavy_slot_enter() {
       gc_heavy_slot_refuse "neither the branch nor the session names the ticket of this run. Set it with: export GC_HEAVY_SLOT_TICKET=ID"
     # The tool takes the lane's name from these two. A plain shell has none.
     [ -n "${GC_TEMPLATE-}${GC_AGENT-}" ] || lane=(--lane "$(id -un)")
+    gc_heavy_slot_ask=("$tool" run --ticket "$ticket" --minutes "$minutes" ${lane[@]+"${lane[@]}"} --)
   fi
   # The push gate would be a second queue to wait in while holding this one.
   export GC_HEAVY_SLOT=held GC_PUSH_GATE_NO_CAP=1
-  [ -n "${ticket-}" ] || return 0
-  exec "$tool" run --ticket "$ticket" --minutes "$minutes" ${lane[@]+"${lane[@]}"} -- "$@"
+}
+
+# gc_heavy_slot_place LINE: the place in the queue, counted from 1, when LINE is
+# the one by which the tool says that a run has to wait. Else nothing.
+gc_heavy_slot_place() {
+  if [[ $1 =~ ([0-9]+)\ ahead\ of\ you ]]; then
+    echo $((BASH_REMATCH[1] + 1))
+  elif [[ $1 == *"you are the first in line"* ]]; then
+    echo 1
+  fi
 }
 
 # True when TOOL started this run, however far up: a lane took the slot by hand

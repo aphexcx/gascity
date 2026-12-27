@@ -99,6 +99,9 @@ case "$name $*" in *"${PLANT_AT:-no such call}"*) eval "$PLANT_DO" ;; esac
 	f.git(t, "add", "-A")
 	f.git(t, "commit", "-qm", "baseline")
 	f.git(t, "config", "core.hooksPath", ".githooks")
+	// Git's upkeep goes on in the background after a commit, and would still
+	// write into the repository while the test removes it.
+	f.git(t, "config", "maintenance.auto", "false")
 	f.base = f.git(t, "rev-parse", "HEAD")
 	return f
 }
