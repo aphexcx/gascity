@@ -383,6 +383,12 @@ func (c *CachingStore) refreshCachedBeads(query ListQuery, startSeq uint64, item
 			seqMode:    seqClearGuarded,
 			clearDirty: true,
 		})
+		if _, known := c.deps[item.ID]; !known {
+			if c.listedEdgeless == nil {
+				c.listedEdgeless = make(map[string]uint64)
+			}
+			c.listedEdgeless[item.ID] = c.mutationSeq
+		}
 		if query.Matches(item) {
 			refreshed = append(refreshed, cloneBead(item))
 		}
@@ -870,6 +876,7 @@ func (c *CachingStore) DepList(id, direction string) ([]Dep, error) {
 				return nil, err
 			}
 			c.mu.Lock()
+			c.noteBlockingEdgesLocked(deps)
 			c.deps[id] = cloneDeps(deps)
 			c.mu.Unlock()
 			return deps, nil

@@ -247,7 +247,8 @@ func (c *CachingStore) cachedReadyCompleteOnly(ctx context.Context, query ReadyQ
 	if !c.mu.TryRLock() {
 		return nil, fmt.Errorf("reading complete ready projection from busy cache: %w", ErrCacheUnavailable)
 	}
-	if c.state != cacheLive || !c.depsComplete || c.primePartialErr != nil || len(c.dirty) > 0 ||
+	edgeFree := c.edgeFreeLocked()
+	if c.state != cacheLive || (!c.depsComplete && !edgeFree) || c.primePartialErr != nil || len(c.dirty) > 0 ||
 		c.readyReadsMustGoLive() {
 		c.mu.RUnlock()
 		return nil, fmt.Errorf("reading complete ready projection from cache: %w", ErrCacheUnavailable)
@@ -270,7 +271,7 @@ func (c *CachingStore) cachedReadyCompleteOnly(ctx context.Context, query ReadyQ
 		if query.Assignee != "" && b.Assignee != query.Assignee {
 			continue
 		}
-		if c.readyProjectionUnknownLocked(b.ID) {
+		if c.readyProjectionUnknownLocked(b.ID) || (edgeFree && !c.edgeFreeVerdictKnownLocked(b)) {
 			c.mu.RUnlock()
 			return nil, fmt.Errorf("reading complete ready projection for %s from cache: %w", b.ID, ErrCacheUnavailable)
 		}
@@ -289,6 +290,55 @@ func (c *CachingStore) cachedReadyCompleteOnly(ctx context.Context, query ReadyQ
 	// The maps above are a consistent snapshot, so sorting and dependency
 	// evaluation need not hold the cache lock or delay writers.
 	return cachedReadyRows(ctx, query, statusByID, workOutcomeByID, openBeads, depsByID, true, true)
+}
+
+// edgeFreeVerdictKnownLocked reports whether b's readiness is known on an
+// edge-free ledger. bd's own verdict settles it. A row bd has not judged since it
+// appeared or changed can be blocked through its parent alone, so it is settled
+// when the cache knows its edges and each parent is known to be free. A row whose
+// blocked verdict was dropped waits for the next reconcile. Caller must hold c.mu.
+func (c *CachingStore) edgeFreeVerdictKnownLocked(b Bead) bool {
+	if b.IsBlocked != nil && *b.IsBlocked {
+		_, edgesKnown := c.edgeFreeDepsLocked(b.ID)
+		return edgesKnown
+	}
+	return c.edgeFreeRowIsFreeLocked(b.ID, edgeFreeParentDepth)
+}
+
+// edgeFreeParentDepth is how far up a row's parents are asked. It only has to be
+// deeper than real nesting; a row nested deeper, or in a cycle, is not settled.
+const edgeFreeParentDepth = 16
+
+// edgeFreeRowIsFreeLocked reports whether the row is known not to be blocked on an
+// edge-free ledger: by bd's verdict, or by its known edges and free parents.
+// Caller must hold c.mu.
+func (c *CachingStore) edgeFreeRowIsFreeLocked(id string, depth int) bool {
+	row, held := c.beads[id]
+	deps, edgesKnown := c.edgeFreeDepsLocked(id)
+	if _, lost := c.readyProjectionLost[id]; lost || !held || !edgesKnown || depth == 0 {
+		return false
+	}
+	if row.IsBlocked != nil {
+		return !*row.IsBlocked
+	}
+	for _, dep := range deps {
+		if dep.Type == "parent-child" && !c.edgeFreeRowIsFreeLocked(dep.DependsOnID, depth-1) {
+			return false
+		}
+	}
+	return true
+}
+
+// edgeFreeDepsLocked returns the row's edges and whether they are known. Beside
+// the cached ones that is a row a live list named without an edge and nothing has
+// changed since. Caller must hold c.mu.
+func (c *CachingStore) edgeFreeDepsLocked(id string) ([]Dep, bool) {
+	deps, known := c.deps[id]
+	if !known {
+		listedAt, listed := c.listedEdgeless[id]
+		known = listed && c.beadSeq[id] <= listedAt
+	}
+	return deps, known
 }
 
 func (c *CachingStore) cachedReadyLocked(query ReadyQuery) ([]Bead, error) {

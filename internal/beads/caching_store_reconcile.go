@@ -292,6 +292,7 @@ func (c *CachingStore) runReconciliation() {
 
 	c.mu.RLock()
 	startSeq := c.mutationSeq
+	edgeNotes := c.blockingEdgeNotes
 	c.mu.RUnlock()
 
 	bdStart := time.Now()
@@ -363,7 +364,9 @@ func (c *CachingStore) runReconciliation() {
 
 	c.mu.Lock()
 	now := time.Now()
+	edgeNotedMeanwhile := c.blockingEdgeNotes != edgeNotes
 	res := c.mergeSnapshotLocked(freshByID, confirmedClosed, unread, depMap, useFreshDeps, startSeq, now)
+	c.settleBlockingEdgesLocked(edgeNotedMeanwhile, freshByID)
 	durMs := float64(time.Since(start).Microseconds()) / 1000.0
 	c.stats.LastReconcileMs = durMs
 	c.recordReconcileLatencyLocked(bdLatency)

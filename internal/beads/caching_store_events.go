@@ -57,6 +57,12 @@ func (c *CachingStore) applyEvent(eventType string, payload json.RawMessage, dep
 	if !c.ownsBeadID(patch.ID) {
 		return
 	}
+	if edges := depsFromBeadFields(patch); hasReadyBlockingEdge(edges) {
+		// Noted before any of the checks below can drop the event.
+		c.mu.Lock()
+		c.noteBlockingEdgesLocked(edges)
+		c.mu.Unlock()
+	}
 
 	now := time.Now()
 	c.mu.RLock()
@@ -349,6 +355,7 @@ func (c *CachingStore) updateEventDepsLocked(eventType string, b Bead, fields ma
 		// Treat the bead's dependency coverage as unknown until the backing
 		// store or reconciliation supplies an explicit dependency snapshot.
 		mutated := false
+		delete(c.listedEdgeless, b.ID)
 		if _, ok := c.deps[b.ID]; ok {
 			delete(c.deps, b.ID)
 			mutated = true
@@ -378,6 +385,7 @@ func (c *CachingStore) updateEventDepsLocked(eventType string, b Bead, fields ma
 }
 
 func (c *CachingStore) setEventDepsLocked(id string, deps []Dep) bool {
+	c.noteBlockingEdgesLocked(deps)
 	if existing, ok := c.deps[id]; ok {
 		if !depsChanged(existing, deps) {
 			return false
@@ -404,6 +412,7 @@ func (c *CachingStore) ApplyDepEvent(beadID string, deps []Dep) {
 		return
 	}
 	c.noteMutationLocked(beadID)
+	c.noteBlockingEdgesLocked(deps)
 	c.deps[beadID] = cloneDeps(deps)
 	c.clearReadyProjectionLocked(beadID)
 	c.clearStalenessMarksLocked(beadID)
@@ -475,7 +484,7 @@ func (c *CachingStore) clearDependentReadyProjectionsLocked(dependsOnID string) 
 	if dependsOnID == "" {
 		return false
 	}
-	if !c.depsComplete {
+	if !c.depsComplete && !c.edgeFreeLocked() {
 		return c.clearAllReadyProjectionsLocked()
 	}
 	cleared := make([]string, 0)
