@@ -51,13 +51,18 @@ type Reconciler struct {
 // convergence metadata.
 //
 // Errors on individual beads are captured in the report; the scan
-// continues through the full list.
+// continues through the full list. Once ctx has ended no further bead is begun,
+// and ctx's error is returned: a condition could not run, and its failure to
+// run would be stored as its answer.
 func (r *Reconciler) ReconcileBeads(ctx context.Context, beadIDs []string) (ReconcileReport, error) {
 	report := ReconcileReport{
 		Scanned: len(beadIDs),
 	}
 
 	for _, id := range beadIDs {
+		if err := ctx.Err(); err != nil {
+			return report, err
+		}
 		detail := r.reconcileBead(ctx, id)
 		report.Details = append(report.Details, detail)
 		if detail.Error != nil {
