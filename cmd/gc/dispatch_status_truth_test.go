@@ -251,7 +251,6 @@ func TestDispatchStatusDoesNotLetATriggerSpeakForAnotherStoresTicket(t *testing.
 			city := truthFileStore(t, filepath.Join(dir, "city", "beads.json"))
 			rig := truthFileStore(t, filepath.Join(dir, "rig", "beads.json"))
 			tc.city(t, city)
-			time.Sleep(time.Millisecond) // two rows of one id and one time are one row read twice
 			tc.rig(t, rig)
 			opts := truthOptions(t, cfg, city)
 			opts.RigStores = map[string]beads.Store{"beta": rig}
@@ -287,7 +286,6 @@ func TestDispatchStatusFindsTheRigSessionACityTicketNames(t *testing.T) {
 			rig := truthFileStore(t, filepath.Join(dir, "rig", "beads.json"))
 			truthCreate(t, city, filler)
 			truthCreate(t, city, truthClaimed("", "rig/worker-a", "gc-1"))
-			time.Sleep(time.Millisecond)
 			truthCreate(t, rig, makeDispatchSessionBead("", "rig/worker-a", "active", map[string]string{
 				beadmeta.CurrentClaimBeadIDMetadataKey: "gc-2", beadmeta.TriggerBeadIDMetadataKey: tc.trigger,
 			}))
