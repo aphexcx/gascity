@@ -465,7 +465,7 @@ func buildPodEnv(cfgEnv map[string]string, podWorkDir, managedServiceHost, manag
 	podRuntimeDir := projectedPodRuntimeDir(cfgEnv, ctrlCity)
 
 	var env []corev1.EnvVar
-	for k, v := range cfgEnv {
+	for k, v := range runtime.WithoutEmptyGitSSHCommand(cfgEnv) {
 		if skip[k] {
 			continue
 		}

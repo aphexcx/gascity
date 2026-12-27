@@ -508,16 +508,9 @@ func TestPendingConversationRestartDefersDelivery(t *testing.T) {
 // createStarted does. Without it a long pre-push hook idles the transport
 // until the push dies with SIGPIPE (ga-2i5).
 func TestResumeInjectsSSHKeepalive(t *testing.T) {
-	for name, start := range map[string]func(*Manager, Info) error{
-		"Start": func(m *Manager, info Info) error {
-			return m.Start(context.Background(), info.ID, BuildResumeCommand(info), runtime.Config{WorkDir: info.WorkDir})
-		},
-		"StartRuntimeOnly": func(m *Manager, info Info) error {
-			return m.StartRuntimeOnly(context.Background(), info.ID, BuildResumeCommand(info), runtime.Config{WorkDir: info.WorkDir})
-		},
-	} {
+	for name, start := range resumeStartSites() {
 		t.Run(name, func(t *testing.T) {
-			t.Setenv("GIT_SSH_COMMAND", "")
+			isolateSSHCommand(t)
 			mgr, sp, info := seedSuspendedResumeTarget(t)
 
 			if err := start(mgr, info); err != nil {
@@ -531,5 +524,57 @@ func TestResumeInjectsSSHKeepalive(t *testing.T) {
 				t.Fatalf("GIT_SSH_COMMAND = %q, want SSH keepalive", cfg.Env["GIT_SSH_COMMAND"])
 			}
 		})
+	}
+}
+
+func TestResumeLeavesRepositorySSHWrapperInForce(t *testing.T) {
+	for name, start := range resumeStartSites() {
+		t.Run(name, func(t *testing.T) {
+			isolateSSHCommand(t)
+			mgr, sp, info := seedSuspendedResumeTarget(t)
+			writeRepoWithSSHCommand(t, info.WorkDir, "/opt/deploy-key-wrapper")
+
+			if err := start(mgr, info); err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			cfg := sp.LastStartConfig(info.SessionName)
+			if cfg == nil {
+				t.Fatalf("Start call not recorded; events = %v", sp.events)
+			}
+			if got, ok := cfg.Env["GIT_SSH_COMMAND"]; !ok || got != "" {
+				t.Fatalf("GIT_SSH_COMMAND = %q (set: %t), want it withheld so core.sshCommand stays in force", got, ok)
+			}
+		})
+	}
+}
+
+// The controller prepares a start and hands its environment to
+// StartRuntimeOnly, which works on it once more. A variable that the controller
+// withheld stays withheld, also where this second pass sees no repository.
+func TestResumeKeepsPreparedSSHWithholding(t *testing.T) {
+	isolateSSHCommand(t)
+	mgr, sp, info := seedSuspendedResumeTarget(t)
+	if err := mgr.StartRuntimeOnly(context.Background(), info.ID, BuildResumeCommand(info),
+		runtime.Config{WorkDir: info.WorkDir, Env: map[string]string{"GIT_SSH_COMMAND": ""}}); err != nil {
+		t.Fatalf("StartRuntimeOnly: %v", err)
+	}
+	cfg := sp.LastStartConfig(info.SessionName)
+	if cfg == nil {
+		t.Fatalf("Start call not recorded; events = %v", sp.events)
+	}
+	if got, ok := cfg.Env["GIT_SSH_COMMAND"]; !ok || got != "" {
+		t.Fatalf("GIT_SSH_COMMAND = %q (set: %t), want it still withheld", got, ok)
+	}
+}
+
+// resumeStartSites names both ways chat.go starts an existing session.
+func resumeStartSites() map[string]func(*Manager, Info) error {
+	return map[string]func(*Manager, Info) error{
+		"Start": func(m *Manager, info Info) error {
+			return m.Start(context.Background(), info.ID, BuildResumeCommand(info), runtime.Config{WorkDir: info.WorkDir})
+		},
+		"StartRuntimeOnly": func(m *Manager, info Info) error {
+			return m.StartRuntimeOnly(context.Background(), info.ID, BuildResumeCommand(info), runtime.Config{WorkDir: info.WorkDir})
+		},
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	goruntime "runtime"
 	"strings"
@@ -16,8 +17,10 @@ import (
 	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/git"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
+	"github.com/gastownhall/gascity/internal/session/sessiontest"
 )
 
 // TestCityPoolIdleSeatAtCap is ruling R9's fixture (test 1 of gf-npvd). The
@@ -414,6 +417,77 @@ func TestPoolSessionWorkDirAgreesAtCreateAndStart(t *testing.T) {
 			}
 			if created == "" || tp.WorkDir != created {
 				t.Fatalf("created=%q start=%q", created, tp.WorkDir)
+			}
+		})
+	}
+}
+
+// A city pool's lane has no rig of its own, and its folder is still empty when
+// its first start is prepared. The rig of its ticket has to answer then, not
+// the city's repository that git finds above the empty folder.
+func TestTriggerRigLaneStartFollowsItsRigsSSHCommand(t *testing.T) {
+	const wrapper, key = "/opt/deploy-key-wrapper", "ssh -i /made-up/city-key"
+	withheld, keepalive := "", git.SSHKeepaliveCommand()
+	for name, tc := range map[string]struct {
+		city, rig string // each repository's core.sshCommand
+		workDir   string // the agent's work_dir, when it is not the fixture's
+		preStart  []string
+		worktree  bool // pre_start has already made the lane's worktree
+		want      string
+	}{
+		"the rig's wrapper beside a key of the city": {city: key, rig: wrapper, want: withheld},
+		"the rig's wrapper":                          {rig: wrapper, want: withheld},
+		"a rig without a command":                    {city: wrapper, want: keepalive},
+		"only pre_start names the rig":               {city: wrapper, workDir: ".worktrees/{{.AgentBase}}", want: keepalive},
+		"a later start reads the lane's worktree":    {city: wrapper, rig: wrapper, worktree: true, want: keepalive},
+		"a session that works in the city":           {city: wrapper, workDir: "agents/{{.AgentBase}}", preStart: []string{"true"}, want: withheld},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("GIT_SSH_COMMAND", "")
+			t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+			t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+			bp, a := triggerRigFixture(t)
+			if tc.workDir != "" {
+				a.WorkDir = tc.workDir
+			}
+			if tc.preStart != nil {
+				a.PreStart = tc.preStart
+			}
+			instance := a.PoolSlotInstance(1)
+			store := beads.NewMemStore()
+			bead, err := store.Create(beads.Bead{Title: "worker", Type: sessionBeadType, Metadata: map[string]string{
+				"session_name": "s-gc-test", "template": a.QualifiedName(), "state": "creating",
+				beadmeta.TriggerBeadIDMetadataKey: "work-1", beadmeta.TriggerBeadStoreRefMetadataKey: "rig:alpha",
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			info := sessiontest.SeedBead(t, bead)
+			tp, err := resolveTemplateForSessionBeadInfo(bp, &instance, instance.QualifiedName(), nil, info)
+			if err != nil {
+				t.Fatal(err)
+			}
+			repos := map[string]string{bp.cityPath: tc.city, filepath.Join(bp.cityPath, "alpha"): tc.rig}
+			if tc.worktree {
+				repos[tp.WorkDir] = ""
+			}
+			for dir, command := range repos {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				runGitInTest(t, dir, "init")
+				if command != "" {
+					runGitInTest(t, dir, "config", "core.sshCommand", command)
+				}
+			}
+
+			prepared, err := prepareStartCandidateForCity(startCandidate{info: info, tp: tp},
+				bp.cityPath, bp.cityName, bp.city, nil, store, clock.Real{}, io.Discard, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, ok := prepared.cfg.Env["GIT_SSH_COMMAND"]; !ok || got != tc.want {
+				t.Errorf("GIT_SSH_COMMAND = %q (set: %t), want %q", got, ok, tc.want)
 			}
 		})
 	}

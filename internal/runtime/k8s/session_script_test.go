@@ -97,6 +97,45 @@ func TestSessionScriptStartOmitsDoltEnvWhenOnlyAmbientCanonicalEnvExists(t *test
 	}
 }
 
+// An empty value means that the variable must be unset, and git runs an empty
+// GIT_SSH_COMMAND as it stands.
+func TestSessionScriptStartLeavesWithheldGitSSHCommandOut(t *testing.T) {
+	for value, want := range map[string]bool{"": false, "ssh -i /made-up/key": true} {
+		result := runSessionScriptStart(t, sessionScriptStartOptions{PayloadEnv: map[string]string{"GIT_SSH_COMMAND": value}})
+		if result.err != nil {
+			t.Fatalf("gc-session-k8s start error = %v\noutput:\n%s", result.err, result.output)
+		}
+		if got, ok := result.manifestEnv["GIT_SSH_COMMAND"]; ok != want || got != value {
+			t.Errorf("manifest GIT_SSH_COMMAND = %q (present: %t) for %q, want present: %t", got, ok, value, want)
+		}
+	}
+}
+
+// The bundled screen script starts the agent from gc's own environment, so it
+// has to take a withheld GIT_SSH_COMMAND away there.
+func TestScreenSessionScriptTakesWithheldGitSSHCommandAway(t *testing.T) {
+	dir := t.TempDir()
+	report := filepath.Join(dir, "report")
+	fakeScreen := "#!/bin/sh\n[ \"$1\" = -dmS ] && exec \"$3\"\nexit 0\n"
+	if err := os.WriteFile(filepath.Join(dir, "screen"), []byte(fakeScreen), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	config, err := json.Marshal(map[string]any{
+		"command": `sh -c 'printf %s "${GIT_SSH_COMMAND-absent}/${GC_RIG-absent}" > ` + report + `'`,
+		"env":     map[string]string{"GIT_SSH_COMMAND": "", "GC_RIG": ""},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	screen := filepath.Join(filepath.Dir(sessionScriptPath(t)), "gc-session-screen")
+	if out, err := startSessionScript(screen, config, dir, "GC_EXEC_STATE_DIR="+dir, "GIT_SSH_COMMAND=ssh -i /made-up/old-key"); err != nil {
+		t.Fatalf("gc-session-screen start: %v\n%s", err, out)
+	}
+	if got, err := os.ReadFile(report); err != nil || string(got) != "absent/" {
+		t.Errorf("the agent found GIT_SSH_COMMAND/GC_RIG = %q (%v), want the first absent and the second empty", got, err)
+	}
+}
+
 func TestSessionScriptStartRigManifestUsesPodPaths(t *testing.T) {
 	root := t.TempDir()
 	cityDir := filepath.Join(root, "city")
@@ -160,6 +199,16 @@ type sessionScriptStartResult struct {
 	callLog             string
 	output              string
 	err                 error
+}
+
+// startSessionScript runs a session script's start with the programs in binDir
+// before the machine's own and env on top of the test's environment.
+func startSessionScript(script string, config []byte, binDir string, env ...string) ([]byte, error) {
+	cmd := exec.Command(script, "start", "mayor")
+	cmd.Stdin = bytes.NewReader(config)
+	cmd.Env = append(os.Environ(), "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cmd.Env = append(cmd.Env, env...)
+	return cmd.CombinedOutput()
 }
 
 func runSessionScriptStart(t *testing.T, opts sessionScriptStartOptions) sessionScriptStartResult {
@@ -229,13 +278,11 @@ exit 1
 		t.Fatalf("marshal config: %v", err)
 	}
 
-	cmd := exec.Command(sessionScriptPath(t), "start", "mayor")
-	cmd.Stdin = bytes.NewReader(configJSON)
-	cmd.Env = append(os.Environ(), "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"), "GC_K8S_IMAGE=gc-agent:latest")
+	env := []string{"GC_K8S_IMAGE=gc-agent:latest"}
 	for key, value := range opts.ProcessEnv {
-		cmd.Env = append(cmd.Env, key+"="+value)
+		env = append(env, key+"="+value)
 	}
-	out, err := cmd.CombinedOutput()
+	out, err := startSessionScript(sessionScriptPath(t), configJSON, binDir, env...)
 
 	manifestEnv := map[string]string{}
 	manifestMounts := map[string]string{}

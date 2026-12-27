@@ -55,7 +55,8 @@ PROMPT_NBSP=$'\302\240'
 # Strip controller-only connection coordinates; auth credentials
 # (GC_DOLT_USER, GC_DOLT_PASSWORD, BEADS_DOLT_SERVER_USER, BEADS_DOLT_PASSWORD)
 # pass through — agents need them to authenticate against Dolt.
-ENV_JQ='.env // {} | del(.GC_BEADS, .GC_SESSION, .GC_EVENTS, .GC_DOLT_HOST, .GC_DOLT_PORT, .BEADS_DOLT_SERVER_HOST, .BEADS_DOLT_SERVER_PORT)'
+# An empty GIT_SSH_COMMAND is withheld, and git runs an empty one as it stands.
+ENV_JQ='.env // {} | del(.GC_BEADS, .GC_SESSION, .GC_EVENTS, .GC_DOLT_HOST, .GC_DOLT_PORT, .BEADS_DOLT_SERVER_HOST, .BEADS_DOLT_SERVER_PORT) | if .GIT_SSH_COMMAND == "" then del(.GIT_SSH_COMMAND) else . end'
 
 # --- Helpers ---
 

@@ -270,7 +270,9 @@ An empty value means the variable must be unset. gc sends some keys empty on
 purpose, `GC_CONTROLLER_TOKEN` among them, so that a value inherited from its
 own environment does not reach the agent. The script itself runs with gc's
 environment, so a script that starts the agent as its own child must apply
-those empty values too.
+those empty values too. `GIT_SSH_COMMAND` is sent empty when the session's
+repository names its own ssh command in `core.sshCommand`. Unset it or leave it
+out: git runs an empty command as it stands, and every ssh remote fails.
 
 Provider credentials in the supervisor's environment therefore reach every
 session. `GC_SUPERVISOR_OMIT_PROVIDER_CREDS=1` does not change that: it only

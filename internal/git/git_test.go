@@ -49,9 +49,16 @@ func runGit(t *testing.T, dir string, args ...string) string {
 // the wrong repository.
 func runGitAllowFail(t *testing.T, dir string, args ...string) (string, error) {
 	t.Helper()
+	return runGitWithEnv(t, dir, sanitizeGitEnv(os.Environ()), args...)
+}
+
+// runGitWithEnv runs a git command in dir with exactly env and returns its
+// combined output and error.
+func runGitWithEnv(t *testing.T, dir string, env []string, args ...string) (string, error) {
+	t.Helper()
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
-	cmd.Env = sanitizeGitEnv(os.Environ())
+	cmd.Env = env
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }

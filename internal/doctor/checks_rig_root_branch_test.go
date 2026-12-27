@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/git"
 )
 
 // RED tests for RigRootBranchCheck (ga-l0jx0r). They fail to compile until
@@ -240,9 +241,38 @@ func runGitForRigRootBranchTest(t *testing.T, dir string, args ...string) string
 	t.Helper()
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
+	cmd.Env = git.SanitizedEnv()
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, out)
 	}
 	return string(out)
+}
+
+// A git hook sets variables that name its own repository. A fixture that runs
+// there must still write into its temp folder and nowhere else.
+func TestRunGitForRigRootBranchTestWritesOnlyItsOwnFolder(t *testing.T) {
+	foreign := t.TempDir()
+	runGitForRigRootBranchTest(t, foreign, "init")
+	settings := filepath.Join(foreign, ".git", "config")
+	before, err := os.ReadFile(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, env := range map[string]map[string]string{
+		"repository": {"GIT_DIR": filepath.Join(foreign, ".git"), "GIT_WORK_TREE": foreign},
+		"settings":   {"GIT_CONFIG": settings},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for key, value := range env {
+				t.Setenv(key, value)
+			}
+			repo := t.TempDir()
+			runGitForRigRootBranchTest(t, repo, "init")
+			runGitForRigRootBranchTest(t, repo, "config", "core.sshCommand", "/opt/deploy-key-wrapper")
+			if after, err := os.ReadFile(settings); err != nil || string(after) != string(before) {
+				t.Errorf("the fixture wrote another checkout's settings (%v):\n%s", err, after)
+			}
+		})
+	}
 }

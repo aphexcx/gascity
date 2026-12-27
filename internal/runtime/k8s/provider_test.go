@@ -1191,6 +1191,20 @@ func TestBuildPodEnvRemapsVars(t *testing.T) {
 	}
 }
 
+// git runs an empty GIT_SSH_COMMAND as it stands, so a withheld one must not
+// reach the pod as an empty value.
+func TestBuildPodEnvLeavesWithheldGitSSHCommandOut(t *testing.T) {
+	for value, want := range map[string]bool{"": false, "ssh -i /made-up/key": true} {
+		found := false
+		for _, entry := range mustBuildPodEnv(t, map[string]string{"GIT_SSH_COMMAND": value}, "/workspace", "", "") {
+			found = found || entry.Name == "GIT_SSH_COMMAND"
+		}
+		if found != want {
+			t.Errorf("GIT_SSH_COMMAND %q in the pod: %t, want %t", value, found, want)
+		}
+	}
+}
+
 func TestBuildPodEnvReprojectsExternalRuntimeRoots(t *testing.T) {
 	cfgEnv := map[string]string{
 		"GC_CITY":                             "/host/city",

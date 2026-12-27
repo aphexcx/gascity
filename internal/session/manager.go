@@ -1047,7 +1047,7 @@ func (m *Manager) createStarted(ctx context.Context, spec CreateOptions) (Info, 
 		if gcProvider := ProviderFamilyFromMetadata(meta, provider); gcProvider != "" {
 			cfg.Env = mergeEnv(cfg.Env, map[string]string{"GC_PROVIDER": gcProvider})
 		}
-		cfg.Env = git.ApplySSHKeepaliveEnv(cfg.Env)
+		cfg.Env = git.ApplySSHKeepaliveEnv(cfg.Env, cfg.WorkDir)
 		cfg = runtime.SyncWorkDirEnv(cfg)
 
 		// Start the runtime session. Refuse to start if a prior escaped process

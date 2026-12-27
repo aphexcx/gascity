@@ -18,6 +18,7 @@ import (
 	"github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/git"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/suspensionstate"
 )
@@ -264,8 +265,37 @@ esac
 func runGitInTest(t *testing.T, dir string, args ...string) {
 	t.Helper()
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = git.SanitizedEnv()
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+}
+
+// A git hook sets variables that name its own repository. A fixture that runs
+// there must still write into its temp folder and nowhere else.
+func TestRunGitInTestWritesOnlyItsOwnFolder(t *testing.T) {
+	foreign := t.TempDir()
+	runGitInTest(t, foreign, "init")
+	settings := filepath.Join(foreign, ".git", "config")
+	before, err := os.ReadFile(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, env := range map[string]map[string]string{
+		"repository": {"GIT_DIR": filepath.Join(foreign, ".git"), "GIT_WORK_TREE": foreign},
+		"settings":   {"GIT_CONFIG": settings},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for key, value := range env {
+				t.Setenv(key, value)
+			}
+			repo := t.TempDir()
+			runGitInTest(t, repo, "init")
+			runGitInTest(t, repo, "config", "core.sshCommand", "/opt/deploy-key-wrapper")
+			if after, err := os.ReadFile(settings); err != nil || string(after) != string(before) {
+				t.Errorf("the fixture wrote another checkout's settings (%v):\n%s", err, after)
+			}
+		})
 	}
 }
 

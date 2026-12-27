@@ -122,8 +122,9 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 	if cfg.WorkDir != "" {
 		args = append(args, "-c", cfg.WorkDir)
 	}
-	for _, k := range sortedKeys(cfg.Env) {
-		args = append(args, "-e", k+"="+cfg.Env[k])
+	boxEnv := runtime.WithoutEmptyGitSSHCommand(cfg.Env)
+	for _, k := range sortedKeys(boxEnv) {
+		args = append(args, "-e", k+"="+boxEnv[k])
 	}
 	args = append(args, resolveCommand(cfg))
 
@@ -631,6 +632,10 @@ func setupPrelude(cfg runtime.Config, name, envPath string) string {
 	for _, k := range sortedKeys(cfg.Env) {
 		if envPath != "" && runtime.ArgvSecretEnvValue(k, cfg.Env[k]) {
 			continue // sourced from envPath instead
+		}
+		if k == runtime.GitSSHCommandEnv && cfg.Env[k] == "" {
+			b.WriteString("unset " + k + "\n") // git runs an empty command as it stands
+			continue
 		}
 		b.WriteString("export " + k + "=" + shellQuote([]string{cfg.Env[k]}) + "\n")
 	}

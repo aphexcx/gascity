@@ -697,4 +697,34 @@ func TestNewSessionWithCommandAndEnvMarksUnsetKeysRemovedFromSessionEnv(t *testi
 	if !marked {
 		t.Errorf("new-session never marked GC_CONTROLLER_TOKEN removed from the session env; the first respawn would leak it: %v", exec.calls)
 	}
+
+	t.Run("git ssh command", checkWithheldGitSSHCommandIsMarkedRemoved)
+}
+
+// git lets GIT_SSH_COMMAND win over a repository's own core.sshCommand. Where
+// gc withholds it, the tmux server may still hold an older value, so both the
+// new session and a respawned pane need the mark in the session environment.
+func checkWithheldGitSSHCommandIsMarkedRemoved(t *testing.T) {
+	env := map[string]string{"GC_CITY": "/tmp/city", "GIT_SSH_COMMAND": ""}
+	for name, start := range map[string]func(*Tmux) error{
+		"new session": func(tm *Tmux) error { return tm.NewSessionWithCommandAndEnv("gc-test-ssh", "", "claude", env) },
+		"respawned pane": func(tm *Tmux) error {
+			return (&tmuxStartOps{tm: tm}).respawnAgent("gc-test-ssh", "/proj", "claude", env)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			exec := &fakeExecutor{}
+			tm := NewTmux()
+			tm.exec = exec
+			if err := start(tm); err != nil {
+				t.Fatal(err)
+			}
+			for _, call := range exec.calls {
+				if strings.Contains(strings.Join(call, " "), "set-environment -t =gc-test-ssh -r GIT_SSH_COMMAND") {
+					return
+				}
+			}
+			t.Errorf("GIT_SSH_COMMAND is never marked removed from the session env: %q", exec.calls)
+		})
+	}
 }

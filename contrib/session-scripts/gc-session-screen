@@ -77,7 +77,13 @@ case "$op" in
       # Export environment variables.
       if [ -n "$env_json" ]; then
         while IFS= read -r line; do
-          echo "export '$line'"
+          # An empty value withholds the variable, and git runs an empty
+          # GIT_SSH_COMMAND as it stands.
+          if [ "$line" = "GIT_SSH_COMMAND=" ]; then
+            echo "unset GIT_SSH_COMMAND"
+          else
+            echo "export '$line'"
+          fi
         done <<< "$env_json"
       fi
       # Change to working directory.
