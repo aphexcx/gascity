@@ -579,6 +579,8 @@ func (f *slingBdLedger) run(_, _ string, args ...string) ([]byte, error) {
 		return json.Marshal(edges)
 	case args[0] == "ready":
 		return f.rowsFor(f.order)
+	case args[0] == "query": // the wisps table, empty here
+		return []byte("[]"), nil
 	case args[0] == "update":
 		if len(positional) == 0 {
 			return nil, errors.New("fake bd: update without an id")

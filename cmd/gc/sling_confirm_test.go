@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -719,6 +721,227 @@ func TestSlingConfirmClaimSemantics(t *testing.T) {
 			})
 		}
 	})
+}
+
+// An open blocker refuses the sling before anything is written, whatever else
+// keeps the ticket from a worker.
+func TestSlingConfirmRefusesABlockedTicketWhateverItsMark(t *testing.T) {
+	stubSlingPoke(t, func(string) error { return nil })
+	cfg := slingConfirmTestConfig("35ms")
+	const refusal = "not slung: t-1 is blocked by t-2 (open)\n"
+	shipped := map[string]string{beadmeta.WorkOutcomeMetadataKey: beadmeta.WorkOutcomeShipped, beadmeta.WorkCommitMetadataKey: strings.Repeat("a", 40)}
+	for _, tc := range []struct {
+		name     string
+		meta     map[string]string
+		assignee string
+		edge     string // the type of t-1's edge to t-2
+		inline   bool   // the ticket's row carries its edge
+		absent   bool   // t-2 is not in the ticket's store
+		offered  bool   // the store has t-1 ready all the same
+		met      bool   // the store's own word on t-1 is "not blocked" (bd's projection)
+		gaveUp   bool   // t-2 has closed as blocked, which bd's projection does not know
+		force    bool
+		reassign bool
+		want     string // empty: the ticket is routed
+	}{
+		{name: "already shipped", meta: shipped, edge: "blocks", inline: true, want: refusal},
+		{name: "already shipped, the edge in the store alone", meta: shipped, edge: "blocks", want: refusal},
+		{name: "already shipped, taken from its holder", meta: shipped, assignee: "rig/worker-b", edge: "blocks", inline: true, reassign: true, want: refusal},
+		{name: "already shipped, behind a gate", meta: shipped, edge: "waits-for", inline: true, want: refusal},
+		{name: "no mark", edge: "blocks", inline: true, want: refusal},
+		{name: "already shipped, behind a blocker of another store", meta: shipped, edge: "blocks", inline: true, absent: true, want: "not slung: t-1 is blocked by t-2 (could not be read)\n"},
+		{name: "a blocker the store counts as met", edge: "blocks", inline: true, offered: true},
+		{name: "a gate the store has opened", edge: "waits-for", inline: true, offered: true},
+		{name: "already shipped, forced", meta: shipped, edge: "blocks", inline: true, force: true},
+		{name: "already shipped, taken up again behind a blocker the store counts as met", meta: shipped, edge: "blocks", inline: true, met: true, reassign: true},
+		{name: "already shipped, taken up again behind a blocker that gave up", meta: shipped, edge: "blocks", inline: true, met: true, gaveUp: true, reassign: true, want: "not slung: t-1 is blocked by t-2 (closed, gc.work_outcome blocked)\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			edges := []beads.Dep{{IssueID: "t-1", DependsOnID: "t-2", Type: tc.edge}}
+			ticket := beads.Bead{ID: "t-1", Title: "ticket", Type: "task", Status: "open", Assignee: tc.assignee, Metadata: maps.Clone(tc.meta)}
+			if tc.met {
+				ticket.IsBlocked = new(bool)
+			}
+			if tc.inline {
+				ticket.Dependencies = edges
+			}
+			seed := []beads.Bead{ticket}
+			if !tc.absent {
+				seed = append(seed, beads.Bead{ID: "t-2", Title: "blocker", Type: "task", Status: "open"})
+			}
+			if tc.gaveUp {
+				seed[1].Status, seed[1].Metadata = "closed", map[string]string{beadmeta.WorkOutcomeMetadataKey: beadmeta.WorkOutcomeBlocked}
+			}
+			mem := beads.NewMemStoreFrom(10, seed, edges)
+			var store beads.Store = mem
+			if tc.offered {
+				store = &offeringStore{MemStore: mem, offers: []string{"t-1"}}
+			}
+			rows := func() []beads.Bead {
+				all, err := mem.List(beads.ListQuery{AllowScan: true, IncludeClosed: true, TierMode: beads.TierBoth})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return all
+			}
+			before := rows()
+			deps, stdout, stderr := makeSlingConfirmDeps(t, cfg, store)
+			opts := testOpts(cfg.Agents[0], "t-1")
+			opts.Force, opts.Reassign = tc.force, tc.reassign
+			code := doSling(opts, deps, store, stdout, stderr)
+
+			if tc.want == "" {
+				assertStoreRoutedTo(t, store, "t-1", "rig/worker-a")
+				return
+			}
+			if code != 2 || stdout.String() != tc.want {
+				t.Errorf("gc sling = %d, %q; want 2 and %q; stderr=%q", code, stdout.String(), tc.want, stderr.String())
+			}
+			if after := rows(); !reflect.DeepEqual(after, before) {
+				t.Errorf("the store after a refused sling =\n%+v\nwant it unchanged:\n%+v", after, before)
+			}
+		})
+	}
+}
+
+// A sling to a template wakes a session that serves it.
+func TestSlingConfirmWakesOnlyASeatOfTheLane(t *testing.T) {
+	stubSlingPoke(t, func(string) error { return nil })
+	named := func(name, mode string) config.NamedSession {
+		return config.NamedSession{Name: name, Template: "pool", Dir: "rig", Mode: mode}
+	}
+	until := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+	for _, tc := range []struct {
+		name     string
+		agent    config.Agent
+		named    []config.NamedSession
+		sessions []beads.Bead
+		wantLine string
+		woken    string
+	}{
+		{
+			"an on-demand session beside a held seat",
+			config.Agent{},
+			[]config.NamedSession{named("front", "always"), named("desk", "on_demand")},
+			[]beads.Bead{truthNamed("sess-front", "rig/front", "asleep", map[string]string{"held_until": until}), truthNamed("sess-desk", "rig/desk", "asleep", nil)},
+			"queued: t-1 on rig/pool (sess-front is held until " + until + ")", "",
+		},
+		{
+			"an on-demand session beside pool slots and an always-on one of another name",
+			config.Agent{MinActiveSessions: intPtr(1), MaxActiveSessions: intPtr(2)},
+			[]config.NamedSession{named("front", "always"), named("desk", "on_demand")},
+			[]beads.Bead{truthNamed("sess-front", "rig/front", "asleep", nil), truthNamed("sess-desk", "rig/desk", "asleep", nil)},
+			"(lane rig/pool is asleep; no live session)", "",
+		},
+		{
+			"an on-demand session beside pool slots",
+			config.Agent{MaxActiveSessions: intPtr(2)},
+			[]config.NamedSession{named("desk", "on_demand")},
+			[]beads.Bead{truthNamed("sess-desk", "rig/desk", "asleep", nil)},
+			"(lane rig/pool is asleep; no live session)", "",
+		},
+		{
+			"an on-demand session under the name of the route",
+			config.Agent{MaxActiveSessions: intPtr(2)},
+			[]config.NamedSession{named("pool", "on_demand")},
+			[]beads.Bead{truthNamed("sess-own", "rig/pool", "asleep", nil)},
+			"(sess-own is asleep; wake requested)", "sess-own",
+		},
+		{
+			"the always-on seat beside busy pool slots",
+			config.Agent{MinActiveSessions: intPtr(1), MaxActiveSessions: intPtr(2)},
+			[]config.NamedSession{named("pool", "always")},
+			append(truthBusy("a", "b"), truthNamed("sess-seat", "rig/pool", "asleep", nil)),
+			"(sess-seat is asleep; wake requested)", "sess-seat",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.agent.Name, tc.agent.Dir = "pool", "rig"
+			cfg := slingConfirmTestConfig("35ms")
+			cfg.Agents, cfg.NamedSessions = []config.Agent{tc.agent}, tc.named
+			store := newSlingConfirmTestStore(append(tc.sessions, beads.Bead{ID: "t-1", Title: "ticket", Type: "task", Status: "open"}))
+			defer setSlingConfirmFlags(false, true)()
+			deps, stdout, stderr := makeSlingConfirmDeps(t, cfg, store)
+			if code := doSling(testOpts(tc.agent, "t-1"), deps, store, stdout, stderr); code != 0 || !strings.Contains(stdout.String(), tc.wantLine) {
+				t.Errorf("gc sling --no-wait = %d, %q %q; want 0 and %q", code, stdout.String(), stderr.String(), tc.wantLine)
+			}
+			for _, row := range tc.sessions {
+				if row.Type != "session" {
+					continue
+				}
+				b, err := store.Get(row.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got, want := b.Metadata["wake_request"] != "", row.ID == tc.woken; got != want {
+					t.Errorf("wake requested of %s = %v, want %v", row.ID, got, want)
+				}
+			}
+		})
+	}
+}
+
+// With a bd before 1.4.0 the last ticket gc shows is the one a later bd update
+// without an id changes: after a sling that is the ticket it routed.
+func TestSlingConfirmLeavesTheRoutedTicketLastTouched(t *testing.T) {
+	stubSlingPoke(t, func(string) error { return nil })
+	ledger := newSlingBdLedger()
+	ledger.add("wk-1", "task")
+	ledger.add("wk-done", "task")
+	ledger.rows["wk-done"]["status"] = "closed"
+	ledger.add("wk-sess", "session")
+	ledger.rows["wk-sess"]["labels"] = []string{"gc:session"}
+	ledger.rows["wk-sess"]["metadata"] = map[string]any{
+		"template": "rig/worker-a", "session_name": "wk-sess", "state": "active", beadmeta.CurrentClaimBeadIDMetadataKey: "wk-done",
+	}
+	cfg := slingConfirmTestConfig("35ms")
+	deps, stdout, stderr := makeSlingConfirmDeps(t, cfg, beads.NewBdStore(t.TempDir(), ledger.run))
+	opts := testOpts(cfg.Agents[0], "wk-1")
+	opts.Force, opts.NoConvoy = true, true
+	defer setSlingConfirmFlags(false, true)()
+
+	if code := doSling(opts, deps, deps.Store, stdout, stderr); code != 0 || !strings.Contains(stdout.String(), "wk-sess") {
+		t.Fatalf("gc sling = %d, stdout=%q stderr=%q; want 0 and the session of the lane; bd calls: %q", code, stdout.String(), stderr.String(), ledger.calls)
+	}
+	if ledger.lastTouched != "wk-1" {
+		t.Errorf("a bare bd update after the sling would change %s, want wk-1; bd calls: %q", ledger.lastTouched, ledger.calls)
+	}
+}
+
+// A sling that a session runs asks whether that session is inside a workflow step,
+// in the city's store, where the session has touched a ticket of its own last.
+func TestSlingConfirmFromASessionLeavesTheCitysLastTouchedAlone(t *testing.T) {
+	stubSlingPoke(t, func(string) error { return nil })
+	city, rig := newSlingBdLedger(), newSlingBdLedger()
+	rig.add("wk-1", "task")
+	city.add("gc-last", "task")
+	city.add("gc-step", "task")
+	city.rows["gc-step"]["metadata"] = map[string]any{beadmeta.StepIDMetadataKey: "s1"}
+	city.add("gc-me", "session")
+	city.rows["gc-me"]["labels"] = []string{"gc:session"}
+	city.rows["gc-me"]["metadata"] = map[string]any{
+		"template": "rig/worker-b", "session_name": "gc-me", "state": "active", beadmeta.CurrentClaimBeadIDMetadataKey: "gc-step",
+	}
+	city.lastTouched = "gc-last"
+	cityStore := beads.NewBdStore(t.TempDir(), city.run)
+	original := slingOpenCityStore
+	slingOpenCityStore = func(string) (beads.Store, error) { return cityStore, nil }
+	t.Cleanup(func() { slingOpenCityStore = original })
+	t.Setenv("GC_SESSION_ID", "gc-me")
+
+	cfg := slingConfirmTestConfig("5s")
+	cfg.Rigs = []config.Rig{{Name: "rig", Path: "/tmp/rig"}}
+	deps, stdout, stderr := makeSlingConfirmDeps(t, cfg, beads.NewBdStore(t.TempDir(), rig.run))
+	deps.StoreRef = "rig:rig"
+	opts := testOpts(cfg.Agents[0], "wk-1")
+	opts.Force, opts.NoConvoy = true, true
+	// Inside a workflow step the sling does not wait, and its exit is 0.
+	if code := doSling(opts, deps, deps.Store, stdout, stderr); code != 0 {
+		t.Fatalf("gc sling = %d, stdout=%q stderr=%q; want 0 without a wait", code, stdout.String(), stderr.String())
+	}
+	if city.lastTouched != "gc-last" {
+		t.Errorf("a bare bd update in the city after the sling would change %s, want gc-last; bd calls: %q", city.lastTouched, city.calls)
+	}
 }
 
 func TestSlingConfirmNotSlungNoWaitWorkflowAndJSON(t *testing.T) {

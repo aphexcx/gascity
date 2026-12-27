@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -68,7 +69,7 @@ func (r *dispatchReadyReader) offers(id string) (bool, error) {
 // not have, so for those the ticket's own edges are read here. The ticket is not
 // ready is then still the store's word, and only the cause is the edge's. A
 // ticket the store leaves out for another reason (deferred, already shipped) is
-// not called blocked.
+// called blocked only when a blocks edge of its own keeps it back as well.
 func dispatchBlockedBy(in dispatchExplainInput, b beads.Bead, now time.Time) (string, error) {
 	if in.WorkStore == nil || b.Status != "open" {
 		return "", nil
@@ -94,16 +95,41 @@ func dispatchBlockedBy(in dispatchExplainInput, b beads.Bead, now time.Time) (st
 		}
 		return desc, nil
 	}
+	deps, met := dispatchBlockingEdges(reader, b), false
 	if !beads.IsReadyCandidateForTier(b, now, beads.TierBoth) {
-		return "", nil
+		deps, met = slices.DeleteFunc(deps, dispatchEdgeIsGate), storeCountsEdgesMet(b)
 	}
-	deps := b.Dependencies
+	for _, dep := range deps {
+		if unmet := dispatchUnmetEdge(in, dep, met); unmet != "" {
+			return unmet, nil
+		}
+	}
+	return "", nil
+}
+
+// dispatchBlockingEdges are the edges of a ticket that can keep it back, from its
+// row or else from the store. A store that keeps none fails the read.
+func dispatchBlockingEdges(reader *dispatchReadyReader, b beads.Bead) []beads.Dep {
+	deps := slices.Clone(b.Dependencies)
 	if len(deps) == 0 {
-		// ExplainReadyExclusion has read these edges: an error now is a store
-		// that keeps none.
 		deps, _ = reader.DepList(b.ID, "down")
 	}
-	return dispatchUnmetEdge(in, b, deps), nil
+	return slices.DeleteFunc(deps, func(dep beads.Dep) bool {
+		typ := strings.TrimSpace(dep.Type)
+		return strings.TrimSpace(dep.DependsOnID) == "" || dep.IssueID != "" && dep.IssueID != b.ID ||
+			typ != "" && !beads.IsReadyBlockingDependencyType(typ)
+	})
+}
+
+// storeCountsEdgesMet reports whether the store itself says that no edge blocks the
+// ticket, whatever else keeps it from a worker (bd's projection).
+func storeCountsEdgesMet(b beads.Bead) bool { return b.IsBlocked != nil && !*b.IsBlocked }
+
+// dispatchEdgeIsGate reports whether only the store can tell if a blocking edge
+// is met: every one but a plain blocks edge.
+func dispatchEdgeIsGate(dep beads.Dep) bool {
+	typ := strings.TrimSpace(dep.Type)
+	return typ != "" && typ != "blocks"
 }
 
 func (in dispatchExplainInput) readyReader() *dispatchReadyReader {
@@ -115,24 +141,22 @@ func (in dispatchExplainInput) readyReader() *dispatchReadyReader {
 	return newDispatchReadyReader(in.WorkStore, nil)
 }
 
-// dispatchUnmetEdge names the first blocking edge of a ticket whose target does
-// not satisfy it.
-func dispatchUnmetEdge(in dispatchExplainInput, b beads.Bead, deps []beads.Dep) string {
-	for _, dep := range deps {
-		id := strings.TrimSpace(dep.DependsOnID)
-		if id == "" || dep.IssueID != "" && dep.IssueID != b.ID ||
-			strings.TrimSpace(dep.Type) != "" && !beads.IsReadyBlockingDependencyType(strings.TrimSpace(dep.Type)) {
-			continue
-		}
-		blocker := lookupDispatchWork(in, id)
-		if !blocker.found {
-			return fmt.Sprintf("%s (%s)", id, blocker.absence())
-		}
-		if !beads.DependencySatisfied(blocker.work.Status, beads.ReadinessWorkOutcome(blocker.work.Metadata)) {
-			return describeDispatchBlocker(blocker.work)
-		}
+// dispatchUnmetEdge names the target of a blocking edge that does not satisfy it.
+// When the store counts the edges as met, only a blocker that closed as blocked
+// does not: gc keeps the ticket from a worker for it, and the store does not know.
+func dispatchUnmetEdge(in dispatchExplainInput, dep beads.Dep, met bool) string {
+	id := strings.TrimSpace(dep.DependsOnID)
+	blocker := lookupDispatchWork(in, id, "")
+	switch {
+	case blocker.found && beads.DependencySatisfied(blocker.work.Status, beads.ReadinessWorkOutcome(blocker.work.Metadata)):
+		return ""
+	case met && blocker.work.Status != "closed":
+		return ""
+	case !blocker.found:
+		return fmt.Sprintf("%s (%s)", id, blocker.absence())
+	default:
+		return describeDispatchBlocker(blocker.work)
 	}
-	return ""
 }
 
 func describeDispatchBlocker(b beads.Bead) string {
@@ -142,22 +166,25 @@ func describeDispatchBlocker(b beads.Bead) string {
 	return fmt.Sprintf("%s (%s)", b.ID, b.Status)
 }
 
-// slingRefusedByEdge names the edge for which gc sling, before it routes, turns
-// a ticket away although no store calls it blocked: a blocker that closed as
-// failed, or an unmet edge where the store says nothing of the ticket, because
-// it is not open or the read failed.
-func slingRefusedByEdge(in dispatchExplainInput, b beads.Bead, silent bool) string {
-	for _, dep := range b.Dependencies {
-		if typ := strings.TrimSpace(dep.Type); typ != "" && !beads.IsReadyBlockingDependencyType(typ) {
-			continue
-		}
-		blocker := lookupDispatchWork(in, dep.DependsOnID)
+// slingRefusedByEdge names the edge for which gc sling, before it writes anything,
+// turns a ticket away. It judges the ticket's own edges, whatever other mark keeps
+// the ticket from a worker: a blocker that closed as failed refuses the sling, and
+// so does an unmet one, unless the store counts it as met (a gate it has opened, a
+// pinned blocker).
+func slingRefusedByEdge(in dispatchExplainInput, b beads.Bead) string {
+	reader := in.readyReader()
+	for _, dep := range dispatchBlockingEdges(reader, b) {
+		blocker := lookupDispatchWork(in, dep.DependsOnID, "")
 		if blocker.found && blocker.work.Status == "closed" && strings.TrimSpace(blocker.work.Metadata[beadmeta.OutcomeMetadataKey]) == "fail" {
 			return fmt.Sprintf("%s (closed, failed)", blocker.work.ID)
 		}
+		unmet := dispatchUnmetEdge(in, dep, storeCountsEdgesMet(b))
+		if unmet == "" {
+			continue
+		}
+		if offered, _ := reader.offers(b.ID); !offered || b.Status != "open" {
+			return unmet
+		}
 	}
-	if b.Status == "open" && !silent {
-		return ""
-	}
-	return dispatchUnmetEdge(in, b, b.Dependencies)
+	return ""
 }

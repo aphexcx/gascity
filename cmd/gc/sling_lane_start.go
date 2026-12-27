@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
@@ -101,19 +102,80 @@ func (s laneSeat) startedAfter(template *config.Agent, t time.Time) bool {
 	return false
 }
 
-// alwaysOnSeatCount returns how many always-on named sessions take the place of
-// template's pool, as laneSeats judges it, and 0 when it has a pool of its own.
-func alwaysOnSeatCount(cfg *config.City, template config.Agent) int {
-	if strings.TrimSpace(template.ScaleCheck) != "" || template.EffectiveMinActiveSessions() != 0 {
-		return 0
-	}
-	seats := 0
+// laneShape says which sessions serve the work routed to a template.
+type laneShape struct {
+	route   string   // the full name of the template
+	counted bool     // its seats can be counted: false for a pool without a session cap
+	named   []string // the identities of the named sessions that take the route, one seat each
+	slots   int      // the pool slots beside them
+	only    bool     // the ticket is assigned to that one named session
+
+	always, onDemand []string // every named session of the template, whether it takes the route or not
+}
+
+// laneShapeOf judges the lane of template by the configuration and by own, its open
+// sessions. assignedTo is the identity of the template's named session that a
+// ticket is assigned to, and empty for work routed to the template.
+func laneShapeOf(cfg *config.City, template config.Agent, assignedTo string, own []session.Info) laneShape {
+	qualified := template.QualifiedName()
+	shape := laneShape{route: qualified}
 	for i := range cfg.NamedSessions {
-		if named := &cfg.NamedSessions[i]; named.TemplateQualifiedName() == template.QualifiedName() && named.ModeOrDefault() == "always" {
-			seats++
+		named := &cfg.NamedSessions[i]
+		if named.TemplateQualifiedName() != qualified {
+			continue
+		}
+		identity := named.QualifiedName()
+		if identity == assignedTo {
+			return laneShape{route: qualified, counted: true, named: []string{identity}, only: true}
+		}
+		if named.ModeOrDefault() == "always" {
+			shape.always = append(shape.always, identity)
+		} else {
+			shape.onDemand = append(shape.onDemand, identity)
 		}
 	}
-	return seats
+	// An always-on named session replaces the default pool demand; a scale check or
+	// a minimum of the template's own still starts pool slots beside it.
+	if len(shape.always) > 0 && strings.TrimSpace(template.ScaleCheck) == "" && template.EffectiveMinActiveSessions() == 0 {
+		shape.counted, shape.named = true, shape.always
+		return shape
+	}
+	// Beside pool slots, a named session takes routed work only where the route
+	// carries its own name (the work query's self-route rule).
+	if slices.Contains(shape.always, qualified) {
+		shape.named = []string{qualified}
+	}
+	limit := template.ResolvedMaxActiveSessions(cfg)
+	if limit == nil || *limit < 1 {
+		return shape
+	}
+	shape.counted, shape.slots = true, *limit
+	// Its session holds the one place of a one-session lane, so no pool slot starts
+	// there.
+	if _, held := canonicalSingletonAliasHeldTemplates(cfg, own)[qualified]; held && len(shape.named) > 0 &&
+		slices.ContainsFunc(own, func(info session.Info) bool { return namedSessionIdentityInfo(info) == qualified }) {
+		shape.slots = 0
+	}
+	return shape
+}
+
+// serves reports whether an open session of the template takes the work of the
+// lane or holds a place of it. An always-on named session that is no seat does
+// neither. An on-demand one takes only what is routed to its own name, and nothing
+// where always-on seats serve the template; but in a one-session lane its session
+// holds the one place.
+func (s laneShape) serves(info session.Info) bool {
+	identity := namedSessionIdentityInfo(info)
+	switch {
+	case s.only || slices.Contains(s.named, identity):
+		return slices.Contains(s.named, identity)
+	case slices.Contains(s.always, identity):
+		return false
+	case slices.Contains(s.onDemand, identity):
+		return len(s.named) == 0 && (identity == s.route || s.slots == 1)
+	default:
+		return true
+	}
 }
 
 // laneSeats returns the seats that serve work routed to template: its pool slots,
@@ -129,63 +191,33 @@ func laneSeats(cfg *config.City, cityName, cityPath string, template config.Agen
 			own = append(own, info)
 		}
 	}
-	var always []laneSeat
-	alwaysIdentities := make(map[string]bool)
-	var onDemand []laneEpisodeName
-	for i := range cfg.NamedSessions {
-		named := &cfg.NamedSessions[i]
-		if named.TemplateQualifiedName() != qualified {
-			continue
-		}
-		identity := named.QualifiedName()
-		name := config.NamedSessionRuntimeName(cityName, cfg.Workspace, identity)
-		if assignedTo != identity && named.ModeOrDefault() != "always" {
-			onDemand = append(onDemand, laneEpisodeName{name: name})
-			continue
-		}
-		seat := laneSeat{identity: identity, names: []laneEpisodeName{{name: name, serves: true}}}
+	shape := laneShapeOf(cfg, template, assignedTo, own)
+	if !shape.counted {
+		return nil, nil
+	}
+	runtimeName := func(identity string) string {
+		return config.NamedSessionRuntimeName(cityName, cfg.Workspace, identity)
+	}
+	seats := make([]laneSeat, 0, len(shape.named)+shape.slots)
+	for _, identity := range shape.named {
+		seat := laneSeat{identity: identity, names: []laneEpisodeName{{name: runtimeName(identity), serves: true}}}
 		for _, info := range own {
 			if namedSessionIdentityInfo(info) == identity {
 				seat.sessions = append(seat.sessions, info)
 			}
 		}
-		if assignedTo == identity {
-			return []laneSeat{seat}, nil
-		}
-		always = append(always, seat)
-		alwaysIdentities[identity] = true
+		seats = append(seats, seat)
 	}
-	// An always-on named session replaces the default pool demand; a scale check or
-	// a minimum of the template's own still starts pool slots beside it.
-	if len(always) > 0 && strings.TrimSpace(template.ScaleCheck) == "" && template.EffectiveMinActiveSessions() == 0 {
-		return always, nil
+	if shape.slots == 0 {
+		return seats, nil
 	}
 
-	limit := template.ResolvedMaxActiveSessions(cfg)
-	if limit == nil || *limit < 1 {
-		return nil, nil
-	}
 	params := &agentBuildParams{city: cfg, cityName: cityName, cityPath: cityPath, rigs: cfg.Rigs}
 	alias, err := params.resolveTmuxAliasForAgent(&template)
 	if err != nil {
 		return nil, err
 	}
-	seats := make([]laneSeat, 0, len(always)+*limit)
-	_, held := canonicalSingletonAliasHeldTemplates(cfg, own)[qualified]
-	for _, seat := range always {
-		// Beside pool slots, a named session takes routed work only where the route
-		// carries its own name (the work query's self-route rule).
-		if seat.identity != qualified {
-			continue
-		}
-		// Its session holds the one place of a one-session lane, so no pool slot
-		// starts there.
-		if held && len(seat.sessions) > 0 {
-			return []laneSeat{seat}, nil
-		}
-		seats = append(seats, seat)
-	}
-	for slot := 1; slot <= *limit; slot++ {
+	for slot := 1; slot <= shape.slots; slot++ {
 		_, identity, poolSlot := poolDesiredRequestIdentity(&template, slot)
 		seat := laneSeat{identity: identity, names: []laneEpisodeName{{name: poolStartupHealthEpisodeKey(identity, qualified), serves: true}}}
 		if alias != "" {
@@ -197,10 +229,12 @@ func laneSeats(cfg *config.City, cityName, cityPath string, template config.Agen
 			}
 			seat.names = append(seat.names, laneEpisodeName{name: identifiers.sessionName, serves: true})
 		}
-		if *limit == 1 {
-			seat.names = append(seat.names, onDemand...)
+		if shape.slots == 1 {
+			for _, identity := range shape.onDemand {
+				seat.names = append(seat.names, laneEpisodeName{name: runtimeName(identity)})
+			}
 			for _, info := range own {
-				if !alwaysIdentities[namedSessionIdentityInfo(info)] {
+				if !slices.Contains(shape.always, namedSessionIdentityInfo(info)) {
 					seat.sessions = append(seat.sessions, info)
 				}
 			}
