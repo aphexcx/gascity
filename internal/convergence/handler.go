@@ -2,6 +2,7 @@ package convergence
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -91,6 +92,13 @@ type Store interface {
 	// Children returns the child beads of a parent, closed ones included: a
 	// closed wisp is an iteration the loop has had.
 	Children(parentID string) ([]BeadInfo, error)
+
+	// ChildrenToDelete returns the child beads that go with parentID when it is
+	// deleted: those the store lists by default. That leaves out closed ones, and
+	// on a bd store also pinned ones and those in a custom status of the category
+	// done or frozen, unless they are ephemeral: bd query lists those. A BeadInfo
+	// does not tell them from open ones, so what Children returns will not do.
+	ChildrenToDelete(parentID string) ([]BeadInfo, error)
 
 	// PourWisp creates a new convergence wisp with an idempotency key.
 	// If a wisp with this key already exists, returns the existing wisp's ID.
@@ -934,17 +942,15 @@ func (h *Handler) burnSpeculativeWisp(rootBeadID, speculativeWispID string) erro
 	return nil
 }
 
-// deleteBeadSubtree deletes a bead and what is open below it. A closed bead
-// below it stays, with all it has below: it records work that somebody did.
+// deleteBeadSubtree deletes a bead and the children that go with it, at every
+// depth. Any other child stays, with all it has below: a closed one records work
+// that somebody did. ChildrenToDelete says which others stay.
 func (h *Handler) deleteBeadSubtree(id string) error {
-	children, err := h.Store.Children(id)
+	children, err := h.Store.ChildrenToDelete(id)
 	if err != nil {
 		return fmt.Errorf("listing children for delete %q: %w", id, err)
 	}
 	for _, child := range children {
-		if child.Status == "closed" {
-			continue
-		}
 		if err := h.deleteBeadSubtree(child.ID); err != nil {
 			return err
 		}
@@ -989,8 +995,13 @@ func CheckNestedConvergence(store Store, callingAgent, targetAgent string) error
 	return nil
 }
 
+// ErrAgentLimit marks the refusal of a loop whose target agent has all the
+// active loops it may have.
+var ErrAgentLimit = errors.New("per-agent limit reached")
+
 // CheckConcurrencyLimits validates that creating a new convergence loop
-// would not exceed the per-agent limit.
+// would not exceed the per-agent limit. It returns an ErrAgentLimit when it
+// would, and any other error when the agent's loops could not be counted.
 //
 // NOTE: City-wide max_total enforcement is deferred. The config exposes
 // max_total for forward compatibility, but this function only checks
@@ -1003,7 +1014,7 @@ func CheckConcurrencyLimits(store Store, targetAgent string, maxPerAgent int) er
 	}
 	if agentCount >= maxPerAgent {
 		return fmt.Errorf("cannot create convergence loop targeting %q: "+
-			"per-agent limit reached (%d/%d active loops)", targetAgent, agentCount, maxPerAgent)
+			"%w (%d/%d active loops)", targetAgent, ErrAgentLimit, agentCount, maxPerAgent)
 	}
 	return nil
 }

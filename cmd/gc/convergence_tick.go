@@ -453,7 +453,8 @@ func (cr *CityRuntime) settleConvergenceRequests(taken ...convergenceRequest) {
 			}
 		}
 		reply := convergenceReply{Error: convergenceStoppingReply}
-		if errors.Is(err, errConvergenceUnchecked) {
+		var uncounted uncountedRefusal
+		if errors.Is(err, errConvergenceUnchecked) && !errors.As(err, &uncounted) {
 			reply.Error = convergenceUncheckedReply
 		} else if err != nil {
 			reply.Error = err.Error()
@@ -475,10 +476,18 @@ func (cr *CityRuntime) settleConvergenceRequests(taken ...convergenceRequest) {
 	}
 }
 
+// uncountedRefusal is what is wrong with a command that asks for a new loop,
+// while the loops of its agent were not counted because the store may not be
+// asked. It is an errConvergenceUnchecked: the store can still show that the
+// agent is at its limit, which goes before it. Where nobody asks, it stands.
+type uncountedRefusal struct{ error }
+
+func (uncountedRefusal) Is(target error) bool { return target == errConvergenceUnchecked }
+
 // checkConvergenceRequest returns an error handleConvergenceRequest refuses req
 // with, or nil for a command it would carry out. It changes nothing, and it
 // reads as convergenceCheckStore does. Without mayRead it does not ask the store
-// and returns errConvergenceUnchecked where only the store can tell.
+// and returns an errConvergenceUnchecked where only the store can tell.
 func (cr *CityRuntime) checkConvergenceRequest(req convergenceRequest, mayRead bool) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -644,18 +653,32 @@ func (cr *CityRuntime) convergenceCreateParams(req convergenceRequest) convergen
 }
 
 // checkConvergenceCreate returns the error that keeps gc from creating the loop
-// params describe in the scope handler works on. What is wrong with params
-// comes first: it needs no store, so it shows also when the target's loops
-// cannot be counted. The limits are the scope's own: each bead store accounts
-// for its own active convergence loops independently.
+// params describe in the scope handler works on.
 func (cr *CityRuntime) checkConvergenceCreate(handler *convergence.Handler, params convergence.CreateParams) error {
-	if err := handler.CheckCreate(params); err != nil {
+	return cr.checkNewConvergenceLoop(handler.Store, params.Target, func() error { return handler.CheckCreate(params) })
+}
+
+// checkNewConvergenceLoop returns the error that keeps gc from making one more
+// loop for target in store, or nil. An agent that is at its limit comes first,
+// then what checkCommand finds wrong with the command itself. That needs no
+// count, so it is also the answer when the agent's loops cannot be counted. The
+// limits are the scope's own: each bead store accounts for its own active
+// convergence loops independently.
+func (cr *CityRuntime) checkNewConvergenceLoop(store convergence.Store, target string, checkCommand func() error) error {
+	limitErr := convergence.CheckConcurrencyLimits(store, target, cr.convergenceMaxPerAgent())
+	if errors.Is(limitErr, convergence.ErrAgentLimit) {
+		return limitErr
+	}
+	if err := checkCommand(); err != nil {
+		if errors.Is(limitErr, errConvergenceUnchecked) {
+			return uncountedRefusal{err}
+		}
 		return err
 	}
-	if err := convergence.CheckConcurrencyLimits(handler.Store, params.Target, cr.convergenceMaxPerAgent()); err != nil {
-		return err
+	if limitErr != nil {
+		return limitErr
 	}
-	return convergence.CheckNestedConvergence(handler.Store, "", params.Target)
+	return convergence.CheckNestedConvergence(store, "", target)
 }
 
 // handleConvergenceRetry processes a retry command. The retry loop is
@@ -691,11 +714,16 @@ func (cr *CityRuntime) checkConvergenceRetry(handler *convergence.Handler, req c
 	if v, ok := convergence.DecodeInt(req.Params["max_iterations"]); ok && v > 0 {
 		maxIter = v
 	}
-	params, err := handler.RetryParams(req.BeadID, maxIter)
-	if err != nil {
-		return 0, err
+	params, sourceErr := handler.RetryParams(req.BeadID, maxIter)
+	if sourceErr != nil && params.RetrySource == "" {
+		return 0, sourceErr // not read, so its agent is not known
 	}
-	return params.MaxIterations, cr.checkConvergenceCreate(handler, params)
+	return params.MaxIterations, cr.checkNewConvergenceLoop(handler.Store, params.Target, func() error {
+		if sourceErr != nil {
+			return sourceErr
+		}
+		return handler.CheckCreate(params)
+	})
 }
 
 // convergenceStartupReconcile runs convergence bead reconciliation on
@@ -793,7 +821,7 @@ func marshalReply(v any) convergenceReply {
 	return convergenceReply{Result: data}
 }
 
-func currentUsername() string {
+var currentUsername = func() string {
 	u, err := user.Current()
 	if err != nil {
 		return "unknown"

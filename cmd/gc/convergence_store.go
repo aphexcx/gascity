@@ -209,11 +209,15 @@ func (a *convergenceStoreAdapter) DeleteBead(id string) error {
 }
 
 func (a *convergenceStoreAdapter) Children(parentID string) ([]convergence.BeadInfo, error) {
-	children, err := a.store.List(beads.ListQuery{
-		ParentID:      parentID,
-		IncludeClosed: true,
-		Sort:          beads.SortCreatedAsc,
-	})
+	return a.listInfo(beads.ListQuery{ParentID: parentID, IncludeClosed: true, Sort: beads.SortCreatedAsc})
+}
+
+func (a *convergenceStoreAdapter) ChildrenToDelete(parentID string) ([]convergence.BeadInfo, error) {
+	return a.listInfo(beads.ListQuery{ParentID: parentID, Sort: beads.SortCreatedAsc})
+}
+
+func (a *convergenceStoreAdapter) listInfo(query beads.ListQuery) ([]convergence.BeadInfo, error) {
+	children, err := a.store.List(query)
 	if err != nil {
 		return nil, err
 	}

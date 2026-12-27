@@ -1528,7 +1528,7 @@ func TestRefusalsThatNeedNoStore(t *testing.T) {
 	create := func(more map[string]string) convergenceRequest {
 		params := map[string]string{"formula": "test-formula", "target": "idle"}
 		maps.Copy(params, more)
-		return convergenceRequest{Command: "create", Params: params}
+		return convergenceRequest{Command: "create", User: "someone", Params: params}
 	}
 	for _, city := range []struct {
 		name   string
@@ -1553,10 +1553,10 @@ func TestRefusalsThatNeedNoStore(t *testing.T) {
 			{"formula of another kind", create(map[string]string{"formula": "graph-flow"}), `do not support v2 formula "graph-flow"`},
 			{"unknown rig", create(map[string]string{"rig": "nowhere"}), "is not registered in this city"},
 			{"agent at its limit", create(map[string]string{"target": "busy"}), "per-agent limit reached (2/2 active loops)"},
-			{"unknown command", convergenceRequest{Command: "dance"}, `unknown convergence command: "dance"`},
-			{"no bead id", convergenceRequest{Command: "approve", BeadID: "no bead"}, "not found"},
+			{"unknown command", convergenceRequest{Command: "dance", User: "someone"}, `unknown convergence command: "dance"`},
+			{"no bead id", convergenceRequest{Command: "approve", BeadID: "no bead", User: "someone"}, "not found"},
 			{"nothing wrong", create(nil), convergenceStoppingReply},
-			{"for the store to tell", convergenceRequest{Command: "approve", BeadID: "gc-active"}, convergenceUncheckedReply},
+			{"for the store to tell", convergenceRequest{Command: "approve", BeadID: "gc-active", User: "someone"}, convergenceUncheckedReply},
 		} {
 			t.Run(city.name+"/"+tc.name, func(t *testing.T) {
 				withConvergenceSettleBudget(t, city.budget)
@@ -1597,7 +1597,7 @@ func TestForcedStopRefusesFromTheCache(t *testing.T) {
 	cr.forceStopShutdown = &atomic.Bool{}
 	cr.forceStopShutdown.Store(true)
 	backing.order()
-	req := convergenceRequest{Command: "approve", BeadID: "gc-active", replyCh: make(chan convergenceReply, 1)}
+	req := convergenceRequest{Command: "approve", BeadID: "gc-active", User: "someone", replyCh: make(chan convergenceReply, 1)}
 
 	cr.settleConvergenceRequests(req)
 	if reply, want := <-req.replyCh, `state is "active", expected "waiting_manual"`; !strings.Contains(reply.Error, want) {
@@ -1605,6 +1605,45 @@ func TestForcedStopRefusesFromTheCache(t *testing.T) {
 	}
 	if _, reads := backing.counts(); reads != 0 {
 		t.Errorf("the stopping city read the store behind its cache %d times, want 0", reads)
+	}
+}
+
+// TestStoppedCityCannotCountTheLoops is a create queued in a city that stops
+// before it has indexed its loops and cannot list them either: in a forced stop
+// the store may not be asked, and in another its listing fails. The agent may be
+// at its limit, which nobody knows. What is wrong with the command itself is its
+// answer. A create with nothing wrong in it is not promised that it will do.
+func TestStoppedCityCannotCountTheLoops(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		forced   bool
+		gateMode string
+		want     string
+	}{
+		{"forced stop, unknown gate mode", true, "guess", `"guess"`},
+		{"forced stop, nothing wrong", true, "", convergenceUncheckedReply},
+		{"listing fails, unknown gate mode", false, "guess", `"guess"`},
+		{"listing fails, nothing wrong", false, "", "checking concurrency limits: injected list failure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withConvergenceSettleBudget(t, stopSweepWait)
+			cr, _ := setupConvergenceRuntime(t)
+			store := convergenceListErrorStore{Store: seedQueuedCommandLoops(t), err: errors.New("injected list failure")}
+			cr.standaloneCityStore = store
+			cr.convScopes[""] = cr.newConvergenceScope("", store, cr.cityPath, []string{sharedTestFormulaDir}, false)
+			cr.forceStopShutdown = &atomic.Bool{}
+			cr.forceStopShutdown.Store(tc.forced)
+			req := convergenceRequest{
+				Command: "create", User: "someone",
+				Params:  map[string]string{"formula": "test-formula", "target": "busy", "gate_mode": tc.gateMode},
+				replyCh: make(chan convergenceReply, 1),
+			}
+
+			cr.settleConvergenceRequests(req)
+			if reply := <-req.replyCh; !strings.Contains(reply.Error, tc.want) {
+				t.Errorf("answered %q, want an error with %q", reply.Error, tc.want)
+			}
+		})
 	}
 }
 
@@ -1617,7 +1656,7 @@ func TestForcedStopRefusesAWorkFormulaInTheGraphStore(t *testing.T) {
 	cr.forceStopShutdown = &atomic.Bool{}
 	cr.forceStopShutdown.Store(true)
 	req := convergenceRequest{
-		Command: "create", Params: map[string]string{"formula": "test-formula", "target": "idle"},
+		Command: "create", User: "someone", Params: map[string]string{"formula": "test-formula", "target": "idle"},
 		replyCh: make(chan convergenceReply, 1),
 	}
 
@@ -1640,7 +1679,7 @@ func TestCheckOfAQueuedCommandLeavesNoTrace(t *testing.T) {
 		cr, _ := setupConvergenceRuntime(t)
 		cr.standaloneCityStore = store
 		cr.convScopes[""] = cr.newConvergenceScope("", store, cr.cityPath, []string{sharedTestFormulaDir}, false)
-		req := convergenceRequest{Command: "retry", BeadID: id, replyCh: make(chan convergenceReply, 1)}
+		req := convergenceRequest{Command: "retry", BeadID: id, User: "someone", replyCh: make(chan convergenceReply, 1)}
 		cr.settleConvergenceRequests(req)
 		if reply := <-req.replyCh; !strings.Contains(reply.Error, refusal) {
 			t.Errorf("answered %q, want an error with %q", reply.Error, refusal)
@@ -1822,9 +1861,11 @@ func TestFailingListingKeepsTheCommandsOwnRefusal(t *testing.T) {
 	create := func(more map[string]string) convergenceRequest {
 		params := map[string]string{"formula": "test-formula", "target": "idle"}
 		maps.Copy(params, more)
-		return convergenceRequest{Command: "create", Params: params}
+		return convergenceRequest{Command: "create", User: "someone", Params: params}
 	}
-	retry := func(id string) convergenceRequest { return convergenceRequest{Command: "retry", BeadID: id} }
+	retry := func(id string) convergenceRequest {
+		return convergenceRequest{Command: "retry", BeadID: id, User: "someone"}
+	}
 	for _, tc := range []struct {
 		name string
 		req  convergenceRequest
@@ -1840,6 +1881,7 @@ func TestFailingListingKeepsTheCommandsOwnRefusal(t *testing.T) {
 		{"retry with nothing wrong", retry("gc-failed"), uncounted},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			forbidAccountLookup(t)
 			t.Setenv(fsPressureThresholdEnv, "100")
 			backing := seedQueuedCommandLoops(t)
 			store := convergenceListErrorStore{Store: backing, err: errors.New("injected list failure")}
