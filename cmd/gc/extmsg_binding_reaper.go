@@ -7,8 +7,21 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/extmsg"
 )
+
+// configuredNamedIdentities returns the qualified names of the configured named
+// sessions.
+func configuredNamedIdentities(cfg *config.City) map[string]bool {
+	identities := make(map[string]bool, len(cfg.NamedSessions))
+	for i := range cfg.NamedSessions {
+		if identity := cfg.NamedSessions[i].QualifiedName(); identity != "" {
+			identities[identity] = true
+		}
+	}
+	return identities
+}
 
 // reapStaleExtmsgBindings reconciles external-message conversation bindings
 // against live session identity on each reconciler tick. A binding stores the
@@ -16,19 +29,20 @@ import (
 // respawns under the same name it gets a fresh bead ID, leaving the binding
 // pointing at a dead session so inbound triage silently drops and a fresh bind
 // is rejected as a conflict. The reaper re-points bindings at the respawned
-// session and clears bindings whose session is gone.
+// session and clears bindings whose session is gone, unless it was a named session
+// in configured: those wait for the next session of the name.
 //
 // It runs after session beads have been synced for the tick so a respawned
 // session's replacement bead is already visible. Errors are logged and
 // swallowed so a binding-store hiccup never stalls the reconciler loop.
-func reapStaleExtmsgBindings(ctx context.Context, store beads.SessionStore, now time.Time, stderr io.Writer) {
+func reapStaleExtmsgBindings(ctx context.Context, store beads.SessionStore, configured map[string]bool, now time.Time, stderr io.Writer) {
 	if store.Store == nil {
 		return
 	}
 	if stderr == nil {
 		stderr = io.Discard
 	}
-	stats, err := extmsg.ReapStaleBindings(ctx, store.Store, now)
+	stats, err := extmsg.ReapStaleBindings(ctx, store.Store, configured, now)
 	if err != nil {
 		fmt.Fprintf(stderr, "session reconciler: reaping stale extmsg bindings: %v\n", err) //nolint:errcheck
 		return
@@ -48,20 +62,20 @@ func reapStaleExtmsgBindings(ctx context.Context, store beads.SessionStore, now 
 // stranded on the retired session bead. It runs on the same tick and after
 // session beads have been synced. Errors are logged and swallowed so a
 // participant-store hiccup never stalls the reconciler loop.
-func reapStaleExtmsgParticipants(ctx context.Context, store beads.SessionStore, stderr io.Writer) {
+func reapStaleExtmsgParticipants(ctx context.Context, store beads.SessionStore, configured map[string]bool, stderr io.Writer) {
 	if store.Store == nil {
 		return
 	}
 	if stderr == nil {
 		stderr = io.Discard
 	}
-	stats, err := extmsg.ReapStaleParticipants(ctx, store.Store)
+	stats, err := extmsg.ReapStaleParticipants(ctx, store.Store, configured)
 	if err != nil {
 		fmt.Fprintf(stderr, "session reconciler: reaping stale extmsg participants: %v\n", err) //nolint:errcheck
 		return
 	}
-	if stats.Reassigned > 0 {
-		fmt.Fprintf(stderr, "session reconciler: extmsg participants reaped (reassigned=%d scanned=%d)\n", //nolint:errcheck
-			stats.Reassigned, stats.Scanned)
+	if stats.Reassigned > 0 || stats.Cleared > 0 {
+		fmt.Fprintf(stderr, "session reconciler: extmsg participants reaped (reassigned=%d cleared=%d scanned=%d)\n", //nolint:errcheck
+			stats.Reassigned, stats.Cleared, stats.Scanned)
 	}
 }

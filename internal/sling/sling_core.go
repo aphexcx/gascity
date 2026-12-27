@@ -244,7 +244,8 @@ func resolveIdempotentShortCircuit(opts SlingOpts, a config.Agent, deps SlingDep
 	if shouldReopenForReassign(opts) {
 		// The release above stands even though the route does not change, so the
 		// ticket is free for a new worker now and the controller has to hear it.
-		result.BeadWarnings = append(result.BeadWarnings, releasedKeepingMolecule(opts.BeadOrFormula, a))
+		result.ReleasedKept = []string{opts.BeadOrFormula}
+		result.BeadWarnings = append(result.BeadWarnings, ReleasedKeptLine(opts.BeadOrFormula, a.QualifiedName()))
 		if !opts.SkipPoke && deps.Notify != nil {
 			deps.Notify.PokeController(deps.CityPath)
 		}
@@ -422,10 +423,10 @@ func ReassignsPlainRoute(opts SlingOpts) bool {
 	return opts.Reassign && !opts.IsFormula && !usesFormulaBackedRoute(opts)
 }
 
-// releasedKeepingMolecule says that a --reassign released a ticket whose
-// formula-backed route it leaves alone.
-func releasedKeepingMolecule(beadID string, a config.Agent) string {
-	return fmt.Sprintf("released %s; its route to %s is kept and no new molecule is attached", beadID, a.QualifiedName())
+// ReleasedKeptLine says that a --reassign released one of
+// SlingResult.ReleasedKept, whose formula-backed route to target it left alone.
+func ReleasedKeptLine(beadID, target string) string {
+	return fmt.Sprintf("released %s; its route to %s is kept and no new molecule is attached", beadID, target)
 }
 
 // releaseStands reports whether a ticket a --reassign released is still free after
@@ -609,7 +610,7 @@ func undeliverableHandoffWarning(querier BeadQuerier, deps SlingDeps, beadID str
 		return "", false
 	}
 	target := agentutil.RoutedToIdentity(&a)
-	claimedByOwnPoolSession := agentutil.IsMultiSessionAgent(&a) && assigneeIsOwnPoolSession(holder.Assignee, target, querier, deps.Store)
+	claimedByOwnPoolSession := agentutil.IsMultiSessionAgent(&a) && assigneeIsOwnPoolSession(deps.Cfg, holder.Assignee, target, querier, deps.Store)
 	if holder.Assignee == target || claimedByOwnPoolSession {
 		return "", false
 	}
@@ -2159,7 +2160,7 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 			}
 			released[child.ID] = true
 			if idempotentChild && !ReassignsPlainRoute(opts) {
-				batchResult.BeadWarnings = append(batchResult.BeadWarnings, releasedKeepingMolecule(child.ID, a))
+				batchResult.BeadWarnings = append(batchResult.BeadWarnings, ReleasedKeptLine(child.ID, a.QualifiedName()))
 				childResult.Skipped = true
 				batchResult.Children = append(batchResult.Children, childResult)
 				idempotent++
@@ -2245,7 +2246,12 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 	}
 
 	for _, child := range batchResult.Children {
-		if child.Failed && released[child.BeadID] && releaseStands(child.BeadID, deps) {
+		if child.Routed || !released[child.BeadID] {
+			continue
+		}
+		if child.Skipped {
+			batchResult.ReleasedKept = append(batchResult.ReleasedKept, child.BeadID)
+		} else if releaseStands(child.BeadID, deps) {
 			batchResult.Released = append(batchResult.Released, child.BeadID)
 		}
 	}
@@ -2396,7 +2402,8 @@ func validateReassignState(beadID string, b beads.Bead) error {
 }
 
 // reopenForReassignInStore clears holds, prior work outcomes and the ended run's
-// record in one update, which also logs what it cleared of that record.
+// record in one update, which also logs the holder it took the bead from and what
+// it cleared of that record.
 // An in_progress bead must be released by its owner before it can be reassigned.
 func reopenForReassignInStore(store beads.Store, beadID string, b beads.Bead, actor string) error {
 	if err := validateReassignState(beadID, b); err != nil {
@@ -2423,9 +2430,9 @@ func reopenForReassignInStore(store beads.Store, beadID string, b beads.Bead, ac
 	return updateReassignment(store, beadID, current, actor)
 }
 
-// reassignmentRelease is the write that releases b as it was read. What it clears
-// of the ended run's record it adds to the ticket's reassign log, so the old values
-// stay readable on the ticket in every store.
+// reassignmentRelease is the write that releases b as it was read. The holder it
+// takes b from and what it clears of the ended run's record it adds to the ticket's
+// reassign log, so both stay readable on the ticket in every store.
 func reassignmentRelease(b beads.Bead, actor string) beads.UpdateOpts {
 	var update beads.UpdateOpts
 	if strings.TrimSpace(b.Assignee) != "" {
@@ -2451,9 +2458,12 @@ func reassignmentRelease(b beads.Bead, actor string) beads.UpdateOpts {
 	}
 	update.Metadata[beadmeta.WorkOutcomeMetadataKey] = ""
 	update.Metadata[beadmeta.WorkCommitMetadataKey] = ""
-	// The other run-record keys are cleared only where this read saw them. Every
-	// value it saw goes in the log line.
+	// The other run-record keys are cleared only where this read saw them. The
+	// holder and every value it saw go in the log line.
 	var cleared strings.Builder
+	if update.Assignee != nil {
+		fmt.Fprintf(&cleared, " assignee=%q", b.Assignee)
+	}
 	for _, key := range RunRecordMetadataKeys {
 		if old := b.Metadata[key]; old != "" {
 			update.Metadata[key] = ""

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -35,6 +36,7 @@ type testRuntime struct {
 	pubCfg   supervisor.PublicationConfig
 	alarms   []Alarm
 	alarmErr error
+	logTo    io.Writer
 }
 
 func (t *testRuntime) CityPath() string { return t.cityPath }
@@ -49,6 +51,7 @@ func (t *testRuntime) PublicationConfig() supervisor.PublicationConfig {
 func (t *testRuntime) SessionProvider() runtime.Provider { return t.sp }
 func (t *testRuntime) BeadStore(string) beads.Store      { return t.store }
 func (t *testRuntime) Poke()                             {}
+func (t *testRuntime) LogWriter() io.Writer              { return t.logTo }
 func (t *testRuntime) RaiseAlarm(alarm Alarm) error {
 	t.alarms = append(t.alarms, alarm)
 	return t.alarmErr

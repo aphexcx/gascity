@@ -2,7 +2,6 @@ package workspacesvc
 
 import (
 	"fmt"
-	"log"
 	"time"
 )
 
@@ -29,9 +28,18 @@ type outage struct {
 	told bool
 }
 
-// observeOutages starts and ends the services' outages after a pass, and
-// returns the alarms that are due. A service that is being restarted, or that
-// a Close ended, starts none.
+// endOutage ends the service's outage, if it has one. The caller holds mu.
+func (m *Manager) endOutage(name string, now time.Time) {
+	if o := m.outages[name]; o != nil && o.raised {
+		m.log.Printf("workspacesvc: service %s is ready again after %s", name, now.Sub(o.since).Round(time.Second))
+	}
+	delete(m.outages, name)
+}
+
+// observeOutages starts the services' outages after a pass, and returns the
+// alarms that are due. An outage ends when the manager publishes the service as
+// ready (publish). A service that is being restarted, or that a Close ended,
+// starts none.
 func (m *Manager) observeOutages(now time.Time) []Alarm {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -45,14 +53,10 @@ func (m *Manager) observeOutages(now time.Time) []Alarm {
 		if e.spec.KindOrDefault() != "proxy_process" || e.restart != nil {
 			continue
 		}
-		o := m.outages[name]
 		if e.status.LocalState == "ready" {
-			if o != nil && o.raised {
-				log.Printf("workspacesvc: service %s is ready again after %s", name, now.Sub(o.since).Round(time.Second))
-			}
-			delete(m.outages, name)
 			continue
 		}
+		o := m.outages[name]
 		if o == nil {
 			o = &outage{since: now}
 			m.outages[name] = o
@@ -61,7 +65,7 @@ func (m *Manager) observeOutages(now time.Time) []Alarm {
 			continue
 		}
 		if !o.raised {
-			log.Printf("workspacesvc: ALARM: service %s: %s", name, notReadySince(o.since, e.status.Reason))
+			m.log.Printf("workspacesvc: ALARM: service %s: %s", name, notReadySince(o.since, e.status.Reason))
 		}
 		o.raised, o.told = true, true
 		due = append(due, Alarm{ServiceName: name, Since: o.since, Reason: e.status.Reason})
@@ -77,7 +81,7 @@ func (m *Manager) tell(alarms []Alarm) {
 		if err == nil {
 			continue
 		}
-		log.Printf("workspacesvc: pass on the alarm of service %s: %v", alarm.ServiceName, err)
+		m.log.Printf("workspacesvc: pass on the alarm of service %s: %v", alarm.ServiceName, err)
 		m.mu.Lock()
 		if o := m.outages[alarm.ServiceName]; o != nil && o.since.Equal(alarm.Since) {
 			o.told = false

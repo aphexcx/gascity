@@ -229,6 +229,9 @@ func (s *Server) execSling(ctx context.Context, body slingBody, _ string) (*slin
 	for _, id := range result.Released {
 		released = append(released, sling.ReleasedLine(id))
 	}
+	for _, id := range result.ReleasedKept {
+		released = append(released, sling.ReleasedKeptLine(id, result.Target))
+	}
 	if err != nil {
 		if len(released) > 0 {
 			err = fmt.Errorf("%w; %s", err, strings.Join(released, "; "))
@@ -307,12 +310,13 @@ func (s *Server) execSling(ctx context.Context, body slingBody, _ string) (*slin
 	return resp, http.StatusOK, "", "", nil
 }
 
-// isPartialBatchResult reports whether a failed dispatch still routed part of
-// a container: its children were attempted one by one and at least one was
-// routed, so the failure is not the whole outcome. A container where every
-// attempted child failed committed nothing and stays an error.
+// isPartialBatchResult reports whether a failed dispatch still did its work on
+// part of a container: its children were attempted one by one and at least one
+// was routed, or released by a reassign with its route kept, so the failure is
+// not the whole outcome. A container where every attempted child failed stays an
+// error, which names the children it released.
 func isPartialBatchResult(result sling.SlingResult) bool {
-	return result.ContainerType != "" && result.Routed > 0
+	return result.ContainerType != "" && (result.Routed > 0 || len(result.ReleasedKept) > 0)
 }
 
 // slingBatchSummary projects a container sling's per-child outcome onto the

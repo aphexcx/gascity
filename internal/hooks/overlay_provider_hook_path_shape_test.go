@@ -89,11 +89,14 @@ func TestClaudeTemplateHookCommandsAppendPathAndUseGCBinVar(t *testing.T) {
 // gc can be reached.
 func TestClaudeTemplateHookCommandsFindGC(t *testing.T) {
 	wantArgs := map[string][]string{
-		"PreCompact[0].hooks[0]":       {"handoff", "--auto", "context cycle"},
-		"SessionStart[0].hooks[0]":     {"prime", "--hook", "--hook-format", "codex"},
-		"SessionStart[1].hooks[0]":     {"hook", "run", "--timeout", "5s", "--timeout-exit-code", "0", "--optional-pack", "--", "slack", "context-reset"},
-		"UserPromptSubmit[0].hooks[0]": {"hook", "run", "--timeout", "15s", "--timeout-exit-code", "0", "--", "nudge", "drain", "--inject"},
-		"UserPromptSubmit[0].hooks[1]": {"hook", "run", "--timeout", "15s", "--timeout-exit-code", "0", "--", "mail", "check", "--inject"},
+		"PostToolUse[0].hooks[0]":        {"nudge", "drain", "--tool-hook"},
+		"PostToolUseFailure[0].hooks[0]": {"nudge", "drain", "--tool-hook"},
+		"PreCompact[0].hooks[0]":         {"handoff", "--auto", "context cycle"},
+		"SessionStart[0].hooks[0]":       {"prime", "--hook", "--hook-format", "codex"},
+		"SessionStart[1].hooks[0]":       {"hook", "run", "--timeout", "5s", "--timeout-exit-code", "0", "--optional-pack", "--", "slack", "context-reset"},
+		"Stop[0].hooks[0]":               {"nudge", "drain", "--tool-hook"},
+		"UserPromptSubmit[0].hooks[0]":   {"hook", "run", "--timeout", "15s", "--timeout-exit-code", "0", "--", "nudge", "drain", "--inject"},
+		"UserPromptSubmit[0].hooks[1]":   {"hook", "run", "--timeout", "15s", "--timeout-exit-code", "0", "--", "mail", "check", "--inject"},
 	}
 	data, err := readEmbedded()
 	if err != nil {
@@ -131,6 +134,12 @@ func TestClaudeTemplateHookCommandsFindGC(t *testing.T) {
 	second := standIn("second", 0o755)
 	standIn("home/go/bin", 0o755)
 
+	// A tool hook calls gc only when a message waits for its session.
+	if err := os.WriteFile(filepath.Join(folder(".gc/tool-context"), "gc-1@0001-a.ready"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	messageWaits := []string{"GC_TOOL_CONTEXT=1", "GC_CITY_PATH=" + root, "GC_SESSION_ID=gc-1"}
+
 	twoOnPath := []string{
 		"PATH=" + filepath.Dir(first) + string(os.PathListSeparator) + filepath.Dir(second),
 		"HOME=" + filepath.Join(root, "home"),
@@ -161,7 +170,7 @@ func TestClaudeTemplateHookCommandsFindGC(t *testing.T) {
 				}
 				var stderr bytes.Buffer
 				cmd := exec.Command("/bin/sh", "-c", line.Command)
-				cmd.Env = tc.env
+				cmd.Env = slices.Concat(tc.env, messageWaits)
 				cmd.Dir = root
 				cmd.Stderr = &stderr
 				runErr := cmd.Run()
@@ -245,7 +254,8 @@ func hookCommandShapeFaults(command string) []string {
 	if rest == body {
 		faults = append(faults, "does not call "+managedGCBinInvocation)
 	}
-	if plainGC.MatchString(rest) {
+	// The city's folder of that name is no call.
+	if plainGC.MatchString(strings.ReplaceAll(rest, "/.gc/", "/")) {
 		faults = append(faults, "calls plain gc")
 	}
 	return faults

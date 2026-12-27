@@ -367,3 +367,97 @@ func DeepCopyAgent(src *config.Agent, name, dir string) config.Agent {
 	}
 	return dst
 }
+
+// FindAgentByTemplate looks up a config agent by template name. Exact
+// identity matches (canonical qualified name or V1 dir+name form, via
+// config.AgentMatchesIdentity) win over all fallbacks; when nothing matches
+// exactly, migration fallbacks resolve legacy bound forms ("dir/binding.name")
+// to the current unbound agent "dir/name", and legacy unbound forms ("dir/name")
+// to the current imported binding agent "dir/binding.name". This keeps sessions
+// and work persisted across binding changes attributed. Callers that need strict
+// exact-match lookup (e.g. uniqueness validation) must not use this resolver.
+// Returns nil if not found.
+func FindAgentByTemplate(cfg *config.City, template string) *config.Agent {
+	template = strings.TrimSpace(template)
+	if cfg == nil || template == "" {
+		return nil
+	}
+	for i := range cfg.Agents {
+		if config.AgentMatchesIdentity(&cfg.Agents[i], template) {
+			return &cfg.Agents[i]
+		}
+	}
+	for i := range cfg.Agents {
+		if legacyBoundTemplateMatchesUnboundAgent(&cfg.Agents[i], template) {
+			return &cfg.Agents[i]
+		}
+	}
+	var legacyUnboundMatch *config.Agent
+	for i := range cfg.Agents {
+		if legacyUnboundTemplateMatchesBoundAgent(&cfg.Agents[i], template) {
+			if legacyUnboundMatch != nil {
+				return nil
+			}
+			legacyUnboundMatch = &cfg.Agents[i]
+		}
+	}
+	return legacyUnboundMatch
+}
+
+func legacyBoundTemplateMatchesUnboundAgent(agent *config.Agent, template string) bool {
+	if agent == nil || strings.TrimSpace(agent.BindingName) != "" {
+		return false
+	}
+	dir, local := config.ParseQualifiedName(strings.TrimSpace(template))
+	if strings.TrimSpace(dir) != strings.TrimSpace(agent.Dir) {
+		return false
+	}
+	binding, unbound, ok := strings.Cut(local, ".")
+	if !ok || strings.TrimSpace(binding) == "" {
+		return false
+	}
+	return strings.TrimSpace(unbound) == strings.TrimSpace(agent.Name)
+}
+
+func legacyUnboundTemplateMatchesBoundAgent(agent *config.Agent, template string) bool {
+	if agent == nil || strings.TrimSpace(agent.BindingName) == "" {
+		return false
+	}
+	dir, local := config.ParseQualifiedName(strings.TrimSpace(template))
+	if strings.TrimSpace(dir) != strings.TrimSpace(agent.Dir) {
+		return false
+	}
+	return strings.TrimSpace(local) == strings.TrimSpace(agent.Name)
+}
+
+// NormalizeTemplateIdentity maps a persisted template identity to the
+// matching agent's current canonical qualified name. It resolves through
+// FindAgentByTemplate, so migration-era bound/unbound identity forms normalize
+// to the matching agent's current canonical name.
+// Identities that resolve to no configured agent pass through unchanged.
+func NormalizeTemplateIdentity(cfg *config.City, template string) string {
+	template = strings.TrimSpace(template)
+	if template == "" {
+		return ""
+	}
+	if agent := FindAgentByTemplate(cfg, template); agent != nil {
+		return agent.QualifiedName()
+	}
+	return template
+}
+
+// SameTemplateIdentity reports whether two template identities
+// name the same configured agent after normalization. Distinct configured
+// agents stay distinct: each exact identity normalizes to itself, so a bound
+// agent and a same-named unbound agent never merge while both exist.
+func SameTemplateIdentity(cfg *config.City, a, b string) bool {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	return NormalizeTemplateIdentity(cfg, a) == NormalizeTemplateIdentity(cfg, b)
+}

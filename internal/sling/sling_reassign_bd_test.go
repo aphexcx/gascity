@@ -164,10 +164,57 @@ func TestReassignBdLogKeepsTheValueItClears(t *testing.T) {
 			t.Errorf("bd update %q does not clear %s", written, want)
 		}
 	}
-	const wantLine = ` reassigned by sess-caller; cleared gc.outcome="pass" gc.failure_class="written-later"`
+	const wantLine = ` reassigned by sess-caller; cleared assignee="human" gc.outcome="pass" gc.failure_class="written-later"`
 	if !slices.ContainsFunc(written, func(arg string) bool {
 		return strings.HasPrefix(arg, beadmeta.ReassignLogMetadataKey+"=") && strings.HasSuffix(arg, wantLine)
 	}) {
 		t.Errorf("bd update %q does not log %q in the same command", written, wantLine)
+	}
+}
+
+// The old holder's name goes out in the one guarded bd command that empties the
+// assignee, whether that bd checks the revision or only status and assignee: a
+// refused release logs nothing, and one that lands cannot lose the name.
+func TestReassignBdNamesTheHolderInTheReleasingWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name, help string
+		flags      map[string]string
+	}{
+		{"revision", "--if-revision", map[string]string{"--if-revision": "7", "--assignee": ""}},
+		{"status and assignee", "--if-assignee --if-status", map[string]string{"--if-status": "open", "--if-assignee": "human", "--assignee": ""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := beads.Bead{ID: "bd-42", Status: "open", Assignee: "human", Revision: 7}
+			var updates [][]string
+			store := beads.NewBdStore("/city", func(_, _ string, args ...string) ([]byte, error) {
+				switch {
+				case slices.Contains(args, "--help"):
+					return []byte(tc.help), nil
+				case slices.Contains(args, "show"):
+					return json.Marshal([]beads.Bead{row})
+				case slices.Contains(args, "update"):
+					updates = append(updates, args)
+					return nil, nil
+				}
+				return nil, fmt.Errorf("unexpected bd command: %v", args)
+			})
+			if err := reopenForReassignInStore(store, row.ID, row, "sess-caller"); err != nil {
+				t.Fatal(err)
+			}
+			if len(updates) != 1 {
+				t.Fatalf("bd updates = %q, want one", updates)
+			}
+			for flag, want := range tc.flags {
+				if i := slices.Index(updates[0], flag); i < 0 || i+1 == len(updates[0]) || updates[0][i+1] != want {
+					t.Errorf("bd update %q lacks %s %q", updates[0], flag, want)
+				}
+			}
+			const wantLine = ` reassigned by sess-caller; cleared assignee="human"`
+			if !slices.ContainsFunc(updates[0], func(arg string) bool {
+				return strings.HasPrefix(arg, beadmeta.ReassignLogMetadataKey+"=") && strings.HasSuffix(arg, wantLine)
+			}) {
+				t.Errorf("bd update %q does not log %q", updates[0], wantLine)
+			}
+		})
 	}
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -116,6 +117,11 @@ func collectLiveWorktreeState() liveWorktreeState {
 	return liveWorktreeState{cwds: cwds, scanned: true, source: liveScanSourceProc}
 }
 
+// resolveScannedPath is how the reaper's two bulk scans, discoverWorktreeLiveness
+// and scanBorrowVetoReferences, resolve a path. It is a var so a test can count
+// the paths a scan resolves.
+var resolveScannedPath = pathutil.NormalizePathForCompare
+
 // worktreeIsLive reports whether any live signal sits at or beneath
 // worktreePath: a live process cwd, or a recorded active-session working
 // directory. "At or beneath" means the worktree is protected when a process is
@@ -128,7 +134,7 @@ func collectLiveWorktreeState() liveWorktreeState {
 // false the caller must protect unconditionally and never reach this function
 // for a reap decision.
 func worktreeIsLive(worktreePath string, live liveWorktreeState, sessionDirs []string) (bool, string) {
-	wt := pathutil.NormalizePathForCompare(worktreePath)
+	wt := resolveScannedPath(worktreePath)
 	if wt == "" {
 		return false, ""
 	}
@@ -138,7 +144,7 @@ func worktreeIsLive(worktreePath string, live liveWorktreeState, sessionDirs []s
 		}
 	}
 	for _, dir := range sessionDirs {
-		d := pathutil.NormalizePathForCompare(dir)
+		d := resolveScannedPath(dir)
 		if d == "" {
 			continue
 		}
@@ -235,13 +241,19 @@ type worktreeLiveness struct {
 // exactly as it already must before calling worktreeIsLive directly —
 // discoverWorktreeLiveness does not itself decide what an unknown liveness
 // state should protect.
-func discoverWorktreeLiveness(rigRoot string, live liveWorktreeState, sessionDirs []string) ([]worktreeLiveness, error) {
+//
+// No further worktree is begun once ctx has ended. A scan cut short returns
+// ctx's error and no results.
+func discoverWorktreeLiveness(ctx context.Context, rigRoot string, live liveWorktreeState, sessionDirs []string) ([]worktreeLiveness, error) {
 	worktrees, err := git.New(rigRoot).WorktreeList()
 	if err != nil {
 		return nil, fmt.Errorf("listing worktrees for %s: %w", rigRoot, err)
 	}
 	results := make([]worktreeLiveness, 0, len(worktrees))
 	for _, wt := range worktrees {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		wl := worktreeLiveness{Path: wt.Path, Branch: wt.Branch}
 		if live.scanned {
 			wl.Live, wl.Reason = worktreeIsLive(wt.Path, live, sessionDirs)

@@ -153,6 +153,7 @@ func slingConfirmPreRoute(
 		TargetOverride: target,
 		Force:          opts.Force,
 		Reassign:       opts.Reassign,
+		BeforeRoute:    true,
 	})
 
 	if (preExp.Reason == dispatchReasonNotReady && !opts.Force) ||

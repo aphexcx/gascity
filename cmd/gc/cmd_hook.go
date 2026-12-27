@@ -104,6 +104,10 @@ type hookRunOptions struct {
 	OptionalPack    bool
 }
 
+// optionalPackHookEnv tells the child of gc hook run --optional-pack that its
+// command may be absent. The value is a one-time text that the child prints as
+// soon as it has found the command. Until then a child that ran out of time says
+// nothing about the command, which the city may not have.
 const optionalPackHookEnv = "GC_HOOK_OPTIONAL_PACK"
 
 // optionalPackHookMissing runs in the timed child, after both eager and lazy
@@ -147,8 +151,9 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 	// --inject, nudge drain, mail check — is read-only and unaffected.
 	outputEnd := "\n" + rand.Text() + "\n"
 	cmd.Env = append(os.Environ(), "GC_HOOK_CALLBACK_LANE=1", hookOutputEndEnv+"="+outputEnd)
+	commandFound := "\n" + rand.Text() + "\n"
 	if opts.OptionalPack {
-		cmd.Env = append(cmd.Env, optionalPackHookEnv+"=1")
+		cmd.Env = append(cmd.Env, optionalPackHookEnv+"="+commandFound)
 	}
 	// Read the provider's hook stdin FULLY into a buffer before running the
 	// wrapped command, then hand it that buffer. Forwarding the live stdin
@@ -192,7 +197,8 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 
 	err = cmd.Run()
 	ended()
-	output, complete := cutHookOutput(childOut.Bytes(), outputEnd)
+	output, found := cutHookOutput(childOut.Bytes(), commandFound)
+	output, complete := cutHookOutput(output, outputEnd)
 	// A clean exit wins even if the deadline fired in the same instant: the
 	// child finished and produced complete output, so report success and flush.
 	if err == nil {
@@ -204,10 +210,12 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 		// Timed out: the child was stopped mid-flight, whatever its status says.
 		// Output it had not marked complete may be half a message and is
 		// discarded, and the reader is told so. Complete output is shown, because
-		// the child may already have recorded it as delivered.
-		if complete {
+		// the child may already have recorded it as delivered. An optional command
+		// that was not found in time may not exist, so the reader is not told of it.
+		switch {
+		case complete:
 			_, _ = stdout.Write(output) //nolint:errcheck
-		} else {
+		case found || !opts.OptionalPack:
 			_ = writeHookTimeoutNotice(stdout, args, timeout, payload)
 		}
 		fmt.Fprintf(stderr, "gc hook run: command timed out after %s\n", timeout) //nolint:errcheck
