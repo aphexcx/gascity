@@ -378,12 +378,7 @@ func assertNoManagedClaudeLineTwice(t *testing.T, settings []byte) {
 	t.Helper()
 	seen := map[string]string{}
 	for _, line := range claudeHookLines(t, settings) {
-		command := line.Command
-		// parseManagedGCCommand does not read the template's GC_BIN guard.
-		if rest, guarded := strings.CutPrefix(command, claudeHookPrefix); guarded {
-			command = canonicalGCPathPrefixAppend + rest
-		}
-		_, _, _, args, ok := parseManagedGCCommand(command)
+		_, _, _, args, ok := parseManagedGCCommand(line.Command)
 		if !ok {
 			continue
 		}
