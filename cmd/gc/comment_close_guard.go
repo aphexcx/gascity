@@ -96,6 +96,14 @@ func (l *commentLedger) guardClose(bdArgs, env []string, stderr io.Writer) ([]st
 	return env, refused
 }
 
+// bdIsFrozen reports whether an error is bd's refusal to write while a migration
+// has frozen the ledger.
+func bdIsFrozen(err error) bool {
+	var run *exec.ExitError
+	var probe *bdExitError
+	return (errors.As(err, &run) && run.ExitCode() == bdExitMigrationFrozen) || (errors.As(err, &probe) && probe.code == bdExitMigrationFrozen)
+}
+
 // refuseUnseen refuses the caller's close of one ticket when the caller holds it
 // and has not been shown all of its comments, which it reads only then.
 func (c *commentCaller) refuseUnseen(ticket commentTicket, read func() ([]bdComment, error), wayOn string, stderr io.Writer) bool {
@@ -110,6 +118,9 @@ func (c *commentCaller) refuseUnseen(ticket commentTicket, read func() ([]bdComm
 	if err == nil {
 		comments, err = read()
 	}
+	if bdIsFrozen(err) {
+		return false // bd refuses the close too, with the exit code that says why
+	}
 	if err != nil {
 		printUnverifiedClose(ticket.ID, err, wayOn, stderr)
 		return true
@@ -121,9 +132,8 @@ func (c *commentCaller) refuseUnseen(ticket commentTicket, read func() ([]bdComm
 	}
 	printUnseenComments(ticket.ID, unseen, stderr)
 	if err := ticket.markShown(c.id, comments); err != nil {
-		var exit *exec.ExitError
-		if errors.As(err, &exit) && exit.ExitCode() == bdExitMigrationFrozen {
-			return false // bd refuses the close too, with the exit code that says why
+		if bdIsFrozen(err) {
+			return false
 		}
 		fmt.Fprintf(stderr, "gc bd: could not record that you have been shown them: %s\n%s\n", terminalSafe(err.Error()), wayOn) //nolint:errcheck // best-effort stderr
 	}

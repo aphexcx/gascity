@@ -38,7 +38,7 @@ func bdSelectorsMatchScope(ctx context.Context, run bdWatchRunFunc, scopeRoot st
 	query := func(args []string, result any) error {
 		var out, errOut bytes.Buffer
 		if code := run(ctx, args, &out, &errOut); code != 0 {
-			return fmt.Errorf("bd %s exited %d: %s", args[0], code, strings.TrimSpace(errOut.String()))
+			return &bdExitError{verb: args[0], code: code, stderr: strings.TrimSpace(errOut.String())}
 		}
 		if err := json.Unmarshal(out.Bytes(), result); err != nil {
 			return fmt.Errorf("reading bd %s answer: %w", args[0], err)
@@ -164,6 +164,17 @@ func bdSelectorsMatchScope(ctx context.Context, run bdWatchRunFunc, scopeRoot st
 		}
 	}
 	return configured == selected, nil
+}
+
+// bdExitError is a bd call of gc's own that bd ended with an exit code.
+type bdExitError struct {
+	verb   string
+	code   int
+	stderr string
+}
+
+func (e *bdExitError) Error() string {
+	return fmt.Sprintf("bd %s exited %d: %s", e.verb, e.code, e.stderr)
 }
 
 // bdOwnerLabelGitRoot retains Git-locating variables because bd inherits them

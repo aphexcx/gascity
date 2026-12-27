@@ -64,6 +64,36 @@ func TestCommentCloseGuardLeavesBdsOwnRefusals(t *testing.T) {
 	})
 }
 
+// TestCloseUnderAMigrationFreezeIsBdsToRefuse names the city's own ledger in each
+// way a close can.
+func TestCloseUnderAMigrationFreezeIsBdsToRefuse(t *testing.T) {
+	for name, tc := range map[string]struct {
+		store string
+		flags func(city string) []string
+	}{
+		"--database":        {"proxied", func(string) []string { return []string{"--database", "beads"} }},
+		"--db with a name":  {"proxied", func(string) []string { return []string{"--db", "beads"} }},
+		"--db with a path":  {"proxied", func(city string) []string { return []string{"--db", city + "/.beads"} }},
+		"an embedded store": {"embedded", func(city string) []string { return []string{"--db", city + "/.beads"} }},
+		"no flag":           {"proxied", func(string) []string { return nil }},
+	} {
+		for _, comments := range [][]testFakeComment{nil, {commentBy("t-here", "c-1", "reviewer", "not seen yet")}} {
+			t.Run(fmt.Sprintf("%s, %d unseen", name, len(comments)), func(t *testing.T) {
+				env := setupHandClaimedHere(t, comments...)
+				t.Setenv("BD_TEST_STORE", tc.store)
+				t.Setenv("BD_TEST_FROZEN", "1")
+				code, stderr := env.bdAs(t, "sess-worker", "worker", append(tc.flags(env.cityDir), "close", "t-here")...)
+				if code != 14 || !strings.Contains(stderr, "bd close is blocked by the freeze marker") || strings.Contains(stderr, "could not check") {
+					t.Errorf("exit = %d, stderr = %q; want bd's own refusal and its 14", code, stderr)
+				}
+				if got := env.shownRecord(t, "t-here"); got != "" {
+					t.Errorf("gc.comments_shown = %q after a close bd refused", got)
+				}
+			})
+		}
+	}
+}
+
 // TestCommentNoticeAndGuardUseTheCommandsOwnLedger keeps a ticket where only the
 // command's own environment and database flags reach it.
 func TestCommentNoticeAndGuardUseTheCommandsOwnLedger(t *testing.T) {
