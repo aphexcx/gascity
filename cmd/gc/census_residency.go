@@ -122,6 +122,19 @@ func routedWorkStoreCandidates(
 	return censusLegCandidates(storeref.RoutedWork{}, storeref.PlaneRuntime, cityPath, cfg, leading, rigStores, suspendedRigPaths, style)
 }
 
+// dispatchWorkStoreCandidates resolves the stores the dispatch check scans for
+// routed tickets: Plan(RoutedWork) unnarrowed, the leg set gc ready serves. The
+// work ledger is in it for the reason routedWorkCityDemandLegs gives: a sling
+// routes a ticket that lives there.
+func dispatchWorkStoreCandidates(
+	cityPath string,
+	cfg *config.City,
+	work beads.Store,
+	rigStores map[string]beads.Store,
+) ([]classStoreCandidate, error) {
+	return censusLegCandidates(storeref.RoutedWork{}, storeref.PlaneReconcile, cityPath, cfg, work, rigStores, nil, censusRefScoped)
+}
+
 // routedWorkCityDemandLegs resolves the CITY-SCOPE legs the default pool-demand
 // probe counts a city-scope route over: Plan(RoutedWork) on the reconcile plane
 // — the work ledger, then every relocated class binding — with the rig legs

@@ -870,6 +870,68 @@ echo "bd:$*"
 		}
 	})
 
+	t.Run("bd comments add and close on another city's ticket switch off", func(t *testing.T) {
+		far := setupCommentNoticeCity(t, false, heldTicketState("t-far", commentBy("t-far", "c-1", "reviewer", "switch off unseen comment")))
+		far.ownLedgerFile(t)
+		near := setupSecondCity(t, far)
+		for _, args := range [][]string{{"-C", far.cityDir, "comments", "add", "t-far", "note"}, {"-C", far.cityDir, "close", "t-far"}} {
+			assertSwitchOffBdBytes(t, "sess-near-worker", args, "bd:"+strings.Join(args, " ")+"\n")
+		}
+		if got := far.loadState(t).Beads["t-far"]; got.Status != "closed" || len(near.messageBeads(t))+len(far.messageBeads(t)) != 0 {
+			t.Errorf("the ticket after a switch-off close = %+v, notices = %v and %v", got, near.messageBeads(t), far.messageBeads(t))
+		}
+		for _, env := range []*commentNoticeTestEnv{near, far} {
+			for _, rec := range env.loadState(t).Beads {
+				for _, k := range forbiddenMetaKeys {
+					if v := strings.TrimSpace(rec.Metadata[k]); v != "" {
+						t.Errorf("bead %s gained dispatch metadata %s=%q with switch off", rec.ID, k, v)
+					}
+				}
+			}
+			assertNoDispatchArtifacts(t, env.cityDir, nil, nil)
+			for _, ev := range readCityEventTypes(t, env.cityDir) {
+				if forbiddenEventTypes[ev.Type] {
+					t.Errorf("switch-off emitted forbidden event %q", ev.Type)
+				}
+			}
+		}
+	})
+
+	t.Run("bd close of a molecule's last step switch off", func(t *testing.T) {
+		env := setupCommentNoticeCity(t, false, moleculeState(nil))
+		assertSwitchOffBdBytes(t, "sess-worker", []string{"close", "t-last"}, "bd:close t-last\n")
+		state := env.loadState(t)
+		for _, id := range []string{"t-last", "t-root"} {
+			if rec := state.Beads[id]; rec.Status != "closed" || rec.Metadata["gc.comments_shown"] != "" {
+				t.Errorf("%s after a switch-off close = %+v, want it closed and unmarked", id, rec)
+			}
+		}
+		assertNoDispatchArtifacts(t, env.cityDir, nil, nil)
+	})
+
+	// The one difference the switch-off form may show: the class door does not
+	// load the city's config again.
+	t.Run("bd close of a class-owned ticket switch off", func(t *testing.T) {
+		cityPath, cfg, classStore := classOwnedCloseCity(t, "off")
+		full, prematerialized := loadCityConfigCalls.Load(), loadPrematerializedCityConfigCalls.Load()
+		var stdout, stderr bytes.Buffer
+		code, handled := maybeRouteBdByIDWithConfig(cityPath, cfg, "", []string{"close", "gc-relic7"}, &stdout, &stderr)
+		full, prematerialized = loadCityConfigCalls.Load()-full, loadPrematerializedCityConfigCalls.Load()-prematerialized
+		wantStderr := "gc bd: work-record gate (warn-only): close of gc-relic7: missing gc.work_outcome (want one of shipped|ran|no-op|blocked|abandoned)\n" +
+			"gc bd: served in process from the infra class binding\n"
+		if !handled || code != 0 || stderr.String() != wantStderr {
+			t.Fatalf("close = %d (handled %v), stderr %q; want 0 and %q", code, handled, stderr.String(), wantStderr)
+		}
+		row, err := classStore.Get("gc-relic7")
+		if err != nil || row.Status != "closed" || row.Metadata["gc.comments_shown"] != "" {
+			t.Errorf("the class row = %+v (%v), want it closed and unmarked", row, err)
+		}
+		if full != 0 || prematerialized != 0 {
+			t.Errorf("config loads for one close = %d full and %d prematerialized, want none beside the command's own", full, prematerialized)
+		}
+		assertNoDispatchArtifacts(t, cityPath, nil, nil)
+	})
+
 	t.Run("sling with switch off and no lane groups preserves exact base bytes and errors", func(t *testing.T) {
 		f := setupSlingGroupTestCity(t, false, false, false, "")
 		bead := f.createTask(t, "plain switch-off bead", "open", "", nil)
@@ -913,6 +975,18 @@ echo "bd:$*"
 			}
 		}
 	})
+}
+
+// assertSwitchOffBdBytes runs one gc bd command as a session and compares every
+// byte it prints with bd's own answer.
+func assertSwitchOffBdBytes(t *testing.T, sessionID string, args []string, want string) {
+	t.Helper()
+	t.Setenv("GC_SESSION_ID", sessionID)
+	t.Setenv("BEADS_ACTOR", "worker")
+	var stdout, stderr bytes.Buffer
+	if code := doBd(args, &stdout, &stderr); code != 0 || stdout.String() != want || stderr.Len() != 0 {
+		t.Errorf("switch-off gc bd %q = %d, stdout %q, stderr %q; want 0, %q and nothing", args, code, stdout.String(), stderr.String(), want)
+	}
 }
 
 type dispatchDoctorCountingStore struct {
@@ -988,7 +1062,7 @@ func TestDispatchStatusKeyOffPreservesBaseOutput(t *testing.T) {
 	}
 
 	seedStore := func() beads.Store {
-		return beads.NewMemStoreFrom(0, []beads.Bead{
+		rows := []beads.Bead{
 			{
 				ID:     "t-01",
 				Title:  "dependency blocked work",
@@ -1119,12 +1193,13 @@ func TestDispatchStatusKeyOffPreservesBaseOutput(t *testing.T) {
 			makeDispatchSessionBead("sess-wh-str", "rig/worker-wh-str", "asleep", map[string]string{
 				"wait_hold": "await-human",
 			}),
-		}, nil)
+		}
+		return beads.NewMemStoreFrom(0, rows, inlineDeps(rows))
 	}
 
 	wantKeyOff := strings.Join([]string{
 		"the check is not running (health file missing)",
-		"not slung: t-01 is blocked by t-open-dep (open)",
+		"not claimed after 180 s: t-01 (it is blocked by t-open-dep (open))",
 		"not claimed after 180 s: t-02 (sess-c is asleep; no wake requested)",
 		"not claimed after 180 s: t-03 (sess-c is asleep; no wake requested)",
 		"not claimed after 180 s: t-04 (sess-c is asleep; no wake requested)",
@@ -1137,11 +1212,11 @@ func TestDispatchStatusKeyOffPreservesBaseOutput(t *testing.T) {
 
 	wantKeyOn := strings.Join([]string{
 		"the check is not running (health file missing)",
-		"not slung: t-01 is blocked by t-open-dep (open)",
-		"not slung: t-02 is under hold label hold:external",
-		"not slung: t-03 is deferred until " + deferUntilStr,
-		"not slung: t-04 is deferred until " + deferUntilStr,
-		"holder_gone: t-06 in progress under sess-named (not live) after 180 s",
+		"not claimed after 180 s: t-01 (it is blocked by t-open-dep (open))",
+		"not claimed after 180 s: t-02 (it is under hold label hold:external)",
+		"not claimed after 180 s: t-03 (it is deferred until " + deferUntilStr + ")",
+		"not claimed after 180 s: t-04 (it is deferred until " + deferUntilStr + ")",
+		"holder_gone: t-06 in progress under sess-named (live, but its record names no claim) after 180 s",
 		"queued: t-07 on rig/worker-susp (sess-susp is held (suspended))",
 		"queued: t-08 on rig/worker-quar (sess-quar is held (quarantined))",
 		"queued: t-09 on rig/worker-wh-bool (sess-wh-bool is held (wait-hold))",
@@ -1227,8 +1302,8 @@ func TestDispatchStatusKeyOffPreservesBaseOutput(t *testing.T) {
 			status     string
 			wantOnLine string
 		}{
-			{id: "t-blk-st", status: "blocked", wantOnLine: "not slung: t-blk-st is blocked"},
-			{id: "t-def-st", status: "deferred", wantOnLine: "not slung: t-def-st is deferred"},
+			{id: "t-blk-st", status: "blocked", wantOnLine: "not claimed after 180 s: t-blk-st (it is blocked)"},
+			{id: "t-def-st", status: "deferred", wantOnLine: "not claimed after 180 s: t-def-st (it is deferred)"},
 		} {
 			ticket := beads.Bead{
 				ID:     sc.id,
