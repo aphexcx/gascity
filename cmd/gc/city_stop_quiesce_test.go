@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -20,6 +21,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/convergence"
 	"github.com/gastownhall/gascity/internal/coordclass"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/executionevent"
@@ -974,8 +976,8 @@ func TestCityStopLeavesTheWispCleanup(t *testing.T) {
 				if gone && lateCalls != 0 {
 					t.Errorf("the cleanup asked a store that was gone %d more times, want 0", lateCalls)
 				}
-				if !stoppedPhases(t, cr)["wisp_gc"] {
-					t.Error("the tick's trace has the cleanup as a whole pass")
+				if got, want := passEnds(t, cr)["wisp_gc"], (passEnd{true, TraceOutcomePartial}); got != want {
+					t.Errorf("the tick's trace has the cleanup end as %+v, want %+v", got, want)
 				}
 				if !strings.Contains(logged.String(), "ordered to stop") {
 					t.Errorf("the cleanup did not say that the stop cut its counts short; it logged:\n%s", logged.String())
@@ -985,9 +987,218 @@ func TestCityStopLeavesTheWispCleanup(t *testing.T) {
 	}
 }
 
-// stoppedPhases reads back the trace of cr's tick and returns, by name, the
-// phases at whose end the city had been ordered to stop.
-func stoppedPhases(t *testing.T, cr *CityRuntime) map[string]bool {
+// dueConvergenceLoop is an active convergence loop in its first iteration whose
+// wisp has closed and whose gate condition would pass, with that wisp. Both are
+// old enough for the wisp cleanup to collect the wisp.
+func dueConvergenceLoop(t *testing.T, id, maxIterations, gateMode string) (loop, wisp beads.Bead) {
+	t.Helper()
+	condition := filepath.Join(t.TempDir(), "condition.sh")
+	if err := os.WriteFile(condition, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("writing the gate condition: %v", err)
+	}
+	aged := time.Now().Add(-stopLoopCleanupTTL - time.Hour)
+	wisp = makeGCBeadWithMetadata(id+"-wisp", aged, "closed", "task", map[string]string{
+		beadmeta.KindMetadataKey: beadmeta.KindWisp,
+		"idempotency_key":        convergence.IdempotencyKey(id, 1),
+	})
+	wisp.ParentID = id
+	loop = makeGCBeadWithMetadata(id, aged, "open", "convergence", map[string]string{
+		convergence.FieldState:            convergence.StateActive,
+		convergence.FieldIteration:        "1",
+		convergence.FieldMaxIterations:    maxIterations,
+		convergence.FieldFormula:          "test-formula",
+		convergence.FieldTarget:           "test-agent",
+		convergence.FieldGateMode:         gateMode,
+		convergence.FieldGateCondition:    condition,
+		convergence.FieldActiveWisp:       wisp.ID,
+		convergence.FieldAgentVerdict:     convergence.VerdictApprove,
+		convergence.FieldAgentVerdictWisp: wisp.ID,
+	})
+	return loop, wisp
+}
+
+// useConvergenceStore gives cr's city store as its city convergence scope.
+func useConvergenceStore(t *testing.T, cr *CityRuntime, store beads.Store) {
+	t.Helper()
+	cr.standaloneCityStore = store
+	cr.convScopes[""] = cr.newConvergenceScope("", store, cr.cityPath, []string{sharedTestFormulaDir}, false)
+	if err := hqScope(t, cr).adapter.populateIndex(); err != nil {
+		t.Fatalf("populateIndex: %v", err)
+	}
+}
+
+// judgedAs returns a convergence loop's status and the reason it ended for.
+func judgedAs(t *testing.T, store beads.Store, id string) string {
+	t.Helper()
+	loop, err := store.Get(id)
+	if err != nil {
+		t.Fatalf("reading the loop: %v", err)
+	}
+	return strings.TrimSpace(loop.Status + " " + loop.Metadata[convergence.FieldTerminalReason])
+}
+
+// TestStoppedCityJudgesNoConvergenceRoot is a city ordered to stop in a step of
+// its tick before the convergence step, with a convergence loop that is due.
+// That tick leaves the loop as it was: a condition cannot run once the city's
+// context has ended, and the failure to run it would be stored as its answer.
+// The city's next run judges the loop, which then ends as approved.
+func TestStoppedCityJudgesNoConvergenceRoot(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		maxIterations string
+		gateMode      string
+		stopIn        string
+	}{
+		{"in the cleanup, at the last iteration", "1", convergence.GateModeCondition, "cleanup"},
+		{"in the cleanup, below the last iteration", "2", convergence.GateModeHybrid, "cleanup"},
+		{"before a cleanup that is not due", "1", convergence.GateModeCondition, "demand build"},
+		{"in a queued command", "1", convergence.GateModeCondition, "command"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(fsPressureThresholdEnv, "100")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			loop, wisp := dueConvergenceLoop(t, "gc-loop", tc.maxIterations, tc.gateMode)
+			before := maps.Clone(loop.Metadata)
+			backing := beads.NewMemStoreFrom(0, []beads.Bead{loop, wisp}, nil)
+
+			cr, _ := setupConvergenceRuntime(t)
+			cr.trace = newSessionReconcilerTracer(cr.cityPath, cr.cityName, io.Discard)
+			store := newStopLoopStore(backing, "Get", wisp.ID, false, cancel)
+			var wantCleanup passEnd // the zero value: the tick had none
+			switch tc.stopIn {
+			case "cleanup":
+				cr.wg = newWispGC(time.Hour, stopLoopCleanupTTL, 0)
+				wantCleanup = passEnd{true, TraceOutcomePartial}
+			case "demand build":
+				store.op = "" // the stop is ordered here, by no read
+				cr.buildFn = func(*config.City, runtime.Provider, beads.Store) DesiredStateResult {
+					store.order()
+					return DesiredStateResult{}
+				}
+			case "command":
+				const other = "gc-other"
+				store.prefix = other
+				cr.convergenceReqCh <- convergenceRequest{Command: "approve", BeadID: other, replyCh: make(chan convergenceReply, 1)}
+			}
+			useConvergenceStore(t, cr, store)
+
+			tickOnce(ctx, cr)
+
+			ends := passEnds(t, cr)
+			if got := ends["wisp_gc"]; ctx.Err() == nil || got != wantCleanup {
+				t.Fatalf("the stop (%v) found the cleanup at %+v, want %+v", ctx.Err(), got, wantCleanup)
+			}
+			if _, begun := ends["process_convergence_requests"]; begun != (tc.stopIn == "command") {
+				t.Errorf("the tick took up queued commands: %t, want %t", begun, !begun)
+			}
+			if _, begun := ends["convergence_tick"]; begun {
+				t.Error("the stopped tick began its convergence step")
+			}
+			after, err := backing.Get(loop.ID)
+			if err != nil {
+				t.Fatalf("reading the loop: %v", err)
+			}
+			if after.Status != "open" || !maps.Equal(after.Metadata, before) {
+				t.Errorf("the stopped tick judged the loop:\n got %s %v\nwant open %v", after.Status, after.Metadata, before)
+			}
+			if _, err := backing.Get(wisp.ID); err != nil {
+				t.Errorf("the loop's wisp after the stopped tick: %v", err)
+			}
+
+			next, _ := setupConvergenceRuntime(t)
+			useConvergenceStore(t, next, backing)
+			next.convergenceStartupReconcile(t.Context())
+			if got, want := judgedAs(t, backing, loop.ID), "closed "+convergence.TerminalApproved; got != want {
+				t.Errorf("the next run left the loop %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// TestCityStopLeavesTheConvergenceStep is a stop inside the convergence step,
+// with several loops due. It comes when the first one's condition has passed.
+// That loop ends as approved, and the tick judges no further one. After a
+// config reload the step reconciles the scope's loops in one pass first, and a
+// pass that the stop cut short leaves the scope marked for another.
+func TestCityStopLeavesTheConvergenceStep(t *testing.T) {
+	for _, reloaded := range []bool{false, true} {
+		t.Run(fmt.Sprintf("after a config reload=%t", reloaded), func(t *testing.T) {
+			t.Setenv(fsPressureThresholdEnv, "100")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ids := []string{"gc-loop-1", "gc-loop-2", "gc-loop-3"}
+			var seed []beads.Bead
+			for _, id := range ids {
+				loop, wisp := dueConvergenceLoop(t, id, "1", convergence.GateModeCondition)
+				seed = append(seed, loop, wisp)
+			}
+			store := beads.NewMemStoreFrom(0, seed, nil)
+			cr, _ := setupConvergenceRuntime(t)
+			cr.rec = recorderFunc(func(e events.Event) {
+				if e.Type == convergence.EventTerminated {
+					cancel()
+				}
+			})
+			useConvergenceStore(t, cr, store)
+			hqScope(t, cr).needsStartupReconcile = reloaded
+
+			tickOnce(ctx, cr)
+
+			got := make(map[string]int)
+			for _, id := range ids {
+				got[judgedAs(t, store, id)]++
+			}
+			want := map[string]int{"closed " + convergence.TerminalApproved: 1, "open": len(ids) - 1}
+			if !maps.Equal(got, want) {
+				t.Errorf("the stopped tick left the loops %v, want %v", got, want)
+			}
+			if marked := hqScope(t, cr).needsStartupReconcile; marked != reloaded {
+				t.Errorf("the scope is marked for its reconcile: %t, want %t", marked, reloaded)
+			}
+		})
+	}
+}
+
+// TestCityStopInTheCleanupsLastTicket is a stop that leaves the cleanup nothing
+// to skip: the pass ran whole, and the log and the tick's trace say so.
+func TestCityStopInTheCleanupsLastTicket(t *testing.T) {
+	t.Setenv(fsPressureThresholdEnv, "100")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	readMail := makeGCMessageWisp("read-mail", time.Now().Add(-stopLoopCleanupTTL-time.Hour), map[string]string{mail.ReadMetadataKey: "true"})
+	store := newStopLoopStore(beads.NewMemStoreFrom(0, []beads.Bead{readMail}, nil), "Delete", readMail.ID, false, cancel)
+	cr := newReapTickRuntime(t.TempDir(), &config.City{}, beads.NewMemStore(), io.Discard)
+	cr.standaloneCityStore = store
+	cr.wg = newWispGC(time.Hour, stopLoopCleanupTTL, stopLoopCleanupTTL)
+	cr.trace = newSessionReconcilerTracer(cr.cityPath, cr.cityName, io.Discard)
+	var logged bytes.Buffer
+	prevLog := log.Writer()
+	log.SetOutput(&logged)
+	defer log.SetOutput(prevLog)
+
+	tickOnce(ctx, cr)
+	log.SetOutput(prevLog)
+
+	if handled, _ := store.counts(); handled != 1 {
+		t.Fatalf("the cleanup deleted %d messages, want 1", handled)
+	}
+	if got, want := passEnds(t, cr)["wisp_gc"], (passEnd{true, TraceOutcomeComplete}); got != want {
+		t.Errorf("the tick's trace has the cleanup end as %+v, want %+v", got, want)
+	}
+	if strings.Contains(logged.String(), "ordered to stop") {
+		t.Errorf("a cleanup that ran whole says that the stop cut its counts short:\n%s", logged.String())
+	}
+}
+
+// passEnd is how the trace says that a pass of the tick ended.
+type passEnd struct {
+	stopped bool             // the city had been ordered to stop by then
+	outcome TraceOutcomeCode // whether that cut the pass itself short
+}
+
+// passEnds reads back the trace of cr's tick and returns its passes by name.
+func passEnds(t *testing.T, cr *CityRuntime) map[string]passEnd {
 	t.Helper()
 	if err := cr.trace.Close(); err != nil {
 		t.Fatalf("closing the trace: %v", err)
@@ -996,13 +1207,13 @@ func stoppedPhases(t *testing.T, cr *CityRuntime) map[string]bool {
 	if err != nil {
 		t.Fatalf("reading the trace: %v", err)
 	}
-	stopped := make(map[string]bool)
+	ends := make(map[string]passEnd)
 	for _, r := range records {
-		if name, ok := r.Fields["operation_name"].(string); ok && r.Fields["stopped"] == true {
-			stopped[name] = true
+		if name, ok := r.Fields["operation_name"].(string); ok {
+			ends[name] = passEnd{r.Fields["stopped"] == true, r.OutcomeCode}
 		}
 	}
-	return stopped
+	return ends
 }
 
 // TestCityStopLeavesTheSessionPurge is the cleanup's one loop over a store of
@@ -1109,12 +1320,14 @@ func TestCityStopLeavesTheWorktreeReaper(t *testing.T) {
 		gone        bool
 		wantReads   int
 		wantRemoved int
+		wantWhole   bool
 	}{
 		{name: "reading a ticket", worktrees: worktrees, op: "Get", prefix: "ga-stop", wantReads: 1},
 		{name: "reading a ticket, store gone", worktrees: worktrees, op: "Get", prefix: "ga-stop", gone: true, wantReads: 1},
 		{name: "reading the last ticket", worktrees: 1, op: "Get", prefix: "ga-stop", wantReads: 1},
 		{name: "looking for borrowers, store gone", worktrees: worktrees, op: "List", gone: true, wantReads: worktrees},
 		{name: "removing a worktree", worktrees: worktrees, wantReads: worktrees, wantRemoved: 1},
+		{name: "removing the last worktree", worktrees: 1, wantReads: 1, wantRemoved: 1, wantWhole: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
@@ -1164,8 +1377,105 @@ func TestCityStopLeavesTheWorktreeReaper(t *testing.T) {
 			if strings.Contains(stderr.String(), "protecting") {
 				t.Errorf("the reaper reported worktrees it had not judged when the stop came:\n%s", stderr.String())
 			}
-			if !stoppedPhases(t, cr)["reap_closed_bead_worktrees"] {
-				t.Error("the tick's trace has the reaper as a whole pass")
+			ends := passEnds(t, cr)
+			want := passEnd{true, TraceOutcomePartial}
+			if tc.wantWhole {
+				want.outcome = TraceOutcomeComplete
+			}
+			if got := ends["reap_closed_bead_worktrees"]; got != want {
+				t.Errorf("the tick's trace has the reaper end as %+v, want %+v", got, want)
+			}
+			// The agent-home cleanup comes next and begins nothing.
+			if got, want := ends["cleanup_agent_home_worktrees"], (passEnd{true, TraceOutcomeCanceled}); got != want {
+				t.Errorf("the tick's trace has the agent-home cleanup end as %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+// TestCityStopLeavesTheReapersScans is a city ordered to stop inside one of the
+// reaper's two bulk scans. The scan resolves no further path, and the reaper
+// decides nothing from the part it had read.
+func TestCityStopLeavesTheReapersScans(t *testing.T) {
+	const worktrees, tickets = 3, 3
+	const liveness = 1 + worktrees // the rig's main checkout is scanned too
+	for _, tc := range []struct {
+		name        string
+		stopAt      int // the resolved path the stop lands in; 0 for none
+		wantRemoved int
+	}{
+		{name: "no stop", wantRemoved: worktrees},
+		{name: "looking for live worktrees", stopAt: 1},
+		{name: "resolving the candidates", stopAt: liveness + 1},
+		{name: "looking for borrowers", stopAt: liveness + worktrees + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			cityPath, rigRoot := initReapRig(t)
+			var seed []beads.Bead
+			var paths []string
+			for i := 1; i <= worktrees; i++ {
+				id := fmt.Sprintf("ga-stop%02d", i)
+				seed = append(seed, beads.Bead{ID: id, Status: "closed"})
+				paths = append(paths, addClosedWorktree(t, rigRoot, cityPath, "builder", id))
+			}
+			for i := 1; i <= tickets; i++ {
+				seed = append(seed, beads.Bead{ID: fmt.Sprintf("ga-open%02d", i), Status: "open", Metadata: map[string]string{
+					beadmeta.WorkDirMetadataKey: filepath.Join(rigRoot, fmt.Sprintf("elsewhere-%02d", i)),
+				}})
+			}
+			t.Setenv(fsPressureThresholdEnv, "100")
+			injectLiveness(t, liveWorktreeState{scanned: true})
+			resolved := 0
+			prev := resolveScannedPath
+			resolveScannedPath = func(path string) string {
+				if resolved++; resolved == tc.stopAt {
+					cancel()
+				}
+				return prev(path)
+			}
+			t.Cleanup(func() { resolveScannedPath = prev })
+
+			cfg := reapTestConfig(rigRoot)
+			enabled := true
+			cfg.Daemon = config.DaemonConfig{AutoReapClosedBeadWorktrees: &enabled}
+			var stderr bytes.Buffer
+			cr := newReapTickRuntime(cityPath, cfg, beads.NewMemStoreFrom(1, seed, nil), &stderr)
+			cr.trace = newSessionReconcilerTracer(cityPath, cr.cityName, io.Discard)
+			skipped := 0
+			cr.rec = recorderFunc(func(e events.Event) {
+				if e.Type == events.BeadWorktreeReapSkipped {
+					skipped++
+				}
+			})
+
+			tickOnce(ctx, cr)
+
+			wantResolved, wantEnd := tc.stopAt, passEnd{true, TraceOutcomePartial}
+			if tc.stopAt == 0 {
+				wantResolved, wantEnd = liveness+worktrees+tickets, passEnd{false, TraceOutcomeComplete}
+			}
+			if resolved != wantResolved {
+				t.Errorf("the scans resolved %d paths, want %d (none after the stop)", resolved, wantResolved)
+			}
+			removed := 0
+			for _, path := range paths {
+				if _, err := os.Stat(path); os.IsNotExist(err) {
+					removed++
+				}
+			}
+			if removed != tc.wantRemoved {
+				t.Errorf("the reaper removed %d worktrees, want %d", removed, tc.wantRemoved)
+			}
+			if skipped != 0 {
+				t.Errorf("the reaper reported %d worktrees as protected, want none", skipped)
+			}
+			if tc.stopAt != 0 && strings.Contains(stderr.String(), "reapClosedBeadWorktrees") {
+				t.Errorf("the reaper has something to say about a scan the stop cut short:\n%s", stderr.String())
+			}
+			if got := passEnds(t, cr)["reap_closed_bead_worktrees"]; got != wantEnd {
+				t.Errorf("the tick's trace has the reaper end as %+v, want %+v", got, wantEnd)
 			}
 		})
 	}
@@ -1247,9 +1557,12 @@ func TestCityStopLeavesTheAgentHomeCleanup(t *testing.T) {
 	if reset != 1 {
 		t.Errorf("the cleanup reset %d of %d agent homes, want 1 (the one in hand at the stop)", reset, len(homes))
 	}
-	stopped := stoppedPhases(t, cr)
-	if stopped["reap_closed_bead_worktrees"] || !stopped["cleanup_agent_home_worktrees"] {
-		t.Errorf("the tick's trace has %v cut short, want the agent-home cleanup and not the reaper before it", stopped)
+	ends := passEnds(t, cr)
+	if got, want := ends["reap_closed_bead_worktrees"], (passEnd{false, TraceOutcomeComplete}); got != want {
+		t.Errorf("the tick's trace has the reaper before the stop end as %+v, want %+v", got, want)
+	}
+	if got, want := ends["cleanup_agent_home_worktrees"], (passEnd{true, TraceOutcomePartial}); got != want {
+		t.Errorf("the tick's trace has the agent-home cleanup end as %+v, want %+v", got, want)
 	}
 }
 

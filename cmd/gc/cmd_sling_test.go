@@ -7639,37 +7639,182 @@ func TestDoSlingBatchAllIdempotent(t *testing.T) {
 	}
 }
 
-// The preview of --reassign on a routed ticket says what the real run does: it
-// releases the ticket and routes it again. A formula-backed route still skips.
-func TestDryRunReassignOfARoutedTicket(t *testing.T) {
+// The preview of --reassign says what the real run does with the released ticket: a
+// plain route is written again; on a formula-backed one a routed ticket keeps its
+// molecule and any other ticket gets the formula.
+func TestDryRunReassign(t *testing.T) {
 	formula := "code-review"
+	const released = "--reassign would release BL-9 and clear the ended run's record"
 	for _, tc := range []struct {
-		name    string
-		formula *string
-		want    string
-		not     string
+		name     string
+		formula  *string
+		route    string
+		assignee string
+		molecule bool
+		force    bool
+		on       string
+		want     []string
+		not      []string
 	}{
-		{name: "plain", not: "idempotent", want: "--reassign would release it, clear the ended run's record and route it again."},
-		{name: "formula-backed", formula: &formula, want: "sling would skip routing (exit 0)"},
+		{
+			name: "plain", route: "worker",
+			want: []string{released + ", then route it."}, not: []string{"idempotent", "skip"},
+		},
+		{
+			name: "plain, held by another agent", assignee: "mayor",
+			want: []string{released + ", then route it."}, not: []string{"skip"},
+		},
+		{
+			name: "formula-backed, no molecule", formula: &formula, route: "worker",
+			want: []string{released + ", then attach the formula.", "Would run: gc formula cook code-review --attach BL-9"}, not: []string{"skip"},
+		},
+		{
+			name: "formula-backed, no molecule, held by the lane itself", formula: &formula, route: "worker", assignee: "worker",
+			want: []string{released + ", then attach the formula.", "Would run: gc formula cook code-review --attach BL-9"}, not: []string{"skip"},
+		},
+		{
+			name: "formula-backed, molecule attached", formula: &formula, route: "worker", molecule: true,
+			want: []string{released + ", then wake the controller.", "It stays routed to worker and keeps its molecule."}, not: []string{"Would run", "Route command"},
+		},
+		{
+			name: "formula-backed, molecule attached, held by another agent", formula: &formula, route: "worker", assignee: "mayor", molecule: true,
+			want: []string{released + ", then wake the controller.", "It stays routed to worker and keeps its molecule."}, not: []string{"Would run", "Route command"},
+		},
+		{
+			name: "formula-backed, molecule attached, forced", formula: &formula, route: "worker", molecule: true, force: true,
+			want: []string{released + ", then attach the formula.", "Pre-check: BL-9's attached molecule MOL-9 will be closed first."}, not: []string{"keeps its molecule"},
+		},
+		{
+			name: "formula-backed, another lane's molecule", formula: &formula, route: "elsewhere", assignee: "mayor", molecule: true,
+			want: []string{released + ", then attach the formula.", "Pre-check: BL-9's attached molecule MOL-9 will be closed first."}, not: []string{"skip"},
+		},
+		{
+			name: "explicit formula, another lane's molecule", on: formula, route: "elsewhere", assignee: "mayor", molecule: true,
+			want: []string{released + ", then attach the formula.", "Pre-check: BL-9's attached molecule MOL-9 will be closed first."}, not: []string{"skip"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}}
 			deps, stdout, stderr := testDeps(cfg, runtime.NewFake(), newFakeRunner().run)
-			deps.Store = beads.NewMemStoreFrom(0, []beads.Bead{
-				{ID: "BL-9", Title: "work", Type: "task", Status: "open", Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "worker"}},
-			}, nil)
+			rows := []beads.Bead{
+				{ID: "BL-9", Title: "work", Type: "task", Status: "open", Assignee: tc.assignee, Metadata: map[string]string{beadmeta.RoutedToMetadataKey: tc.route}},
+			}
+			var edges []beads.Dep
+			if tc.molecule {
+				rows = append(rows, beads.Bead{ID: "MOL-9", Title: "molecule", Type: "molecule", Status: "open", ParentID: "BL-9"})
+				edges = append(edges, beads.Dep{IssueID: "MOL-9", DependsOnID: "BL-9", Type: "parent-child"})
+			}
+			deps.Store = beads.NewMemStoreFrom(0, rows, edges)
 			opts := testOpts(config.Agent{Name: "worker", MaxActiveSessions: intPtr(1), DefaultSlingFormula: tc.formula}, "BL-9")
 			opts.NoConvoy = true
 			opts.Reassign = true
+			opts.Force = tc.force
+			opts.OnFormula = tc.on
 			opts.DryRun = true
 			if code := doSling(opts, deps, deps.Store, stdout, stderr); code != 0 {
 				t.Fatalf("doSling = %d; stderr=%q", code, stderr.String())
 			}
-			if !strings.Contains(stdout.String(), tc.want) || (tc.not != "" && strings.Contains(stdout.String(), tc.not)) {
-				t.Fatalf("preview = %q, want %q and never %q", stdout.String(), tc.want, tc.not)
+			for _, want := range append(tc.want, "No side effects executed (--dry-run).") {
+				if !strings.Contains(stdout.String(), want) {
+					t.Errorf("preview = %q, want %q", stdout.String(), want)
+				}
+			}
+			for _, not := range tc.not {
+				if strings.Contains(stdout.String()+stderr.String(), not) {
+					t.Errorf("preview = %q, stderr = %q, want no %q", stdout.String(), stderr.String(), not)
+				}
 			}
 		})
 	}
+}
+
+// The real run refuses a ticket in progress, so the preview must not promise a release.
+func TestDryRunReassignOfATicketInProgressIsRefused(t *testing.T) {
+	cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}}
+	for _, mode := range []string{"real run", "dry run", "dry run, JSON"} {
+		deps, stdout, stderr := testDeps(cfg, runtime.NewFake(), newFakeRunner().run)
+		deps.Store = beads.NewMemStoreFrom(0, []beads.Bead{
+			{ID: "BL-9", Title: "work", Type: "task", Status: "in_progress", Assignee: "mayor"},
+		}, nil)
+		opts := testOpts(config.Agent{Name: "worker", MaxActiveSessions: intPtr(1)}, "BL-9")
+		opts.NoConvoy = true
+		opts.Reassign = true
+		opts.DryRun = mode != "real run"
+		code := doSlingBatchWithJSON(opts, deps, deps.Store, mode == "dry run, JSON", stdout, stdout, stderr)
+		if want := `bead BL-9 is in_progress and assigned to "mayor"; release the active claim before reassignment`; code != 1 || !strings.Contains(stderr.String(), want) {
+			t.Errorf("%s: exit %d, stderr %q; want 1 and %q", mode, code, stderr.String(), want)
+		}
+	}
+}
+
+// The convoy's preview judges each child the same way.
+func TestDryRunBatchReassignOfAnAttachedChild(t *testing.T) {
+	formula := "code-review"
+	cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}}
+	deps, stdout, stderr := testDeps(cfg, runtime.NewFake(), newFakeRunner().run)
+	routed := map[string]string{beadmeta.RoutedToMetadataKey: "worker"}
+	store := beads.NewMemStoreFrom(0, []beads.Bead{
+		{ID: "CVY-9", Title: "convoy", Type: "convoy", Status: "open"},
+		{ID: "BL-1", Title: "attached", Type: "task", Status: "open", Assignee: "mayor", ParentID: "CVY-9", Metadata: routed},
+		{ID: "MOL-1", Title: "molecule", Type: "molecule", Status: "open", ParentID: "BL-1"},
+		{ID: "BL-2", Title: "bare", Type: "task", Status: "open", ParentID: "CVY-9", Metadata: routed},
+	}, []beads.Dep{
+		{IssueID: "BL-1", DependsOnID: "CVY-9", Type: "parent-child"},
+		{IssueID: "MOL-1", DependsOnID: "BL-1", Type: "parent-child"},
+		{IssueID: "BL-2", DependsOnID: "CVY-9", Type: "parent-child"},
+	})
+	deps.Store = store
+	opts := testOpts(config.Agent{Name: "worker", MaxActiveSessions: intPtr(1), DefaultSlingFormula: &formula}, "CVY-9")
+	opts.Reassign = true
+	opts.DryRun = true
+	if code := doSlingBatch(opts, deps, store, stdout, stderr); code != 0 {
+		t.Fatalf("doSlingBatch = %d; stderr=%q", code, stderr.String())
+	}
+	for _, want := range []string{
+		"BL-1 — \"attached\" (open) → would release (its route and molecule stay)",
+		"BL-2 — \"bare\" (open) → would route + attach wisp",
+		"gc formula cook code-review --attach BL-2",
+		"bd update 'BL-2' ",
+	} {
+		if !strings.Contains(stdout.String(), want) {
+			t.Errorf("preview = %q, want %q", stdout.String(), want)
+		}
+	}
+	for _, not := range []string{"--attach BL-1", "bd update 'BL-1' "} {
+		if strings.Contains(stdout.String(), not) {
+			t.Errorf("preview = %q, want no command for the child that is only released: %q", stdout.String(), not)
+		}
+	}
+}
+
+// A sling that fails after its --reassign released the ticket says so: the ticket is
+// nobody's now, which the failure alone does not tell.
+func TestSlingSaysTheTicketWasReleasedWhenTheRouteFails(t *testing.T) {
+	cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}}
+	deps, stdout, stderr := testDeps(cfg, runtime.NewFake(), newFakeRunner().run)
+	deps.Store = routeRefusingStore{beads.NewMemStoreFrom(0, []beads.Bead{
+		{ID: "BL-9", Title: "work", Type: "task", Status: "open", Assignee: "mayor"},
+	}, nil)}
+	opts := testOpts(config.Agent{Name: "worker", MaxActiveSessions: intPtr(1)}, "BL-9")
+	opts.NoConvoy = true
+	opts.Reassign = true
+
+	if code := doSling(opts, deps, deps.Store, stdout, stderr); code != 1 {
+		t.Fatalf("doSling = %d, want 1; stdout=%q", code, stdout.String())
+	}
+	if want := "BL-9 was released by --reassign, but its sling failed: sling it again, or nobody may pick it up\n"; strings.Count(stderr.String(), want) != 1 {
+		t.Fatalf("stderr = %q, want %q once", stderr.String(), want)
+	}
+}
+
+// routeRefusingStore takes every write but the route's.
+type routeRefusingStore struct{ *beads.MemStore }
+
+func (s routeRefusingStore) SetMetadata(id, key, value string) error {
+	if key == beadmeta.RoutedToMetadataKey {
+		return errors.New("store contention")
+	}
+	return s.MemStore.SetMetadata(id, key, value)
 }
 
 func TestDryRunIdempotentBead(t *testing.T) {

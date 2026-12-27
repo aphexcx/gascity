@@ -1208,3 +1208,165 @@ func TestIsComputeTerminalState(t *testing.T) {
 		}
 	}
 }
+
+// The usage pass works from rows loaded earlier in the tick. A nudge or message
+// delivered in between records the same invocations and moves the session's
+// cursor in the store. It can come from another gc process, whose write the
+// controller's cache has not seen. So the pass must ask the store itself for the
+// cursor before it records, and only for a session with something to record.
+func TestEmitDueComputeFactsCountsInvocationsOnceWhenTheCursorMovesAfterTheSnapshot(t *testing.T) {
+	for _, state := range []string{"active", "asleep"} {
+		t.Run(state, func(t *testing.T) {
+			workDir, codexRoot := t.TempDir(), t.TempDir()
+			start := liveSweepStart()
+			meta := liveCodexSessionMeta(start, workDir, codexSweepSessionKey)
+			meta["state"] = state
+			if state == "asleep" {
+				meta["slept_at"] = start.Add(time.Minute).Format(time.RFC3339)
+			}
+			h := newLiveSweepHarness(t, codexRoot, meta)
+			counter := &getCountingStore{Store: h.store}
+			cache := beads.NewCachingStore(counter, nil)
+			if err := cache.Prime(t.Context()); err != nil {
+				t.Fatalf("Prime: %v", err)
+			}
+			h.cr.cs.cityBeadStore = cache
+
+			snap, err := loadSessionBeadSnapshot(cache)
+			if err != nil {
+				t.Fatalf("loadSessionBeadSnapshot: %v", err)
+			}
+			rows := snap.OpenForReconcile()
+
+			// Another process recorded the first two invocations. A third follows.
+			if err := h.store.SetMetadata(h.beadID, session.MetadataKeyInvocationUsageCursor, "total:450"); err != nil {
+				t.Fatal(err)
+			}
+			writeCodexRolloutForSweepAt(t, codexRoot, start, workDir, codexSweepSessionKey, [][3]int{
+				{150, 100, 50},
+				{450, 200, 100},
+				{750, 300, 150},
+			})
+			h.cr.emitDueComputeFactsFromReconcileRows(context.Background(), rows, false)
+
+			facts, _, err := usage.ReadFacts(h.sinkPath)
+			if err != nil {
+				t.Fatalf("ReadFacts: %v", err)
+			}
+			if got := kindCount(facts, usage.KindModel); got != 1 {
+				t.Fatalf("model facts = %d, want 1 (the nudge already recorded the other two): %+v", got, facts)
+			}
+			if got := h.cursor(t); got != "total:750" {
+				t.Fatalf("invocation_usage_cursor = %q, want total:750", got)
+			}
+
+			// A pass with nothing left to record reads no session. It runs without
+			// the cache, which reads a row again after each marker write.
+			h.cr.cs.cityBeadStore = counter
+			for _, marker := range []string{usageModelSweptAtKey, usageComputeEmittedAtKey} {
+				if err := h.store.SetMetadata(h.beadID, marker, ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if snap, err = loadSessionBeadSnapshot(h.store); err != nil {
+				t.Fatalf("loadSessionBeadSnapshot (second pass): %v", err)
+			}
+			h.expireSweepThrottle()
+			counter.reset()
+			h.cr.emitDueComputeFactsFromReconcileRows(context.Background(), snap.OpenForReconcile(), false)
+			if got := counter.count(); got != 0 {
+				t.Errorf("a pass with nothing to record issued %d store.Get calls, want 0", got)
+			}
+			if got := rawSinkModelFactCount(t, h.sinkPath); got != 1 {
+				t.Errorf("raw model facts after the second pass = %d, want 1", got)
+			}
+		})
+	}
+}
+
+func TestEmitDueComputeFactsDoesNotCallStoreGetPerSession(t *testing.T) {
+	cityPath := t.TempDir()
+	codexRoot := t.TempDir()
+	sinkPath := filepath.Join(cityPath, ".gc", "usage.jsonl")
+	base := beads.NewMemStore()
+	start := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Second)
+	slept := start.Add(60 * time.Second)
+
+	// Seed 5 awake (live) sessions and 5 terminal (asleep) sessions due for
+	// compute facts, all loaded in one tick snapshot.
+	for i := 0; i < 5; i++ {
+		if _, err := base.Create(beads.Bead{
+			Type:   session.BeadType,
+			Status: "open",
+			Title:  fmt.Sprintf("live-%d", i),
+			Labels: []string{session.LabelSession},
+			Metadata: map[string]string{
+				"state":            "active",
+				"session_name":     fmt.Sprintf("live-%d", i),
+				"awake_started_at": start.Format(time.RFC3339),
+				"work_dir":         t.TempDir(),
+				"provider":         "codex",
+				"builtin_ancestor": "codex",
+				"molecule_id":      fmt.Sprintf("run-live-%d", i),
+			},
+		}); err != nil {
+			t.Fatalf("create live session %d: %v", i, err)
+		}
+		if _, err := base.Create(beads.Bead{
+			Type:   session.BeadType,
+			Status: "open",
+			Title:  fmt.Sprintf("term-%d", i),
+			Labels: []string{session.LabelSession},
+			Metadata: map[string]string{
+				"state":            "asleep",
+				"session_name":     fmt.Sprintf("term-%d", i),
+				"awake_started_at": start.Format(time.RFC3339),
+				"slept_at":         slept.Format(time.RFC3339),
+				"work_dir":         t.TempDir(),
+				"provider":         "codex",
+				"builtin_ancestor": "codex",
+				"molecule_id":      fmt.Sprintf("run-term-%d", i),
+			},
+		}); err != nil {
+			t.Fatalf("create terminal session %d: %v", i, err)
+		}
+	}
+
+	snap, err := loadSessionBeadSnapshot(base)
+	if err != nil {
+		t.Fatalf("loadSessionBeadSnapshot: %v", err)
+	}
+	counter := &getCountingStore{Store: base}
+	cfg := &config.City{Daemon: config.DaemonConfig{ObservePaths: []string{codexRoot}}}
+	cs := &controllerState{
+		cityBeadStore: counter,
+		usageSink:     usage.NewLocalSink(sinkPath),
+		cityName:      "demo",
+		cityPath:      cityPath,
+	}
+	cr := &CityRuntime{cs: cs, cfg: cfg, sp: runtime.NewFake(), cityName: "demo", cityPath: cityPath, stderr: io.Discard}
+
+	cr.emitDueComputeFactsFromReconcileRows(context.Background(), snap.OpenForReconcile(), false)
+
+	if got := counter.count(); got != 0 {
+		t.Fatalf("emitDueComputeFactsFromReconcileRows issued %d store.Get calls for 10 snapshot sessions, want 0", got)
+	}
+	facts, warnings, err := usage.ReadFacts(sinkPath)
+	if err != nil {
+		t.Fatalf("ReadFacts: %v", err)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected sink warnings: %v", warnings)
+	}
+	if got := kindCount(facts, usage.KindCompute); got != 5 {
+		t.Fatalf("compute facts emitted = %d, want 5", got)
+	}
+	for _, f := range facts {
+		if f.Kind == usage.KindCompute && f.WallSeconds != 60 {
+			t.Fatalf("compute fact %s WallSeconds = %v, want 60 (slept_at - awake_started_at)", f.SessionID, f.WallSeconds)
+		}
+		if f.Kind == usage.KindCompute && !strings.HasPrefix(f.RunID, "run-term-") {
+			t.Fatalf("compute fact %s RunID = %q, want run-term-* from UsageMeta", f.SessionID, f.RunID)
+		}
+	}
+}

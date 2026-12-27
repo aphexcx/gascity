@@ -60,6 +60,10 @@ type Item struct {
 	ClaimedAt         time.Time  `json:"claimed_at,omitempty"`
 	LeaseUntil        time.Time  `json:"lease_until,omitempty"`
 	DeadAt            time.Time  `json:"dead_at,omitempty"`
+	// PossibleRepeat marks an item whose claim ran out with no outcome
+	// recorded. Its text may have reached the session, so the next delivery
+	// says that it may be a repeat.
+	PossibleRepeat bool `json:"possible_repeat,omitempty"`
 	// ShadowSettled records that a maintenance pass has seen this dead letter's
 	// shadow bead closed, or gone. A closed shadow stays closed, so later passes
 	// do not read it again.
@@ -108,6 +112,21 @@ type Tombstone struct {
 	DeletedAt      time.Time  `json:"deleted_at"`
 	RepairPending  bool       `json:"repair_pending"`
 	RepairedAt     time.Time  `json:"repaired_at,omitempty"`
+}
+
+// DeliveredShadow is a delivered nudge whose shadow bead still has to be closed.
+// The queue records it in the transaction that takes the nudge off the queue, so
+// the delivery stands whatever becomes of the bead write, and a later pass can
+// close the bead with the delivery's own outcome. A Tombstone cannot say this:
+// a wait reads one as the failure of its reminder.
+type DeliveredShadow struct {
+	ID             string    `json:"id"`
+	BeadID         string    `json:"bead_id,omitempty"`
+	LastAttemptAt  time.Time `json:"last_attempt_at,omitzero"`
+	LastError      string    `json:"last_error,omitempty"`
+	Outcome        string    `json:"outcome"`
+	CommitBoundary string    `json:"commit_boundary,omitempty"`
+	DeliveredAt    time.Time `json:"delivered_at"`
 }
 
 // DraftHold records the current preserved-input episode for a session. The
@@ -159,16 +178,29 @@ func (item Item) DraftHoldKey() string {
 	return item.Agent
 }
 
-// State combines the queue and its separately persisted session holds.
+// BacklogNotice tracks one alert until a session's queue drains. A retry
+// keeps the original item ID as its mail filing key even if that item expires.
+type BacklogNotice struct {
+	SessionID string    `json:"session_id,omitempty"`
+	Agent     string    `json:"agent"`
+	ItemID    string    `json:"item_id"`
+	RetryAt   time.Time `json:"retry_at"`
+	Sent      bool      `json:"sent,omitempty"`
+}
+
+// State combines the queue with its separately persisted session holds and
+// delivered shadows.
 type State struct {
 	holdState             `json:"-"`
-	DraftHolds            map[string]DraftHold `json:"draft_holds,omitempty"`
-	Pending               []Item               `json:"pending,omitempty"`
-	InFlight              []Item               `json:"in_flight,omitempty"`
-	Dead                  []Item               `json:"dead,omitempty"`
-	Tombstones            []Tombstone          `json:"tombstones,omitempty"`
-	ReservationReleases   []ReservationRelease `json:"reservation_releases,omitempty"`
-	ReservationGeneration uint64               `json:"reservation_generation,omitempty"`
+	DeliveredShadows      []DeliveredShadow        `json:"-"`
+	BacklogNotices        map[string]BacklogNotice `json:"backlog_notices,omitempty"`
+	DraftHolds            map[string]DraftHold     `json:"draft_holds,omitempty"`
+	Pending               []Item                   `json:"pending,omitempty"`
+	InFlight              []Item                   `json:"in_flight,omitempty"`
+	Dead                  []Item                   `json:"dead,omitempty"`
+	Tombstones            []Tombstone              `json:"tombstones,omitempty"`
+	ReservationReleases   []ReservationRelease     `json:"reservation_releases,omitempty"`
+	ReservationGeneration uint64                   `json:"reservation_generation,omitempty"`
 
 	// DispatchSkips counts, by reason, how many times the supervisor
 	// dispatch tick's per-session loop has silently skipped a target
@@ -273,6 +305,28 @@ func (state *State) Tombstone(id string) (Tombstone, bool) {
 		}
 	}
 	return Tombstone{}, false
+}
+
+// OweDeliveredShadows adds delivered nudges whose beads are to be closed. A
+// nudge recorded before keeps one record, the latest.
+func (state *State) OweDeliveredShadows(owed []DeliveredShadow) {
+	for _, shadow := range owed {
+		state.DeliveredShadows = slices.DeleteFunc(state.DeliveredShadows, func(known DeliveredShadow) bool { return known.ID == shadow.ID })
+		state.DeliveredShadows = append(state.DeliveredShadows, shadow)
+	}
+}
+
+// DeliveredShadow returns the record of a delivered nudge whose bead is not
+// closed yet.
+func (state *State) DeliveredShadow(id string) (DeliveredShadow, bool) {
+	if state != nil {
+		for _, shadow := range state.DeliveredShadows {
+			if shadow.ID == id {
+				return shadow, true
+			}
+		}
+	}
+	return DeliveredShadow{}, false
 }
 
 // SortState orders items deterministically inside each queue bucket.
@@ -455,11 +509,9 @@ func ClaimFreshBatch(state *State, now time.Time, lease time.Duration, match fun
 // 2s), per NFR2 -- sized against normal uncontended turnaround, so it
 // doesn't false-trigger under ordinary contention while still failing fast
 // enough to diagnose in seconds, not the multi-minute hangs this fix
-// replaces. It is not a bound every holder respects: the supervisor sweep
-// runs against nudgeMaintenanceSweepBudget (cmd/gc, 5m) instead, and the
-// lazy bead-store open in nudgeMaintenanceStore.frontForState runs inside
-// the locked callback, before the first per-item deadline check, with no
-// budget of its own. A waiter can legitimately time out behind either.
+// replaces. A holder writes the queue file and, when it acknowledges or
+// supersedes a nudge, closes that nudge's shadow bead. The beads of dead letters
+// are closed after the lock is given back (cmd/gc, repairNudgeShadows).
 const DefaultLockWait = 8 * time.Second
 
 // ErrLockTimeout is in the error of a change whose wait for the queue lock ran
@@ -526,6 +578,7 @@ func withStateBounded(cityPath string, waitTimeout time.Duration, clk clock.Cloc
 	if err != nil {
 		return err
 	}
+	previousShadows := slices.Clone(state.DeliveredShadows)
 	previous := append(append([]Item(nil), state.Pending...), state.InFlight...)
 	receipts := len(state.Deliveries)
 	if err := fn(&state); err != nil {
@@ -537,6 +590,20 @@ func withStateBounded(cityPath string, waitTimeout time.Duration, clk clock.Cloc
 		}
 	}
 	recordEndedReservations(&state, previous)
+	for key, notice := range state.BacklogNotices {
+		waiting := func(item Item) bool {
+			if item.SessionID != "" {
+				return item.SessionID == notice.SessionID
+			}
+			if item.SessionName != "" {
+				return item.SessionName == key
+			}
+			return item.Agent == notice.Agent
+		}
+		if !slices.ContainsFunc(state.Pending, waiting) && !slices.ContainsFunc(state.InFlight, waiting) {
+			delete(state.BacklogNotices, key)
+		}
+	}
 	if len(state.DraftHolds) != 0 {
 		// A hold lasts while a queued item still waits on it.
 		queued := make(map[string]bool)
@@ -553,6 +620,13 @@ func withStateBounded(cityPath string, waitTimeout time.Duration, clk clock.Cloc
 			}
 			hold.Items = slices.DeleteFunc(slices.Clone(hold.Items), func(id string) bool { return !queued[id] })
 			state.DraftHolds[key] = hold
+		}
+	}
+	// A delivery is a fact whatever becomes of the queue's own file, so it is
+	// saved first: a nudge is never off the queue with its bead forgotten.
+	if !slices.Equal(state.DeliveredShadows, previousShadows) {
+		if err := saveDeliveredShadows(cityPath, state.DeliveredShadows); err != nil {
+			return err
 		}
 	}
 	data, err := json.Marshal(state)
@@ -616,7 +690,7 @@ func (state *State) archiveReceipts(dir string) error {
 	return nil
 }
 
-// LoadState reads both snapshots without taking the writer lock.
+// LoadState reads all snapshots without taking the writer lock.
 func LoadState(cityPath string) (State, error) {
 	state, _, _, err := loadState(cityPath)
 	return state, err
@@ -639,7 +713,43 @@ func loadState(cityPath string) (State, []byte, []byte, error) {
 	if err != nil {
 		return State{}, nil, nil, err
 	}
+	if state.DeliveredShadows, err = loadDeliveredShadows(cityPath); err != nil {
+		return State{}, nil, nil, err
+	}
 	return state, queueData, holdData, nil
+}
+
+// deliveredPath is a file of its own for the reason holdPath is one. A writer
+// that does not know the delivered shadows would drop them from state.json, and
+// a wait would then queue a reminder again that it has already got.
+func deliveredPath(cityPath string) string {
+	return citylayout.RuntimePath(cityPath, "nudges", "delivered.json")
+}
+
+func loadDeliveredShadows(cityPath string) ([]DeliveredShadow, error) {
+	data, err := os.ReadFile(deliveredPath(cityPath))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read delivered nudges: %w", err)
+	}
+	var shadows []DeliveredShadow
+	if err := json.Unmarshal(data, &shadows); err != nil {
+		return nil, fmt.Errorf("parse delivered nudges: %w", err)
+	}
+	return shadows, nil
+}
+
+func saveDeliveredShadows(cityPath string, shadows []DeliveredShadow) error {
+	data, err := json.Marshal(shadows)
+	if err != nil {
+		return fmt.Errorf("marshal delivered nudges: %w", err)
+	}
+	if err := fsys.WriteFileAtomic(fsys.OSFS{}, deliveredPath(cityPath), data, 0o600); err != nil {
+		return fmt.Errorf("write delivered nudges: %w", err)
+	}
+	return nil
 }
 
 func loadQueue(cityPath string) (State, []byte, error) {

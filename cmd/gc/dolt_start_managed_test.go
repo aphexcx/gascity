@@ -349,11 +349,22 @@ func withManagedDoltTestMode(t *testing.T, enabled bool) {
 	t.Cleanup(func() { managedDoltTestMode = old })
 }
 
-func clearManagedDoltTestProcessRegistry(t *testing.T) {
+// useOwnDoltTestRecords gives the test an empty record of started servers and
+// puts the run's own back afterwards: it is the only proof of what the run may
+// end.
+func useOwnDoltTestRecords(t *testing.T) {
 	t.Helper()
-	managedDoltTestProcessRegistry.Range(func(key, _ any) bool {
-		managedDoltTestProcessRegistry.Delete(key)
+	saved := map[any]any{}
+	managedDoltTestProcessRegistry.Range(func(key, value any) bool {
+		saved[key] = value
 		return true
+	})
+	managedDoltTestProcessRegistry.Clear()
+	t.Cleanup(func() {
+		managedDoltTestProcessRegistry.Clear()
+		for key, value := range saved {
+			managedDoltTestProcessRegistry.Store(key, value)
+		}
 	})
 }
 
@@ -747,10 +758,7 @@ func TestManagedDoltWatchdogParentPipeEOFHonorsDisarm(t *testing.T) {
 
 func TestDisarmManagedDoltStartedProcessUnregistersReadyProcess(t *testing.T) {
 	withManagedDoltTestMode(t, true)
-	clearManagedDoltTestProcessRegistry(t)
-	t.Cleanup(func() {
-		clearManagedDoltTestProcessRegistry(t)
-	})
+	useOwnDoltTestRecords(t)
 
 	pid := os.Getpid()
 	disarmFile := filepath.Join(t.TempDir(), "disarm-ready")
@@ -783,10 +791,7 @@ func TestDisarmManagedDoltStartedProcessUnregistersReadyProcess(t *testing.T) {
 
 func TestTerminateManagedDoltStartedProcessUnregistersFailedStartup(t *testing.T) {
 	withManagedDoltTestMode(t, true)
-	clearManagedDoltTestProcessRegistry(t)
-	t.Cleanup(func() {
-		clearManagedDoltTestProcessRegistry(t)
-	})
+	useOwnDoltTestRecords(t)
 
 	startChild := func(name string) *exec.Cmd {
 		t.Helper()
@@ -1255,10 +1260,7 @@ func TestManagedDoltStartedPIDIdentityMatchesUnconfirmedReRead(t *testing.T) {
 
 func TestReapManagedDoltTestProcessesTerminatesRegisteredChildren(t *testing.T) {
 	withManagedDoltTestMode(t, true)
-	clearManagedDoltTestProcessRegistry(t)
-	t.Cleanup(func() {
-		clearManagedDoltTestProcessRegistry(t)
-	})
+	useOwnDoltTestRecords(t)
 	oldTerminate := managedDoltTestTerminateProcess
 	var terminated []int
 	managedDoltTestTerminateProcess = func(pid int) error {
@@ -1547,8 +1549,7 @@ name = "mayor"
 // flipping the seam and asserting terminate was not invoked.
 func TestReapManagedDoltTestProcessesSkipsReusedPID(t *testing.T) {
 	withManagedDoltTestMode(t, true)
-	clearManagedDoltTestProcessRegistry(t)
-	t.Cleanup(func() { clearManagedDoltTestProcessRegistry(t) })
+	useOwnDoltTestRecords(t)
 
 	oldTerminate := managedDoltTestTerminateProcess
 	var terminated []int
@@ -1587,8 +1588,7 @@ func TestReapManagedDoltTestProcessesSkipsReusedPID(t *testing.T) {
 // re-read ticks, the reap proceeds as before.
 func TestReapManagedDoltTestProcessesTerminatesWhenTicksMatch(t *testing.T) {
 	withManagedDoltTestMode(t, true)
-	clearManagedDoltTestProcessRegistry(t)
-	t.Cleanup(func() { clearManagedDoltTestProcessRegistry(t) })
+	useOwnDoltTestRecords(t)
 
 	oldTerminate := managedDoltTestTerminateProcess
 	var terminated []int
@@ -1727,8 +1727,7 @@ func TestTerminateManagedDoltTestPIDLeaderOnlyForNonGroupLeader(t *testing.T) {
 // snapshot happens at registration when caller leaves identity fields zero.
 func TestRegisterManagedDoltTestProcessSnapshotsIdentity(t *testing.T) {
 	withManagedDoltTestMode(t, true)
-	clearManagedDoltTestProcessRegistry(t)
-	t.Cleanup(func() { clearManagedDoltTestProcessRegistry(t) })
+	useOwnDoltTestRecords(t)
 
 	oldTicks := managedDoltTestReadStartTimeTicks
 	oldIdent := managedDoltTestReadStartIdentity

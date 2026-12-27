@@ -1632,6 +1632,10 @@ func openStoreResultAtForCityWithAuthority(storePath, cityPath string, modeOverr
 	return openStoreResultAtForCityWithConfig(storePath, cityPath, nil, modeOverride, haveMode, authoritative, longLived)
 }
 
+// openScopeStore picks and opens the backend of a scope. A test replaces it to
+// give a gc process a store whose writes stall.
+var openScopeStore = beads.OpenStoreAtForCity
+
 // openStoreResultAtForCityWithConfig is openStoreResultAtForCityWithAuthority
 // with the city config supplied by a caller that already loaded it. A nil
 // config is loaded here, which is what every caller outside the bd scope
@@ -1671,7 +1675,7 @@ func openStoreResultAtForCityWithConfig(storePath, cityPath string, cfg *config.
 		mode = modeOverride
 	}
 	checker, logger := storePreflight(runtimeCityPath, provider)
-	result, err := beads.OpenStoreAtForCity(context.Background(), beads.StoreOpenOptions{
+	result, err := openScopeStore(context.Background(), beads.StoreOpenOptions{
 		ScopeRoot:         scopeRoot,
 		CityPath:          runtimeCityPath,
 		Provider:          provider,

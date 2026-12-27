@@ -27,7 +27,10 @@
 # nudges them when they are a real session — and deliberately skips the
 # tmux-nudge for the "human" recipient (humans have no session to poke;
 # cmd_mail.go guards `to != "human"`). That is the one wrinkle a naive
-# "nudge the assignee" would trip on.
+# "nudge the assignee" would trip on. The mail goes out under the gate's dedup
+# key, which renudge-stale-human-gates shares: its reminders are held back while
+# this mail stands, and it retires this mail once the gate is closed
+# (human_gate_reminder.sh).
 #
 # Loud-fail (gastownhall/gascity#4543): an undeliverable send is NOT recorded
 # as done, and the script exits NON-ZERO when any send failed. The exit code is
@@ -76,6 +79,8 @@ ESCALATION_RECIPIENT="${GC_ESCALATION_RECIPIENT:-human}"
 PACK_STATE_DIR="${GC_PACK_STATE_DIR:-${GC_CITY_RUNTIME_DIR:-$CITY/.gc/runtime}/packs/core}"
 STATE_FILE="$PACK_STATE_DIR/notify-on-human-gate-creation-state.json"
 mkdir -p "$PACK_STATE_DIR"
+# shellcheck disable=SC1091
+. "$__SCRIPT_DIR/human_gate_reminder.sh"
 
 # Convert a simple Go-style duration (Ns/Nm/Nh) to whole seconds.
 duration_to_seconds() {
@@ -202,8 +207,9 @@ Resolve with: gc bd gate resolve $gate_id"
     # put a second copy in the inbox, so it is recorded like any delivered one,
     # and the lost turn is declared: the controller drops the output of an order
     # that exits 0.
+    gate_reminder_record "$gate_id" "$RIG_ARG2"
     send_rc=0
-    if gc mail send "$ADDRESSEE" -s "$SUBJECT" -m "$BODY" --notify >/dev/null 2>&1; then :; else send_rc=$?; fi
+    if gc mail send "$ADDRESSEE" -s "$SUBJECT" -m "$BODY" --notify --dedup "$(gate_reminder_key "$gate_id")" >/dev/null 2>&1; then :; else send_rc=$?; fi
     if [ "$send_rc" -eq 0 ] || [ "$send_rc" -eq 4 ]; then
         STATE="$(echo "$STATE" | jq --arg k "$gate_id" --arg now "$NOW" '.[$k] = $now')"
         write_state
