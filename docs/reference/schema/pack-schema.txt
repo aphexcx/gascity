@@ -288,7 +288,7 @@
             "type": "string"
           },
           "type": "array",
-          "description": "MailWakeFrom lists agents whose local mail requests a reminder. The\nreserved entry human includes local commands sent as human. Defaults to empty."
+          "description": "MailWakeFrom lists agents whose local mail requests a reminder. The\nreserved entry human includes local commands sent as human and mail that\nexec orders send as order:\u003cname\u003e. Defaults to empty."
         },
         "mail_wake_start": {
           "type": "boolean",
