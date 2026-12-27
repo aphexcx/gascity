@@ -136,16 +136,16 @@ func (c *commentCaller) refuseUnseen(ticket commentTicket, read func() ([]bdComm
 // refuses a comment on an ID of the class's own namespace that the binding
 // holds, so the close of one never waits for the work ledger.
 func refuseClassOwnedClose(door bdByIDClassDoor, bdArgs []string, row beads.Bead, stderr io.Writer) bool {
+	cfg := door.Config
+	if !commentNoticeConfirmEnabled(cfg) {
+		return false
+	}
 	closing, ok := parseGuardedClose(bdArgs, nil)
 	callerID := commentCallerSessionID(door.CityPath)
 	if !ok || len(closing.ids) == 0 || callerID == "" {
 		return false
 	}
 	if bdIDIsClassReserved(row.ID) { // residency:allow — the door has resolved the row; this only skips a read
-		return false
-	}
-	cfg, err := loadCityConfigAdvisory(door.CityPath)
-	if err != nil || !commentNoticeConfirmEnabled(cfg) {
 		return false
 	}
 	caller := commentCaller{cityPath: door.CityPath, cfg: cfg, id: callerID}

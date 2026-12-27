@@ -909,6 +909,29 @@ echo "bd:$*"
 		assertNoDispatchArtifacts(t, env.cityDir, nil, nil)
 	})
 
+	// The one difference the switch-off form may show: the class door does not
+	// load the city's config again.
+	t.Run("bd close of a class-owned ticket switch off", func(t *testing.T) {
+		cityPath, cfg, classStore := classOwnedCloseCity(t, "off")
+		full, prematerialized := loadCityConfigCalls.Load(), loadPrematerializedCityConfigCalls.Load()
+		var stdout, stderr bytes.Buffer
+		code, handled := maybeRouteBdByIDWithConfig(cityPath, cfg, "", []string{"close", "gc-relic7"}, &stdout, &stderr)
+		full, prematerialized = loadCityConfigCalls.Load()-full, loadPrematerializedCityConfigCalls.Load()-prematerialized
+		wantStderr := "gc bd: work-record gate (warn-only): close of gc-relic7: missing gc.work_outcome (want one of shipped|ran|no-op|blocked|abandoned)\n" +
+			"gc bd: served in process from the infra class binding\n"
+		if !handled || code != 0 || stderr.String() != wantStderr {
+			t.Fatalf("close = %d (handled %v), stderr %q; want 0 and %q", code, handled, stderr.String(), wantStderr)
+		}
+		row, err := classStore.Get("gc-relic7")
+		if err != nil || row.Status != "closed" || row.Metadata["gc.comments_shown"] != "" {
+			t.Errorf("the class row = %+v (%v), want it closed and unmarked", row, err)
+		}
+		if full != 0 || prematerialized != 0 {
+			t.Errorf("config loads for one close = %d full and %d prematerialized, want none beside the command's own", full, prematerialized)
+		}
+		assertNoDispatchArtifacts(t, cityPath, nil, nil)
+	})
+
 	t.Run("sling with switch off and no lane groups preserves exact base bytes and errors", func(t *testing.T) {
 		f := setupSlingGroupTestCity(t, false, false, false, "")
 		bead := f.createTask(t, "plain switch-off bead", "open", "", nil)
