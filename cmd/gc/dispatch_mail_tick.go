@@ -381,6 +381,7 @@ func handleEndedReaderMail(
 	// 1. If a live non-sender session holds mail.reader_ticket in progress,
 	// forward the mail there, mark & archive the original in the same pass. A
 	// ticket of another city has no holder here, and the RETURNED mail says so.
+	// While it is in doubt which city holds the ticket, the mail stays as it is.
 	var elsewhere *heldElsewhereError
 	if readerTicket != "" {
 		holder, hasHolder, _, err := findLiveHolderForTicket(
@@ -396,6 +397,10 @@ func handleEndedReaderMail(
 		if err != nil && !errors.As(err, &elsewhere) {
 			// Returning the mail would be wrong if the ticket has a holder.
 			return dispatchMailTurn{}, fmt.Errorf("looking up the holder of %s: %w", readerTicket, err)
+		}
+		if elsewhere != nil && elsewhere.inDoubt {
+			// So it would be if the live session of that name is the holder.
+			return dispatchMailTurn{}, fmt.Errorf("%w. A live session of this city has its assignee's name, so the mail is kept until a label or a new claim says which city holds the ticket", err)
 		}
 		if hasHolder {
 			destAddr := sessionpkg.MailboxAddressFromInfo(holder)

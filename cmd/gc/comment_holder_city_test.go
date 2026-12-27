@@ -140,6 +140,8 @@ func TestCommentHolderIsLookedForInTheTicketsCity(t *testing.T) {
 	givenBack := makeFakeWorkRecord("t-far", "in_progress", "worker", "sess-near-former")
 	givenBack.Labels = labeled.Labels
 	stale := makeFakeWorkRecord("t-far", "in_progress", "worker", "sess-near-former")
+	slung := claimedElsewhere("worker", "owner:near", "handoff:far") // near's own, handed to far
+	named := func(t *testing.T, c cities) { c.near.setIdentity(t, "near") }
 	formerHere := func(t *testing.T, c cities) {
 		state := c.near.loadState(t)
 		state.Beads["sess-near-former"] = makeFakeSessionRecord("sess-near-former", "former", "worker", "active", "")
@@ -152,15 +154,17 @@ func TestCommentHolderIsLookedForInTheTicketsCity(t *testing.T) {
 		before func(*testing.T, cities)
 		caller string
 	}{
-		"with -C":                                {overThere, held, nowhere, "sess-near-caller"},
-		"on a rig both cities share":             {sharedRig, held, nowhere, "sess-near-caller"},
-		"by this city's session of that name":    {overThere, held, nowhere, "sess-near-worker"},
-		"on a shared rig, by that session":       {sharedRig, held, nowhere, "sess-near-worker"},
-		"with -C, and no session on the claim":   {overThere, byHand, nowhere, "sess-near-caller"},
-		"with -C, once claimed here":             {overThere, stale, formerHere, "sess-near-caller"},
-		"with an owner label, city without name": {sharedRig, labeled, nowhere, "sess-near-caller"},
-		"with an owner label, once claimed here": {sharedRig, givenBack, formerHere, "sess-near-caller"},
-		"once claimed here, by the namesake":     {sharedRig, givenBack, formerHere, "sess-near-worker"},
+		"with -C":                                   {overThere, held, nowhere, "sess-near-caller"},
+		"on a rig both cities share":                {sharedRig, held, nowhere, "sess-near-caller"},
+		"by this city's session of that name":       {overThere, held, nowhere, "sess-near-worker"},
+		"on a shared rig, by that session":          {sharedRig, held, nowhere, "sess-near-worker"},
+		"with -C, and no session on the claim":      {overThere, byHand, nowhere, "sess-near-caller"},
+		"with -C, once claimed here":                {overThere, stale, formerHere, "sess-near-caller"},
+		"with an owner label, city without name":    {sharedRig, labeled, nowhere, "sess-near-caller"},
+		"with an owner label, once claimed here":    {sharedRig, givenBack, formerHere, "sess-near-caller"},
+		"once claimed here, by the namesake":        {sharedRig, givenBack, formerHere, "sess-near-worker"},
+		"handed to the other city":                  {sharedRig, slung, named, "sess-near-caller"},
+		"handed to the other city, by the namesake": {sharedRig, slung, named, "sess-near-worker"},
 		"with another city's owner label": {sharedRig, labeled, func(t *testing.T, c cities) {
 			appendToFile(t, filepath.Join(c.near.cityDir, "city.toml"), "\n[federation]\nidentity = \"near\"\n")
 		}, "sess-near-caller"},
@@ -866,6 +870,8 @@ func TestCommentReachesAHolderOfThisCity(t *testing.T) {
 		"an owner label, claimed by a session here":   {"", []string{"owner:far"}, "worker", "sess-worker"},
 		"no label and no session on the claim":        {"near", nil, "worker", ""},
 		"by session ID, after a claim long forgotten": {"near", nil, "sess-worker", "sess-forgotten"},
+		"handed to it, the old claim still on it":     {"near", []string{"owner:far", "handoff:near"}, "worker", "sess-forgotten"},
+		"its own label, the old claim still on it":    {"near", []string{"owner:near"}, "worker", "sess-forgotten"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			state := heldTicketState("t-here")
@@ -958,6 +964,22 @@ func TestCloseGuardLeavesAnotherCitysTicketAlone(t *testing.T) {
 	}
 	if got := far.shownRecord(t, "t-far"); got != "" {
 		t.Errorf("gc.comments_shown = %q: the holder's record was written for a session of another city", got)
+	}
+}
+
+// TestCloseGuardHoldsATicketHandedToThisCity closes a ticket whose labels give it
+// to this city, as its holder here, with another city's old claim still on it.
+func TestCloseGuardHoldsATicketHandedToThisCity(t *testing.T) {
+	near, _, rig := setupSharedRig(t, claimedElsewhere("worker", "owner:far", "handoff:near"))
+	near.setIdentity(t, "near")
+	state := rig.loadState(t)
+	state.Comments["t-far"] = []testFakeComment{commentBy("t-far", "c-1", "reviewer", "for the holder")}
+	writeFakeBdState(t, rig.statePath, state)
+	if code, stderr := near.bdAs(t, "sess-near-worker", "worker", "--rig", "shared", "close", "t-far"); code == 0 || !strings.Contains(stderr, "for the holder") {
+		t.Errorf("first close = %d, want a refusal that prints the comment; stderr=%q", code, stderr)
+	}
+	if code, stderr := near.bdAs(t, "sess-near-worker", "worker", "--rig", "shared", "close", "t-far"); code != 0 {
+		t.Errorf("second close = %d; stderr=%q", code, stderr)
 	}
 }
 

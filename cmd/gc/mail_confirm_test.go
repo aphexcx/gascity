@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -785,6 +786,7 @@ func TestMailForAnotherCitysTicketStaysAway(t *testing.T) {
 		"claimed by a session of the other city":   sharedRig(ticket("sess-worker"), ""),
 		"with the other city's owner label":        sharedRig(ticket("", "owner:far"), "near"),
 		"with an owner label, a city without name": sharedRig(ticket("", "owner:far"), ""),
+		"this city's own, handed to the other one": sharedRig(ticket("sess-worker", "owner:near", "handoff:far"), "near"),
 		"found by a prefix route": func(t *testing.T) *commentNoticeTestEnv {
 			near, far := setupHandClaimedElsewhere(t)
 			near.routeTo(t, far.cityDir)
@@ -816,6 +818,148 @@ func TestMailForAnotherCitysTicketStaysAway(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// claimedElsewhere is a shared rig's ticket that a session of the other city
+// claimed, and that has since been given to assignee. The old claim is still on it.
+func claimedElsewhere(assignee string, labels ...string) testFakeBdRecord {
+	rec := makeFakeWorkRecord("t-far", "in_progress", assignee, "sess-worker")
+	rec.Labels = labels
+	return rec
+}
+
+// requireReturned checks that a dispatch check gave the message gc-70 back to its
+// sender and put the original away.
+func (e *commentNoticeTestEnv) requireReturned(t *testing.T, stderr string) {
+	t.Helper()
+	original := e.loadState(t).Beads["gc-70"]
+	if original.Status != "closed" || original.Metadata["mail.returned_reason"] != "reader_ended" {
+		t.Errorf("the original is %s, %q; want it returned; stderr=%q", original.Status, original.Metadata["mail.returned_reason"], stderr)
+	}
+	if got := e.mailFor(t, "sess-caller"); len(got) != 1 || got[0].Title != "RETURNED gc-70: ruling" {
+		t.Errorf("the sender got %+v, want the message back", got)
+	}
+}
+
+// TestMailReachesTheHolderOfATicketHandedToThisCity sends mail by a ticket whose
+// labels give it to this city and whose assignee is a live session here. The claim
+// that another city's session left on it says nothing about that.
+func TestMailReachesTheHolderOfATicketHandedToThisCity(t *testing.T) {
+	for name, labels := range map[string][]string{
+		"handed over by the other city":  {"owner:far", "handoff:near"},
+		"handed to a third city as well": {"owner:far", "handoff:third", "handoff:near"},
+		"with this city's owner label":   {"owner:near"},
+	} {
+		for road, send := range ticketMailRoads {
+			t.Run(name+"/"+road, func(t *testing.T) {
+				near, _, _ := setupSharedRig(t, claimedElsewhere("worker", labels...))
+				near.setIdentity(t, "near")
+				near.readyForTicketMail(t, "t-far")
+				said := send(t, near, "t-far")
+				if got := near.mailFor(t, "sess-near-worker"); len(got) != 1 {
+					t.Errorf("mail for the holder = %+v, want one; the sender reads %q", got, said)
+				}
+				for _, m := range near.messageBeads(t) {
+					if strings.HasPrefix(m.Title, "RETURNED ") {
+						t.Errorf("the message was returned: %+v", m)
+					}
+				}
+				if road != "passed on by the dispatch check" {
+					return
+				}
+				if original := near.loadState(t).Beads["gc-70"]; original.Status != "closed" || original.Metadata["mail.returned_reason"] != "forwarded_to_ticket_holder" {
+					t.Errorf("the original is %s, %q; want it forwarded", original.Status, original.Metadata["mail.returned_reason"])
+				}
+			})
+		}
+	}
+}
+
+// TestDispatchCheckKeepsMailWhoseHolderIsInDoubt has a ticket whose assignee is a
+// live session here by name and whose claim is another city's, with no label that
+// says which of the two holds it.
+func TestDispatchCheckKeepsMailWhoseHolderIsInDoubt(t *testing.T) {
+	for _, identity := range []string{"near", ""} {
+		t.Run(fmt.Sprintf("identity %q", identity), func(t *testing.T) {
+			near, _, _ := setupSharedRig(t, claimedElsewhere("worker"))
+			if identity != "" {
+				near.setIdentity(t, identity)
+			}
+			near.readyForTicketMail(t, "t-far")
+			check := ticketMailRoads["passed on by the dispatch check"]
+			said := check(t, near, "t-far")
+			before := near.loadState(t).Beads["gc-70"]
+			for run := range 2 {
+				if run > 0 {
+					_, said, _ = runMailTestCommand("dispatch", "tick")
+				}
+				msgs := near.messageBeads(t)
+				if len(msgs) != 1 || msgs[0].ID != "gc-70" || msgs[0].Status != "open" {
+					t.Errorf("run %d: messages = %+v, want the original alone, open", run+1, msgs)
+				}
+				for key := range msgs[0].Metadata {
+					if strings.HasPrefix(key, "mail.returned") {
+						t.Errorf("run %d: the original was marked with %s", run+1, key)
+					}
+				}
+				if !strings.Contains(said, "gc-70") || !strings.Contains(said, "t-far may be held in another city: this city has no session sess-worker") {
+					t.Errorf("run %d: the check says %q, want the mail, the ticket and the reason", run+1, said)
+				}
+			}
+			if after := near.loadState(t).Beads["gc-70"]; !maps.Equal(before.Metadata, after.Metadata) {
+				t.Errorf("the original's record = %v, was %v", after.Metadata, before.Metadata)
+			}
+		})
+	}
+}
+
+// TestDispatchCheckSaysWhyItCannotTellWhereATicketLies has the same ticket, in a
+// rig whose store does not say what it holds.
+func TestDispatchCheckSaysWhyItCannotTellWhereATicketLies(t *testing.T) {
+	near, _, _ := setupSharedRig(t, claimedElsewhere("worker"))
+	near.readyForTicketMail(t, "t-far")
+	t.Setenv("BD_TEST_FAIL", "list-ids in shared")
+	said := ticketMailRoads["passed on by the dispatch check"](t, near, "t-far")
+	if !strings.Contains(said, "this city has no session sess-worker") || !strings.Contains(said, "injected failure: list-ids in shared") {
+		t.Errorf("the check says %q, want the doubt and the fault", said)
+	}
+	if msgs := near.messageBeads(t); len(msgs) != 1 || msgs[0].ID != "gc-70" || msgs[0].Status != "open" {
+		t.Errorf("messages = %+v, want the original alone, open", msgs)
+	}
+}
+
+// TestDispatchCheckReturnsMailOfAnotherCitysTicket has tickets that are another
+// city's for certain. Their mail goes back to its sender.
+func TestDispatchCheckReturnsMailOfAnotherCitysTicket(t *testing.T) {
+	for name, setup := range map[string]func(*testing.T) *commentNoticeTestEnv{
+		"its owner label names another city": func(t *testing.T) *commentNoticeTestEnv {
+			near, _, _ := setupSharedRig(t, claimedElsewhere("worker", "owner:far"))
+			return near
+		},
+		"no live session here has its assignee's name": func(t *testing.T) *commentNoticeTestEnv {
+			near, _, _ := setupSharedRig(t, claimedElsewhere("coordinator"))
+			return near
+		},
+		"it lies in another city's store": func(t *testing.T) *commentNoticeTestEnv {
+			near, far := setupHandClaimedElsewhere(t)
+			near.routeTo(t, far.cityDir)
+			state := far.loadState(t)
+			state.Beads["t-far"] = claimedElsewhere("worker")
+			writeFakeBdState(t, far.statePath, state)
+			return near
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			near := setup(t)
+			near.setIdentity(t, "near")
+			near.readyForTicketMail(t, "t-far")
+			said := ticketMailRoads["passed on by the dispatch check"](t, near, "t-far")
+			near.requireReturned(t, said)
+			if got := near.mailFor(t, "sess-near-worker"); len(got) != 0 {
+				t.Errorf("this city's session of that name got %+v", got)
+			}
+		})
 	}
 }
 

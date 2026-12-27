@@ -905,6 +905,15 @@ func findLiveHolderForTicket(
 	}
 	holders := ticketHoldersAmong(sessions, ticket)
 	if err := city.check(front, ticket, holders...); err != nil {
+		var elsewhere *heldElsewhereError
+		if errors.As(err, &elsewhere) && elsewhere.inDoubt {
+			// Its facts disagree only about a ticket that lies here.
+			why, unread := city.outside(ticket)
+			elsewhere.inDoubt = why == "" || unread != nil
+			if unread != nil {
+				err = fmt.Errorf("%w; nor is it known where the ticket lies: %w", err, unread)
+			}
+		}
 		return sessionpkg.Info{}, false, false, err
 	}
 	for _, s := range holders {

@@ -21,6 +21,9 @@ import (
 type heldElsewhereError struct {
 	ticketID string
 	why      string
+	// inDoubt says that the ticket's own facts disagree: a live session here has
+	// its assignee's name, and no label says which city that name is of.
+	inDoubt bool
 }
 
 func (e *heldElsewhereError) Error() string {
@@ -70,9 +73,11 @@ func ownedByAnotherCity(ticketID, owners string) error {
 // without an identity any owner label comes next: it cannot have written one, so
 // the ticket is another city's, whoever here claimed it before. Then the recorded
 // session is asked again: a session this city has no record of is another city's.
+// That says nothing of a ticket whose labels give it to this city by name and whose
+// assignee is a session here: a new assignment leaves the old claim as it was.
 // Any other ticket is this city's when it lies in a store of this city (outside).
 //
-// known are sessions of this city the caller has already read.
+// known are the sessions of this city that answer to the assignee's name.
 func (c *ticketCity) check(front *sessionpkg.Store, ticket beads.Bead, known ...sessionpkg.Info) error {
 	if c == nil {
 		return nil
@@ -90,13 +95,17 @@ func (c *ticketCity) check(front *sessionpkg.Store, ticket beads.Bead, known ...
 	if owners := federation.Owners(ticket.Labels); federationIdentity(c.cfg) == "" && len(owners) > 0 {
 		return ownedByAnotherCity(ticket.ID, strings.Join(owners, ", "))
 	}
-	if claimed != "" {
+	if claimed != "" && (len(known) == 0 || !labelsGiveTo(ticket.Labels, federationIdentity(c.cfg))) {
 		session, found, err := rowOf(front.Store().Store, claimed)
 		if err != nil {
 			return fmt.Errorf("reading session %s, which claimed %s: %w", claimed, ticket.ID, err)
 		}
 		if !found || !sessionpkg.IsSessionBeadOrRepairable(session) {
-			return &heldElsewhereError{ticketID: ticket.ID, why: "this city has no session " + claimed + ", which claimed it"}
+			return &heldElsewhereError{
+				ticketID: ticket.ID,
+				why:      "this city has no session " + claimed + ", which claimed it",
+				inDoubt:  len(known) > 0 && len(federation.Owners(ticket.Labels)) == 0 && len(federation.HandoffTargets(ticket.Labels)) == 0,
+			}
 		}
 	}
 	why, err := c.outside(ticket)
@@ -107,6 +116,18 @@ func (c *ticketCity) check(front *sessionpkg.Store, ticket beads.Bead, known ...
 		return &heldElsewhereError{ticketID: ticket.ID, why: why}
 	}
 	return nil
+}
+
+// labelsGiveTo reports whether labels give a ticket to a city by its name: a
+// handoff to it, or its own owner label and no other city's name. A ticket that is
+// handed to another city keeps its owner label.
+func labelsGiveTo(labels []string, identity string) bool {
+	if identity == "" {
+		return false
+	}
+	named := slices.Concat(federation.Owners(labels), federation.HandoffTargets(labels))
+	return federation.HasHandoffTo(labels, identity) ||
+		(len(named) > 0 && !slices.ContainsFunc(named, func(city string) bool { return city != identity }))
 }
 
 // reachedByRoute is why a ticket is not this city's when bd answered for it from
