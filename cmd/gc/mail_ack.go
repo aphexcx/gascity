@@ -846,6 +846,9 @@ func findLiveHolderForTicket(
 	if bound {
 		city.outside = func(beads.Bead) (string, error) { return "", nil }
 	}
+	if err := city.byLabel(ticket); err != nil {
+		return sessionpkg.Info{}, false, false, err
+	}
 	front := sessionFrontDoor(sessStore)
 	if sessions == nil {
 		sessions, err = front.List("", "")

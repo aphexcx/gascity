@@ -486,6 +486,47 @@ func setupOwnRigByRoute(t *testing.T) *commentNoticeTestEnv {
 	return env
 }
 
+// TestCommentOnALabeledTicketWhileTheSessionsCannotBeRead comments on a ticket
+// that its owner label gives to another city.
+func TestCommentOnALabeledTicketWhileTheSessionsCannotBeRead(t *testing.T) {
+	for _, tc := range []struct{ identity, assignee string }{{"near", "worker"}, {"", "worker"}, {"", "implementation-worker"}} {
+		identity := tc.identity
+		t.Run(fmt.Sprintf("identity %q, held by %s", identity, tc.assignee), func(t *testing.T) {
+			ticket := makeFakeWorkRecord("t-far", "in_progress", tc.assignee, "")
+			ticket.Labels = []string{"owner:far"}
+			near, far, rig := setupSharedRig(t, ticket)
+			if identity != "" {
+				near.setIdentity(t, identity)
+			}
+			t.Setenv("BD_TEST_FAIL", "session-list")
+			code, stderr := near.bdAs(t, "sess-near-caller", "somebody", "--rig", "shared", "comments", "add", "t-far", "for the holder only")
+			if code != 0 {
+				t.Fatalf("comment exit = %d; stderr=%q", code, stderr)
+			}
+			requireCommentToldNobody(t, near, far, rig, stderr)
+			if code, stderr := near.bdAs(t, "sess-near-worker", tc.assignee, "--rig", "shared", "close", "t-far"); code != 0 {
+				t.Errorf("close exit = %d, want it to pass like any other session's; stderr=%q", code, stderr)
+			}
+		})
+	}
+	t.Run("a session of a city without a name may hold it", func(t *testing.T) {
+		ticket := makeFakeWorkRecord("t-far", "in_progress", "worker", "sess-near-worker")
+		ticket.Labels = []string{"owner:far"}
+		near, _, rig := setupSharedRig(t, ticket)
+		t.Setenv("BD_TEST_FAIL", "session-list")
+		if _, stderr := near.bdAs(t, "sess-near-caller", "somebody", "--rig", "shared", "comments", "add", "t-far", "for the holder"); !strings.Contains(stderr, "gc tries again") {
+			t.Errorf("stderr = %q, want the fault, and that gc tries again", stderr)
+		}
+		kept := false
+		for key := range rig.loadState(t).Beads["t-far"].Metadata {
+			kept = kept || strings.HasPrefix(key, "gc.comment_notice_pending.")
+		}
+		if !kept {
+			t.Error("the notice was not kept on the ticket")
+		}
+	})
+}
+
 // TestCommentWhileBdCannotNameItsDatabase takes away the one answer that follows
 // a database's name.
 func TestCommentWhileBdCannotNameItsDatabase(t *testing.T) {
@@ -551,6 +592,21 @@ func TestCommentReachesAHolderOfThisCity(t *testing.T) {
 				t.Errorf("exit = %d, stderr = %q, notices = %+v; want one to sess-worker", code, stderr, msgs)
 			}
 		})
+	}
+}
+
+// TestCommentReachesAHolderNamedByIDUnderAnotherCitysLabel has a city without an
+// identity, whose session holds a labeled ticket by its ID alone.
+func TestCommentReachesAHolderNamedByIDUnderAnotherCitysLabel(t *testing.T) {
+	state := heldTicketState("t-here")
+	ticket := makeFakeWorkRecord("t-here", "in_progress", "sess-worker", "")
+	ticket.Labels = []string{"owner:far"}
+	state.Beads["t-here"] = ticket
+	env := setupCommentNoticeCity(t, true, state)
+	appendToFile(t, filepath.Join(env.cityDir, ".gc", "site.toml"), "workspace_prefix = \"sess\"\n")
+	code, stderr := env.bdAs(t, "sess-reviewer", "reviewer", "comments", "add", "t-here", "for you")
+	if msgs := env.messageBeads(t); code != 0 || stderr != "" || len(msgs) != 1 || msgs[0].Metadata["mail.reader_session"] != "sess-worker" {
+		t.Errorf("exit = %d, stderr = %q, notices = %+v; want one to sess-worker", code, stderr, msgs)
 	}
 }
 

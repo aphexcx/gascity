@@ -14,6 +14,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/federation"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
+	"github.com/gastownhall/gascity/internal/storeref"
 )
 
 // heldElsewhereError says why a held ticket cannot be shown to be this city's.
@@ -37,6 +38,32 @@ type ticketCity struct {
 	outside func(ticket beads.Bead) (why string, err error)
 }
 
+// byLabel returns a *heldElsewhereError for a ticket whose owner label alone
+// says that its holder is another city's. It needs no session, so it can be asked before
+// any is read. In a city without an identity a claim, or an assignee that can be
+// the ID of a session here, leaves the answer to check: that session may hold it.
+func (c *ticketCity) byLabel(ticket beads.Bead) error {
+	assignee := strings.TrimSpace(ticket.Assignee)
+	if c == nil || assignee == "" {
+		return nil
+	}
+	identity, owners := federationIdentity(c.cfg), strings.Join(federation.Owners(ticket.Labels), ", ")
+	if ok, _ := federation.MayClaim(ticket.Labels, identity); !ok {
+		return &heldElsewhereError{ticketID: ticket.ID, why: "its owner label names " + owners}
+	}
+	mayBeID := storeref.IDInNamespace(assignee, config.EffectiveHQPrefix(c.cfg)) || bdIDIsClassReserved(assignee) // residency:allow — asks for the form of a name; nothing is read by it
+	if identity == "" && owners != "" && !mayBeID && strings.TrimSpace(ticket.Metadata[beadmeta.SessionIDMetadataKey]) == "" {
+		return ownedByAnotherCity(ticket.ID, owners)
+	}
+	return nil
+}
+
+// ownedByAnotherCity is the answer for an owner label in a city that has no
+// identity, and so never wrote one.
+func ownedByAnotherCity(ticketID, owners string) error {
+	return &heldElsewhereError{ticketID: ticketID, why: "its owner label names " + owners + ", and this city has no identity"}
+}
+
 // check returns a *heldElsewhereError for a ticket that is not known to be this
 // city's, and any other error when it could not find out. In this order: an
 // owner label of another city settles it (federation.MayClaim, the rule every
@@ -52,9 +79,8 @@ func (c *ticketCity) check(front *sessionpkg.Store, ticket beads.Bead, known ...
 	if c == nil {
 		return nil
 	}
-	identity, owners := federationIdentity(c.cfg), strings.Join(federation.Owners(ticket.Labels), ", ")
-	if ok, _ := federation.MayClaim(ticket.Labels, identity); !ok {
-		return &heldElsewhereError{ticketID: ticket.ID, why: "its owner label names " + owners}
+	if err := c.byLabel(ticket); err != nil {
+		return err
 	}
 	if holderIndex(known, strings.TrimSpace(ticket.Assignee)) >= 0 {
 		return nil
@@ -63,8 +89,8 @@ func (c *ticketCity) check(front *sessionpkg.Store, ticket beads.Bead, known ...
 	if claimed != "" && holderIndex(known, claimed) >= 0 {
 		return nil
 	}
-	if identity == "" && owners != "" {
-		return &heldElsewhereError{ticketID: ticket.ID, why: "its owner label names " + owners + ", and this city has no identity"}
+	if owners := federation.Owners(ticket.Labels); federationIdentity(c.cfg) == "" && len(owners) > 0 {
+		return ownedByAnotherCity(ticket.ID, strings.Join(owners, ", "))
 	}
 	if claimed != "" {
 		session, found, err := rowOf(front.Store().Store, claimed)

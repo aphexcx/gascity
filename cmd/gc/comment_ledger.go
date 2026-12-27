@@ -484,6 +484,9 @@ func (c *commentCaller) holds(ticket beads.Bead) (bool, error) {
 	if assignee == "" || assignee == c.id {
 		return assignee != "", nil
 	}
+	if c.city.byLabel(ticket) != nil {
+		return false, nil
+	}
 	if c.front == nil {
 		_, front, release, err := openCommentSessions(c.cityPath, c.cfg)
 		if err != nil {

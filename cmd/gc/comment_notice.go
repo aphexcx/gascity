@@ -105,6 +105,9 @@ func (a *commentAdd) tellHolders(stderr io.Writer) error {
 	if err != nil {
 		return keep(err)
 	}
+	if err := a.ledger.city.byLabel(ticket.Bead); err != nil {
+		return noNoticeElsewhere(err) // whatever the session records would say
+	}
 	cityStore, front, release, err := openCommentSessions(a.ledger.cityPath, a.ledger.cfg)
 	if err != nil {
 		return keep(err)
