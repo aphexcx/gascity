@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -18,8 +19,12 @@ import (
 	"testing/synctest"
 	"time"
 
+	bdpack "github.com/gastownhall/gascity/examples/bd"
 	"github.com/gastownhall/gascity/internal/beads/contract"
+	"github.com/gastownhall/gascity/internal/bootstrap/packs/core"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/orders"
 )
 
 func TestRecoverManagedDoltExistingObserveTimeout(t *testing.T) {
@@ -2155,4 +2160,119 @@ func TestRecoverManagedDoltClientFaultAfterRestartKeepsTheNewServer(t *testing.T
 		t.Fatalf("calls=%q report=%+v err=%v, want the new server kept and the client's error", calls, report, err)
 	}
 	f.checkNoStreak(t)
+}
+
+// The provider runs a recovery in its own process group, so a recovery goes on
+// when the order that began it is ended. The order must not end first: it would
+// report a failure for a store that is about to come back.
+func TestBeadsHealthOrderOutlastsTheRecoveryItStarts(t *testing.T) {
+	data, err := core.PackFS.ReadFile("orders/beads-health.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	order, err := orders.Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	script, err := bdpack.PackFS.ReadFile("assets/scripts/gc-beads-bd.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// recover-managed gives the start of the new server the time it was given itself.
+	given := regexp.MustCompile(`dolt-state recover-managed .*--timeout-ms ([0-9]+) `).FindSubmatch(script)
+	if given == nil {
+		t.Fatal("gc-beads-bd.sh no longer gives recover-managed its time in milliseconds")
+	}
+	startLimit, err := time.ParseDuration(string(given[1]) + "ms")
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovery := managedDoltSQLCommandTimeout + managedDoltSlowQueryLimit + // the queries before the stop
+		config.DefaultDoltStopTimeout + startLimit
+	if limit := providerOpTimeout("recover"); recovery >= limit {
+		t.Errorf("the recovery of a hung server can take %s, the provider ends it after %s", recovery, limit)
+	}
+	for _, course := range []struct {
+		name string
+		time time.Duration
+	}{
+		{"a hung server at the default settings", 2*managedDoltSQLCommandTimeout + recovery + beadsScopesReadyTimeout}, // the check asks twice
+		{"every step at the provider's own limit", providerOpTimeout("health") + providerOpTimeout("recover") + beadsScopesReadyTimeout},
+	} {
+		if got := order.TimeoutOrDefault(); got <= course.time {
+			t.Errorf("%s takes %s, the order ends after %s", course.name, course.time, got)
+		}
+	}
+}
+
+// unreadableAnswer is a dolt program whose query is answered and whose list of
+// databases gc cannot parse.
+const unreadableAnswer = `
+case "$*" in
+*"SHOW DATABASES"*) printf 'Database\nhq "broken\n' ;;
+*) printf 'cnt\n1\n' ;;
+esac
+`
+
+// An answer that gc cannot read is no fault of the server that gave it. A
+// supervisor meets the same one at every health check.
+func TestRecoverManagedDoltUnreadableAnswerLeavesTheServer(t *testing.T) {
+	f := newBusyRecoveryFixture(t)
+	f.sql = &sqlAnswers{} // The recovery asks with its own operations.
+	putWarningDoltOnPath(t, "/home/alice/closed", unreadableAnswer)
+	for range 2 {
+		calls, report, err := f.attempt(recoveryScript{})
+		if calls != "" || report.Busy || report.Restarted || err == nil ||
+			!strings.Contains(err.Error(), "not judged") || !strings.Contains(err.Error(), "parse SHOW DATABASES csv") {
+			t.Fatalf("calls=%q report=%+v err=%v, want the answering server left alone, not judged", calls, report, err)
+		}
+		f.checkNoStreak(t)
+		f.now = f.now.Add(managedDoltBusyLimit + time.Second)
+	}
+}
+
+// The new server passed its start's own check, so it stays.
+func TestRecoverManagedDoltUnreadableAnswerAfterRestartKeepsTheNewServer(t *testing.T) {
+	f := newBusyRecoveryFixture(t)
+	f.sql = &sqlAnswers{} // The recovery asks with its own operations.
+	if err := f.listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The old server refuses the first question. The new one answers the rest.
+	putWarningDoltOnPath(t, "/home/alice/closed", `if [ ! -e "$0.asked" ]; then
+	: >"$0.asked"
+	echo 'connect: connection refused' >&2
+	exit 1
+fi
+`+unreadableAnswer)
+	calls, report, err := f.attempt(recoveryScript{})
+	if calls != "stop cleanup start" || !report.Restarted || report.Healthy || err == nil ||
+		!strings.Contains(err.Error(), "restarted but not judged") || !strings.Contains(err.Error(), "parse SHOW DATABASES csv") {
+		t.Fatalf("calls=%q report=%+v err=%v, want the new server kept, not judged", calls, report, err)
+	}
+}
+
+// The provider's record and the published one name the same server. Each look at
+// a process costs a ps and lsof, up to seconds on a loaded machine.
+func TestManagedDoltServerLivesLooksOnce(t *testing.T) {
+	city := setupRecoveryTestCity(t)
+	layout, err := resolveManagedDoltRuntimeLayoutStrict(city)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeRecoveryRuntimeState(t, city, os.Getpid(), reserveRandomTCPPort(t))
+	record, err := os.ReadFile(providerManagedDoltStatePath(city))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(managedDoltStatePath(city), record, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	looks := fakePS(t, 0, "dolt sql-server --config "+layout.ConfigFile)
+	if !managedDoltServerLives(city, layout) {
+		t.Fatal("the recorded living server was not found")
+	}
+	if got := looks(); got != 1 {
+		t.Errorf("the process was looked at %d times, want once", got)
+	}
 }

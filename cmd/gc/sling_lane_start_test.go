@@ -111,6 +111,11 @@ func TestSlingNamesALaneThatCannotStart(t *testing.T) {
 			sessions: []map[string]string{{"creation_complete_at": at(old.Add(time.Hour))}},
 		},
 		{
+			// The reconciler still holds back the next session of the slot.
+			name: "started since, still held", target: lane, runs: []run{{laneKey, 5, now}},
+			sessions: []map[string]string{{"creation_complete_at": at(now.Add(time.Second))}}, blocked: notClaimable("www/worker-e", 5, now),
+		},
+		{
 			name: "started only before", target: lane, runs: []run{{laneKey, 39, old}},
 			sessions: []map[string]string{{"creation_complete_at": at(old.Add(-time.Hour))}}, blocked: notClaimable("www/worker-e", 39, old),
 		},
@@ -222,6 +227,29 @@ func TestSlingNamesALaneThatCannotStart(t *testing.T) {
 			name: "assigned by session id to a held pool session of a lane with another slot", target: pool, assignee: "sess-1",
 			sessions: []map[string]string{{"alias": "", "agent_name": "www/worker-1", "wake_attempts": "5", "quarantined_until": at(now.Add(defaultQuarantineDuration))}},
 			blocked:  assignedNotClaimable("sess-1", 5, now),
+		},
+		{
+			// Its own wake counter is zero: the run is the slot's, left by the sessions before it.
+			name: "assigned by session id to a pool session whose slot is held", target: lane, assignee: "sess-1", runs: []run{{laneKey, 5, now}},
+			sessions: []map[string]string{{"pool_managed": "true", "session_name": "worker-e-sess-1"}},
+			blocked:  assignedNotClaimable("sess-1", 5, now),
+		},
+		{
+			name: "assigned by its runtime name to a pool session whose slot is held", target: lane, assignee: "worker-e-sess-1", runs: []run{{laneKey, 5, now}},
+			sessions: []map[string]string{{"pool_managed": "true", "session_name": "worker-e-sess-1"}},
+			blocked:  assignedNotClaimable("worker-e-sess-1", 5, now),
+		},
+		{
+			name: "assigned by session id to a pool session while the other slot is held", target: pool, assignee: "sess-1", runs: []run{{"www--worker-2-pool", 5, now}},
+			sessions: []map[string]string{{"pool_managed": "true", "session_name": "worker-sess-1", "alias": "", "agent_name": "www/worker-1"}},
+		},
+		{
+			name: "assigned by session id to a pool session that started since its slot failed", target: lane, assignee: "sess-1", runs: []run{{laneKey, 5, now}},
+			sessions: []map[string]string{{"pool_managed": "true", "session_name": "worker-e-sess-1", "creation_complete_at": at(now.Add(time.Second))}},
+		},
+		{
+			name: "assigned by session id to a named session that started since its last failure", target: lane, named: desk("on_demand"), assignee: "sess-1", runs: []run{{"www--desk", 5, now}},
+			sessions: []map[string]string{{"configured_named_session": "true", "configured_named_identity": "www/desk", "alias": "www/desk", "creation_complete_at": at(now.Add(time.Second))}},
 		},
 		{
 			name: "a rate-limited session", target: lane,
