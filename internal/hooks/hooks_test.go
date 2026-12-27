@@ -543,6 +543,24 @@ func TestInstallClaudeKeepsLineCityDotClaudeSettingsHolds(t *testing.T) {
 	}
 }
 
+// TestInstallClaudeRewritesStillOlderLineOfCityDotClaudeSettings holds that the
+// older rewrites still run on what .claude/settings.json holds: a restarting
+// handoff becomes the one that does not restart, in the form of the template before
+// today's. Only the last step, to the template's line, is left out there.
+func TestInstallClaudeRewritesStillOlderLineOfCityDotClaudeSettings(t *testing.T) {
+	want := claudeHookCommand(t, []byte(claudeSettingsHomeFoldersFirst), "PreCompact")
+	stillOlder := strings.Replace(want, " --auto", "", 1)
+	fs := fsys.NewFake()
+	fs.Files["/city/.claude/settings.json"] = []byte(`{"hooks": {"PreCompact": [{"matcher": "", "hooks": [{"type": "command", "command": ` +
+		strconv.Quote(stillOlder) + `}]}]}}`)
+	if err := Install(fs, "/city", "/work", []string{"claude"}); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	if got := claudeHookCommand(t, fs.Files["/city/.gc/settings.json"], "PreCompact"); got != want {
+		t.Errorf("PreCompact in .gc/settings.json\n got:  %s\n want: %s", got, want)
+	}
+}
+
 // TestInstallClaudeLeavesOldLineChangedByOneCharacter holds the match on the
 // whole line: an old line with one character changed or added, at whatever place,
 // is somebody's own and stays byte for byte. The x is no blank on purpose: the
@@ -2229,6 +2247,45 @@ func TestInstallClaudeKeepsModeAndLinkOSFS(t *testing.T) {
 						t.Errorf("%s: %d entries in %s, want %d: %v", phase, len(entries), dir, want, entries)
 					}
 				}
+			}
+		})
+	}
+}
+
+// TestInstallClaudeCreatesRuntimeFileOSFS holds what a city without a
+// .gc/settings.json gets: a file with mode 0644, and behind a link whose target is
+// not there yet, that target.
+func TestInstallClaudeCreatesRuntimeFileOSFS(t *testing.T) {
+	for _, target := range []string{"", filepath.Join("..", "own.json")} {
+		name := "no file"
+		if target != "" {
+			name = "a link to a missing file"
+		}
+		t.Run(name, func(t *testing.T) {
+			cityDir := t.TempDir()
+			runtimePath := filepath.Join(cityDir, ".gc", "settings.json")
+			if target != "" {
+				if err := os.Mkdir(filepath.Dir(runtimePath), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(target, runtimePath); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := Install(fsys.OSFS{}, cityDir, cityDir, []string{"claude"}); err != nil {
+				t.Fatalf("Install: %v", err)
+			}
+			if target != "" {
+				if got, err := os.Readlink(runtimePath); err != nil || got != target {
+					t.Errorf("the link = %q, %v, want %q", got, err, target)
+				}
+			}
+			info, err := os.Stat(runtimePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := info.Mode().Perm(); got != 0o644 {
+				t.Errorf("mode = %o, want 644", got)
 			}
 		})
 	}
