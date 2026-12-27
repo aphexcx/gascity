@@ -133,7 +133,7 @@ func copyDirRecursive(srcBase, dstBase, rel string, stderr io.Writer, preserveEx
 				continue
 			}
 		}
-		if err := copyOrMergeFile(src, dst, IsMergeablePath(entryRel), WrapsBareHooks(entryRel)); err != nil {
+		if err := copyOrMergeFile(src, dst, entryRel); err != nil {
 			fmt.Fprintf(stderr, "overlay: %v\n", err) //nolint:errcheck
 		}
 	}
@@ -198,7 +198,7 @@ func copyDirWithSkipRecursive(srcBase, dstBase, rel string, skip SkipFunc) error
 
 		src := filepath.Join(srcBase, entryRel)
 		dst := filepath.Join(dstBase, entryRel)
-		if err := copyOrMergeFile(src, dst, IsMergeablePath(entryRel), WrapsBareHooks(entryRel)); err != nil {
+		if err := copyOrMergeFile(src, dst, entryRel); err != nil {
 			return err
 		}
 	}
@@ -356,15 +356,16 @@ func providerPreserveExisting(providerName string) preserveExistingFunc {
 	}
 }
 
-// copyOrMergeFile copies src to dst, optionally merging JSON if merge is true
-// and dst already exists. When wrapBareHooks is true (Claude settings), bare
-// hook entries in the result are normalized into wrapped form, both when
-// merging and when creating the file fresh. Falls back to plain copy on any
-// merge error.
-func copyOrMergeFile(src, dst string, merge, wrapBareHooks bool) error {
-	if !merge {
+// copyOrMergeFile copies src to dst, whose path in the work folder is rel. It
+// merges JSON if IsMergeablePath(rel) and dst already exists. When
+// WrapsBareHooks(rel) (Claude settings), bare hook entries in the result are
+// normalized into wrapped form, both when merging and when creating the file
+// fresh. Falls back to plain copy on any merge error.
+func copyOrMergeFile(src, dst, rel string) error {
+	if !IsMergeablePath(rel) {
 		return copyFile(src, dst)
 	}
+	wrapBareHooks := WrapsBareHooks(rel)
 	// Only merge if destination already exists.
 	dstInfo, dstErr := os.Stat(dst)
 	if dstErr != nil {
@@ -384,6 +385,9 @@ func copyOrMergeFile(src, dst string, merge, wrapBareHooks bool) error {
 	var opts []MergeOption
 	if wrapBareHooks {
 		opts = append(opts, WithWrapBareHooks())
+	}
+	if filepath.Clean(rel) == filepath.Join(".codex", "hooks.json") {
+		opts = append(opts, withCodexGroups())
 	}
 	merged, err := MergeSettingsJSON(dstData, srcData, opts...)
 	if err != nil {

@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -193,6 +194,44 @@ func filterDeferredAligned[T any](d workStartDeferrals, rows []beads.Bead, refs 
 		}
 	}
 	return keptRows, keptAligned
+}
+
+// refusedWorkerAwaitsRetryInfo reports whether i is a pool worker whose last
+// start launched nothing (unlaunchedStartReason) and whose own ticket d holds
+// back until a retry time. Nothing asks for such a worker before that time, and
+// the first pass after it does, so its row and its ticket stay together. d
+// decides whether the time has come, and not the clock: a wait that ends while a
+// pass runs still kept this pass's demand from asking. A parked ticket has no
+// retry time.
+func (d workStartDeferrals) refusedWorkerAwaitsRetryInfo(i sessionpkg.Info, cfg *config.City, assigned []beads.Bead, refs []string) bool {
+	switch sessionpkg.State(strings.TrimSpace(i.MetadataState)) {
+	case sessionpkg.StateCreating, sessionpkg.StateAsleep: // the heal takes an old creating row to asleep
+	default:
+		return false
+	}
+	if len(d) == 0 || i.StateReason != unlaunchedStartReason(i.Generation) || !isPoolManagedSessionInfo(i) {
+		return false
+	}
+	template := normalizedSessionTemplateInfo(i, cfg)
+	if template == "" {
+		template = i.Template
+	}
+	if agent := findAgentByTemplate(cfg, template); agent == nil || agent.Suspended {
+		return false
+	}
+	identities := sessionBeadAssigneeIdentitiesInfo(i)
+	for n, b := range assigned {
+		ref := ""
+		if n < len(refs) {
+			ref = refs[n]
+		}
+		if slices.Contains(identities, strings.TrimSpace(b.Assignee)) &&
+			strings.TrimSpace(b.Metadata[beadmeta.ParkedAtMetadataKey]) == "" &&
+			d.contains(b.ID, poolStartStoreRef(ref, true)) {
+			return true
+		}
+	}
+	return false
 }
 
 // earliestRecheck folds two recheck deadlines: the earlier non-zero one.
