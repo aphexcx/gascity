@@ -402,7 +402,9 @@ func TestHeavySlotRefusesWithoutTheTool(t *testing.T) {
 			f := newHeavyMakeFixture(t, "")
 			copyHeavySlotFiles(t, f.repo, "scripts/test-local-parallel")
 			writeTestFile(t, filepath.Join(f.repo, "scripts/lib/go-toolchain.sh"), "echo toolchain >> \"$RECORD\"; exit 9\n")
-			code, out := runBounded(t, f.repo, append(slices.Clone(f.env), lane(t)...), "", "scripts/test-local-parallel", "fast")
+			// Bash reads the script. Linux refuses to start a file that another
+			// test's fork still has open from writing it.
+			code, out := runBounded(t, f.repo, append(slices.Clone(f.env), lane(t)...), "", "bash", "scripts/test-local-parallel", "fast")
 			requireRefusal(t, code, out, tc.want, f.ran(t))
 		})
 	}
