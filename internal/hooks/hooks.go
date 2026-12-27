@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/gastownhall/gascity/internal/bootstrap/packs/core"
 	"github.com/gastownhall/gascity/internal/citylayout"
@@ -456,34 +457,70 @@ func ompHookVersion(content string) int {
 // The selected source is merged over embedded defaults so new default hooks
 // still land for users with custom settings.
 func installClaude(fs fsys.FS, cityDir string) error {
-	hookDst := filepath.Join(cityDir, citylayout.ClaudeHookFile)
-	runtimeDst := filepath.Join(cityDir, ".gc", "settings.json")
-	data, sourceKind, err := desiredClaudeSettings(fs, cityDir)
+	files, err := readClaudeSettingsFiles(fs, cityDir)
 	if err != nil {
 		return err
 	}
-
-	if sourceKind == claudeSettingsSourceLegacyHook || isStaleHookFile(fs, hookDst) {
-		if err := writeManagedFile(fs, hookDst, data, preserveUnreadable); err != nil {
-			return err
-		}
+	data, sourceKind, err := desiredClaudeSettings(files)
+	if err != nil {
+		return err
 	}
-	return writeManagedFile(fs, runtimeDst, data, forceOverwrite)
+	if normalized, err := overlay.CanonicalJSON(data); err == nil {
+		data = normalized
+	}
+
+	// Next to a .claude/settings.json the hook file is no source: data holds
+	// nothing of it, and what the city wrote in it would be lost under data.
+	if sourceKind == claudeSettingsSourceLegacyHook ||
+		(sourceKind != claudeSettingsSourceCityDotClaude && claudeFileNeedsUpgrade(files.hook.data)) {
+		return writeClaudeSettings(fs, data, files.hook, files.runtime)
+	}
+	return writeClaudeSettings(fs, data, files.runtime)
 }
 
-type writeManagedFilePolicy int
+// claudeSettingsFile is one settings file as the install read it.
+type claudeSettingsFile struct {
+	path   string
+	exists bool
+	data   []byte
+}
 
-const (
-	preserveUnreadable writeManagedFilePolicy = iota
-	forceOverwrite
-)
+// claudeSettingsFiles are the files an install takes the city's settings from. Each
+// is read once, before anything is written, and what that read gave decides which
+// file is the source, whether the hook file is old and which file has to be written.
+type claudeSettingsFiles struct {
+	city, hook, runtime claudeSettingsFile
+}
 
-func isStaleHookFile(fs fsys.FS, hookDst string) bool {
-	data, err := fs.ReadFile(hookDst)
-	if err != nil {
-		return false
+// readClaudeSettingsFiles fails when a file is there and cannot be read: the install
+// must not take the city's settings for missing and write others in their place. Next
+// to a .claude/settings.json the hook file has no part in the install and is not read.
+func readClaudeSettingsFiles(fs fsys.FS, cityDir string) (claudeSettingsFiles, error) {
+	var files claudeSettingsFiles
+	var err error
+	if files.city, err = readClaudeSettingsFile(fs, citylayout.ClaudeSettingsPath(cityDir)); err != nil {
+		return claudeSettingsFiles{}, err
 	}
-	return claudeFileNeedsUpgrade(data)
+	if !files.city.exists {
+		if files.hook, err = readClaudeSettingsFile(fs, citylayout.ClaudeHookFilePath(cityDir)); err != nil {
+			return claudeSettingsFiles{}, err
+		}
+	}
+	if files.runtime, err = readClaudeSettingsFile(fs, filepath.Join(cityDir, ".gc", "settings.json")); err != nil {
+		return claudeSettingsFiles{}, err
+	}
+	return files, nil
+}
+
+func readClaudeSettingsFile(fs fsys.FS, path string) (claudeSettingsFile, error) {
+	data, err := fs.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return claudeSettingsFile{path: path}, nil
+	}
+	if err != nil {
+		return claudeSettingsFile{}, fmt.Errorf("reading %s: %w", path, err)
+	}
+	return claudeSettingsFile{path: path, exists: true, data: data}, nil
 }
 
 func readEmbedded(embedPath ...string) ([]byte, error) {
@@ -555,16 +592,13 @@ const (
 	claudeSettingsSourceLegacyRuntime
 )
 
-func desiredClaudeSettings(fs fsys.FS, cityDir string) ([]byte, claudeSettingsSourceKind, error) {
+func desiredClaudeSettings(files claudeSettingsFiles) ([]byte, claudeSettingsSourceKind, error) {
 	base, err := readEmbedded("config/claude.json")
 	if err != nil {
 		return nil, claudeSettingsSourceNone, err
 	}
 
-	overridePath, overrideData, sourceKind, err := readClaudeSettingsOverride(fs, cityDir, base)
-	if err != nil {
-		return nil, claudeSettingsSourceNone, err
-	}
+	overridePath, overrideData, sourceKind := claudeSettingsOverride(files, base)
 	if sourceKind == claudeSettingsSourceNone {
 		return base, claudeSettingsSourceNone, nil
 	}
@@ -584,7 +618,15 @@ func desiredClaudeSettings(fs fsys.FS, cityDir string) ([]byte, claudeSettingsSo
 	// path discarded user customizations along with stale managed-hook
 	// bytes; this path patches the managed bytes while keeping
 	// customizations intact.
-	upgradedOverride, _, upgradeErr := upgradeClaudeFile(overrideData)
+	upgrade := upgradeClaudeFile
+	if sourceKind == claudeSettingsSourceCityDotClaude {
+		// A session in the city's root reads .claude/settings.json beside
+		// .gc/settings.json, and Claude Code runs a command that stands in both
+		// once only while the two texts are the same. gc never writes the first
+		// file, so an old line in it stays as it is in the second.
+		upgrade = func(data []byte) ([]byte, bool, error) { return upgradeClaudeFileTo(data, nil) }
+	}
+	upgradedOverride, _, upgradeErr := upgrade(overrideData)
 	if upgradeErr != nil {
 		// Distinguish a malformed user file from a gascity-side
 		// MarshalCanonicalJSON failure. JSON parse errors point at the
@@ -613,59 +655,23 @@ func desiredClaudeSettings(fs fsys.FS, cityDir string) ([]byte, claudeSettingsSo
 	return merged, sourceKind, nil
 }
 
-func readClaudeSettingsOverride(fs fsys.FS, cityDir string, base []byte) (string, []byte, claudeSettingsSourceKind, error) {
-	preferredPath := citylayout.ClaudeSettingsPath(cityDir)
-	preferredState, preferredData, preferredErr := readClaudeSettingsCandidate(fs, preferredPath)
-	switch preferredState {
-	case candidateFound:
-		return preferredPath, preferredData, claudeSettingsSourceCityDotClaude, nil
-	case candidateUnreadable:
-		return "", nil, claudeSettingsSourceNone, fmt.Errorf("reading %s: %w", preferredPath, preferredErr)
+func claudeSettingsOverride(files claudeSettingsFiles, base []byte) (string, []byte, claudeSettingsSourceKind) {
+	if files.city.exists {
+		return files.city.path, files.city.data, claudeSettingsSourceCityDotClaude
 	}
-
-	hookPath := citylayout.ClaudeHookFilePath(cityDir)
-	runtimePath := filepath.Join(cityDir, ".gc", "settings.json")
-	hookState, hookData, _ := readClaudeSettingsCandidate(fs, hookPath)
-	runtimeState, runtimeData, _ := readClaudeSettingsCandidate(fs, runtimePath)
-
-	if hookState == candidateUnreadable {
-		return "", nil, claudeSettingsSourceNone, nil
-	}
-
-	hookExists := hookState == candidateFound
-	runtimeExists := runtimeState == candidateFound
 	// The previous !claudeFileNeedsUpgrade gates here forced cities whose
 	// settings.json had stale managed-hook commands AND user customizations
 	// to fall through to the "use base" branch, silently discarding their
 	// customizations. desiredClaudeSettings now patches stale managed
 	// commands in-place via upgradeClaudeFile before merging with base, so
 	// customizations survive while managed commands get upgraded.
-	if hookExists && (!runtimeExists || !bytes.Equal(hookData, runtimeData)) {
-		return hookPath, hookData, claudeSettingsSourceLegacyHook, nil
+	if files.hook.exists && (!files.runtime.exists || !bytes.Equal(files.hook.data, files.runtime.data)) {
+		return files.hook.path, files.hook.data, claudeSettingsSourceLegacyHook
 	}
-	if runtimeExists && !bytes.Equal(runtimeData, base) {
-		return runtimePath, runtimeData, claudeSettingsSourceLegacyRuntime, nil
+	if files.runtime.exists && !bytes.Equal(files.runtime.data, base) {
+		return files.runtime.path, files.runtime.data, claudeSettingsSourceLegacyRuntime
 	}
-	return "", nil, claudeSettingsSourceNone, nil
-}
-
-type claudeCandidateState int
-
-const (
-	candidateMissing claudeCandidateState = iota
-	candidateFound
-	candidateUnreadable
-)
-
-func readClaudeSettingsCandidate(fs fsys.FS, path string) (claudeCandidateState, []byte, error) {
-	data, err := fs.ReadFile(path)
-	if err == nil {
-		return candidateFound, data, nil
-	}
-	if errors.Is(err, os.ErrNotExist) {
-		return candidateMissing, nil, nil
-	}
-	return candidateUnreadable, nil, err
+	return "", nil, claudeSettingsSourceNone
 }
 
 func writeCodexHooksManaged(fs fsys.FS, cityDir, dst string, data []byte) error {
@@ -1390,38 +1396,42 @@ func desiredCodexPreCompactHook(desired []byte) any {
 	return doc.Hooks["PreCompact"]
 }
 
-func writeManagedFile(fs fsys.FS, dst string, data []byte, policy writeManagedFilePolicy) error {
-	if normalized, err := overlay.CanonicalJSON(data); err == nil {
-		data = normalized
+// writeClaudeSettings brings each of files to data and leaves one alone that holds it
+// already. What it has to know of a file it asks before the first write. The data
+// goes to a temp file and is renamed into place, so that another install, or a
+// session that starts, reads the old file or the new one and never half of one. An
+// existing file keeps its mode, and a link stays: the file it points to is written.
+func writeClaudeSettings(fs fsys.FS, data []byte, files ...claudeSettingsFile) error {
+	type write struct {
+		path, target string
+		mode         os.FileMode
 	}
-	existing, readErr := fs.ReadFile(dst)
-	if readErr == nil && bytes.Equal(existing, data) {
-		return nil
-	}
-	if readErr != nil {
-		if _, statErr := fs.Stat(dst); statErr == nil && policy == preserveUnreadable {
-			return nil
+	var writes []write
+	for _, file := range files {
+		if file.exists && bytes.Equal(file.data, data) {
+			continue
 		}
-	}
-
-	dir := filepath.Dir(dst)
-	if err := fs.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("creating %s: %w", dir, err)
-	}
-	if err := fs.WriteFile(dst, data, 0o644); err != nil {
-		return fmt.Errorf("writing %s: %w", dst, err)
-	}
-
-	if policy == forceOverwrite && readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
-		info, err := fs.Stat(dst)
+		target, err := fsys.ResolveSymlinks(fs, file.path)
 		if err != nil {
-			return fmt.Errorf("stat %s: %w", dst, err)
+			return fmt.Errorf("writing %s: %w", file.path, err)
 		}
-		currentMode := info.Mode().Perm()
-		if currentMode&0o400 == 0 {
-			if err := fs.Chmod(dst, currentMode|0o400); err != nil {
-				return fmt.Errorf("chmod %s: %w", dst, err)
+		mode := os.FileMode(0o644)
+		if file.exists {
+			info, err := fs.Stat(target)
+			if err != nil {
+				return fmt.Errorf("reading the mode of %s: %w", file.path, err)
 			}
+			mode = info.Mode().Perm()
+		}
+		writes = append(writes, write{path: file.path, target: target, mode: mode})
+	}
+	for _, w := range writes {
+		dir := filepath.Dir(w.path)
+		if err := fs.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("creating %s: %w", dir, err)
+		}
+		if err := fsys.WriteFileAtomic(fs, w.target, data, w.mode); err != nil {
+			return fmt.Errorf("writing %s: %w", w.path, err)
 		}
 	}
 	return nil
@@ -1429,8 +1439,8 @@ func writeManagedFile(fs fsys.FS, dst string, data []byte, policy writeManagedFi
 
 // claudeFileNeedsUpgrade reports whether the existing settings.json contains
 // known legacy forms of managed gascity hook commands or matchers that would
-// be patched by upgradeClaudeFile. Used by isStaleHookFile to decide whether
-// to overwrite the legacy hook-file path; readClaudeSettingsOverride no
+// be patched by upgradeClaudeFile. Used by installClaude to decide whether
+// to overwrite the legacy hook-file path; claudeSettingsOverride no
 // longer gates on this since desiredClaudeSettings applies the upgrade
 // in-place before merge.
 //
@@ -1461,6 +1471,16 @@ func claudeFileNeedsUpgrade(existing []byte) bool {
 // Returns the (possibly re-marshaled) JSON bytes and whether any patch
 // was applied.
 func upgradeClaudeFile(existing []byte) ([]byte, bool, error) {
+	currentLines, err := oldClaudeLines()
+	if err != nil {
+		return nil, false, err
+	}
+	return upgradeClaudeFileTo(existing, currentLines)
+}
+
+// upgradeClaudeFileTo is upgradeClaudeFile with the lines of the last step given:
+// see upgradeClaudeHookEntry. Without any, an old line of the template stays.
+func upgradeClaudeFileTo(existing []byte, currentLines map[claudeLine]string) ([]byte, bool, error) {
 	var root any
 	if err := json.Unmarshal(existing, &root); err != nil {
 		return nil, false, err
@@ -1484,7 +1504,7 @@ func upgradeClaudeFile(existing []byte) ([]byte, bool, error) {
 			if !ok {
 				continue
 			}
-			if upgradeClaudeHookEntry(event, entryMap) {
+			if upgradeClaudeHookEntry(event, entryMap, currentLines) {
 				changed = true
 			}
 		}
@@ -1507,7 +1527,10 @@ func upgradeClaudeFile(existing []byte) ([]byte, bool, error) {
 // form via isLegacyGCManagedCommand. User-authored entries that happen
 // to share an empty matcher or a wrapper that prefixes "gc prime --hook"
 // are left untouched.
-func upgradeClaudeHookEntry(event string, entry map[string]any) bool {
+//
+// currentLines is oldClaudeLines: a command that is one of its keys, whole,
+// becomes the template's line.
+func upgradeClaudeHookEntry(event string, entry map[string]any, currentLines map[claudeLine]string) bool {
 	hookCmds, ok := entry["hooks"].([]any)
 	if !ok {
 		return false
@@ -1530,7 +1553,15 @@ func upgradeClaudeHookEntry(event string, entry map[string]any) bool {
 		if isLegacyGCManagedCommand(event, cmd) {
 			hasManagedCommand = true
 		}
-		if upgraded, didUpgrade := upgradeClaudeHookCommand(event, cmd); didUpgrade {
+		upgraded, didUpgrade := upgradeClaudeHookCommand(event, cmd)
+		if !didUpgrade {
+			upgraded = cmd
+		}
+		// Last, because the upgrade above may have just written one of these lines.
+		if current, ok := currentLines[claudeLine{event, upgraded}]; ok {
+			upgraded = current
+		}
+		if upgraded != cmd {
 			hMap["command"] = upgraded
 			changed = true
 		}
@@ -1570,11 +1601,58 @@ const canonicalGCPathPrefixAppend = `export PATH="$PATH:$HOME/go/bin:$HOME/.loca
 // used when reconstructing a command string. Both forms are recognized on
 // parse; which one round-trips on upgrade depends on which shape the
 // original command already used (shape-preserving upgrades never flip a
-// bare "gc" to "${GC_BIN:-gc}" or vice versa).
+// bare "gc" to "${GC_BIN:-gc}" or vice versa; oldClaudeLines is no such
+// upgrade, it takes the template's line as it is).
 const (
 	managedGCBinToken      = `${GC_BIN:-gc}`
 	managedGCBinInvocation = `"${GC_BIN:-gc}"`
 )
+
+// claudeLine is one hook command of a Claude settings file and its event.
+type claudeLine struct{ event, command string }
+
+// oldClaudeLines maps each of the five lines of the Claude template before
+// today's to the line the template has today for the same call. The old lines
+// stand here as they were written; the present ones are read from the template,
+// so they are written down once. The call's arguments find the template's line:
+// if the template changes them, the row needs words to find it by.
+var oldClaudeLines = sync.OnceValues(func() (map[claudeLine]string, error) {
+	data, err := readEmbedded()
+	if err != nil {
+		return nil, err
+	}
+	var template struct {
+		Hooks map[string][]struct {
+			Hooks []struct {
+				Command string `json:"command"`
+			} `json:"hooks"`
+		} `json:"hooks"`
+	}
+	if err := json.Unmarshal(data, &template); err != nil {
+		return nil, fmt.Errorf("parsing the Claude template: %w", err)
+	}
+	lines := map[claudeLine]string{}
+	for _, old := range []struct{ event, start, args string }{
+		{"SessionStart", canonicalGCPathPrefix + `GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart gc `, `prime --hook --hook-format codex`},
+		{"SessionStart", canonicalGCPathPrefixAppend + managedGCBinInvocation + ` `, `hook run --timeout 5s --timeout-exit-code 0 --optional-pack -- slack context-reset`},
+		{"PreCompact", canonicalGCPathPrefix + `gc `, `handoff --auto "context cycle"`},
+		{"UserPromptSubmit", canonicalGCPathPrefix + `gc `, `hook run --timeout 15s --timeout-exit-code 0 -- nudge drain --inject`},
+		{"UserPromptSubmit", canonicalGCPathPrefix + `gc `, `hook run --timeout 15s --timeout-exit-code 0 -- mail check --inject`},
+	} {
+		line := claudeLine{old.event, old.start + old.args}
+		for _, entry := range template.Hooks[old.event] {
+			for _, hook := range entry.Hooks {
+				if strings.Contains(hook.Command, old.args) {
+					lines[line] = hook.Command
+				}
+			}
+		}
+		if lines[line] == "" {
+			return nil, fmt.Errorf("the Claude template has no %s line with %q", old.event, old.args)
+		}
+	}
+	return lines, nil
+})
 
 // commandBodyAfterCanonicalPrefix returns the portion of command following
 // the canonical gc PATH-export prefix if present, else returns command
