@@ -1191,6 +1191,7 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 	wakeCh, stopQueueWatch := startNudgeQueueWatcher(target.cityPath)
 	defer stopQueueWatch()
 
+	pidPath := nudgePollerPIDPath(target.cityPath, target.sessionName, target.pollerKey())
 	queue := nudgePollQueue{target: target, stderr: stderr}
 	var missingSince time.Time
 	lastFreeOS := clk.Now()
@@ -1201,6 +1202,9 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 		// when unreleased idle heap exceeds nudgePollFreeOSMinReleasableBytes,
 		// avoiding minor page-fault churn right before reading queue state.
 		maybeFreeNudgePollOSMemory(clk.Now(), &lastFreeOS)
+		if err := nudgepoller.TrimLog(pidPath, os.Stderr); err != nil {
+			fmt.Fprintf(stderr, "gc nudge poll: %v\n", err) //nolint:errcheck
+		}
 
 		// Drain any prior wake signal and capture the queue file signature
 		// before inspecting the queue so a write racing with this check leaves
@@ -3026,8 +3030,11 @@ func ensureNudgePoller(cityPath, agentName, sessionName string) error {
 		}
 		cmd := exec.Command(exe, nudgepoller.CommandArgs(cityPath, sessionName, agentName)...)
 		cmd.Env = os.Environ()
-		cmd.Stdout = io.Discard
-		cmd.Stderr = io.Discard
+		releaseLog, err := nudgepoller.AttachLog(cmd, pidPath)
+		defer releaseLog()
+		if err != nil && nudgeWarningWriter != nil {
+			fmt.Fprintf(nudgeWarningWriter, "gc nudge: warning: the log of the nudge poller of session %q: %v\n", sessionName, err) //nolint:errcheck
+		}
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		disableProductMetricsForChild(cmd)
 		// The poller outlives this call. StartDetached still waits on it, so a

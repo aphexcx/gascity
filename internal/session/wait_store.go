@@ -43,11 +43,65 @@ var ErrNotSessionBead = errors.New("not a session bead")
 // unsupported conditional writes return an error without an unconditional fallback.
 // cleared names the markers that held a value and that this write emptied.
 func (s *Store) ClearIdleWaitHold(id string) (cleared []string, err error) {
-	b, err := s.store.Get(id)
+	return s.clearIdleWaitHold(s.store, id)
+}
+
+// ClearEndedWaitHold ends a hold that outlived its wait, because whoever ended
+// the wait could not clear it. ended is the wait it belonged to: the one of the
+// session's waits that ended last. It clears by the rules of ClearIdleWaitHold,
+// and nothing on a session of whose waits none has ended.
+//
+// It reads past a cache. Another process may just have opened a wait, and the
+// hold is then that wait's.
+func (s *Store) ClearEndedWaitHold(id string) (ended WaitInfo, cleared []string, err error) {
+	if !s.Backed() {
+		return WaitInfo{}, nil, nil
+	}
+	live := beads.HandlesFor(s.store.Store).Live
+	ended, found, err := lastEndedWait(live, id)
+	if err != nil || !found {
+		return WaitInfo{}, nil, err
+	}
+	cleared, err = s.clearIdleWaitHold(live, id)
+	return ended, cleared, err
+}
+
+// lastEndedWait returns the wait of the session that ended last.
+func lastEndedWait(reader waitReader, sessionID string) (ended WaitInfo, found bool, err error) {
+	rows, err := reader.List(beads.ListQuery{
+		Label:         "session:" + sessionID,
+		IncludeClosed: true,
+		Limit:         SessionWaitLookupLimit,
+		Sort:          beads.SortCreatedDesc,
+	})
+	if err != nil {
+		return WaitInfo{}, false, err
+	}
+	var endedAt time.Time
+	for _, row := range rows {
+		wait := WaitInfoFromBead(row)
+		if !IsWaitBead(row) || wait.SessionID != sessionID || !IsWaitTerminalState(wait.State) {
+			continue
+		}
+		if at := waitEndedAt(row); !found || at.After(endedAt) {
+			ended, endedAt, found = wait, at, true
+		}
+	}
+	return ended, found, nil
+}
+
+// waitReader is what the reads about a session's hold need of a store.
+type waitReader interface {
+	Get(id string) (beads.Bead, error)
+	List(query beads.ListQuery) ([]beads.Bead, error)
+}
+
+func (s *Store) clearIdleWaitHold(reader waitReader, id string) (cleared []string, err error) {
+	b, err := reader.Get(id)
 	if err != nil {
 		return nil, err
 	}
-	waits, err := s.WaitsForSession(id)
+	waits, err := waitsForSession(reader, id)
 	if err != nil {
 		return nil, err
 	}
@@ -110,11 +164,15 @@ func (s *Store) WaitsForSession(sessionID string) ([]WaitInfo, error) {
 	if s == nil || s.store.Store == nil {
 		return nil, nil
 	}
+	return waitsForSession(s.store, sessionID)
+}
+
+func waitsForSession(reader waitReader, sessionID string) ([]WaitInfo, error) {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {
 		return nil, nil
 	}
-	waits, err := s.store.List(beads.ListQuery{
+	waits, err := reader.List(beads.ListQuery{
 		Status: "open",
 		Label:  "session:" + sessionID,
 		Limit:  SessionWaitLookupLimit + 1,

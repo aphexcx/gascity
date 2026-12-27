@@ -61,6 +61,18 @@ func IsWaitTerminalState(state string) bool {
 	}
 }
 
+// waitEndedAt returns when an ended wait ended, or the zero time when its bead
+// does not say so.
+func waitEndedAt(b beads.Bead) time.Time {
+	var ended time.Time
+	for _, key := range []string{"closed_at", "failed_at", "expired_at", "canceled_at"} {
+		if at, err := time.Parse(time.RFC3339, b.Metadata[key]); err == nil && at.After(ended) {
+			ended = at
+		}
+	}
+	return ended
+}
+
 // IsWaitBeadType reports whether the bead type is recognized as a durable
 // session wait.
 func IsWaitBeadType(typ string) bool {

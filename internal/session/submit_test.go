@@ -558,7 +558,7 @@ func TestEnsureSessionSubmitPollerRejectsGoTestExecutable(t *testing.T) {
 	if _, statErr := os.Stat(sessionSubmitPollerPIDPath(cityPath, "s-test", "agent")); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("poller pid file stat error = %v, want not exist", statErr)
 	}
-	if _, statErr := os.Stat(sessionSubmitPollerLogPath(cityPath, "s-test", "agent")); !errors.Is(statErr, os.ErrNotExist) {
+	if _, statErr := os.Stat(nudgepoller.LogPath(sessionSubmitPollerPIDPath(cityPath, "s-test", "agent"))); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("poller log file stat error = %v, want not exist", statErr)
 	}
 }
@@ -683,13 +683,13 @@ func TestSessionSubmitPollerPathsScopeSameSessionByTarget(t *testing.T) {
 	sessionName := "s-test"
 	pidPathA := sessionSubmitPollerPIDPath(cityPath, sessionName, "session-a")
 	pidPathB := sessionSubmitPollerPIDPath(cityPath, sessionName, "session-b")
-	logPathA := sessionSubmitPollerLogPath(cityPath, sessionName, "session-a")
-	logPathB := sessionSubmitPollerLogPath(cityPath, sessionName, "session-b")
+	logPathA := nudgepoller.LogPath(pidPathA)
+	logPathB := nudgepoller.LogPath(pidPathB)
 	if pidPathA == pidPathB {
 		t.Fatalf("sessionSubmitPollerPIDPath returned the same path for distinct targets: %q", pidPathA)
 	}
 	if logPathA == logPathB {
-		t.Fatalf("sessionSubmitPollerLogPath returned the same path for distinct targets: %q", logPathA)
+		t.Fatalf("LogPath returned the same path for distinct targets: %q", logPathA)
 	}
 }
 
@@ -2269,6 +2269,48 @@ func TestEnsureSessionSubmitPollerReapsPollerKilledAfterPIDWriteFails(t *testing
 	}
 
 	processgrouptest.RequireNoNewZombieChildren(t, baseline, sessionSubmitPollerReapLimit)
+}
+
+// Both starters of a poller write to one log, and a poller's lines are read after
+// it is gone.
+func TestEnsureSessionSubmitPollerKeepsTheLogOfThePollerBefore(t *testing.T) {
+	useSessionSubmitPollerStubForTest(t, "echo second >&2\n")
+	cityPath := t.TempDir()
+	pidPath := sessionSubmitPollerPIDPath(cityPath, "s-test", "agent")
+	logPath := strings.TrimSuffix(pidPath, ".pid") + ".log"
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logPath, []byte("first\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ensureSessionSubmitPoller(cityPath, "agent", "s-test"); err != nil {
+		t.Fatalf("ensureSessionSubmitPoller: %v", err)
+	}
+	processgrouptest.RequireReaped(t, readSessionSubmitPollerPIDForTest(t, pidPath), sessionSubmitPollerReapLimit)
+
+	if got, err := os.ReadFile(logPath); err != nil || string(got) != "first\nsecond\n" {
+		t.Errorf("the pollers' log = %q (%v), want both lines", got, err)
+	}
+}
+
+func TestEnsureSessionSubmitPollerStartsWithoutItsLog(t *testing.T) {
+	ran := filepath.Join(t.TempDir(), "ran")
+	useSessionSubmitPollerStubForTest(t, "echo lost >&2\n: > '"+ran+"'\n")
+	cityPath := t.TempDir()
+	pidPath := sessionSubmitPollerPIDPath(cityPath, "s-test", "agent")
+	if err := os.MkdirAll(strings.TrimSuffix(pidPath, ".pid")+".log", 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := ensureSessionSubmitPoller(cityPath, "agent", "s-test"); err != nil {
+		t.Fatalf("a log that cannot be opened kept the poller from starting: %v", err)
+	}
+	processgrouptest.RequireReaped(t, readSessionSubmitPollerPIDForTest(t, pidPath), sessionSubmitPollerReapLimit)
+	if _, err := os.Stat(ran); err != nil {
+		t.Errorf("the poller did not run: %v", err)
+	}
 }
 
 func TestEnsureSessionSubmitPollerLeavesRunningPollerRunning(t *testing.T) {
