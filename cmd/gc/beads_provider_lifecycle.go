@@ -2170,7 +2170,13 @@ type healthyManagedRuntimePublicationDeps struct {
 }
 
 func reconcileHealthyManagedRuntimePublication(ctx context.Context, cityPath string, waitForScopes bool, deps healthyManagedRuntimePublicationDeps) error {
-	clearManagedDoltBusyIfIdle(cityPath)
+	// Strict, like the paths the provider's own recover is given: the caller's
+	// GC_* environment may describe another city.
+	if layout, err := resolveManagedDoltRuntimeLayoutStrict(cityPath); err != nil {
+		log.Printf("locating managed dolt busy timestamp: %v", err)
+	} else {
+		clearManagedDoltBusyIfIdle(layout)
+	}
 	if deps.currentPort(cityPath) != "" {
 		return nil
 	}
@@ -2192,10 +2198,29 @@ func reconcileHealthyManagedRuntimePublication(ctx context.Context, cityPath str
 	return nil
 }
 
+func managedDoltLastRecoverPath(layout managedDoltRuntimeLayout) string {
+	return filepath.Join(layout.PackStateDir, "last-recover")
+}
+
+// releaseProviderRecover gives the reservation back after a recovery that
+// judged nothing. Otherwise one client that cannot connect would keep every
+// other client from recovering the store. The caller holds the lifecycle lock.
+func releaseProviderRecover(layout managedDoltRuntimeLayout) {
+	if err := os.Remove(managedDoltLastRecoverPath(layout)); err != nil && !os.IsNotExist(err) {
+		log.Printf("releasing managed dolt recovery reservation: %v", err)
+	}
+}
+
 // reserveProviderRecover serializes the timestamp check and replacement across
 // health processes. Release the lock before the provider takes it for recovery.
+// Its paths are the ones the provider is given, never the caller's own GC_*.
 func reserveProviderRecover(cityPath string) bool {
-	lock, layout, err := openManagedDoltLifecycleLock(cityPath)
+	layout, err := resolveManagedDoltRuntimeLayoutStrict(cityPath)
+	if err != nil {
+		log.Printf("managed dolt recovery proceeding without cooldown: %v", err)
+		return true
+	}
+	lock, err := openManagedDoltLifecycleLockAt(layout)
 	if err != nil {
 		log.Printf("managed dolt recovery proceeding without cooldown: %v", err)
 		return true
@@ -2210,7 +2235,7 @@ func reserveProviderRecover(cityPath string) bool {
 		return false
 	}
 
-	path := filepath.Join(layout.PackStateDir, "last-recover")
+	path := managedDoltLastRecoverPath(layout)
 	now := providerRecoverNow().UTC()
 	allow := true
 	if data, err := os.ReadFile(path); err == nil {

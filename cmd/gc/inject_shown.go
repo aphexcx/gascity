@@ -107,6 +107,17 @@ type injectTranscriptScan struct {
 	nextOffset      int64
 	lastContextSize int
 	confirmedHashes map[string]bool
+	// taggedRows holds the uuids of the rows that showed each confirmed tag, and
+	// links every row's place in the conversation tree, in file order. Only the
+	// step record reads them.
+	taggedRows map[string][]string
+	links      []injectTranscriptLink
+}
+
+// injectTranscriptLink is a transcript row's place in the conversation tree.
+type injectTranscriptLink struct {
+	uuid   string
+	parent string
 }
 
 type injectTranscriptAttachment struct {
@@ -114,6 +125,8 @@ type injectTranscriptAttachment struct {
 }
 
 type injectTranscriptRow struct {
+	UUID             string          `json:"uuid"`
+	ParentUUID       string          `json:"parentUuid"`
 	Type             string          `json:"type"`
 	Subtype          string          `json:"subtype"`
 	IsSidechain      bool            `json:"isSidechain"`
@@ -128,13 +141,17 @@ type injectTranscriptRow struct {
 }
 
 // injectShownSessionKey returns the stable per-session filename key shared
-// across gc mail check, gc prime, gc handoff --auto, and sibling hooks.
+// across gc mail check, gc nudge drain, gc prime and gc handoff --auto. The
+// hook environment decides it, because gc handoff --auto raises the context-lost
+// count before it opens a store and knows nothing else. fallback, what a command
+// found out about its session by itself, counts only when the environment names
+// none.
 func injectShownSessionKey(fallback string, getenv func(string) string) string {
 	for _, candidate := range []string{
 		getenv("GC_SESSION_ID"),
-		fallback,
 		getenv("GC_ALIAS"),
 		getenv("GC_AGENT"),
+		fallback,
 	} {
 		if key := strings.TrimSpace(candidate); key != "" {
 			return key
@@ -559,6 +576,8 @@ func scanInjectShownTranscript(path string, startOffset int64, prevContextSize i
 	}
 
 	confirmed := make(map[string]bool)
+	taggedRows := make(map[string][]string)
+	var links []injectTranscriptLink
 	peakContext := prevContextSize
 	lastContext := prevContextSize
 	sawLoss := false
@@ -583,6 +602,9 @@ func scanInjectShownTranscript(path string, startOffset int64, prevContextSize i
 		var row injectTranscriptRow
 		if err := json.Unmarshal(line, &row); err != nil {
 			continue
+		}
+		if row.UUID != "" && !row.IsSidechain {
+			links = append(links, injectTranscriptLink{uuid: row.UUID, parent: row.ParentUUID})
 		}
 		if row.Type == "system" && row.Subtype == "compact_boundary" {
 			sawLoss = true
@@ -620,7 +642,18 @@ func scanInjectShownTranscript(path string, startOffset int64, prevContextSize i
 			}
 		}
 		if row.Type != "assistant" && len(pendingHashes) > 0 && bytes.Contains(line, []byte(injectShownTagPrefix)) {
-			collectHookTagHashesInRow(&row, pendingHashes, confirmed)
+			inRow := make(map[string]bool)
+			collectHookTagHashesInRow(&row, pendingHashes, inRow)
+			for hash := range inRow {
+				if !confirmed[hash] {
+					// The first sighting, or the first since a loss of context.
+					confirmed[hash] = true
+					taggedRows[hash] = nil
+				}
+				if row.UUID != "" {
+					taggedRows[hash] = append(taggedRows[hash], row.UUID)
+				}
+			}
 		}
 	}
 
@@ -633,6 +666,8 @@ func scanInjectShownTranscript(path string, startOffset int64, prevContextSize i
 		nextOffset:      startOffset + int64(consumed),
 		lastContextSize: lastContext,
 		confirmedHashes: confirmed,
+		taggedRows:      taggedRows,
+		links:           links,
 	}
 }
 
@@ -806,26 +841,23 @@ func resolveInjectShownProvider(cfg *config.City, beadProvider, beadTemplate str
 	return ""
 }
 
-func defaultMailInjectMessages(messages []mail.Message) []mail.Message {
-	if len(messages) == 0 {
-		return nil
-	}
-	sorted := sortMailByPriority(messages)
-	if len(sorted) > mailInjectMaxMessages {
-		return sorted[:mailInjectMaxMessages]
-	}
-	return sorted
+// firstMailPreviews returns the messages a plain unread block previews.
+func firstMailPreviews(ordered []mail.Message) []mail.Message {
+	return ordered[:min(len(ordered), mailInjectMaxMessages)]
 }
 
 // prepareMailCheckInjection computes the stdout text, the exact previewed
 // messages to hand to archiveInjectedAutoHandoffMessages, and an optional
 // post-write callback for `gc mail check --inject`.
 func prepareMailCheckInjection(target resolvedMailTarget, hookFormat string, messages []mail.Message) (string, []mail.Message, func()) {
+	sorted := orderMailForPrompt(messages)
 	defaultReturn := func() (string, []mail.Message, func()) {
-		if len(messages) == 0 {
+		if len(sorted) == 0 {
 			return "", nil, nil
 		}
-		return formatInjectOutput(messages), defaultMailInjectMessages(messages), nil
+		// The block formatInjectOutput writes, over the order chosen above.
+		previews := firstMailPreviews(sorted)
+		return formatInjectMailBlock(len(sorted), previews, true, ""), previews, nil
 	}
 
 	// Claude Code UserPromptSubmit hooks use plain text (empty hookFormat).
@@ -855,7 +887,6 @@ func prepareMailCheckInjection(target resolvedMailTarget, hookFormat string, mes
 	contextLostCount, contextLostOK := readInjectContextLostCount(sctx.cityPath, sctx.sessionKey)
 	now := injectShownNow()
 
-	sorted := sortMailByPriority(messages)
 	unreadSet := make(map[string]bool, len(sorted))
 	unreadIDs := make([]string, 0, len(sorted))
 	for _, m := range sorted {
@@ -975,10 +1006,7 @@ func preparePrimeUnreadMailInjection(cityPath string, hookContext primeHookConte
 	}
 
 	sorted := sortMailByPriority(messages)
-	previews := sorted
-	if len(previews) > mailInjectMaxMessages {
-		previews = previews[:mailInjectMaxMessages]
-	}
+	previews := firstMailPreviews(sorted)
 
 	tag, tagHash, ok := newInjectHookTag()
 	if !ok {

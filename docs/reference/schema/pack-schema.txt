@@ -1406,6 +1406,11 @@
           "type": "string",
           "description": "StateRoot overrides the managed service state root. Defaults to\n.gc/services/{name}. The path must stay within .gc/services/."
         },
+        "drain_timeout": {
+          "type": "string",
+          "description": "DrainTimeout is how long the calls running in the service may take to\nfinish when it is ended, as a duration string (e.g., \"25s\", \"5m\"): on a\nrestart, and when a config reload replaces or removes it. A call that is\nstill running then is canceled. State the longest time that one call can\nrightly take; it is no limit on a call while the service is not ended.\nDefaults to \"10s\"; at most \"10m\". A city's stop never waits longer than 10\nseconds, whatever is set here, and neither does any ending for an upgraded\nconnection (a WebSocket).",
+          "default": "10s"
+        },
         "publication": {
           "$ref": "#/$defs/ServicePublicationConfig",
           "description": "Publication declares generic publication intent. The platform decides\nwhether and how that intent becomes a public route."

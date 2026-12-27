@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -42,7 +43,8 @@ var newAgentWorktreeGitProbe = func(workDir string) agentWorktreeGitProbe {
 //
 // Per-bead worktrees (directories whose names do not match a session home)
 // are skipped — the bead_worktree_reaper handles those.
-// Returns the number of worktrees cleaned.
+// Returns the number of worktrees cleaned. No further worktree is begun once
+// ctx, the city's context, has ended.
 //
 // rigStores is spelled that way on purpose: the obvious `rigBeadStores` is
 // residency-boundary vocabulary (a:rigBeadStores), and ast:vocabulary-alias
@@ -50,6 +52,7 @@ var newAgentWorktreeGitProbe = func(workDir string) agentWorktreeGitProbe {
 // it counts as a store-enumeration site. See the alias-rule block in
 // scripts/residency-boundary-patterns.txt.
 func cleanupClosedBeadAgentHomeWorktrees(
+	ctx context.Context,
 	cityPath string,
 	cfg *config.City,
 	rigStores map[string]beads.Store,
@@ -86,6 +89,9 @@ func cleanupClosedBeadAgentHomeWorktrees(
 		}
 
 		for _, entry := range entries {
+			if ctx.Err() != nil {
+				return cleaned
+			}
 			if !entry.IsDir() {
 				continue
 			}

@@ -32,6 +32,8 @@ timing_runner_name="${OBSERVABLE_RUNNER_NAME:-}"
 timing_runner_os="${OBSERVABLE_RUNNER_OS:-}"
 timing_runner_arch="${OBSERVABLE_RUNNER_ARCH:-}"
 timing_runner_cpu_count="${OBSERVABLE_RUNNER_CPU_COUNT:-}"
+# The setting that chose the -timeout, for the closing lines to name.
+timeout_setting="${OBSERVABLE_TIMEOUT_SETTING:-}"
 
 # Capture metadata at this wrapper boundary, then keep the product test's
 # environment unchanged. OBSERVABLE_TEST_LOG predates timing capture and is
@@ -40,7 +42,7 @@ unset OBSERVABLE_TIMING_FILE OBSERVABLE_VARIANT OBSERVABLE_SHARD_ID
 unset OBSERVABLE_COMMIT_SHA OBSERVABLE_WORKFLOW OBSERVABLE_RUN_ID
 unset OBSERVABLE_RUN_ATTEMPT OBSERVABLE_JOB OBSERVABLE_RUNNER_LABEL
 unset OBSERVABLE_RUNNER_NAME OBSERVABLE_RUNNER_OS OBSERVABLE_RUNNER_ARCH
-unset OBSERVABLE_RUNNER_CPU_COUNT
+unset OBSERVABLE_RUNNER_CPU_COUNT OBSERVABLE_TIMEOUT_SETTING
 
 if [ -n "$timing_file" ] && ! rm -f "$timing_file"; then
   echo "observable go test: warning: cannot remove stale timing artifact $timing_file; capture disabled" >&2
@@ -112,6 +114,18 @@ print_failure_details() {
   failure_lines="${OBSERVABLE_FAILURE_LINES:-240}"
   echo "observable go test: last ${failure_lines} output lines" >&2
   jq -r 'select(.Action == "output" and .Output != null) | .Output' "$log" | tail -n "$failure_lines" >&2
+}
+
+# Print the closing lines for a run in which a package reached -timeout, and
+# nothing for any other run or for a log that cannot be read.
+describe_time_limit() {
+  if ! command -v jq >/dev/null 2>&1; then
+    return
+  fi
+  local load
+  load="$(uptime 2>/dev/null | sed 's/.*load average[s]*: *//; s/[, ].*//' || true)"
+  jq -n -r --arg setting "$timeout_setting" --arg load "${load:-unknown}" \
+    -f "$script_dir/lib/time-limit-summary.jq" "$log" 2>/dev/null || true
 }
 
 write_timing_artifact() {
@@ -265,9 +279,17 @@ if ! write_timing_artifact; then
 fi
 
 if [ "$status" -ne 0 ]; then
-  echo "observable go test: FAIL status=$status log=$log" >&2
+  time_limit="$(describe_time_limit)"
+  verdict=FAIL
+  case "$time_limit" in
+    "observable go test: cut off by "*) verdict="CUT OFF" ;;
+  esac
+  echo "observable go test: $verdict status=$status log=$log" >&2
   if ! print_failure_details; then
     echo "observable go test: warning: failure-detail rendering failed; product result is unchanged" >&2
+  fi
+  if [ -n "$time_limit" ]; then
+    printf '%s\n' "$time_limit" >&2
   fi
 else
   echo "observable go test: PASS log=$log" >&2

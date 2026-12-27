@@ -228,6 +228,24 @@ func init() {
 	RegisterPayload(SessionDemandClaimDivergence, SessionDemandClaimDivergencePayload{})
 }
 
+// SessionDialogUnansweredPayload is the typed payload for
+// session.dialog_unanswered: the session that needs a look, and the refusal its
+// message got.
+type SessionDialogUnansweredPayload struct {
+	// SessionID is the session bead, empty for a runtime-only session.
+	SessionID   string `json:"session_id,omitempty"`
+	SessionName string `json:"session_name"`
+	Template    string `json:"template,omitempty"`
+	Reason      string `json:"reason"`
+}
+
+// IsEventPayload marks SessionDialogUnansweredPayload as an events.Payload variant.
+func (SessionDialogUnansweredPayload) IsEventPayload() {}
+
+func init() {
+	RegisterPayload(SessionDialogUnanswered, SessionDialogUnansweredPayload{})
+}
+
 // BlockedRecomputedPayload is the typed payload for beads.blocked.recomputed
 // events: gc start ran `bd recompute-blocked` over one scope because the scope
 // had not yet been repaired under the running bd version.

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/fsys"
@@ -35,13 +36,14 @@ type managedDoltRecoveryOps struct {
 	start            func(cityPath, host, port, user, logLevel string, timeout time.Duration) (managedDoltStartReport, error)
 	publish          func(cityPath string) error
 	failedCleanup    func(cityPath string, pid, port int, cause error) error
+	serverOwned      func(pid int, layout managedDoltRuntimeLayout) (bool, error)
 }
 
 func defaultManagedDoltRecoveryOps() managedDoltRecoveryOps {
 	return managedDoltRecoveryOps{
 		queryProbe: managedDoltQueryProbe,
 		healthCheck: func(host, port, user string) (managedDoltSQLHealthReport, error) {
-			return managedDoltHealthCheck(host, port, user, true)
+			return managedDoltHealthCheck(host, port, user, true, false)
 		},
 		stop: func(cityPath, port string) (managedDoltStopReport, error) {
 			return stopManagedDoltProcessWithOptions(cityPath, port, false)
@@ -52,7 +54,20 @@ func defaultManagedDoltRecoveryOps() managedDoltRecoveryOps {
 		},
 		publish:       publishManagedDoltRuntimeStateIfOwned,
 		failedCleanup: cleanupFailedManagedDoltRecovery,
+		serverOwned:   recordedPIDIsManagedDolt,
 	}
+}
+
+// recordedPIDIsManagedDolt asks of a recorded pid what the stop path asks of
+// its target. The stop path may read a process it cannot inspect as somebody
+// else's, because that leaves the process alone. Here the same reading would
+// restart a live server on a machine too loaded to answer ps, so it is an error.
+func recordedPIDIsManagedDolt(pid int, layout managedDoltRuntimeLayout) (bool, error) {
+	owned, _, err := inspectManagedDoltOwnershipWithError(pid, layout)
+	if err != nil && pidAlive(pid) {
+		return false, fmt.Errorf("inspecting pid %d: %w", pid, err)
+	}
+	return owned, nil
 }
 
 func recoverManagedDoltProcess(cityPath, host, port, user, logLevel string, timeout time.Duration) (managedDoltRecoverReport, error) {
@@ -107,7 +122,7 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 			if err := admitLegacyManagedDoltLifecycle(cityPath); err != nil {
 				return report, err
 			}
-			clearManagedDoltBusyIfIdle(cityPath)
+			clearManagedDoltBusyIfIdle(layout)
 			if err := ops.publish(cityPath); err != nil {
 				return report, fmt.Errorf("publish managed dolt runtime state: %w", err)
 			}
@@ -145,21 +160,82 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 		}
 	}
 
-	health, probeErr := boundedRecoveryProbe(ctx, func() (managedDoltSQLHealthReport, error) {
-		if err := ops.queryProbe(host, port, user); err != nil {
-			return managedDoltSQLHealthReport{}, err
+	// A server that answers the query is alive, however long its health check
+	// takes: that check also writes, and can wait behind another writer.
+	probe := func(ctx context.Context, port string) (answered bool, health managedDoltSQLHealthReport, err error) {
+		if _, err := boundedRecoveryProbe(ctx, func() (struct{}, error) {
+			return struct{}{}, ops.queryProbe(host, port, user)
+		}); err != nil {
+			return false, managedDoltSQLHealthReport{}, err
 		}
-		if err := ctx.Err(); err != nil {
-			return managedDoltSQLHealthReport{}, err
+		health, err = boundedRecoveryProbe(ctx, func() (managedDoltSQLHealthReport, error) {
+			return ops.healthCheck(host, port, user)
+		})
+		return true, health, err
+	}
+	answered, health, probeErr := probe(ctx, port)
+	healthy := func() bool { return probeErr == nil && health.QueryReady && health.ReadOnly == "false" }
+	readOnly := func() bool { return probeErr == nil && health.ReadOnly == "true" }
+	var recorded doltRuntimeState
+	if !healthy() {
+		// A client that could not dial when it chose a port asks for a free
+		// one, or for a stranger's. No bad answer from there counts against
+		// the recorded server.
+		recorded, err = recordedManagedDolt(ctx, cityPath, port, layout, ops.serverOwned)
+		if err != nil {
+			releaseProviderRecover(layout)
+			return report, fmt.Errorf("managed dolt not judged, this client cannot read its runtime state: %w", err)
 		}
-		return ops.healthCheck(host, port, user)
-	})
-	var timeoutErr net.Error
-	switch {
-	case probeErr == nil && health.ReadOnly == "true":
-		report.DiagnosedReadOnly = true
-	case probeErr == nil && health.QueryReady && health.ReadOnly == "false":
+		if recordedPort := strconv.Itoa(recorded.Port); recorded.PID > 0 && recordedPort != port {
+			port, report.Port = recordedPort, recorded.Port
+			answered, health, probeErr = probe(ctx, port)
+		}
+	}
+	// A living, recorded server is stopped at once only on proof of its own
+	// fault: it says that it is read-only, or its port refuses. Any other error
+	// is unproven and gets the busy minute, but for an error of this client's.
+	unproven := func() bool { return !healthy() && !readOnly() && !managedDoltClientFault(probeErr) }
+	deferrable := recorded.PID > 0 && unproven() && !managedDoltPortRefuses(ctx, host, port)
+	// Once the recovery's own time is over, only a healthy or a read-only answer
+	// still counts. Any other may be cut off by that end, not slow, and neither
+	// starts the busy minute nor ends it. That end can come at any moment, so
+	// one look at the time judges both alive and busy.
+	judge := func() (alive, busy bool) {
+		outOfTime := ctx.Err() != nil && !healthy() && !readOnly()
+		alive = answered && !outOfTime && (!unproven() || recoveryProbeTimedOut(probeErr))
+		busy = deferrable && !outOfTime && unproven()
+		return alive, busy
+	}
+	alive, busy := judge()
+	if busy && !alive && managedDoltBusyExpired(layout) {
+		// Nothing records the answers a server gives between two recovers,
+		// so the streak can be older than all of them. Ask once more. A server
+		// whose write check failed, not one that was slow, can be too slow to
+		// fail it twice in one recovery, so this probe then ends while the
+		// recovery can still decide. After any other answer it has all the time.
+		lastCtx := ctx
+		writeCheckFailed := probeErr != nil && health.QueryReady
+		if deadline, ok := ctx.Deadline(); ok && writeCheckFailed {
+			var cancelLast context.CancelFunc
+			lastCtx, cancelLast = context.WithDeadline(ctx, deadline.Add(-managedDoltDecisionReserve))
+			defer cancelLast()
+		}
+		lastAnswered, lastHealth, lastErr := probe(lastCtx, port)
+		// A probe that was cut off says nothing, and the first answer stands. A
+		// whole answer counts, also when the time ends just after it.
+		if cutOff := lastCtx.Err() != nil && recoveryProbeTimedOut(lastErr); !cutOff {
+			answered, health, probeErr = lastAnswered, lastHealth, lastErr
+		}
+		alive, busy = judge()
+		busy = busy && alive
+	}
+	if alive {
 		clearManagedDoltBusy(layout)
+	}
+	switch {
+	case readOnly():
+		report.DiagnosedReadOnly = true
+	case healthy():
 		report.Ready = true
 		report.Healthy = true
 		if err := recoverManagedDoltRepairRuntimeStateForHealthyPort(cityPath, port); err != nil {
@@ -170,25 +246,34 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 		}
 		recoverManagedDoltPopulateReportFromRuntimeState(cityPath, port, &report)
 		return report, nil
-	case errors.As(probeErr, &timeoutErr) && timeoutErr.Timeout():
-		if pid := busyManagedDoltPID(ctx, cityPath, host, port, layout); pid > 0 && !managedDoltBusyExpired(layout) {
-			report.Busy, report.HadPID, report.PID = true, true, pid
-			return report, fmt.Errorf("managed dolt busy, deferring recovery: %w", probeErr)
+	case managedDoltClientFault(probeErr):
+		// Not even a dead server is replaced: this client could not tell
+		// whether the new one works, and would take it down again.
+		releaseProviderRecover(layout)
+		return report, fmt.Errorf("managed dolt not judged, this client cannot ask it: %w", probeErr)
+	case busy:
+		if probeErr == nil {
+			probeErr = fmt.Errorf("health check inconclusive: query ready %t, read-only %q", health.QueryReady, health.ReadOnly)
 		}
+		report.Busy, report.HadPID, report.PID = true, true, recorded.PID
+		return report, fmt.Errorf("managed dolt busy, deferring recovery: %w", probeErr)
 	}
 	if err := ctx.Err(); err != nil {
 		return report, fmt.Errorf("managed dolt recovery decision: %w", err)
 	}
 
 	stopReport, stopErr := ops.stop(cityPath, port)
-	clearManagedDoltBusy(layout)
 	report.HadPID = stopReport.HadPID
 	report.Forced = stopReport.Forced
 	if stopReport.PID > 0 {
 		report.PID = stopReport.PID
 	}
-	// Match shell recover semantics: stop is best-effort before restart.
-	_ = stopErr
+	// Match shell recover semantics: stop is best-effort before restart. The
+	// restart then fails on the lock the server still holds, so the reason the
+	// server was not ended is kept in its log.
+	if stopErr != nil {
+		appendManagedDoltLog(layout.LogFile, fmt.Sprintf("stop before recovery: %v", stopErr))
+	}
 
 	if err := ops.preflightCleanup(cityPath); err != nil {
 		return report, ops.failedCleanup(cityPath, report.PID, report.Port, err)
@@ -210,9 +295,17 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 	}
 
 	health, err = ops.healthCheck(host, strconv.Itoa(report.Port), user)
+	if managedDoltClientFault(err) {
+		// The new server passed start's own check. A client that can ask it judges it.
+		clearManagedDoltBusy(layout)
+		return report, fmt.Errorf("managed dolt restarted but not judged, this client cannot ask it: %w", err)
+	}
 	if err != nil {
 		return report, ops.failedCleanup(cityPath, report.PID, report.Port, err)
 	}
+	// Not before this answer: a stop or a start that failed can leave the hung
+	// server in place, and the next recover must not wait out another minute.
+	clearManagedDoltBusy(layout)
 	if health.ReadOnly == "true" {
 		report.Healthy = false
 		return report, ops.failedCleanup(cityPath, report.PID, report.Port, fmt.Errorf("dolt server on %s:%d is still read-only after recovery", managedDoltConnectHost(host), report.Port))
@@ -286,8 +379,18 @@ func boundedRecoveryProbe[T any](ctx context.Context, probe func() (T, error)) (
 	}
 }
 
+func recoveryProbeTimedOut(err error) bool {
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
 // Allow two normal health intervals for a slow server to answer.
 const managedDoltBusyLimit = time.Minute
+
+// managedDoltDecisionReserve is what the last probe before a stop leaves of the
+// recovery's time after a failed write check. It covers the decision alone: the
+// stop and the start have limits of their own.
+const managedDoltDecisionReserve = 2 * time.Second
 
 func managedDoltBusyPath(layout managedDoltRuntimeLayout) string {
 	return filepath.Join(layout.PackStateDir, "busy-since")
@@ -319,16 +422,11 @@ func clearManagedDoltBusy(layout managedDoltRuntimeLayout) {
 
 // Standalone stops and successful health checks run outside the lifecycle
 // lock. Do not create runtime state for a healthy city or wait on a restart.
-func clearManagedDoltBusyIfIdle(cityPath string) {
-	layout, err := resolveManagedDoltRuntimeLayout(cityPath)
-	if err != nil {
-		log.Printf("locating managed dolt busy timestamp: %v", err)
-		return
-	}
+func clearManagedDoltBusyIfIdle(layout managedDoltRuntimeLayout) {
 	if _, err := os.Stat(managedDoltBusyPath(layout)); os.IsNotExist(err) {
 		return
 	}
-	lock, layout, err := openManagedDoltLifecycleLock(cityPath)
+	lock, err := openManagedDoltLifecycleLockAt(layout)
 	if err != nil {
 		log.Printf("opening managed dolt lock to clear busy timestamp: %v", err)
 		return
@@ -341,21 +439,46 @@ func clearManagedDoltBusyIfIdle(cityPath string) {
 	}
 }
 
-func busyManagedDoltPID(ctx context.Context, cityPath, host, port string, layout managedDoltRuntimeLayout) int {
+// managedDoltPresenceDialer asks whether anybody listens. Stubbable for tests.
+var managedDoltPresenceDialer = net.Dialer{Timeout: 250 * time.Millisecond}
+
+// recordedManagedDolt returns the city's own living server in its runtime
+// state, one on the requested port before any other, or the zero state without
+// one. An error means that this client cannot read a state file that is there.
+func recordedManagedDolt(ctx context.Context, cityPath, requestedPort string, layout managedDoltRuntimeLayout, serverOwned func(int, managedDoltRuntimeLayout) (bool, error)) (doltRuntimeState, error) {
+	var other doltRuntimeState
 	for _, path := range []string{layout.StateFile, managedDoltStatePath(cityPath)} {
 		state, err := readDoltRuntimeStateFile(path)
-		if err != nil || !recoverManagedDoltRuntimeStateMatchesRequest(cityPath, port, state) || !pidAlive(state.PID) {
+		if managedDoltClientFault(err) && !os.IsNotExist(err) {
+			return doltRuntimeState{}, err
+		}
+		if err != nil || !recoverManagedDoltRuntimeStateMatchesRequest(cityPath, "", state) || !pidAlive(state.PID) {
 			continue
 		}
-		dialer := net.Dialer{Timeout: 250 * time.Millisecond}
-		conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(managedDoltConnectHost(host), strings.TrimSpace(port)))
+		owned, err := boundedRecoveryProbe(ctx, func() (bool, error) { return serverOwned(state.PID, layout) })
 		if err != nil {
-			return 0
+			log.Printf("taking managed dolt pid %d for the city's own: %v", state.PID, err)
+		} else if !owned {
+			continue
 		}
-		_ = conn.Close()
-		return state.PID
+		if strconv.Itoa(state.Port) == requestedPort {
+			return state, nil
+		}
+		if other.PID == 0 {
+			other = state
+		}
 	}
-	return 0
+	return other, nil
+}
+
+// managedDoltPortRefuses reports whether nobody listens on the port. A dial
+// that fails in any other way does not show that.
+func managedDoltPortRefuses(ctx context.Context, host, port string) bool {
+	conn, err := managedDoltPresenceDialer.DialContext(ctx, "tcp", net.JoinHostPort(managedDoltConnectHost(host), strings.TrimSpace(port)))
+	if err == nil {
+		_ = conn.Close()
+	}
+	return errors.Is(err, syscall.ECONNREFUSED)
 }
 
 func managedDoltRecoverFields(report managedDoltRecoverReport) []string {

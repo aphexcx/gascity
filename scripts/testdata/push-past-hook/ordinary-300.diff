@@ -1,0 +1,18 @@
+diff --git a/cmd/gc/session_lifecycle_parallel.go b/cmd/gc/session_lifecycle_parallel.go
+index 365634e7fe..5fc679cfc2 100644
+--- a/cmd/gc/session_lifecycle_parallel.go
++++ b/cmd/gc/session_lifecycle_parallel.go
+@@ -1583,6 +1583,13 @@ func resolvePreparedTaskWorkDir(
+ 	store beads.Store,
+ 	workDirResolver taskWorkDirResolver,
+ ) string {
++	// A task assigned to a persistent name can still carry its previous
++	// worker's checkout. Keep the session's own directory across restarts,
++	// whether the name came from configuration or a manual alias.
++	manualAlias := (candidate.tp.ManualSession || isManualSessionInfo(candidate.info)) && strings.TrimSpace(candidate.info.Alias) != ""
++	if isNamedSessionInfo(candidate.info) || strings.TrimSpace(candidate.tp.ConfiguredNamedIdentity) != "" || manualAlias {
++		return ""
++	}
+ 	// Prepared drain items only: the item step's copied metadata can still name
+ 	// the launcher checkout before prepare-worktree runs. Deliberately NOT the
+ 	// full resolveTaskBeadWorkDir chain — that would put the trigger bead ahead

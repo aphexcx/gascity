@@ -338,6 +338,22 @@ func TestSessionClassifierInfoEquivalence(t *testing.T) {
 				"last_woke_at":              pastRFC3339,
 			},
 		},
+		"pending-create-queued-past-its-lease": {
+			// Never started and far past the never-started lease, but still
+			// waiting for its turn: the lease must read as held.
+			ID:        "ga-queued",
+			Type:      session.BeadType,
+			Title:     "queued",
+			Labels:    []string{session.LabelSession},
+			CreatedAt: time.Now().Add(-90 * time.Minute),
+			Metadata: map[string]string{
+				"template":                  "worker",
+				"state":                     string(session.StateStartPending),
+				"pending_create_claim":      "true",
+				"pending_create_started_at": pastRFC3339,
+				session.StartQueuedAtKey:    pastRFC3339,
+			},
+		},
 		"pending-create-inflight-lease": {
 			// DECIDES pendingCreateLeaseActiveInfo's in-flight true-branch:
 			// pending_create_claim=true with a RECENT last_woke_at (within the
@@ -1298,7 +1314,7 @@ func TestSessionClassifierInfoEquivalence(t *testing.T) {
 		if strings.TrimSpace(b.Metadata["pending_create_claim"]) != "true" {
 			return false
 		}
-		if strings.TrimSpace(b.Metadata["last_woke_at"]) != "" {
+		if strings.TrimSpace(b.Metadata["last_woke_at"]) != "" || strings.TrimSpace(b.Metadata[session.StartQueuedAtKey]) != "" {
 			return false
 		}
 		anchor := b.CreatedAt

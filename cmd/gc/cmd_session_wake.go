@@ -256,10 +256,11 @@ func sessionWakeStuckInFlightInfo(info session.Info) bool {
 // pending-create lease is checked FIRST, staleness second. Checking only
 // staleness rejects a create the reconciler still protects, because
 // pendingCreateNeverStartedTimeout (10m) is deliberately longer than
-// staleCreatingStateTimeout (1m).
+// staleCreatingStateTimeout (1m). Unlike the sweep it goes by the create's age
+// even while the create is queued: the controller may be stopped.
 func sessionWakeCreateAbandonedInfo(info session.Info, startupTimeout time.Duration) bool {
 	return sessionWakeStuckInFlightInfo(info) &&
-		!pendingCreateClaimStillLeasedForSweepInfo(info, startupTimeout) &&
+		!pendingCreateClaimStillLeasedForSweepInfo(judgedByAge(info), startupTimeout) &&
 		isStaleCreatingInfo(info)
 }
 

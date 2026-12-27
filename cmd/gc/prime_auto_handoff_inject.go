@@ -28,15 +28,28 @@ func primeHookContextSuffix(cityPath string, hookMode bool, hookContext primeHoo
 	if !hookMode {
 		return primeHookContextInjection{}
 	}
-	// Full active-step reminder at prime, never a once-per-step marker: the
-	// UserPromptSubmit hook owns the marker (wisp_step_inject_once.go).
-	injection := primeHookContextInjection{text: wispStepInjectionAtSessionStart(cityPath)}
+	// Full active-step reminder at prime; when hook_text="new" is active on
+	// Claude SessionStart, tag and seed .step.json (inject_shown_step.go).
+	injection := preparePrimeStepInjection(cityPath, hookContext, consumeHandoff)
 	if primeHookSessionStart(hookContext) {
 		own := readPrimeOwnMail(cityPath, stderr)
 		autoHandoff, autoHandoffIDs := sessionStartAutoHandoffInjection(own, stderr)
 		injection.text += autoHandoff.text
 		if consumeHandoff {
-			injection.afterDelivery = autoHandoff.afterDelivery
+			archive := autoHandoff.afterDelivery
+			if archive != nil && injectShownEnabled(cityPath) {
+				// Mail the model was not shown stays unread, for the prompts'
+				// mail hook to show or count. The hook context ends the output,
+				// so its end places the handoff in it.
+				end := len(injection.text)
+				archive = func() {
+					total := hookOutputBytes(len(injection.text))
+					if hookTextShown(total-len(injection.text)+end, total) {
+						autoHandoff.afterDelivery()
+					}
+				}
+			}
+			injection.afterDelivery = chainHookAfterDelivery(injection.afterDelivery, archive)
 		}
 		// dip-bj7pgj: an autonomous/promptless restart runs this SessionStart
 		// hook but never the UserPromptSubmit mail hook, so also surface ordinary

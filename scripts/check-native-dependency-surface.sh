@@ -53,7 +53,14 @@ max_modules="${GC_NATIVE_DEP_MAX_MODULES:-766}"
 # growth was ~210KB/day. This leaves 9,984,152 bytes above the fork's CI
 # measurement (~48 days at that rate), retaining the draft-preserving
 # input fixes and the same size check and build flags.
-max_binary_bytes="${GC_NATIVE_DEP_MAX_BINARY_BYTES:-190000000}"
+# Fork rebaseline 2026-12-25: Linux/amd64 CI measures 189,993,247 bytes at
+# 1c9fe4ad6597 (#317), 6,753 below the old cap, so the next PRs cross it: #337
+# measures 190,000,342 on it (+7,095) and #341 190,018,168 (+24,921). Growth
+# since the 2026-10-31 measurement is 9,977,399 bytes over 55 days, ~181KB/day,
+# the move to beads 1.4 included. 200,000,000 leaves 10,006,753 bytes, ~55 days
+# at that rate, with the same size check and build flags. It is reached about
+# 2027-02-17: whoever meets it first measures again and asks for a new one.
+max_binary_bytes="${GC_NATIVE_DEP_MAX_BINARY_BYTES:-200000000}"
 max_aws_modules="${GC_NATIVE_DEP_MAX_AWS_MODULES:-25}"
 max_azure_modules="${GC_NATIVE_DEP_MAX_AZURE_MODULES:-9}"
 # 15 -> 16 with beads 1.4 (2026-12-16): dolthub/file-locks, which the

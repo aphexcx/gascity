@@ -111,6 +111,34 @@ func closeSessionBeadIfReachableStoreUnassigned(
 	stderr io.Writer,
 	excludeOwnDrainStep bool,
 ) bool {
+	closed, _, err := closeSessionBeadIfReachableStoreUnassignedWithOutcome(
+		cityPath, cfg, store, rigStores, info, reason, now, stderr, excludeOwnDrainStep,
+	)
+	if err != nil {
+		if stderr == nil {
+			stderr = io.Discard
+		}
+		fmt.Fprintf(stderr, "session work guard: checking reachable assigned work for %s: %v\n", info.ID, err) //nolint:errcheck
+	}
+	return closed
+}
+
+// closeSessionBeadIfReachableStoreUnassignedWithOutcome runs the reachable-store
+// assigned-work close gate once and, when unassigned, attempts the close. It
+// returns the close result alongside the gate's assigned-work verdict and error
+// so finalizeDrainAckStoppedSession does not repeat the full assigned-work
+// probe twice for the same stopped session. Callers handle logging err.
+func closeSessionBeadIfReachableStoreUnassignedWithOutcome(
+	cityPath string,
+	cfg *config.City,
+	store beads.Store,
+	rigStores map[string]beads.Store,
+	info sessionpkg.Info,
+	reason string,
+	now time.Time,
+	stderr io.Writer,
+	excludeOwnDrainStep bool,
+) (closed bool, hasAssignedWork bool, err error) {
 	if stderr == nil {
 		stderr = io.Discard
 	}
@@ -118,20 +146,19 @@ func closeSessionBeadIfReachableStoreUnassigned(
 	if excludeOwnDrainStep {
 		assignedWorkProbe = sessionHasOpenAssignedWorkForReachableStoreForCloseGate
 	}
-	hasAssignedWork, err := assignedWorkProbe(cityPath, cfg, store, rigStores, info)
+	hasAssignedWork, err = assignedWorkProbe(cityPath, cfg, store, rigStores, info)
 	if err != nil {
-		fmt.Fprintf(stderr, "session work guard: checking reachable assigned work for %s: %v\n", info.ID, err) //nolint:errcheck
-		return false
+		return false, false, err
 	}
 	if hasAssignedWork {
-		return false
+		return false, true, nil
 	}
 	if isFailedCreateSessionInfo(info) {
-		return closeFailedCreateBead(sessionFrontDoor(store), info.ID, now, stderr)
+		return closeFailedCreateBead(sessionFrontDoor(store), info.ID, now, stderr), false, nil
 	}
 	var keep func(beads.Store, beads.Bead) (bool, error)
 	if excludeOwnDrainStep {
 		keep = notOwnDrainStep
 	}
-	return closeBeadUnlessLateWork(store, workLegs{cityPath, cfg, rigStores}, info, reason, now, stderr, keep)
+	return closeBeadUnlessLateWork(store, workLegs{cityPath, cfg, rigStores}, info, reason, now, stderr, keep), false, nil
 }

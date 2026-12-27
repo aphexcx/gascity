@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/events"
@@ -359,5 +361,72 @@ func TestRuntimeHandleNudgeEventReportsLanded(t *testing.T) {
 	}
 	if payload.Delivered == nil || !*payload.Delivered {
 		t.Fatalf("payload.Delivered = %v, want true: the event must report Landed(), the predicate every consumer acts on", payload.Delivered)
+	}
+}
+
+// A message refused at a dialog the runtime could not answer is reported as an
+// event of its own, whichever way the message was sent: no sender can answer
+// that dialog. A permission prompt has someone to answer it and is not reported.
+func TestMessageRefusedAtAnUnansweredDialogIsReported(t *testing.T) {
+	unanswered := fmt.Errorf("%w: %w: the menu stayed up", runtime.ErrPendingInteraction, runtime.ErrDialogUnanswered)
+	send := map[string]func(Handle) error{
+		"nudge": func(h Handle) error {
+			_, err := h.Nudge(context.Background(), NudgeRequest{Text: "check your work"})
+			return err
+		},
+		"immediate nudge": func(h Handle) error {
+			_, err := h.Nudge(context.Background(), NudgeRequest{Text: "check your work", Delivery: NudgeDeliveryImmediate})
+			return err
+		},
+		"message": func(h Handle) error {
+			_, err := h.Message(context.Background(), MessageRequest{Text: "check your work"})
+			return err
+		},
+	}
+	for name, send := range send {
+		for _, tc := range []struct {
+			name    string
+			refusal error
+			want    int
+		}{
+			{"unanswered dialog", unanswered, 1},
+			{"permission prompt", runtime.ErrPendingInteraction, 0},
+		} {
+			t.Run(name+", "+tc.name, func(t *testing.T) {
+				recorder := &recordingEventRecorder{}
+				handle, _, sp, _ := newTestSessionHandleWithRecorder(t, SessionSpec{
+					Profile: ProfileCodexTmuxCLI, Template: "probe", Title: "Probe", Command: "codex", WorkDir: t.TempDir(), Provider: "codex",
+				}, recorder)
+				info, err := handle.Create(context.Background(), CreateModeStarted)
+				if err != nil {
+					t.Fatal(err)
+				}
+				recorder.events = nil
+				sp.NudgeErrors = map[string]error{info.SessionName: tc.refusal}
+
+				if err := send(handle); !errors.Is(err, tc.refusal) {
+					t.Fatalf("send = %v, want %v", err, tc.refusal)
+				}
+				var got []events.SessionDialogUnansweredPayload
+				for _, e := range recorder.events {
+					if e.Type != events.SessionDialogUnanswered {
+						continue
+					}
+					var payload events.SessionDialogUnansweredPayload
+					if err := json.Unmarshal(e.Payload, &payload); err != nil || e.Subject != info.ID {
+						t.Fatalf("event %+v, payload error %v, want subject %q", e, err, info.ID)
+					}
+					got = append(got, payload)
+				}
+				if len(got) != tc.want {
+					t.Fatalf("reported %+v, want %d", got, tc.want)
+				}
+				for _, payload := range got {
+					if payload.SessionID != info.ID || payload.SessionName != info.SessionName || payload.Template != "probe" || !strings.Contains(payload.Reason, "the menu stayed up") {
+						t.Errorf("payload = %+v, want session %s (%s) and the refusal", payload, info.ID, info.SessionName)
+					}
+				}
+			})
+		}
 	}
 }

@@ -25,6 +25,11 @@ func bdTestCmd() {
 		os.Exit(1)
 	}
 
+	// gc sends single-record and ephemeral reads as "bd --readonly show|query".
+	// Any other leading flag is still refused as an unknown subcommand.
+	if len(args) > 1 && args[0] == "--readonly" && (args[1] == "show" || args[1] == "query") {
+		args = args[1:]
+	}
 	subcmd := args[0]
 	rest := args[1:]
 

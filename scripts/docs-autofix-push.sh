@@ -60,6 +60,8 @@ path_allowed() {
         docs/reference/schema/city-schema.txt) return 0 ;;
         docs/reference/schema/pack-schema.json) return 0 ;;
         docs/reference/schema/pack-schema.txt) return 0 ;;
+        docs/reference/schema/supervisor-schema.json) return 0 ;;
+        docs/reference/schema/supervisor-schema.txt) return 0 ;;
     esac
     return 1
 }

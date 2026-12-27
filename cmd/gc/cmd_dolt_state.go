@@ -329,7 +329,7 @@ func newDoltStateCmd(stdout, stderr io.Writer) *cobra.Command {
 		Hidden: true,
 		Args:   cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			report, err := managedDoltHealthCheck(hostText, portText, userText, checkReadOnly)
+			report, err := managedDoltHealthCheck(hostText, portText, userText, checkReadOnly, true)
 			if err != nil {
 				fmt.Fprintf(stderr, "gc dolt-state health-check: %v\n", err) //nolint:errcheck
 				return errExit
@@ -404,7 +404,10 @@ func newDoltStateCmd(stdout, stderr io.Writer) *cobra.Command {
 			}
 			report, err := stopManagedDoltProcess(cityPath, portText)
 			if err == nil {
-				clearManagedDoltBusyIfIdle(cityPath)
+				var layout managedDoltRuntimeLayout
+				if layout, err = resolveManagedDoltRuntimeLayout(cityPath); err == nil {
+					clearManagedDoltBusyIfIdle(layout)
+				}
 			}
 			for _, line := range managedDoltStopFields(report) {
 				if _, writeErr := fmt.Fprintln(stdout, line); writeErr != nil {

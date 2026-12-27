@@ -130,6 +130,7 @@ func stopManagedDoltProcessWithOptions(cityPath, port string, clearPublishedStat
 	}
 	report.HadPID = true
 	report.PID = targetPID
+	startTicks := readProcStartTimeTicks(targetPID)
 	if managedStopPIDAlive(targetPID) {
 		killErr := syscall.Kill(targetPID, syscall.SIGTERM)
 		if killErr != nil && killErr != syscall.ESRCH {
@@ -149,7 +150,8 @@ func stopManagedDoltProcessWithOptions(cityPath, port string, clearPublishedStat
 		// The process outlived the SIGTERM grace. SIGKILL is only safe when
 		// the dolt exclusive store lock is free — a holder is mid-flush, and
 		// killing it tears the noms journal (gastownhall/gascity#3174).
-		if err := waitManagedDoltSIGKILLLockGate(targetPID, layout.DataDir, managedStopPIDAlive, gracePeriod, lockWindow, pollInterval); err != nil {
+		basis, err := waitManagedDoltSIGKILLLockGate(targetPID, startTicks, layout.DataDir, managedStopPIDAlive, gracePeriod, lockWindow, pollInterval)
+		if err != nil {
 			return report, err
 		}
 		// Re-verify the PID still belongs to our managed dolt server before the
@@ -160,6 +162,9 @@ func stopManagedDoltProcessWithOptions(cityPath, port string, clearPublishedStat
 		// (cmdline/data-dir/cwd), which a reused unrelated PID fails.
 		if strictTarget(targetPID) {
 			report.Forced = true
+			if basis != "" {
+				appendManagedDoltLog(layout.LogFile, fmt.Sprintf("SIGKILL of dolt pid %d: %s", targetPID, basis))
+			}
 			killErr := syscall.Kill(targetPID, syscall.SIGKILL)
 			if killErr != nil && killErr != syscall.ESRCH {
 				return report, fmt.Errorf("signal %d with SIGKILL: %w", targetPID, killErr)

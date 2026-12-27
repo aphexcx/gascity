@@ -88,10 +88,18 @@ if [ "$resends" -eq 0 ]; then pass "50 steady ticks -> 0 re-sends"; else bad "$r
 if advisory_changed "latency conn " "$STATE"; then pass "changed condition set -> re-alert"; else bad "changed condition set did not re-alert"; fi
 advisory_record "latency conn " "$STATE"
 
+# A condition is recorded when it is a whole word of the recorded signature.
+if advisory_recorded "latency" "$STATE" && advisory_recorded "conn" "$STATE"; then pass "recorded conditions are found"; else bad "a recorded condition was not found"; fi
+if advisory_recorded "orphan" "$STATE"; then bad "a condition that was never recorded was found"; else pass "unrecorded condition -> not found"; fi
+if advisory_recorded "con" "$STATE"; then bad "part of a word counted as a recorded condition"; else pass "part of a word -> not found"; fi
+if advisory_recorded "" "$STATE"; then bad "an empty condition counted as recorded"; else pass "empty condition -> not found"; fi
+
 # Healthy server clears state; the next occurrence alerts again.
 advisory_clear "$STATE"
 if [ -f "$STATE" ]; then bad "clear did not remove the state file"; else pass "clear removes the state file"; fi
 if advisory_changed "latency " "$STATE"; then pass "post-clear recurrence -> re-alert"; else bad "post-clear recurrence suppressed"; fi
+
+if advisory_recorded "latency" "$STATE"; then bad "a condition was found with no state on file"; else pass "no state on file -> nothing recorded"; fi
 
 # Fail-open: with no state-file path, never suppress (degrade to pre-fix alert,
 # never to silence).

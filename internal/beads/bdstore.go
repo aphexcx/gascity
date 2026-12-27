@@ -236,8 +236,9 @@ func recordBDExecTelemetry(name, dir string, args []string, start time.Time, out
 		}
 	}
 	TraceBDCall("go:bdstore.runner", dir, args, start, traceExit, err)
+	subcommand, _ := SplitBDGlobalFlags(args)
 	telemetry.RecordBDCall(context.Background(),
-		args, float64(time.Since(start).Milliseconds()),
+		subcommand, args, float64(time.Since(start).Milliseconds()),
 		err, out, stderr)
 }
 
@@ -813,12 +814,31 @@ func execEnvFor(name string, baseEnv []string, overrides map[string]string, args
 		baseEnv = append(envWithout(baseEnv, bdAutoBackupOptOutEnvKey), bdAutoBackupOptOutEnvKey+"=false")
 	}
 	env := mergeEnv(baseEnv, overrides)
-	if name == "bd" && len(args) > 0 && args[0] == "list" && slices.Contains(args[1:], "--id") {
+	if name == "bd" && bdListHasIDFlag(args) {
 		// bd applies directory.labels even to --id. Clear just that config
 		// map for this child. --skip-labels would also strip returned labels.
 		env = append(envWithout(env, "BD_DIRECTORY_LABELS"), "BD_DIRECTORY_LABELS={}")
 	}
 	return env
+}
+
+// bdListHasIDFlag skips separate values emitted by listViaBDList. In
+// particular, a parent ID can itself look like a flag.
+func bdListHasIDFlag(args []string) bool {
+	if len(args) == 0 || args[0] != "list" {
+		return false
+	}
+	for i := 1; i < len(args); i++ {
+		switch args[i] {
+		case "--id":
+			return true
+		case "--parent", "--limit", "--created-before", "--metadata-field":
+			i++
+		case "--":
+			return false
+		}
+	}
+	return false
 }
 
 // envWithout returns a copy of environ with all entries for the given key removed.
@@ -1502,7 +1522,7 @@ func (s *BdStore) Get(id string) (Bead, error) {
 	// single recover-and-retry per call; the wrapper's outer attempts give the
 	// rebind enough total time to complete under CI load, matching every other
 	// BdStore read/write path (ga-gellq1).
-	out, err := s.runBDTransientRead("show", "--json", id)
+	out, err := s.runBDTransientRead(s.readOnlyArgs("show", "--json", id)...)
 	if err != nil {
 		// Only a bead-level miss may become ErrNotFound. Callers treat
 		// ErrNotFound as "confirmed absent" (the process-table orphan sweep
@@ -2701,6 +2721,39 @@ func (s *BdStore) persistsProxiedServerMode() (bool, error) {
 	return contract.IsProxiedDoltMode(backend, mode), nil
 }
 
+// supportsStrictReadOnly reports whether this scope's persisted
+// .beads/metadata.json exists, parses as JSON, and selects a topology that
+// accepts bd's strict --readonly flag (anything other than Dolt's
+// proxied-server mode, which rejects --readonly with proxy.readonly.unsupported).
+// Missing or unreadable metadata returns false so reads fall back to the
+// default unflagged invocation instead of guessing topology.
+func (s *BdStore) supportsStrictReadOnly() bool {
+	if s.dir == "" {
+		return false
+	}
+	data, err := os.ReadFile(filepath.Join(s.dir, ".beads", "metadata.json"))
+	if err != nil {
+		return false
+	}
+	var meta map[string]any
+	if err := json.Unmarshal(data, &meta); err != nil {
+		return false
+	}
+	backend, _ := meta["backend"].(string)
+	mode, _ := meta["dolt_mode"].(string)
+	return !contract.IsProxiedDoltMode(backend, mode)
+}
+
+func (s *BdStore) readOnlyArgs(args ...string) []string {
+	if !s.supportsStrictReadOnly() {
+		return args
+	}
+	out := make([]string, 0, len(args)+1)
+	out = append(out, "--readonly")
+	out = append(out, args...)
+	return out
+}
+
 // CloseAll closes multiple beads in batch and sets metadata on each.
 // Idempotent: closing an already-closed bead returns nil.
 //
@@ -3048,12 +3101,14 @@ func isIDOnlyExactListQuery(query ListQuery) bool {
 		!query.CreatedBefore.IsZero() || !query.UpdatedBefore.IsZero() || query.SeekAfter != nil {
 		return false
 	}
-	for _, id := range query.IDs {
-		if id == "" || strings.HasPrefix(id, "-") || !isBareBdQueryValue(id) {
-			return false
-		}
-	}
-	return true
+	return !slices.ContainsFunc(query.IDs, func(id string) bool { return !IsBatchReadID(id) })
+}
+
+// IsBatchReadID reports whether id has the form of a bead id, so that a query for
+// a list of ids can name it. One id of another form in the list makes a bd-backed
+// store read everything it holds and pick the rows afterwards.
+func IsBatchReadID(id string) bool {
+	return id != "" && !strings.HasPrefix(id, "-") && isBareBdQueryValue(id)
 }
 
 func uniqueBdQueryIDs(ids []string) []string {
@@ -3109,7 +3164,8 @@ func (s *BdStore) listByIDs(query ListQuery) ([]Bead, error) {
 			"--include-infra", "--include-gates", "--include-templates",
 			"--limit", "0", "--id", strings.Join(ids[:n], ","))
 		if err != nil {
-			return nil, fmt.Errorf("bd list --id: %w", err)
+			// The rows the earlier programs brought back come with the error.
+			return applyListQuery(firstBeadPerID(result), query), fmt.Errorf("bd list --id: %w", err)
 		}
 		ids = ids[n:]
 		batches++
@@ -3369,7 +3425,7 @@ func (s *BdStore) listEphemeral(query ListQuery) ([]Bead, error) {
 	// transient-read path (as listViaBDList already does) so BOTH subprocesses
 	// inside listWispsTier are bounded — a bare s.runner call here would be the
 	// one unretried read on the hot tier-merge path.
-	out, err := s.runBDTransientRead(args...)
+	out, err := s.runBDTransientRead(s.readOnlyArgs(args...)...)
 	if err != nil {
 		if isBdQueryUnsupported(err) {
 			return nil, nil
@@ -3472,7 +3528,7 @@ func (s *BdStore) GetEphemeral(id string) (Bead, error) {
 
 func (s *BdStore) runEphemeralByIDQuery(id string) ([]byte, error) {
 	clause := "ephemeral=true AND id=" + id
-	out, err := s.runBDTransientRead("query", "--json", clause, "--all", "--limit", "1")
+	out, err := s.runBDTransientRead(s.readOnlyArgs("query", "--json", clause, "--all", "--limit", "1")...)
 	if err != nil {
 		return nil, fmt.Errorf("bd query (wisp by id): %w", err)
 	}

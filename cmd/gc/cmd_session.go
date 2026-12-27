@@ -1926,7 +1926,7 @@ func cmdSessionClose(args []string, stdout, stderr io.Writer, jsonOutput ...bool
 	if cityErr == nil && cfg != nil {
 		rigStores = buildStandaloneRigStores(cfg, cityPath, stderr)
 	}
-	unclaimWorkAssignedToRetiredSessionBead(cityPath, cfg, store, rigStores, closedSessionBead, "", stderr)
+	unclaimWorkAssignedToRetiredSessionBead(cityPath, cfg, store, rigStores, closedFor(closedSessionBead, endedByOperatorClose), "", stderr)
 
 	if asJSON {
 		if err := writeSessionActionJSON(stdout, sessionActionResult{
@@ -2748,19 +2748,11 @@ func cmdSessionNudge(args []string, delivery nudgeDeliveryMode, jsonOutput bool,
 }
 
 func cmdSessionNudgeWithKeys(args []string, delivery nudgeDeliveryMode, jsonOutput bool, stdout, stderr io.Writer, dedupeKey, orderKey string) int {
-	target := args[0]
-	message := strings.Join(args[1:], " ")
-
-	targetInfo, err := resolveNudgeTarget(target)
-	if err != nil {
-		fmt.Fprintf(stderr, "gc session nudge: %v\n", err) //nolint:errcheck // best-effort stderr
-		return 1
-	}
-	targetInfo.holdKey = dedupeKey
+	holdSource, holdKey := "", dedupeKey
 	if orderKey != "" {
-		targetInfo.holdSource, targetInfo.holdKey = "order", orderKey
+		holdSource, holdKey = "order", orderKey
 	}
-	return deliverSessionNudge(targetInfo, message, delivery, jsonOutput, stdout, stderr)
+	return runSessionNudge(args[0], strings.Join(args[1:], " "), delivery, jsonOutput, holdSource, holdKey, stdout, stderr)
 }
 
 // resolveWorkDir determines the working directory for a session based on the

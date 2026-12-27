@@ -14,8 +14,6 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/contract"
-	"github.com/gastownhall/gascity/internal/config"
-	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/mail"
 	"github.com/gastownhall/gascity/internal/mail/beadmail"
 	"github.com/gastownhall/gascity/internal/session"
@@ -31,30 +29,51 @@ import (
 type promptHookScope struct {
 	mu   sync.Mutex
 	seat *ownSeat
-	city hookCityConfig
+	// stop is shared by a hook and the hooks it runs in itself.
+	stop *hookStop
+	// output is the length of the one text the hook prints, in bytes.
+	output atomic.Int64
 }
 
-// hookCityConfig is the config a hook has read. refreshed says the built-in
-// packs were brought up to date before it was.
-type hookCityConfig struct {
-	mu        sync.Mutex
-	path      string
-	opts      config.LoadOptions
-	refreshed bool
-	cfg       *config.City
-	prov      *config.Provenance
+// noteHookOutput keeps the length of the text the running hook prints.
+func noteHookOutput(text string) {
+	if scope := activePromptHook.Load(); scope != nil {
+		scope.output.Store(int64(len(text)))
+	}
+}
+
+// hookOutputBytes returns the length kept by noteHookOutput, or known when the
+// hook has noted none.
+func hookOutputBytes(known int) int {
+	if scope := activePromptHook.Load(); scope != nil {
+		if n := int(scope.output.Load()); n > 0 {
+			return n
+		}
+	}
+	return known
 }
 
 // activePromptHook is the scope of the hook command this process runs, nil in
 // every other command.
 var activePromptHook atomic.Pointer[promptHookScope]
 
-// beginPromptHook opens the scope of a hook command. The caller defers the
+// beginPromptHook opens the scope of a hook command, in which the city's config
+// is read once as well, and a request to stop is answered. The caller defers the
 // function it returns.
 func beginPromptHook() func() {
+	endConfig := beginInvocationConfigMemo()
 	scope := &promptHookScope{}
+	endStop := func() {}
+	if outer := activePromptHook.Load(); outer != nil {
+		scope.stop = outer.stop
+	} else {
+		scope.stop = &hookStop{}
+		endStop = scope.stop.watch()
+	}
 	previous := activePromptHook.Swap(scope)
 	return func() {
+		endStop()
+		endConfig()
 		activePromptHook.Store(previous)
 		scope.mu.Lock()
 		defer scope.mu.Unlock()
@@ -164,48 +183,6 @@ func ownRouteMail(cityPath string, mp mail.Provider) (seat *ownSeat, open *beadm
 	}
 	open, err = provider.OpenRoutes(session.RecipientRoutesFromInfo(seat.info))
 	return seat, open, err == nil, err
-}
-
-// cityConfigReads counts the times readCityConfig composed a config from disk.
-var cityConfigReads atomic.Int64
-
-// readCityConfig composes the config at tomlPath, after refresh if there is one.
-//
-// That opens every file of every pack the city imports, thousands of them, and a
-// command does it again for each store it opens and each bd it runs. A prompt hook
-// reads it once: it ends within seconds, and a config edited meanwhile is the next
-// prompt's. A failed read is not kept, nor is one from before a refresh when a
-// caller asks for the refresh. Each caller gets its own City and rig list, because
-// some fill in the city's name or resolve the rigs' paths; the rest is shared and
-// only read.
-func readCityConfig(fs fsys.FS, tomlPath string, opts config.LoadOptions, refresh func() error) (*config.City, *config.Provenance, error) {
-	read := func() (*config.City, *config.Provenance, error) {
-		if refresh != nil {
-			if err := refresh(); err != nil {
-				return nil, nil, err
-			}
-		}
-		cityConfigReads.Add(1)
-		return config.LoadWithIncludesOptions(fs, tomlPath, opts)
-	}
-	scope := activePromptHook.Load()
-	if scope == nil || !usesOSFS(fs) {
-		return read()
-	}
-	kept := &scope.city
-	kept.mu.Lock()
-	defer kept.mu.Unlock()
-	path := normalizePathForCompare(tomlPath)
-	if kept.cfg == nil || kept.path != path || kept.opts != opts || (refresh != nil && !kept.refreshed) {
-		cfg, prov, err := read()
-		if err != nil {
-			return nil, nil, err
-		}
-		kept.path, kept.opts, kept.refreshed, kept.cfg, kept.prov = path, opts, refresh != nil, cfg, prov
-	}
-	own := *kept.cfg
-	own.Rigs = slices.Clone(own.Rigs)
-	return &own, kept.prov, nil
 }
 
 // hookOutputEndEnv names the variable gc hook run gives its child: a one-time

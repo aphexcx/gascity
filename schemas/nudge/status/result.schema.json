@@ -153,6 +153,9 @@
         "dead_at": {
           "type": "string",
           "format": "date-time"
+        },
+        "shadow_settled": {
+          "type": "boolean"
         }
       },
       "additionalProperties": true

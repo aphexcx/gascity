@@ -32,6 +32,7 @@ type recoveryPane struct {
 	width           int
 	attached        bool
 	keepOnInterrupt bool
+	title           string
 }
 
 var (
@@ -119,8 +120,12 @@ func (p *recoveryPane) exec(args []string) (string, error) {
 		case strings.HasPrefix(command, "capture-pane"):
 			return p.render(), nil
 		case strings.HasPrefix(command, "send-keys"):
-			if strings.HasSuffix(command, " Enter") {
+			if sentKey(command, "Enter") {
 				p.enter()
+			}
+			if _, mark, ok := strings.Cut(command, " ; "); ok {
+				fields := strings.Fields(mark)
+				p.options[fields[len(fields)-2]] = fields[len(fields)-1]
 			}
 		case strings.HasPrefix(command, "set-option"):
 			for _, statement := range strings.Split(command, " ; ") {
@@ -142,6 +147,8 @@ func (p *recoveryPane) exec(args []string) (string, error) {
 		return p.render(), nil
 	case slices.Contains(args, "display-message") && slices.Contains(args, "#{pane_id}"):
 		return "%0", nil
+	case slices.Contains(args, "display-message") && strings.Contains(args[len(args)-1], "#{pane_title}"):
+		return strings.ReplaceAll(args[len(args)-1], "#{pane_title}", p.title), nil
 	case slices.Contains(args, "display-message") && slices.Contains(args, "#{session_attached}"):
 		if p.attached {
 			return "1", nil

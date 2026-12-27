@@ -218,11 +218,13 @@ func writeJSON(path string, v any) error {
 	return nil
 }
 
-// ensureStateDir makes the state folder and its peers folder, closed to the
-// group and others.
+// ensureStateDir makes the state folder and its folders for peers and owed
+// tells, closed to the group and others.
 func ensureStateDir(dir string) error {
-	if err := os.MkdirAll(filepath.Join(dir, peersDir), privateDirMode); err != nil {
-		return fmt.Errorf("making state folder: %w", err)
+	for _, name := range []string{peersDir, tellsDir} {
+		if err := os.MkdirAll(filepath.Join(dir, name), privateDirMode); err != nil {
+			return fmt.Errorf("making state folder: %w", err)
+		}
 	}
 	return nil
 }

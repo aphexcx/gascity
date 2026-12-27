@@ -20,6 +20,10 @@ const apiTimeout = 30 * time.Second
 // another request body.
 const problemIdempotencyMismatch = "idempotency-mismatch"
 
+// problemMailNotFound is the city API's code for a mail it does not hold, an
+// archived one included. A city that is not running answers 404 without it.
+const problemMailNotFound = "mail-not-found"
+
 // detailRecipientNotFound starts the city API's 400 detail when the address
 // names no recipient: the words of the session lookup the route answers with.
 const detailRecipientNotFound = "session not found"
@@ -105,6 +109,16 @@ func (c *cityMail) file(ctx context.Context, key, senderCity string, m envelope.
 		}
 	}
 	return filingResult{kind: filingRetry, detail: status + problemSuffix(resp)}
+}
+
+// lookUp asks the city what became of a filed mail: read, or not to be found.
+// Both are false when the mail waits in the inbox or the city cannot say.
+func (c *cityMail) lookUp(ctx context.Context, id string) (read, missing bool) {
+	resp, err := c.client.GetV0CityByCityNameMailByIdWithResponse(ctx, c.city, id, nil)
+	if err != nil {
+		return false, false
+	}
+	return resp.JSON200 != nil && resp.JSON200.Read, problemCode(resp.ApplicationproblemJSON404) == problemMailNotFound
 }
 
 // mailFault reports whether the city's answer puts the fault in the mail

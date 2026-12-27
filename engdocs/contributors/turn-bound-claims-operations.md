@@ -15,46 +15,37 @@ drain gives back any `in_progress` claim it is still holding (F-D).
 
 ## `GC_HOOK_CLAIM_WINDOW` — the one tuning knob
 
-Default **45s**. It bounds the time from `gc hook --claim` starting to a claim
-mutation being allowed to run. Past it the command exits 1, emits
+Default **2m40s**: one full work-query budget (150s) plus one store command
+(10s). It bounds the time from `gc hook --claim` starting to a claim mutation
+being allowed to run. Past it the command exits 1, emits
 `execution.claim_window_expired`, and deliberately writes **no drain record** —
 a spent window is a dead invocation, not an idle store.
 
-Raise it when honest claim latency approaches the window. The alarm that tells
-you to is `execution.claim_window_expired` volume: a steady stream of them with
-`parent_alive=true` means real claims are being refused (raise the window, or
-fix the store), while `parent_alive=false` means the claimer was orphaned by a
-dead provider tool call, which is the fence working as intended.
+### The claim's reserve
 
-Keep it **strictly below 90s** (`idleClaimNudgeGrace`, `cmd/gc/idle_nudge.go`).
-At or above that, the idle-claim backstop can re-nudge a seat whose claim is
-still running, and two live claim attempts for one seat is the state the window
-exists to prevent. 90s itself is not a legal value — the bound is exclusive.
+The work query runs once per federated store and once more to re-validate, so on
+a loaded host an honest turn's discovery alone can outlast the window. The claim
+therefore keeps **40s** of its own, counted from the moment the query answers:
+room for the cross-city fence read, the claim write and the canonical readback at
+10s each, and one command more for the reads before them. The reserve applies
+only while the process that ran the command still exists. An orphaned tool call,
+whose parent is gone, gets the window and nothing more.
 
-### Deploy-lane override (interim)
+A claim that lands late on a session that is still alive is not parked: the next
+`gc hook --claim` of that session is served its own `in_progress` work first.
 
-Cities whose observed claim latency runs 15–70s need more than the 45s default
-or the fence becomes fresh-claim starvation: honest claims are refused, seats
-exit 1, and the demand is re-served without ever being worked.
+The window needs no tuning for a slow store any more. Read
+`execution.claim_window_expired` this way: `parent_alive=false` means the claimer
+was orphaned by a dead provider tool call, which is the fence working as
+intended; `parent_alive=true` means the claim itself, not the search before it,
+took longer than the reserve, so look at the store.
 
-**75s** is the value to use. It clears the top of the observed latency band with
-headroom and still leaves 15s below the backstop grace, so neither end of the
-range races.
+### When the store fails the claim
 
-```toml
-[[patches.agent]]
-name = "gc.run-operator"
-env = { GC_HOOK_CLAIM_WINDOW = "75s" }
-```
-
-Repeat the stanza for each role agent of the same class — the override is
-per-agent, and an unpatched sibling silently keeps the 45s default.
-
-This is **interim**. It exists because claim latency is currently dominated by
-read convergence, not by real work; it retires when the binding-first read lands
-(ga-4qdfn) and latency drops back under the default. Before removing it, check
-that `execution.claim_window_expired` with `parent_alive=true` is at zero for
-the class.
+A claim that fails on the store (a timeout, contention) leaves the work open and
+routed, so the command exits 1 with no drain record and no drain-ack, and says to
+run it again. `action=drain reason=claims_errored` is left for work that no store
+in the session's reach can resolve, which a retry would not change.
 
 ## Failure shape: a leaked marker fences the whole fleet
 

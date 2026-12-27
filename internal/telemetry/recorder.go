@@ -485,17 +485,14 @@ func RecordBeadStoreHealth(ctx context.Context, cityName string, healthy bool) {
 }
 
 // RecordBDCall records a bd CLI invocation with duration (metrics + log event).
-// args is the full argument list; args[0] is used as the subcommand label.
+// subcommand is the bd verb the call is counted under. args is the full argument
+// list, in which global flags such as --readonly can come before the verb.
 // durationMs is the wall-clock time of the subprocess in milliseconds.
 // stdout and stderr are the raw process outputs; both are truncated before logging.
 //
 // stdout and stderr are only included in the log event when GC_LOG_BD_OUTPUT=true.
-func RecordBDCall(ctx context.Context, args []string, durationMs float64, err error, stdout []byte, stderr string) {
+func RecordBDCall(ctx context.Context, subcommand string, args []string, durationMs float64, err error, stdout []byte, stderr string) {
 	initInstruments()
-	subcommand := ""
-	if len(args) > 0 {
-		subcommand = args[0]
-	}
 	sanitizedArgs := sanitizeBDArgs(args)
 	status := statusStr(err)
 	attrs := metric.WithAttributes(

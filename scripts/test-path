@@ -1,0 +1,19 @@
+#!/bin/sh
+# test-path — print the PATH for the test environment. Shared by the Makefile
+# TEST_ENV and every nested env -i test runner so the four call sites cannot
+# drift.
+#
+# On a Mac with Xcode, /usr/bin/git is Apple's front for the git inside Xcode.
+# Its first call under each HOME it has not seen starts xcodebuild, for up to
+# seconds on a busy host, and tests make a new HOME all the time. Where that
+# front is the git on PATH and the Command Line Tools are installed, put the
+# folder with their git's own programs first: it links to that git and,
+# unlike their usr/bin, brings no python3, make or clang. Git finds its
+# helpers and templates from there. Every other PATH is printed unchanged.
+set -eu
+
+apple_git_programs=/Library/Developer/CommandLineTools/usr/libexec/git-core
+if [ "$(command -v git)" = /usr/bin/git ] && [ -x "$apple_git_programs/git" ]; then
+  PATH="$apple_git_programs:$PATH"
+fi
+printf '%s\n' "$PATH"

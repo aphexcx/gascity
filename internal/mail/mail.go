@@ -131,6 +131,10 @@ type Message struct {
 	// FromSessionID is the local route captured by the storing provider.
 	// Session IDs are meaningful only within that store.
 	FromSessionID string `json:"-"`
+	// DeliveredKeyID is the id of the registered city's key that delivered
+	// the message, as the listener verified it (DeliveredKeyIDMetadataKey).
+	// Empty when no such key delivered it or the provider does not store it.
+	DeliveredKeyID string `json:"-"`
 	// ToSessionID is the stable local recipient route when the provider
 	// stores one separately from the display address.
 	ToSessionID string `json:"-"`
@@ -216,6 +220,16 @@ type DedupSender interface {
 type FilingProvider interface {
 	LookupFiling(key, bodyHash string) (Message, bool, error)
 	SendFiling(from, to, subject, body, key, bodyHash string) (Message, error)
+}
+
+// RedirectedReplier is an optional [Provider] capability: a reply that goes to
+// someone other than the original's sender, for a sender that has ended and
+// whose work another recipient has taken over. Callers fall back to Send, which
+// starts a thread of its own.
+type RedirectedReplier interface {
+	// ReplyTo is [Provider.Reply] addressed to to: the reply inherits the
+	// original's ThreadID and has ReplyTo set to its ID.
+	ReplyTo(id, from, to, subject, body string) (Message, error)
 }
 
 // Provider is the internal interface for mail backends and the canonical
