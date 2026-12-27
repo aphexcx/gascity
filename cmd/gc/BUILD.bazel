@@ -352,6 +352,7 @@ go_library(
         "mail_body_stdin_ioctl.go",
         "mail_body_stdin_linux.go",
         "mail_body_stdin_other.go",
+        "mail_own_inbox.go",
         "mail_remote.go",
         "mail_turn.go",
         "mail_wake_list.go",

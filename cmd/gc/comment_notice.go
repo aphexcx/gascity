@@ -19,6 +19,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/mail"
 	"github.com/gastownhall/gascity/internal/mail/beadmail"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
@@ -325,9 +326,12 @@ func (n commentNotices) sendTo(holder sessionpkg.Info, c bdComment, senderSessio
 		subject += ": " + line
 	}
 
+	// To the holder's session by ID: its name can have been another session's,
+	// which still reads the mail for it. A notice an earlier gc stored under the
+	// name is found by the same key.
 	to := firstNonEmpty(sessionpkg.MailboxAddressFromInfo(holder), holder.ID)
 	key := fmt.Sprintf("comment:%s:%s", n.ticket.ID, c.ID)
-	msg, existed, err := beadmail.NewWithStores(mailStore, sessStore).SendDedupedIncludingArchived(from, to, subject, c.Text, key)
+	msg, existed, err := beadmail.NewWithStores(mailStore, sessStore).SendDedupedIncludingArchived(from, holder.ID, subject, c.Text, key)
 	if err != nil {
 		return err
 	}
@@ -345,6 +349,8 @@ func (n commentNotices) sendTo(holder sessionpkg.Info, c bdComment, senderSessio
 		mailSentAtMetadataKey:        time.Now().UTC().Format(time.RFC3339),
 		mailReaderSessionMetadataKey: holder.ID,
 		mailReaderTicketMetadataKey:  n.ticket.ID,
+		mail.ToSessionIDMetadataKey:  holder.ID,
+		mail.ToDisplayMetadataKey:    to,
 	}
 	if senderSession != "" {
 		meta[mailSenderSessionMetadataKey] = senderSession
@@ -356,6 +362,7 @@ func (n commentNotices) sendTo(holder sessionpkg.Info, c bdComment, senderSessio
 		return fmt.Errorf("marking mail %s for notify: %w", msg.ID, err)
 	}
 
+	msg.To, msg.ToSessionID = to, holder.ID // as the stored message now reads
 	rec := cliFactoryEventsRecorder(cityPath, cfg)
 	rec.Record(events.Event{
 		Type:    events.MailSent,

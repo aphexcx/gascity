@@ -675,8 +675,8 @@ func TestCommentNoticeOnClaimedTicket(t *testing.T) {
 			t.Fatalf("notice mail count after 1st comment = %d, want 1; msgs=%+v", len(msgs), msgs)
 		}
 		m1 := msgs[0]
-		if m1.Assignee != "worker" {
-			t.Errorf("notice To = %q, want worker", m1.Assignee)
+		if m1.Assignee != "sess-worker" || m1.Metadata["mail.to_display"] != "worker" {
+			t.Errorf("notice To = %q shown as %q, want sess-worker shown as worker", m1.Assignee, m1.Metadata["mail.to_display"])
 		}
 		if m1.From != "reviewer" {
 			t.Errorf("notice From = %q, want reviewer", m1.From)
@@ -701,8 +701,8 @@ func TestCommentNoticeOnClaimedTicket(t *testing.T) {
 		if len(evts) != 1 || evts[0].Subject != "t-1" {
 			t.Errorf("bead.commented events = %+v, want 1 for t-1", evts)
 		}
-		if sentEvts := env.eventsOfType(t, events.MailSent); len(sentEvts) != 1 {
-			t.Errorf("mail.sent events = %+v, want 1", sentEvts)
+		if sentEvts := env.eventsOfType(t, events.MailSent); len(sentEvts) != 1 || sentEvts[0].Message != "worker" || !strings.Contains(string(sentEvts[0].Payload), `"to":"worker"`) {
+			t.Errorf("mail.sent events = %+v, want 1, to worker by name", sentEvts)
 		}
 
 		// Second comment produces a second notice (2 of 2).
