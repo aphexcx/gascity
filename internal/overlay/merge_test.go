@@ -908,25 +908,34 @@ func TestStagedCodexGroupKeepsWhatIsAPersons(t *testing.T) {
 		ownPath  = `export PATH="/opt/tools:$PATH:$HOME/go/bin:$HOME/.local/bin" && "${GC_BIN:-gc}" prime --hook --hook-format codex`
 		mail     = `gc mail send boss -m "up"`
 	)
+	installed := `[{"matcher":"startup","hooks":[` + line(codexInstalled) + `]},` // the groups after it follow
 	prime, prompt := hookGroup(line(codexPrime)), hookGroup(line(codexNudges), line(codexMail))
 	twoGroups := func(first, second string) string {
 		return strings.TrimSuffix(hookGroup(first), "]") + "," + strings.TrimPrefix(hookGroup(second), "[")
 	}
 	for _, tc := range []struct{ name, base, over, want string }{
 		{"a command behind gc's", hookGroup(line(codexInstalled), line(mine)), prime, hookGroup(line(codexPrime), line(mine))},
-		{"a command in front of gc's", hookGroup(line(mine), line(codexInstalled)), prime, hookGroup(line(mine), line(codexPrime))},
-		{"a command between two of gc's", hookGroup(line(codexNudges), line(mine), line(codexMail)), prompt, hookGroup(line(codexNudges), line(mine), line(codexMail))},
-		{"a command, and gc ships one line more", hookGroup(line(codexNudges), line(mine)), prompt, hookGroup(line(codexNudges), line(mine), line(codexMail))},
-		{"a group without a line of gc's", hookGroup(line(mine)), prime, hookGroup(line(mine), line(codexPrime))},
+		{"a command in front of gc's", hookGroup(line(mine), line(codexInstalled)), prime, hookGroup(line(codexPrime), line(mine))},
+		{"a command between two of gc's", hookGroup(line(codexNudges), line(mine), line(codexMail)), prompt, hookGroup(line(codexNudges), line(codexMail), line(mine))},
+		{"a command, and gc ships one line more", hookGroup(line(codexNudges), line(mine)), prompt, hookGroup(line(codexNudges), line(codexMail), line(mine))},
+		{"a group without a line of gc's", hookGroup(line(mine)), prime, twoGroups(line(mine), line(codexPrime))},
 		{"a group of their own behind gc's", twoGroups(line(codexInstalled), line(mine)), prime, twoGroups(line(codexPrime), line(mine))},
 		{"a group of their own in front of gc's", twoGroups(line(mine), line(codexInstalled)), prime, twoGroups(line(mine), line(codexPrime))},
 		{
-			"a field on gc's call", hookGroup(line(codexInstalled, `,"timeout":30`)), prime,
-			hookGroup(line(codexInstalled, `,"timeout":30`), line(codexPrime)),
+			"a group of their own behind the one gc installed", installed + hookGroup(line(mine))[1:], prime,
+			installed + twoGroups(line(codexPrime), line(mine))[1:],
 		},
-		{"a variable in front of gc's call", hookGroup(line(variable)), prime, hookGroup(line(variable), line(codexPrime))},
-		{"a path in front of gc's call", hookGroup(line(ownPath)), prime, hookGroup(line(ownPath), line(codexPrime))},
-		{"a pipe behind gc's call", hookGroup(line(codexPrime + " | tee log")), prime, hookGroup(line(codexPrime+" | tee log"), line(codexPrime))},
+		{
+			"a field on gc's call", hookGroup(line(codexInstalled, `,"timeout":30`)), prime,
+			twoGroups(line(codexInstalled, `,"timeout":30`), line(codexPrime)),
+		},
+		{
+			"a field on one of gc's two calls", hookGroup(line(codexNudges, `,"timeout":30`), line(codexMail)), prompt,
+			hookGroup(line(codexNudges), line(codexMail), line(codexNudges, `,"timeout":30`)),
+		},
+		{"a variable in front of gc's call", hookGroup(line(variable)), prime, twoGroups(line(variable), line(codexPrime))},
+		{"a path in front of gc's call", hookGroup(line(ownPath)), prime, twoGroups(line(ownPath), line(codexPrime))},
+		{"a pipe behind gc's call", hookGroup(line(codexPrime + " | tee log")), prime, twoGroups(line(codexPrime+" | tee log"), line(codexPrime))},
 		{"another call of gc", hookGroup(line(codexInstalled), line(mail)), prime, hookGroup(line(codexPrime), line(mail))},
 		{"a call that gc ships for another event", hookGroup(line(codexInstalled), line(codexMail)), prime, hookGroup(line(codexPrime), line(codexMail))},
 		{
@@ -937,6 +946,10 @@ func TestStagedCodexGroupKeepsWhatIsAPersons(t *testing.T) {
 		{
 			"a command, but a pack ships the group with a line of its own", hookGroup(line(codexInstalled), line(mine)),
 			hookGroup(line(codexPrime), line("./pack.sh")), hookGroup(line(codexPrime), line("./pack.sh")),
+		},
+		{
+			"a group behind gc's, but a pack ships the group with a line of its own", twoGroups(line(codexInstalled), line(mine)),
+			hookGroup(line("./pack.sh")), twoGroups(line(codexInstalled), line("./pack.sh")),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

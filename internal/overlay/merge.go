@@ -74,7 +74,7 @@ type mergeConfig struct {
 }
 
 // withCodexGroups keeps what a person put into a group of gc's Codex hook file
-// (see mergeCodexGroup).
+// (see mergeCodexGroups).
 func withCodexGroups() MergeOption {
 	return func(c *mergeConfig) { c.codexGroups = true }
 }
@@ -98,7 +98,7 @@ func WithWrapBareHooks() MergeOption {
 //   - Entries within a hook category: merged by identity key.
 //     Same identity → overlay replaces base entry. New identity → appended.
 //     Staging a Codex hook file replaces only gc's own lines in such an entry
-//     (mergeCodexGroup).
+//     (mergeCodexGroups).
 //   - Identity key extraction:
 //     1. "matcher" key → identity is the matcher value
 //     2. "command" key → identity is "cmd:<value>"
@@ -212,11 +212,10 @@ func mergeHooksMap(base, over map[string]any, codex bool) map[string]any {
 		overArr, okOver := toSliceAny(v)
 		baseArr, okBase := toSliceAny(result[k])
 		if okOver && okBase {
-			var gcs *regexp.Regexp
-			if codex {
-				gcs = codexLines[k]
+			if gcs := codexLines[k]; codex && gcs != nil {
+				baseArr, overArr = mergeCodexGroups(baseArr, overArr, gcs)
 			}
-			result[k] = mergeHookArray(baseArr, overArr, gcs)
+			result[k] = mergeHookArray(baseArr, overArr)
 		} else {
 			result[k] = v
 		}
@@ -257,49 +256,71 @@ func isGCLine(line any, gcs *regexp.Regexp) bool {
 	return ok && gcs.MatchString(command)
 }
 
-// hasGCLine reports whether entry is a group with a line of gc's in it. No line
-// is gc's where gcs is nil.
-func hasGCLine(entry any, gcs *regexp.Regexp) bool {
-	lines, ok := toSliceAny(toMapStringAny(entry)["hooks"])
-	return ok && gcs != nil && slices.ContainsFunc(lines, func(line any) bool { return isGCLine(line, gcs) })
-}
-
-// mergeCodexGroup returns installed, a group in a work folder's Codex hook file,
-// with the lines of shipped, the group with the same matcher that a start
-// brings. A group of nothing but gc's lines says nothing about a person's: only
-// gc's own lines in installed give way to it, each in its place, and every other
-// line and field stays. That goes for a call of gc that a person changed, too:
-// a start trusts none but gc's own text, so gc's line stands beside it. A group
-// with another line in it is a pack's, and takes the whole place as in any other
-// file.
-func mergeCodexGroup(installed, shipped map[string]any, gcs *regexp.Regexp) map[string]any {
-	left, ok := toSliceAny(shipped["hooks"])
-	lines, okInstalled := toSliceAny(installed["hooks"])
-	if !ok || !okInstalled || slices.ContainsFunc(left, func(line any) bool { return !isGCLine(line, gcs) }) {
-		return shipped
-	}
-	merged := make([]any, 0, len(lines)+len(left))
+// personsLines returns the lines of a group that are not gc's, and how many are.
+func personsLines(group map[string]any, gcs *regexp.Regexp) (persons []any, gc int) {
+	lines, _ := toSliceAny(group["hooks"])
 	for _, line := range lines {
-		if !isGCLine(line, gcs) {
-			merged = append(merged, line)
-		} else if len(left) > 0 {
-			merged = append(merged, left[0])
-			left = left[1:]
+		if isGCLine(line, gcs) {
+			gc++
+		} else {
+			persons = append(persons, line)
 		}
 	}
-	group := maps.Clone(installed)
-	maps.Copy(group, shipped)
-	group["hooks"] = append(merged, left...)
-	return group
+	return persons, gc
+}
+
+// mergeCodexGroups puts each shipped group of nothing but gc's own lines among
+// the groups of a work folder's Codex hook file, and returns the other shipped
+// groups as rest: one with another line in it is a pack's and replaces a group
+// as in any other file.
+//
+// A group of gc's replaces only gc's lines. Whatever else is in the group that
+// holds them is a person's and stays, behind gc's. Where no group with its
+// matcher holds a line of gc's, it gets a place of its own behind gc's other
+// group, or at the end.
+//
+// Codex files a decision about a hook under the places of its group and its
+// line, and a start is refused when a line of gc's comes to a place with another
+// decision. So gc's lines keep the places that they have without a person's. The
+// start records a decision for none but gc's own text, so a call of gc that a
+// person changed is one of theirs, and gc's line stands beside it.
+func mergeCodexGroups(groups, shipped []any, gcs *regexp.Regexp) (merged, rest []any) {
+	merged = slices.Clone(groups)
+	for _, entry := range shipped {
+		own := toMapStringAny(entry)
+		if persons, gc := personsLines(own, gcs); gc == 0 || len(persons) > 0 {
+			rest = append(rest, entry)
+			continue
+		}
+		key, _ := hookEntryKey(own)
+		placed, next := false, len(merged)
+		for i := range merged {
+			group := toMapStringAny(merged[i])
+			persons, gc := personsLines(group, gcs)
+			if gc == 0 {
+				continue
+			}
+			next = i + 1
+			if held, _ := hookEntryKey(group); held == key {
+				lines, _ := toSliceAny(own["hooks"])
+				group = maps.Clone(group)
+				maps.Copy(group, own)
+				group["hooks"] = slices.Concat(lines, persons)
+				merged[i], placed = group, true
+				break
+			}
+		}
+		if !placed {
+			merged = slices.Insert(merged, next, entry)
+		}
+	}
+	return merged, rest
 }
 
 // mergeHookArray merges two arrays of hook entries by identity key.
 // Entries with the same identity → overlay replaces base in-place.
 // New entries → appended.
-// gcs matches gc's own commands in a Codex hook file and is nil for any other:
-// there mergeCodexGroup joins the entries, and of several groups with one
-// matcher the first with a line of gc's is the one that gets them.
-func mergeHookArray(base, over []any, gcs *regexp.Regexp) []any {
+func mergeHookArray(base, over []any) []any {
 	base, _ = guardLines(base, over)
 
 	// Build ordered result starting from base entries.
@@ -311,9 +332,7 @@ func mergeHookArray(base, over []any, gcs *regexp.Regexp) []any {
 	for i, entry := range result {
 		if m, ok := entry.(map[string]any); ok {
 			if key, hasKey := hookEntryKey(m); hasKey {
-				if first, found := baseIdx[key]; !found || !hasGCLine(result[first], gcs) {
-					baseIdx[key] = i
-				}
+				baseIdx[key] = i
 			}
 		}
 	}
@@ -332,9 +351,6 @@ func mergeHookArray(base, over []any, gcs *regexp.Regexp) []any {
 		}
 		if idx, found := baseIdx[key]; found {
 			// Same identity → replace in-place.
-			if installed, ok := result[idx].(map[string]any); ok && gcs != nil {
-				entry = mergeCodexGroup(installed, m, gcs)
-			}
 			result[idx] = entry
 		} else {
 			// New identity → append.
