@@ -1672,16 +1672,17 @@ func (s wispRefusingStore) List(query beads.ListQuery) ([]beads.Bead, error) {
 	return s.Store.List(query)
 }
 
-// TestSessionStartArchivesOnlyAShownHandoff: a start with hook_text absent
-// closes an automatic handoff when the model was shown it, and otherwise leaves
-// it for a later prompt. A long ticket makes room for the mail behind it.
-// Ordinary mail is never closed.
+// TestSessionStartArchivesOnlyAShownHandoff: a start with hook_text absent marks
+// an automatic handoff read and closes it when the model was shown it, and
+// otherwise leaves it unread and open for a later prompt. A long ticket makes
+// room for the mail behind it. Ordinary mail stays unread and open.
 func TestSessionStartArchivesOnlyAShownHandoff(t *testing.T) {
 	longTask := strings.Repeat("One line of a long plain ticket.\n", 500)[:14_000]
 	longPrompt := strings.Repeat("One line of the startup prompt.\n", 500)
 	// 6,000 characters, 11,000 bytes: the provider counts characters.
 	twoByteText := strings.Repeat("Строка\n", 6_000/7)
 	// Each line is 19 UTF-16 units in 10 code points: the provider counts units.
+	// A start with all of the text comes to about 9,500 or 10,700 of them.
 	emojiLine := strings.Repeat("🧭", 9) + "\n"
 	emoji9000 := strings.Repeat(emojiLine, 9_000/19)
 	emoji10200 := strings.Repeat(emojiLine, 10_200/19)
