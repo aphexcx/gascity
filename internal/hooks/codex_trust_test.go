@@ -3,19 +3,14 @@ package hooks
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/json"
-	"fmt"
-	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 
 	"github.com/BurntSushi/toml"
 	"github.com/gastownhall/gascity/internal/bootstrap/packs/core"
-	"github.com/gastownhall/gascity/internal/overlay"
 	"github.com/gastownhall/gascity/internal/shellquote"
 )
 
@@ -119,159 +114,6 @@ func TestManagedCodexTrustRequiresExactBundledDefinition(t *testing.T) {
 	}
 	if _, err := managedCodexTrustRecords(codexHooksList{}, t.TempDir(), work); err == nil {
 		t.Fatal("missing inspection must fail")
-	}
-}
-
-// listCodexHooks lists the hooks of a work folder as Codex does: each under the
-// place it has in the file, with a hash of what it says.
-func listCodexHooks(t *testing.T, work string) codexHooksList {
-	t.Helper()
-	file := filepath.Join(work, ".codex", "hooks.json")
-	data, err := os.ReadFile(file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var doc struct {
-		Hooks map[string][]struct {
-			Matcher *string
-			Hooks   []struct {
-				Command string
-				Timeout uint64
-			}
-		}
-	}
-	if err := json.Unmarshal(data, &doc); err != nil {
-		t.Fatal(err)
-	}
-	var hooks []codexHook
-	for event, groups := range doc.Hooks {
-		for g, group := range groups {
-			for l, line := range group.Hooks {
-				if line.Timeout == 0 {
-					line.Timeout = 600
-				}
-				hooks = append(hooks, codexHook{
-					Key:         fmt.Sprintf("%s:%s:%d:%d", file, event, g, l),
-					CurrentHash: fmt.Sprintf("sha256:%x", sha256.Sum256(fmt.Appendf(nil, "%s %d", line.Command, line.Timeout))),
-					SourcePath:  file, EventName: strings.ToLower(event[:1]) + event[1:], HandlerType: "command",
-					Command: line.Command, Matcher: group.Matcher, Enabled: true, TimeoutSec: line.Timeout,
-				})
-			}
-		}
-	}
-	payload, err := json.Marshal(map[string]any{"data": []any{map[string]any{"cwd": work, "hooks": hooks}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var listed codexHooksList
-	if err := json.Unmarshal(payload, &listed); err != nil {
-		t.Fatal(err)
-	}
-	return listed
-}
-
-// Codex files a decision under the place a hook has. What a person puts into
-// the file must not bring a line of gc's to a place where another hook was
-// trusted, or every start from then on is refused.
-func TestAPersonsCodexHookLeavesTheStartTrusted(t *testing.T) {
-	raw, err := core.PackFS.ReadFile("overlay/per-provider/codex/.codex/hooks.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	shipped, rel := t.TempDir(), filepath.Join(".codex", "hooks.json")
-	write := func(t *testing.T, dir string, data []byte) {
-		t.Helper()
-		if err := os.MkdirAll(filepath.Join(dir, ".codex"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(dir, rel), data, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	write(t, filepath.Join(shipped, overlay.PerProviderDir, "codex"), raw)
-
-	notes := map[string]any{"type": "command", "command": "./notes.sh"}
-	ownGroup := map[string]any{"matcher": "", "hooks": []any{notes}}
-	inGroup := func(edit func(lines []any) []any) func([]any) []any {
-		return func(groups []any) []any {
-			group := groups[0].(map[string]any)
-			group["hooks"] = edit(group["hooks"].([]any))
-			return groups
-		}
-	}
-	for _, tc := range []struct {
-		name, trace string
-		edit        func(groups []any) []any
-	}{
-		{"a command in front", "notes.sh", inGroup(func(lines []any) []any { return slices.Insert(lines, 0, any(notes)) })},
-		{"a command behind the first line", "notes.sh", inGroup(func(lines []any) []any { return slices.Insert(lines, 1, any(notes)) })},
-		{"a command behind", "notes.sh", inGroup(func(lines []any) []any { return append(lines, notes) })},
-		{"a time limit on the first line", `"timeout": 30`, inGroup(func(lines []any) []any {
-			lines[0].(map[string]any)["timeout"] = 30
-			return lines
-		})},
-		{"a variable in the first line", "NOTES=1 ", inGroup(func(lines []any) []any {
-			line := lines[0].(map[string]any)
-			line["command"] = "NOTES=1 " + line["command"].(string)
-			return lines
-		})},
-		{"a group in front", "notes.sh", func(groups []any) []any { return []any{ownGroup, groups[0]} }},
-		{"a group behind", "notes.sh", func(groups []any) []any { return append(groups, ownGroup) }},
-		{"a trusted group from before gc came", "notes.sh", nil},
-	} {
-		for _, event := range []string{"SessionStart", "PreCompact", "UserPromptSubmit"} {
-			t.Run(tc.name+"/"+event, func(t *testing.T) {
-				work := t.TempDir()
-				var config []byte
-				start := func() string {
-					t.Helper()
-					if err := overlay.CopyDirForProviders(shipped, work, []string{"codex"}, io.Discard); err != nil {
-						t.Fatal(err)
-					}
-					records, err := managedCodexTrustRecords(listCodexHooks(t, work), "", work)
-					if err != nil || len(records) < 4 {
-						t.Fatalf("gc's lines in the file: %d of 4, %v", len(records), err)
-					}
-					if config, _, err = appendCodexTrust(config, records); err != nil {
-						t.Fatalf("the start is refused: %v", err)
-					}
-					data, err := os.ReadFile(filepath.Join(work, rel))
-					if err != nil {
-						t.Fatal(err)
-					}
-					return string(data)
-				}
-				if tc.edit == nil {
-					data, err := json.Marshal(map[string]any{"hooks": map[string]any{event: []any{ownGroup}}})
-					if err != nil {
-						t.Fatal(err)
-					}
-					write(t, work, data)
-					own := listCodexHooks(t, work).Data[0].Hooks[0]
-					if config, _, err = appendCodexTrust(nil, []codexTrustRecord{{Key: own.Key, Hash: own.CurrentHash}}); err != nil {
-						t.Fatal(err)
-					}
-				} else {
-					var doc map[string]map[string][]any
-					if err := json.Unmarshal([]byte(start()), &doc); err != nil {
-						t.Fatal(err)
-					}
-					doc["hooks"][event] = tc.edit(doc["hooks"][event])
-					data, err := json.Marshal(doc)
-					if err != nil {
-						t.Fatal(err)
-					}
-					write(t, work, data)
-				}
-				first := start()
-				if !strings.Contains(first, tc.trace) {
-					t.Errorf("the start took out what the person wrote:\n%s", first)
-				}
-				if second := start(); second != first {
-					t.Errorf("the next start changed the file\n before: %s\n after:  %s", first, second)
-				}
-			})
-		}
 	}
 }
 

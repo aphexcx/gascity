@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -12,10 +11,6 @@ import (
 
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/doctor"
-	"github.com/gastownhall/gascity/internal/fsys"
-	"github.com/gastownhall/gascity/internal/hooks"
-	"github.com/gastownhall/gascity/internal/overlay"
-	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/shellquote"
 )
 
@@ -116,7 +111,7 @@ func TestCodexHooksDriftCheckGuardsGCBinLines(t *testing.T) {
 // The file is current but for the guard, and a person chose when its SessionStart
 // groups run: they gave one another matcher and a command of their own, and added
 // a second one like it. The fix puts the guard into gc's lines and leaves every
-// matcher and every other command alone, and so do the starts and ticks after it.
+// matcher and every other command alone.
 func TestCodexHooksDriftCheckFixKeepsAPersonsGroups(t *testing.T) {
 	const mine = `./notes.sh --when "$PWD" && echo 'a > b'`
 	type hookLine struct {
@@ -131,13 +126,11 @@ func TestCodexHooksDriftCheckFixKeepsAPersonsGroups(t *testing.T) {
 		name     string
 		matchers []string
 		sibling  bool
-		last     []group // behind those with gc's line
 	}{
-		{"a matcher and a command beside gc's", []string{"resume"}, true, nil},
-		{"two groups that differ in their matcher", []string{"resume", "clear"}, true, nil},
-		{"two groups with gc's line alone", []string{"resume", "clear"}, false, nil},
-		{"gc's matcher, with a command beside gc's", []string{""}, true, nil},
-		{"gc's matcher, with a command beside gc's and a group behind it", []string{""}, true, []group{{Hooks: []hookLine{{"command", mine}}}}},
+		{"a matcher and a command beside gc's", []string{"resume"}, true},
+		{"two groups that differ in their matcher", []string{"resume", "clear"}, true},
+		{"two groups with gc's line alone", []string{"resume", "clear"}, false},
+		{"gc's matcher, with a command beside gc's", []string{""}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -156,8 +149,8 @@ func TestCodexHooksDriftCheckFixKeepsAPersonsGroups(t *testing.T) {
 					starts = append(starts, g)
 				}
 				return map[string][]group{
-					"SessionStart": append(starts, tc.last...),
-					"PreCompact":   append([]group{{Hooks: []hookLine{{"command", line(guard, cycle)}}}}, tc.last...),
+					"SessionStart": starts,
+					"PreCompact":   {{Hooks: []hookLine{{"command", line(guard, cycle)}}}},
 				}
 			}
 			before, err := json.Marshal(map[string]any{"hooks": groups("")})
@@ -183,8 +176,7 @@ func TestCodexHooksDriftCheckFixKeepsAPersonsGroups(t *testing.T) {
 			if err := json.Unmarshal(fixed, &got); err != nil {
 				t.Fatal(err)
 			}
-			want := groups(overlay.GCBinGuard)
-			if !reflect.DeepEqual(got.Hooks, want) {
+			if want := groups(`{ [ -x "${GC_BIN:-}" ] || unset GC_BIN; } && `); !reflect.DeepEqual(got.Hooks, want) {
 				t.Fatalf("the fixed file\n got:  %+v\n want: %+v", got.Hooks, want)
 			}
 
@@ -200,45 +192,6 @@ func TestCodexHooksDriftCheckFixKeepsAPersonsGroups(t *testing.T) {
 			}
 			if string(again) != string(fixed) {
 				t.Fatalf("a second fix changed the file\n before: %s\n after:  %s", fixed, again)
-			}
-
-			// Each start stages the shipped file over this one, and the next tick
-			// installs it again. gc's own group comes beside those of other matchers,
-			// and the event that the file does not have yet comes with the first.
-			if tc.matchers[0] != "" {
-				want["SessionStart"] = append(want["SessionStart"], group{"startup", []hookLine{{"command", line(overlay.GCBinGuard, prime)}}})
-			}
-			prompt := `"${GC_BIN:-gc}" --city ` + shellquote.Quote(dir) + ` hook run --timeout 15s --timeout-exit-code 0 -- `
-			want["UserPromptSubmit"] = []group{{Hooks: []hookLine{
-				{"command", line(overlay.GCBinGuard, prompt+"nudge drain --inject --hook-format codex")},
-				{"command", line(overlay.GCBinGuard, prompt+"mail check --inject --hook-format codex")},
-			}}}
-			shipped := seedCodexOverlay(t)
-			for round := 1; round <= 3; round++ {
-				if err := runtime.StageProviderOverlayDir(shipped, dir, []string{"codex"}, io.Discard); err != nil {
-					t.Fatalf("staging: %v", err)
-				}
-				staged, err := os.ReadFile(filepath.Join(dir, ".codex", "hooks.json"))
-				if err != nil {
-					t.Fatal(err)
-				}
-				if got, want := strings.Count(string(staged), "./notes.sh"), strings.Count(string(fixed), "./notes.sh"); got != want {
-					t.Fatalf("start %d left %d of the person's %d commands:\n%s", round, got, want, staged)
-				}
-				if err := hooks.Install(fsys.OSFS{}, dir, dir, []string{"codex"}); err != nil {
-					t.Fatalf("Install: %v", err)
-				}
-				installed, err := os.ReadFile(filepath.Join(dir, ".codex", "hooks.json"))
-				if err != nil {
-					t.Fatal(err)
-				}
-				got.Hooks = nil
-				if err := json.Unmarshal(installed, &got); err != nil {
-					t.Fatal(err)
-				}
-				if !reflect.DeepEqual(got.Hooks, want) {
-					t.Fatalf("the groups after start %d and an install\n got:  %+v\n want: %+v", round, got.Hooks, want)
-				}
 			}
 		})
 	}

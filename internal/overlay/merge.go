@@ -8,8 +8,6 @@ import (
 	"fmt"
 	"maps"
 	"path/filepath"
-	"reflect"
-	"regexp"
 	"slices"
 	"strings"
 )
@@ -71,13 +69,6 @@ type MergeOption func(*mergeConfig)
 
 type mergeConfig struct {
 	wrapBareHooks bool
-	codexGroups   bool
-}
-
-// withCodexGroups keeps what a person put into a group of gc's Codex hook file
-// (see mergeCodexGroups).
-func withCodexGroups() MergeOption {
-	return func(c *mergeConfig) { c.codexGroups = true }
 }
 
 // WithWrapBareHooks normalizes bare/flat hook entries (e.g.
@@ -98,8 +89,6 @@ func WithWrapBareHooks() MergeOption {
 //   - Hook categories (keys under "hooks"): union across layers.
 //   - Entries within a hook category: merged by identity key.
 //     Same identity → overlay replaces base entry. New identity → appended.
-//     Staging a Codex hook file replaces only gc's own lines in such an entry
-//     (mergeCodexGroups).
 //   - Identity key extraction:
 //     1. "matcher" key → identity is the matcher value
 //     2. "command" key → identity is "cmd:<value>"
@@ -142,7 +131,7 @@ func MergeSettingsJSON(base, overlay []byte, opts ...MergeOption) ([]byte, error
 		if k == "hooks" {
 			baseHooks := toMapStringAny(baseDoc["hooks"])
 			overHooks := toMapStringAny(v)
-			result["hooks"] = mergeHooksMap(baseHooks, overHooks, cfg.codexGroups)
+			result["hooks"] = mergeHooksMap(baseHooks, overHooks)
 		} else {
 			// Non-hook keys: last writer wins.
 			result[k] = v
@@ -204,7 +193,7 @@ func MarshalCanonicalJSON(doc any) ([]byte, error) {
 // mergeHooksMap unions hook categories from base and overlay.
 // Categories present in only one side are preserved as-is.
 // Categories present in both get entry-level merge.
-func mergeHooksMap(base, over map[string]any, codex bool) map[string]any {
+func mergeHooksMap(base, over map[string]any) map[string]any {
 	result := make(map[string]any, len(base)+len(over))
 	for k, v := range base {
 		result[k] = v
@@ -213,122 +202,12 @@ func mergeHooksMap(base, over map[string]any, codex bool) map[string]any {
 		overArr, okOver := toSliceAny(v)
 		baseArr, okBase := toSliceAny(result[k])
 		if okOver && okBase {
-			if gcs := codexLines[k]; codex && gcs != nil {
-				baseArr, overArr = mergeCodexGroups(baseArr, overArr, gcs)
-			}
 			result[k] = mergeHookArray(baseArr, overArr)
 		} else {
 			result[k] = v
 		}
 	}
 	return result
-}
-
-// codexLines holds, for each event, what matches a command that gc wrote into
-// its Codex hook file.
-var codexLines = map[string]*regexp.Regexp{
-	"SessionStart":     codexLine(`prime --hook(?: --hook-format codex)?`),
-	"PreCompact":       codexLine(`handoff(?: --auto)?(?: --hook-format codex)? "context cycle"`),
-	"UserPromptSubmit": codexLine(`(?:nudge drain|mail check) --inject(?: --hook-format codex)?`),
-	"Stop":             codexLine(`hook --inject(?: --hook-format codex)?`),
-}
-
-// codexLine matches a whole command that makes the given call of gc, in every
-// form gc has shipped or installed: gc's export of the PATH, the check for the
-// bd schema that some versions had, the guard, gc's own variables, and the call
-// with or without a city. A command with anything else in it is not gc's.
-func codexLine(call string) *regexp.Regexp {
-	return regexp.MustCompile(`^(?:export PATH="(?:\$(?:PATH|HOME/go/bin|HOME/\.local/bin):?){3}" && )?` +
-		`(?:(?:if command -v timeout |_gcbd_skew=).* esac; )?` +
-		`(?:` + regexp.QuoteMeta(GCBinGuard) + `)?` +
-		`(?:GC_MANAGED_SESSION_HOOK=1 )?(?:GC_HOOK_EVENT_NAME=\w+ )?` +
-		`(?:gc|"\$\{GC_BIN:-gc\}") (?:--city[ =](?:'(?:[^']|'\\'')*'|[^\s'"]+) )?` +
-		`(?:hook run --timeout 15s --timeout-exit-code 0 -- )?` + call + `$`)
-}
-
-// isGCLine reports whether line is a hook as gc writes it: a command that gcs
-// matches and no field beside that.
-func isGCLine(line any, gcs *regexp.Regexp) bool {
-	hook, ok := line.(map[string]any)
-	if !ok || len(hook) != 2 || hook["type"] != "command" {
-		return false
-	}
-	command, ok := hook["command"].(string)
-	return ok && gcs.MatchString(command)
-}
-
-// personsLines returns the lines of a group that are not gc's, and how many are.
-func personsLines(group map[string]any, gcs *regexp.Regexp) (persons []any, gc int) {
-	lines, _ := toSliceAny(group["hooks"])
-	for _, line := range lines {
-		if isGCLine(line, gcs) {
-			gc++
-		} else {
-			persons = append(persons, line)
-		}
-	}
-	return persons, gc
-}
-
-// mergeCodexGroups puts each shipped group of nothing but gc's own lines among
-// the groups of a work folder's Codex hook file, and returns the shipped groups
-// that are left to mergeHookArray.
-//
-// Such a group replaces gc's lines in the last group that has its matcher and
-// holds any. Whatever else is in that group is a person's and stays, behind
-// gc's. Without one it gets a place of its own behind gc's last group, or at the
-// end. A group without a line of gc's is passed over.
-//
-// A group with another line in it is a pack's and replaces a group as in any
-// other file. When it is there already, from the start before, it stays, and the
-// group of gc's that this start put beside it goes.
-//
-// Codex files a decision about a hook under the places of its group and its
-// line, and a start is refused when a line of gc's comes to a place with another
-// decision. So a file without a person's lines is the one that mergeHookArray
-// makes, and a person's lines come behind gc's in a group. The start records a
-// decision for none but gc's own text, so a call of gc that a person changed is
-// one of theirs, and gc's line stands beside it.
-func mergeCodexGroups(groups, shipped []any, gcs *regexp.Regexp) (merged, rest []any) {
-	merged = slices.Clone(groups)
-	for _, entry := range shipped {
-		own := toMapStringAny(entry)
-		key, hasKey := hookEntryKey(own)
-		if persons, gc := personsLines(own, gcs); gc == 0 || len(persons) > 0 {
-			if !hasKey || !slices.ContainsFunc(merged, func(there any) bool { return reflect.DeepEqual(there, entry) }) {
-				rest = append(rest, entry)
-				continue
-			}
-			merged = slices.DeleteFunc(merged, func(there any) bool {
-				group := toMapStringAny(there)
-				held, _ := hookEntryKey(group)
-				persons, gc := personsLines(group, gcs)
-				return held == key && gc > 0 && len(persons) == 0
-			})
-			continue
-		}
-		at, next := -1, len(merged)
-		for i := range merged {
-			group := toMapStringAny(merged[i])
-			if _, gc := personsLines(group, gcs); gc > 0 {
-				next = i + 1
-				if held, _ := hookEntryKey(group); held == key {
-					at = i
-				}
-			}
-		}
-		if at < 0 {
-			merged = slices.Insert(merged, next, entry)
-			continue
-		}
-		group := maps.Clone(toMapStringAny(merged[at]))
-		persons, _ := personsLines(group, gcs)
-		lines, _ := toSliceAny(own["hooks"])
-		maps.Copy(group, own)
-		group["hooks"] = slices.Concat(lines, persons)
-		merged[at] = group
-	}
-	return merged, rest
 }
 
 // mergeHookArray merges two arrays of hook entries by identity key.
