@@ -35,6 +35,12 @@ func TestMain(m *testing.M) {
 		_ = os.RemoveAll(tmuxSocketParent)
 		panic("tmux tests: configuring tmux test env: " + err.Error())
 	}
+	// The shared nudge lock lies beside the server's socket. Tests with a fake
+	// executor start no server that would make the directory.
+	if err := os.MkdirAll(filepath.Dir(namedSocketPath("default")), 0o700); err != nil {
+		_ = os.RemoveAll(tmuxSocketParent)
+		panic("tmux tests: creating tmux socket directory: " + err.Error())
+	}
 
 	if _, err := exec.LookPath("tmux"); err == nil {
 		tmuxtest.KillAllTestSessions(mainTB{})
