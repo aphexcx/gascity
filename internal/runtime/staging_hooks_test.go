@@ -610,8 +610,9 @@ func commandHook(command, more string) string {
 	return `{"type":"command","command":` + strconv.Quote(command) + more + `}`
 }
 
-func under(matcher string, hooks ...string) string {
-	return `{"matcher":"` + matcher + `","hooks":[` + strings.Join(hooks, ",") + `]}`
+// everyTime wraps hooks under the matcher that leaves nothing out.
+func everyTime(hooks ...string) string {
+	return `{"matcher":"","hooks":[` + strings.Join(hooks, ",") + `]}`
 }
 
 // TestStagingKeepsAPersonsFields holds that an entry without a matcher is as safe as one
@@ -645,12 +646,12 @@ func TestStagingKeepsAPersonsFields(t *testing.T) {
 		},
 		{
 			"Gemini, the group of gc's line", "gemini", ".gemini/settings.json",
-			`{"matcher":"","sequential":true,"hooks":[` + commandHook(call, "") + `]}`, under("", commandHook(guard+call, "")),
+			`{"matcher":"","sequential":true,"hooks":[` + commandHook(call, "") + `]}`, everyTime(commandHook(guard+call, "")),
 			[]string{`{"matcher":"","sequential":true,"hooks":[` + commandHook(call, "") + `]}`},
 		},
 		{
 			"Gemini, a group of their own with gc's line in it", "gemini", ".gemini/settings.json",
-			`{"matcher":"","sequential":true,"hooks":[` + commandHook("own", "") + `,` + commandHook(call, "") + `]}`, under("", commandHook(guard+call, "")),
+			`{"matcher":"","sequential":true,"hooks":[` + commandHook("own", "") + `,` + commandHook(call, "") + `]}`, everyTime(commandHook(guard+call, "")),
 			[]string{`{"matcher":"","sequential":true,"hooks":[` + commandHook("own", "") + `,` + commandHook(call, "") + `]}`},
 		},
 		{
@@ -686,7 +687,7 @@ func TestStagingKeepsAPersonsFields(t *testing.T) {
 func TestStagingFollowsThePackToABareHook(t *testing.T) {
 	t.Parallel()
 	hook := func(command string) string { return commandHook(command, "") }
-	wrapped := func(command string) string { return under("", hook(command)) }
+	wrapped := func(command string) string { return everyTime(hook(command)) }
 	for _, tc := range []struct {
 		name        string
 		first, next string
@@ -752,13 +753,13 @@ func TestStagingTakesOneCallInTwoSpellingsForOne(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			f := newSettingsFolder(t, "codex", ".codex/hooks.json")
-			person := under("", commandHook(tc.person, ""))
+			person := everyTime(commandHook(tc.person, ""))
 			want := []string{person}
 			if !tc.stands {
-				want = append(want, under("", commandHook(today, "")))
+				want = append(want, everyTime(commandHook(today, "")))
 			}
 			f.write(f.file(), hooksUnder("PreCompact", person))
-			f.write(filepath.Join(f.pack, f.road.inLayer), hooksUnder("PreCompact", under("", commandHook(today, ""))))
+			f.write(filepath.Join(f.pack, f.road.inLayer), hooksUnder("PreCompact", everyTime(commandHook(today, ""))))
 			for n := 1; n <= 3; n++ {
 				if err := StageSessionWorkDir(Config{
 					WorkDir: f.work, ProviderName: "codex", PackOverlayDirs: []string{f.pack}, Env: map[string]string{"GC_CITY_PATH": city},
@@ -780,7 +781,7 @@ func TestStagingKeepsGCsPrimeBesideAPersons(t *testing.T) {
 		{"codex", ".codex/hooks.json", "codex"},
 		{"gemini", ".gemini/settings.json", "gemini"},
 	} {
-		today := under("", commandHook(`{ [ -x "${GC_BIN:-}" ] || unset GC_BIN; } && "${GC_BIN:-gc}" prime --hook --hook-format `+provider.format, ""))
+		today := everyTime(commandHook(`{ [ -x "${GC_BIN:-}" ] || unset GC_BIN; } && "${GC_BIN:-gc}" prime --hook --hook-format `+provider.format, ""))
 		for _, person := range []struct{ name, hook string }{
 			{"a time limit", commandHook(`{ [ -x "${GC_BIN:-}" ] || unset GC_BIN; } && "${GC_BIN:-gc}" prime --hook --hook-format `+provider.format, `,"timeout":30`)},
 			{"other quotes", commandHook(`gc prime --hook --hook-format '`+provider.format+`'`, "")},
@@ -790,14 +791,14 @@ func TestStagingKeepsGCsPrimeBesideAPersons(t *testing.T) {
 				t.Parallel()
 				f := newSettingsFolder(t, provider.name, provider.file)
 				f.stage(hooksUnder("SessionStart", today), "")
-				f.write(f.file(), hooksUnder("SessionStart", under("", person.hook)))
+				f.write(f.file(), hooksUnder("SessionStart", everyTime(person.hook)))
 				for n := 2; n <= 4; n++ {
 					f.stage(hooksUnder("SessionStart", today), "")
-					f.want(fmt.Sprintf("after staging %d", n), "SessionStart", under("", person.hook), today)
+					f.want(fmt.Sprintf("after staging %d", n), "SessionStart", everyTime(person.hook), today)
 				}
-				other := under("", commandHook("c", ""))
+				other := everyTime(commandHook("c", ""))
 				f.stage(hooksUnder("SessionStart", other), "")
-				f.want("after the pack gave its prime up", "SessionStart", under("", person.hook), other)
+				f.want("after the pack gave its prime up", "SessionStart", everyTime(person.hook), other)
 			})
 		}
 	}
@@ -840,21 +841,21 @@ func TestStagingBringsUnguardedLinesCurrent(t *testing.T) {
 	}{
 		{
 			"Gemini", "gemini", ".gemini/settings.json", "SessionStart",
-			under("", commandHook(`"${GC_BIN:-gc}" prime --hook --hook-format gemini`, "")),
-			under("", commandHook(guard+`"${GC_BIN-gc}" prime --hook --hook-format gemini`, "")),
-			under("", commandHook("c", "")), under("", commandHook("c", "")),
+			everyTime(commandHook(`"${GC_BIN:-gc}" prime --hook --hook-format gemini`, "")),
+			everyTime(commandHook(guard+`"${GC_BIN-gc}" prime --hook --hook-format gemini`, "")),
+			everyTime(commandHook("c", "")), everyTime(commandHook("c", "")),
 		},
 		{
 			"Gemini, marked as a managed start", "gemini", ".gemini/settings.json", "SessionStart",
-			under("", commandHook(`GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart gc prime --hook --hook-format gemini`, "")),
-			under("", commandHook(guard+`"${GC_BIN-gc}" prime --hook --hook-format gemini`, "")),
-			under("", commandHook("c", "")), under("", commandHook("c", "")),
+			everyTime(commandHook(`GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart gc prime --hook --hook-format gemini`, "")),
+			everyTime(commandHook(guard+`"${GC_BIN-gc}" prime --hook --hook-format gemini`, "")),
+			everyTime(commandHook("c", "")), everyTime(commandHook("c", "")),
 		},
 		{
 			"Codex, a start line that an install has bound to the city", "codex", ".codex/hooks.json", "SessionStart",
-			under("", commandHook(`export PATH="$PATH:$HOME/go/bin:$HOME/.local/bin" && GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart "${GC_BIN:-gc}" --city '`+stagingCity+`' prime --hook --hook-format codex`, "")),
-			under("", commandHook(`export PATH="$PATH:$HOME/go/bin:$HOME/.local/bin" && `+guard+`GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart "${GC_BIN:-gc}" prime --hook --hook-format codex`, "")),
-			under("", commandHook("c", "")), under("", commandHook("c", "")),
+			everyTime(commandHook(`export PATH="$PATH:$HOME/go/bin:$HOME/.local/bin" && GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart "${GC_BIN:-gc}" --city '`+stagingCity+`' prime --hook --hook-format codex`, "")),
+			everyTime(commandHook(`export PATH="$PATH:$HOME/go/bin:$HOME/.local/bin" && `+guard+`GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart "${GC_BIN:-gc}" prime --hook --hook-format codex`, "")),
+			everyTime(commandHook("c", "")), everyTime(commandHook("c", "")),
 		},
 		{
 			"Cursor", "cursor", ".cursor/hooks.json", "sessionStart",

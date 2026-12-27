@@ -362,7 +362,7 @@ func (r *stagedRecord) merge(event string, base, layer []any) []any {
 			left := r.hooksLeft(event, entry, func(sum string, hook any) bool {
 				hooks++
 				call, _, isCall := r.gcCall(event, hook)
-				return !sums[sum] && !(isCall && calls[placedCall{slot, call.arguments}])
+				return !sums[sum] && (!isCall || !calls[placedCall{slot, call.arguments}])
 			})
 			if left == nil && hooks > 0 {
 				continue
