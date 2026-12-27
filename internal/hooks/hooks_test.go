@@ -1051,6 +1051,16 @@ func TestStagingKnowsCodexHooksOfInstall(t *testing.T) {
 			want: map[string][]string{"PreCompact": {"FOO=1", "handoff"}},
 		},
 		{
+			name:   "a handoff that a person has marked for another event",
+			folder: under("PreCompact", "", hook("GC_HOOK_EVENT_NAME=SessionStart "+call, "")), pack: string(shipped),
+			want: map[string][]string{"PreCompact": {"GC_HOOK_EVENT_NAME=SessionStart gc handoff", "handoff"}},
+		},
+		{
+			name:   "a prompt line that a person has marked for another event",
+			folder: under("UserPromptSubmit", "", hook("GC_HOOK_EVENT_NAME=SessionStart gc nudge drain --inject --hook-format codex", "")), pack: string(shipped),
+			want: map[string][]string{"UserPromptSubmit": {"GC_HOOK_EVENT_NAME=SessionStart gc nudge drain", "nudge drain", "mail check"}},
+		},
+		{
 			name:   "an older prompt line of the agent's, with a timeout and beside another command",
 			folder: under("UserPromptSubmit", "", own), pack: string(shipped),
 			agent: under("UserPromptSubmit", "", hook("gc nudge drain --inject", `,"timeout":30`), hook("tool", "")), older: true,

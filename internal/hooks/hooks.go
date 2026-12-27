@@ -1322,7 +1322,7 @@ func normalizeCodexManagedSessionStartEntry(entry any) bool {
 
 func codexHookCommandLooksManaged(event, command string) bool {
 	_, _, env, args, ok := parseManagedGCCommand(command)
-	if !ok {
+	if !ok || markedByAPerson(event, env) {
 		return false
 	}
 	switch event {
@@ -1340,10 +1340,18 @@ func codexHookCommandLooksManaged(event, command string) bool {
 	}
 }
 
+// markedByAPerson reports whether the variables before a call of gc under one of these two
+// events name an event. gc marks only its start line, and the upgrade would take the mark
+// off.
+func markedByAPerson(event string, env map[string]string) bool {
+	_, marked := env["GC_HOOK_EVENT_NAME"]
+	return marked && (event == "PreCompact" || event == "UserPromptSubmit")
+}
+
 func upgradeCodexHookCommand(event, command, cityDir string) (string, bool) {
 	guarded := guardGCBinCall(command)
 	prefix, gcToken, env, args, ok := parseManagedGCCommand(guarded)
-	if !ok {
+	if !ok || markedByAPerson(event, env) {
 		return "", false
 	}
 	switch event {
