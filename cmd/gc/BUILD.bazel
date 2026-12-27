@@ -1191,6 +1191,7 @@ go_test(
         "dispatch_serve_config_memo_test.go",
         "dispatch_serve_config_stamp_test.go",
         "dispatch_serve_config_test.go",
+        "dispatch_status_truth_test.go",
         "doctor_backlog_depth_ready_error_test.go",
         "doctor_backlog_depth_test.go",
         "doctor_census_owner_liveness_test.go",
