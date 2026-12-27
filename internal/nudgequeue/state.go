@@ -60,6 +60,10 @@ type Item struct {
 	ClaimedAt         time.Time  `json:"claimed_at,omitempty"`
 	LeaseUntil        time.Time  `json:"lease_until,omitempty"`
 	DeadAt            time.Time  `json:"dead_at,omitempty"`
+	// Seat is the configured name of the session with SessionID. Once that session
+	// is gone, only another one of exactly this name may take the item. An item
+	// without a Seat goes by the name in Agent.
+	Seat string `json:"seat,omitempty"`
 	// PossibleRepeat marks an item whose claim ran out with no outcome
 	// recorded. Its text may have reached the session, so the next delivery
 	// says that it may be a repeat.

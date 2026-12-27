@@ -180,6 +180,7 @@ type nudgeTarget struct {
 	sessionID         string
 	continuationEpoch string
 	sessionName       string
+	seat              string // the name the session was configured under, "" for one made by hand
 	// resolvedSession is the session record this one call resolved, kept so
 	// the rest of the call reads it instead of the store. Only the one-shot
 	// gc session nudge sets it (resolveSessionNudgeTarget); a long-lived
@@ -2459,6 +2460,7 @@ type nudgeTargetFields struct {
 	transport         string
 	provider          string
 	continuationEpoch string
+	seat              string
 }
 
 // resolveNudgeTargetFromSessionInfo reads the session attributes buildNudgeTarget
@@ -2482,6 +2484,7 @@ func resolveNudgeTargetFromSessionInfo(cityPath string, cfg *config.City, i sess
 		transport:         strings.TrimSpace(i.TransportMetadata),
 		provider:          strings.TrimSpace(i.Provider),
 		continuationEpoch: strings.TrimSpace(i.ContinuationEpoch),
+		seat:              session.NamedSessionIdentityInfo(i),
 	})
 }
 
@@ -2500,6 +2503,7 @@ func buildNudgeTarget(cityPath string, cfg *config.City, f nudgeTargetFields) nu
 		sessionID:         f.sessionID,
 		continuationEpoch: f.continuationEpoch,
 		sessionName:       f.sessionName,
+		seat:              f.seat,
 	}
 	target.agent = parseNudgeAgentIdentity(identity)
 	for _, candidate := range []string{f.agentName, f.template, f.commonName} {
@@ -3227,6 +3231,8 @@ func sessionHoldsNudgeFence(info session.Info) bool {
 //     successor target is in the census → claimable (Leg B);
 //     splitQueuedNudgesForTarget re-fences onto the successor
 //   - mismatched SessionID that is still live → not claimable (sibling fence)
+//   - mismatched SessionID and an item with a Seat → not claimable, unless the
+//     target is a session of exactly that configured name
 //   - census unavailable, empty, or missing the target → fail closed
 func queuedNudgeClaimableForTarget(target nudgeTarget, item queuedNudge, liveSessions func() map[string]struct{}) bool {
 	if !target.matchesQueueAgent(item.Agent) {
@@ -3238,6 +3244,9 @@ func queuedNudgeClaimableForTarget(target nudgeTarget, item queuedNudge, liveSes
 		}
 		if item.SessionID == target.sessionID {
 			return true
+		}
+		if item.Seat != "" && item.Seat != target.seat {
+			return false
 		}
 		if liveSessions == nil {
 			return false

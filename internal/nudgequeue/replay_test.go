@@ -9,13 +9,13 @@ import (
 
 func TestReplayPreservesInputAndProvenance(t *testing.T) {
 	now := time.Date(2026, 10, 31, 14, 0, 0, 0, time.UTC)
-	dead := Item{ID: "n-dead", BeadID: "shadow-old", Agent: "worker", SessionID: "s-1", ContinuationEpoch: "3", Source: "sling", Message: " first line\r\nsecond\tline\n", Reference: &Reference{Kind: "bead", ID: "work-1"}, CreatedAt: now.Add(-time.Hour), Attempts: 5, LastAttemptAt: now.Add(-time.Minute), LastError: "draft_ownership_lost", DeadAt: now}
+	dead := Item{ID: "n-dead", BeadID: "shadow-old", Agent: "worker", SessionID: "s-1", Seat: "a-rig/worker", ContinuationEpoch: "3", Source: "sling", Message: " first line\r\nsecond\tline\n", Reference: &Reference{Kind: "bead", ID: "work-1"}, CreatedAt: now.Add(-time.Hour), Attempts: 5, LastAttemptAt: now.Add(-time.Minute), LastError: "draft_ownership_lost", DeadAt: now}
 	state := State{Dead: []Item{dead}}
 	item, err := PrepareReplay(&state, dead.ID, "n-new", now, 24*time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if item.ID != "n-new" || item.OriginID != dead.ID || item.Agent != dead.Agent || item.SessionID != dead.SessionID || item.ContinuationEpoch != dead.ContinuationEpoch || item.Source != dead.Source || item.Message != dead.Message || !reflect.DeepEqual(item.Reference, dead.Reference) {
+	if item.ID != "n-new" || item.OriginID != dead.ID || item.Agent != dead.Agent || item.SessionID != dead.SessionID || item.Seat != dead.Seat || item.ContinuationEpoch != dead.ContinuationEpoch || item.Source != dead.Source || item.Message != dead.Message || !reflect.DeepEqual(item.Reference, dead.Reference) {
 		t.Fatalf("replay lost input or provenance: %+v", item)
 	}
 	if item.BeadID != "" || item.ReplayID != "" || item.Attempts != 0 || !item.LastAttemptAt.IsZero() || !item.DeadAt.IsZero() || item.LastError != "" || !item.CreatedAt.Equal(now) || !item.DeliverAfter.Equal(now) || !item.ExpiresAt.Equal(now.Add(24*time.Hour)) {

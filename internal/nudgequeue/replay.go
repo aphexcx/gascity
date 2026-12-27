@@ -52,7 +52,7 @@ func PrepareReplay(state *State, id, newID string, now time.Time, ttl time.Durat
 		return Item{}, err
 	}
 	item := Item{
-		ID: newID, OriginID: id, Agent: dead.Agent, SessionID: dead.SessionID,
+		ID: newID, OriginID: id, Agent: dead.Agent, SessionID: dead.SessionID, Seat: dead.Seat,
 		ContinuationEpoch: dead.ContinuationEpoch, Source: dead.Source,
 		Message: dead.Message, CreatedAt: now.UTC(), DeliverAfter: now.UTC(),
 		ExpiresAt: now.Add(ttl).UTC(),

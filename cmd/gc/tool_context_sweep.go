@@ -154,9 +154,13 @@ func (s *toolContextSweeper) settle(id string, now time.Time, seenIdle bool) err
 			return nil
 		}
 	}
-	owner := target.agentKey()
-	if info.Closed && info.Alias == "" && len(info.AliasHistory) > 0 {
-		owner = info.AliasHistory[0] // its last one, freed for the session's successor
+	// The messages belong to the session they were sent to. When it is gone only the
+	// next session of the same configured name may have them. An alias proves
+	// nothing: it can be cleared and given to another session.
+	seat := sessionpkg.NamedSessionIdentityInfo(info)
+	owner := id
+	if seat != "" && (target.matchesQueueAgent(seat) || !sessionHoldsNudgeFence(info)) {
+		owner = seat
 	}
 	queued := false
 	err = tmux.ReturnToolContext(s.cityPath, id, func(name string, msg tmux.ToolContextMessage) error {
@@ -170,6 +174,7 @@ func (s *toolContextSweeper) settle(id string, now time.Time, seenIdle bool) err
 			}
 		}
 		item := newQueuedNudgeWithOptions(owner, text, firstNonEmpty(msg.Source, "session"), now, opts)
+		item.Seat = seat
 		if msg.Source != "mail" {
 			// A hold of the session knows a room line by these.
 			item.HoldKey = msg.Key
