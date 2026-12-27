@@ -3,10 +3,14 @@ package hooks
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/overlay"
 )
 
 // toolHookLine is gc's tool hook as earlier installs wrote it into settings files.
@@ -113,5 +117,105 @@ func TestInstallClaudeLeavesNoToolHooks(t *testing.T) {
 				t.Errorf("a second install changed the settings again:\n%s", fs.Files[runtimePath])
 			}
 		})
+	}
+}
+
+// TestInstallClaudeKeepsAlteredToolHooks: an entry is gc's own only as gc writes it.
+// Whoever gives it another matcher, another timeout or a field more has made it
+// theirs, and keeps it as they wrote it, in every file the settings come from and
+// whether or not the city asks for gc's own.
+func TestInstallClaudeKeepsAlteredToolHooks(t *testing.T) {
+	const runtimePath, hookPath, cityPath = "/city/.gc/settings.json", "/city/hooks/claude.json", "/city/.claude/settings.json"
+	gc := func() map[string]any { return hookEntryOf(".*", toolHookLine) }
+	altered := func(alter func(entry, hook map[string]any)) map[string]any {
+		entry := gc()
+		alter(entry, entry["hooks"].([]any)[0].(map[string]any))
+		return entry
+	}
+	// What a file holds for each of the events, as JSON has it.
+	entriesIn := func(t *testing.T, settings []byte, event string) []any {
+		t.Helper()
+		var root struct {
+			Hooks map[string][]any `json:"hooks"`
+		}
+		if err := json.Unmarshal(settings, &root); err != nil {
+			t.Fatal(err)
+		}
+		return root.Hooks[event]
+	}
+	for name, tc := range map[string]struct{ have, keep []map[string]any }{
+		"another matcher and another timeout": {
+			have: []map[string]any{altered(func(entry, hook map[string]any) { entry["matcher"], hook["timeout"] = "Bash", 45 })},
+		},
+		"another matcher":             {have: []map[string]any{altered(func(entry, _ map[string]any) { entry["matcher"] = "Bash" })}},
+		"no matcher":                  {have: []map[string]any{altered(func(entry, _ map[string]any) { delete(entry, "matcher") })}},
+		"another timeout":             {have: []map[string]any{altered(func(_, hook map[string]any) { hook["timeout"] = 45 })}},
+		"no timeout":                  {have: []map[string]any{altered(func(_, hook map[string]any) { delete(hook, "timeout") })}},
+		"a field more in the hook":    {have: []map[string]any{altered(func(_, hook map[string]any) { hook["statusMessage"] = "mine" })}},
+		"a field more in the entry":   {have: []map[string]any{altered(func(entry, _ map[string]any) { entry["description"] = "mine" })}},
+		"a command beside it":         {have: []map[string]any{hookEntryOf("Bash", "before", toolHookLine, "after")}},
+		"gc's own beside it":          {have: []map[string]any{altered(func(entry, _ map[string]any) { entry["matcher"] = "Bash" }), gc()}, keep: []map[string]any{altered(func(entry, _ map[string]any) { entry["matcher"] = "Bash" })}},
+		"a command in gc's own entry": {have: []map[string]any{hookEntryOf(".*", "before", toolHookLine, "after")}, keep: []map[string]any{hookEntryOf(".*", "before", "after")}},
+	} {
+		if tc.keep == nil {
+			tc.keep = tc.have
+		}
+		// In the form in which gc writes a file, so that a second install has no
+		// reason to write it again.
+		settings, err := overlay.CanonicalJSON(settingsWithToolEntries(t, tc.have...))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for source, files := range map[string][]string{
+			"the older hook file alone": {hookPath},
+			"both of gc's files":        {hookPath, runtimePath},
+			"the settings gc wrote":     {runtimePath},
+			"the city's own settings":   {cityPath},
+		} {
+			for _, options := range [][]Option{nil, {ClaudeToolHooks}} {
+				t.Run(fmt.Sprintf("%s/%s/asked for: %t", name, source, options != nil), func(t *testing.T) {
+					keep := tc.keep
+					if options != nil {
+						keep = append(slices.Clone(keep), gc())
+					}
+					want := settingsWithToolEntries(t, keep...)
+					fs := fsys.NewFake()
+					for _, path := range files {
+						fs.Files[path] = bytes.Clone(settings)
+					}
+					var first map[string][]byte
+					for range 2 {
+						if err := Install(fs, "/city", "/city", []string{"claude"}, options...); err != nil {
+							t.Fatal(err)
+						}
+						if first == nil {
+							first = map[string][]byte{}
+							for path, data := range fs.Files {
+								first[path] = bytes.Clone(data)
+							}
+						}
+					}
+					if _, written := fs.Files[runtimePath]; !written {
+						t.Fatal("the install wrote no settings")
+					}
+					for path, data := range fs.Files {
+						if !bytes.Equal(data, first[path]) {
+							t.Errorf("%s: a second install changed it again:\n%s", path, data)
+						}
+						if path == cityPath {
+							if !bytes.Equal(data, settings) {
+								t.Errorf("%s is the person's file and was written", path)
+							}
+							continue
+						}
+						for _, event := range toolHookEvents {
+							if got, want := entriesIn(t, data, event), entriesIn(t, want, event); !reflect.DeepEqual(got, want) {
+								t.Errorf("%s: %s has\n%v\nwant\n%v", path, event, got, want)
+							}
+						}
+					}
+				})
+			}
+		}
 	}
 }

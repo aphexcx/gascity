@@ -5,7 +5,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
@@ -45,6 +48,34 @@ func TestConfigurationDecidesAboutToolHooks(t *testing.T) {
 		}
 		if got := lines(); got != want {
 			t.Errorf("setting %q: the city's setup left %d tool hooks, want %d", setting, got, want)
+		}
+	}
+}
+
+// TestTwoToolHooksGiveAMessageOnce: a hook that a person altered stands beside gc's
+// own while the city has the setting, and one tool call can start both at once.
+func TestTwoToolHooksGiveAMessageOnce(t *testing.T) {
+	c := newToolContextCity(t)
+	for _, about := range []runtime.ToolBoundary{{Source: "chat", Key: "chat:room:1"}, {Source: "mail", Key: "msg-1"}, {}} {
+		for range 10 {
+			c.offer(t, "one message", about)
+			var given atomic.Int32
+			var hooks sync.WaitGroup
+			for range 2 {
+				hooks.Go(func() {
+					hook := toolContextHook{city: c.cityPath, id: c.target.sessionID, stderr: io.Discard, write: func(text string) error {
+						given.Add(int32(strings.Count(text, "one message")))
+						return nil
+					}}
+					if err := hook.run(time.Now()); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+			hooks.Wait()
+			if n := given.Load(); n != 1 {
+				t.Fatalf("source %q: two hooks gave the message %d times", about.Source, n)
+			}
 		}
 	}
 }

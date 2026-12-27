@@ -82,6 +82,10 @@ settings file is one for the whole city, so as soon as one agent has the setting
 every Claude session that starts from then on runs a short shell after each tool
 call and each turn. Without the setting that shell does not start gc.
 
+The three hooks are gc's own only as gc writes them. One whose matcher, timeout or
+any other field somebody changed is theirs: an install leaves it as it is, and puts
+gc's own beside it while the configuration has the setting.
+
 - gc leaves the message as a file in `.gc/tool-context/`. The next `PostToolUse`,
   `PostToolUseFailure` or `Stop` hook gives it to the model. A hook in a subagent
   leaves it to the main turn.

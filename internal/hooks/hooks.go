@@ -500,9 +500,13 @@ func installClaude(fs fsys.FS, cityDir string, toolHooks bool) error {
 	}
 
 	// Next to a .claude/settings.json the hook file is no source: data holds
-	// nothing of it, and what the city wrote in it would be lost under data.
+	// nothing of it, and what the city wrote in it would be lost under data. Where it
+	// is no source otherwise, it is the runtime file's equal. The tool hooks go into
+	// both and out of both at once, or the next install would take it for the city's
+	// newer settings and write it then.
+	toolHooksChangeHookFile := hookFileHasToolHooks || (toolHooks && files.hook.exists)
 	if sourceKind == claudeSettingsSourceLegacyHook ||
-		(sourceKind != claudeSettingsSourceCityDotClaude && (claudeFileNeedsUpgrade(files.hook.data) || hookFileHasToolHooks)) {
+		(sourceKind != claudeSettingsSourceCityDotClaude && (claudeFileNeedsUpgrade(files.hook.data) || toolHooksChangeHookFile)) {
 		return writeClaudeSettings(fs, data, files.hook, files.runtime)
 	}
 	return writeClaudeSettings(fs, data, files.runtime)
