@@ -1887,6 +1887,8 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		}
 		return batch
 	}
+	// The kept named sessions whose template this pass could not resolve.
+	var unresolvedNamed []string
 	phaseStart = time.Now()
 	for i := range orderedRows {
 		if ctx != nil && ctx.Err() != nil {
@@ -1937,6 +1939,63 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				shadowTick.markSkip(id, skipEarlyContinue)
 			}
 			continue
+		}
+
+		// A configured named session that is not in the desired set is kept, and
+		// its template is resolved here, before the pass decides anything about
+		// it. When that fails there is nothing to judge it by: no configuration to
+		// compare its hashes with, none to start it from, and its absence from the
+		// desired set no longer says that nobody wants it. Such a pass leaves the
+		// session as it is, with any drain and any place in the start queue it
+		// has. What asks for a decision is stored, so the first pass that resolves
+		// the template takes it.
+		preserveNamed := !desired && (isKnownStateInfo(info) || isDrainAckStopPendingInfo(info)) &&
+			preserveConfiguredNamedSessionBeadInfo(info, cfg, cityName)
+		var preservedTP TemplateParams
+		if preserveNamed {
+			// #3630: a configured named spec is positive control-plane evidence,
+			// whatever its template and its runtime say. Reset any suspend-drain
+			// confirmation window, so a later genuine removal still gets the full
+			// confirmation buffer.
+			dt.clearSuspendDeferral(id)
+			// Feed the preserve template resolver from the live mid-tick
+			// infoByID snapshot in topo (orderedIDs) order (front-door
+			// Step 4/5e), not the raw `orderedBeads` working set. Byte-identical
+			// today (every pre-call close still writes raw Status in lockstep,
+			// so membership matches) and forward-correct once that lockstep
+			// drops. The only reachable snapshot read is OpenInfos().
+			preservedInfos := make([]sessionpkg.Info, len(orderedIDs))
+			for k := range orderedIDs {
+				preservedInfos[k] = infoByID[orderedIDs[k]]
+			}
+			var preservedInfo sessionpkg.Info
+			var preserveErr error
+			preservedTP, preservedInfo, preserveErr = resolvePreservedConfiguredNamedSessionTemplate(cityPath, cityName, cfg, sp, store, preservedInfos, info, clk, stderr)
+			// The resolver may have durably cleared a stale trigger stamp
+			// (bindNamedSessionTriggerBead, gascity#4373). Advance the snapshot
+			// with the post-write Info (Step 6d, group 1) so the rest of this
+			// tick — including checkRateLimitStability's fold below — reads the
+			// cleared cluster instead of re-persisting the stamp.
+			// info == infoByID[id] here (pre-heal), so both advance together.
+			info = tick.set(id, preservedInfo)
+			if preserveErr != nil {
+				unresolvedNamed = append(unresolvedNamed, id)
+				fmt.Fprintf(stderr, "session reconciler: resolve preserved named session %s: %v\n", name, preserveErr) //nolint:errcheck
+				if trace != nil {
+					template := normalizedSessionTemplateInfo(info, cfg)
+					if template == "" {
+						template = info.Template
+					}
+					trace.RecordDecision(TraceSiteReconcilerPreserveConfiguredNamed, TraceReasonPreserve, TraceOutcomeResolutionFailed, template, name, traceRecordPayload{
+						"degraded": true,
+					})
+				}
+				if shadowTick != nil {
+					// Pre-probe early-continue: nothing to compare this tick.
+					shadowTick.markSkip(id, skipEarlyContinue)
+				}
+				continue
+			}
 		}
 
 		if handled, result := reconcileDrainAckStopPending(cityPath, cfg, sp, store, rigStores, info, tp, desired, dops, dt, asyncStopTracker, clk, rec, stderr); handled {
@@ -2047,18 +2106,13 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				shadowTick.captureRuntime(id, "workerSessionTargetRunningWithConfig", "", present, convergeTriUnknown)
 			}
 			if livenessErr != nil {
-				// A configured named spec is positive control-plane evidence even
-				// while runtime state is unknown. Reset its consecutive-absence
-				// window, but leave persisted lifecycle state untouched.
-				if preserveConfiguredNamedSessionBeadInfo(info, cfg, cityName) {
-					dt.clearSuspendDeferral(id)
-				}
 				fmt.Fprintf(stderr, "session reconciler: skipping close of '%s': liveness observation failed: %v\n", name, livenessErr) //nolint:errcheck
 				continue
 			}
-			// Run this before configured named-session preservation. A stale
-			// state=creating bead with an expired pending-create lease would
-			// otherwise stay open and keep holding its alias forever.
+			// Run this before a kept named session counts as desired below. A
+			// stale state=creating bead with an expired pending-create lease
+			// would otherwise stay open and keep holding its alias forever. (One
+			// whose template does not resolve left the pass above and stays open.)
 			//
 			// The pure decision reads in this block route through the top-of-loop
 			// `info`: this is the pre-heal region, and the only mutations reachable
@@ -2117,10 +2171,10 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					continue
 				}
 			}
-			// Still pre-heal: the preserve-named + failed-create-close decision
-			// reads below reuse the top-of-loop `info` with no re-derive. This read
-			// runs on an unmutated bead (the rollback block above only mutates on
-			// its `continue` paths). The one mutation reachable further down —
+			// Still pre-heal: the failed-create-close decision reads below reuse
+			// the top-of-loop `info` with no re-derive. They run on an unmutated
+			// bead (the rollback block above only mutates on its `continue`
+			// paths). The one mutation reachable further down —
 			// checkRateLimitStability (~1433) — writes only state/sleep/health/
 			// quarantine keys, never template/agent_name/alias, so the template
 			// trace read on its hit/err path stays byte-identical against `info`;
@@ -2129,49 +2183,19 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			// The two trace-payload reads (pending_create_claim, state) read the typed
 			// snapshot: Info.PendingCreateClaimMetadata (the verbatim raw-string mirror,
 			// Step 6a) and Info.MetadataState (Step 5a).
-			preserveNamed := preserveConfiguredNamedSessionBeadInfo(info, cfg, cityName)
-			// #3630: the configured spec is present this tick — reset any
-			// suspend-drain confirmation window so a later genuine removal still
-			// gets the full confirmation buffer.
-			if preserveNamed {
-				dt.clearSuspendDeferral(id)
-			}
 			var (
-				preservedTP  TemplateParams
-				preserveErr  error
 				rateLimitHit bool
 				rateLimitErr error
 				rlNextNamed  sessionpkg.Info
 			)
 			if preserveNamed {
-				// Feed the preserve template resolver from the live mid-tick
-				// infoByID snapshot in topo (orderedIDs) order (front-door
-				// Step 4/5e), not the raw `orderedBeads` working set. Byte-identical
-				// today (every pre-call close still writes raw Status in lockstep,
-				// so membership matches) and forward-correct once that lockstep
-				// drops. The only reachable snapshot read is OpenInfos().
-				preservedInfos := make([]sessionpkg.Info, len(orderedIDs))
-				for k := range orderedIDs {
-					preservedInfos[k] = infoByID[orderedIDs[k]]
+				obs, obsErr := workerObserveSessionTargetWithRuntimeHintsWithConfig(cityPath, store, sp, cfg, id, preservedTP.Hints.ProcessNames)
+				if obsErr != nil {
+					fmt.Fprintf(stderr, "session reconciler: skipping preserved named lifecycle reconciliation of '%s': liveness observation failed: %v\n", name, obsErr) //nolint:errcheck
+					continue
 				}
-				var preservedInfo sessionpkg.Info
-				preservedTP, preservedInfo, preserveErr = resolvePreservedConfiguredNamedSessionTemplate(cityPath, cityName, cfg, sp, store, preservedInfos, info, clk, stderr)
-				// The resolver may have durably cleared a stale trigger stamp
-				// (bindNamedSessionTriggerBead, gascity#4373). Advance the snapshot
-				// with the post-write Info (Step 6d, group 1) so the rest of this
-				// tick — including checkRateLimitStability's fold just below —
-				// reads the cleared cluster instead of re-persisting the stamp.
-				// info == infoByID[id] here (pre-heal), so both advance together.
-				info = tick.set(id, preservedInfo)
-				if preserveErr == nil {
-					obs, obsErr := workerObserveSessionTargetWithRuntimeHintsWithConfig(cityPath, store, sp, cfg, id, preservedTP.Hints.ProcessNames)
-					if obsErr != nil {
-						fmt.Fprintf(stderr, "session reconciler: skipping preserved named lifecycle reconciliation of '%s': liveness observation failed: %v\n", name, obsErr) //nolint:errcheck
-						continue
-					}
-					peek := cachedSessionPeek(cityPath, store, sp, cfg, id, preservedTP.Hints.ProcessNames)
-					rlNextNamed, rateLimitHit, rateLimitErr = checkRateLimitStability(info, cfg, obs.Alive, dt, sessFront, clk, peek)
-				}
+				peek := cachedSessionPeek(cityPath, store, sp, cfg, id, preservedTP.Hints.ProcessNames)
+				rlNextNamed, rateLimitHit, rateLimitErr = checkRateLimitStability(info, cfg, obs.Alive, dt, sessFront, clk, peek)
 			}
 			if rateLimitHit || rateLimitErr != nil {
 				if trace != nil {
@@ -2314,22 +2338,12 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				if template == "" {
 					template = infoPostHeal.Template
 				}
-				switch {
-				case preserveErr != nil:
-					fmt.Fprintf(stderr, "session reconciler: resolve preserved named session %s: %v\n", name, preserveErr) //nolint:errcheck
-				default:
-					tp = preservedTP
-					desired = true
-					turns.want(id, tp.TemplateName)
-				}
+				tp = preservedTP
+				turns.want(id, tp.TemplateName)
 				if trace != nil {
-					outcome := TraceOutcomeResolutionFailed
-					if desired {
-						outcome = TraceOutcomeKeptOpen
-					}
-					trace.RecordDecision(TraceSiteReconcilerPreserveConfiguredNamed, TraceReasonPreserve, outcome, template, name, traceRecordPayload{
+					trace.RecordDecision(TraceSiteReconcilerPreserveConfiguredNamed, TraceReasonPreserve, TraceOutcomeKeptOpen, template, name, traceRecordPayload{
 						"provider_alive": providerAlive,
-						"degraded":       preserveErr != nil,
+						"degraded":       false,
 					})
 				}
 			case pendingCreateSessionStillLeasedInfo(infoPostHeal, cfg, clk):
@@ -2791,7 +2805,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		// only two path shapes arrive — the desired fast path (mutates nothing but the
 		// drain tracker via recordResetStallIfDue, which takes the coherent Info
 		// snapshot), and the ONE non-continue arm of the `if !desired` block (the
-		// post-heal `case preserveNamed:`, which sets local tp/desired + a trace only
+		// post-heal `case preserveNamed:`, which sets local tp + a trace only
 		// and was heal-folded just above). The alive-gated read just below never sees a
 		// markProviderTerminalError write (it runs only under `running && !alive`,
 		// mutually exclusive with `alive`); the !alive rollback reads run on the current
@@ -4142,6 +4156,11 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 	}
 	awakeDecisions := ComputeAwakeSet(awakeInput)
 	wakeEvals := awakeSetToWakeEvals(awakeDecisions, awakeInput.SessionBeads)
+	for _, id := range unresolvedNamed {
+		eval := wakeEvals[id]
+		eval.Unresolved = true
+		wakeEvals[id] = eval
+	}
 
 	// Resolve full sleep policies before idle probe selection. ComputeAwakeSet
 	// handles agent-level SleepAfterIdle but the workspace-level session_sleep

@@ -147,7 +147,8 @@ const (
 	// Must be 0.
 	skipCaptureLoss convergeSkipReason = "capture_loss"
 	// skipEarlyContinue: the legacy loop took an early-continue path (drain-ack,
-	// unknown-state) before the compared region, so there is nothing to compare.
+	// unknown-state, a named session whose template does not resolve) before the
+	// compared region, so there is nothing to compare.
 	skipEarlyContinue convergeSkipReason = "early_continue"
 	// skipRecorderContended: a concurrent city tick already owned the process-global
 	// recorder for this window (the supervisor reconciles each city on its own

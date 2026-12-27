@@ -37,6 +37,10 @@ type wakeEvaluation struct {
 	Policy           resolvedSessionSleepPolicy
 	ConfigSuppressed bool
 	HasAssignedWork  bool
+	// Unresolved marks a session whose template the pass could not resolve. The
+	// pass looked neither at its attachment nor at its pending interaction, so
+	// Reasons can lack what would cancel its drain, and the drain waits.
+	Unresolved bool
 }
 
 const (

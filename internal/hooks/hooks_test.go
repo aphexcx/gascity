@@ -685,7 +685,7 @@ func TestInstallClaudeUpgradesStaleGeneratedFile(t *testing.T) {
 	fs := fsys.NewFake()
 	// Build a realistic stale fixture: the embedded file stores the command
 	// as JSON, so the literal bytes contain escaped quotes. Matching that
-	// shape is what claudeFileNeedsUpgrade expects.
+	// shape is what upgradeClaudeFile expects.
 	stale := strings.Replace(claudeSettingsHomeFoldersFirst, `gc handoff --auto \"context cycle\"`, `gc prime --hook`, 1)
 	if stale == claudeSettingsHomeFoldersFirst {
 		t.Fatal("stale fixture did not diverge from the older settings file — check stale pattern")
@@ -1506,7 +1506,7 @@ func TestInstallClaudeUpgradesGeneratedFileWithAllKnownDrift(t *testing.T) {
 // AND a custom user-added hook event (e.g. Stop) gets the managed command
 // upgraded while the custom hook event is preserved verbatim.
 //
-// Regression for the byte-enumerated claudeFileNeedsUpgrade brittleness
+// Regression for the brittleness of a byte-enumerated upgrade check
 // observed in pipex-city: the prior implementation matched files byte-exact
 // against 16 transforms of the embedded template; any custom addition
 // defeated every variant match, so the file fell through to "user override"
@@ -2118,14 +2118,22 @@ func TestInstallClaudeWritesByRename(t *testing.T) {
 	const (
 		hookPath    = "/city/hooks/claude.json"
 		runtimePath = "/city/.gc/settings.json"
+		ownSettings = `{"model":"own-model"}`
 	)
+	template, err := readEmbedded("config/claude.json")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name  string
 		files map[string]string
 		wrote []string
+		model string
 	}{
-		{"both files are old", map[string]string{hookPath: claudeSettingsHomeFoldersFirst, runtimePath: claudeSettingsHomeFoldersFirst}, []string{hookPath, runtimePath}},
-		{"no file yet", nil, []string{runtimePath}},
+		{"both files are old", map[string]string{hookPath: claudeSettingsHomeFoldersFirst, runtimePath: claudeSettingsHomeFoldersFirst}, []string{hookPath, runtimePath}, ""},
+		{"both files hold the city's own settings alone", map[string]string{hookPath: ownSettings, runtimePath: ownSettings}, []string{hookPath, runtimePath}, "own-model"},
+		{"both files hold the template as it ships", map[string]string{hookPath: string(template), runtimePath: string(template)}, []string{hookPath, runtimePath}, ""},
+		{"no file yet", nil, []string{runtimePath}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fs := fsys.NewFake()
@@ -2173,6 +2181,15 @@ func TestInstallClaudeWritesByRename(t *testing.T) {
 			for _, call := range fs.Calls {
 				if call.Method == "WriteFile" || call.Method == "Rename" {
 					t.Errorf("second install: %s %s, want no write", call.Method, call.Path)
+				}
+			}
+			for _, path := range tc.wrote {
+				var settings struct{ Model string }
+				if err := json.Unmarshal(fs.Files[path], &settings); err != nil {
+					t.Fatalf("%s: %v", path, err)
+				}
+				if settings.Model != tc.model {
+					t.Errorf("%s: model = %q, want %q", path, settings.Model, tc.model)
 				}
 			}
 		})

@@ -446,8 +446,9 @@ func ompHookVersion(content string) int {
 }
 
 // installClaude writes the runtime settings file (.gc/settings.json) in the
-// city directory. The legacy hooks/claude.json file remains user-owned unless
-// gc can prove it is safe to update a stale generated copy.
+// city directory. The legacy hooks/claude.json file is written with it when it is
+// the source, never otherwise: gc's own lines in it are brought current, and what
+// the city keeps in it stays.
 //
 // Source precedence for user-authored Claude settings:
 //  1. <city>/.claude/settings.json
@@ -471,8 +472,7 @@ func installClaude(fs fsys.FS, cityDir string) error {
 
 	// Next to a .claude/settings.json the hook file is no source: data holds
 	// nothing of it, and what the city wrote in it would be lost under data.
-	if sourceKind == claudeSettingsSourceLegacyHook ||
-		(sourceKind != claudeSettingsSourceCityDotClaude && claudeFileNeedsUpgrade(files.hook.data)) {
+	if sourceKind == claudeSettingsSourceLegacyHook {
 		return writeClaudeSettings(fs, data, files.hook, files.runtime)
 	}
 	return writeClaudeSettings(fs, data, files.runtime)
@@ -487,7 +487,7 @@ type claudeSettingsFile struct {
 
 // claudeSettingsFiles are the files an install takes the city's settings from. Each
 // is read once, before anything is written, and what that read gave decides which
-// file is the source, whether the hook file is old and which file has to be written.
+// file is the source and which file has to be written.
 type claudeSettingsFiles struct {
 	city, hook, runtime claudeSettingsFile
 }
@@ -659,13 +659,14 @@ func claudeSettingsOverride(files claudeSettingsFiles, base []byte) (string, []b
 	if files.city.exists {
 		return files.city.path, files.city.data, claudeSettingsSourceCityDotClaude
 	}
-	// The previous !claudeFileNeedsUpgrade gates here forced cities whose
-	// settings.json had stale managed-hook commands AND user customizations
-	// to fall through to the "use base" branch, silently discarding their
-	// customizations. desiredClaudeSettings now patches stale managed
-	// commands in-place via upgradeClaudeFile before merging with base, so
-	// customizations survive while managed commands get upgraded.
-	if files.hook.exists && (!files.runtime.exists || !bytes.Equal(files.hook.data, files.runtime.data)) {
+	// A stale managed command does not disqualify a file: desiredClaudeSettings
+	// patches it in-place via upgradeClaudeFile before merging with base, so the
+	// city's customizations survive while managed commands get upgraded.
+	//
+	// The hook file comes first also when the runtime file holds the same: were
+	// that one the source, the install would write it alone, and the next install
+	// would find the two different and write the hook file.
+	if files.hook.exists {
 		return files.hook.path, files.hook.data, claudeSettingsSourceLegacyHook
 	}
 	if files.runtime.exists && !bytes.Equal(files.runtime.data, base) {
@@ -1435,28 +1436,6 @@ func writeClaudeSettings(fs fsys.FS, data []byte, files ...claudeSettingsFile) e
 		}
 	}
 	return nil
-}
-
-// claudeFileNeedsUpgrade reports whether the existing settings.json contains
-// known legacy forms of managed gascity hook commands or matchers that would
-// be patched by upgradeClaudeFile. Used by installClaude to decide whether
-// to overwrite the legacy hook-file path; claudeSettingsOverride no
-// longer gates on this since desiredClaudeSettings applies the upgrade
-// in-place before merge.
-//
-// The previous implementation enumerated 16 byte-exact transforms of the
-// embedded template and matched the user's bytes against that set. Any
-// custom addition (e.g. an extra Stop hook entry) defeated every variant
-// match, so cities with customizations never received upstream fixes —
-// most notably the PreCompact `--auto` patch from commit 7b3b913a, which
-// landed weeks before this rewrite but never propagated to cities like
-// pipex-city that had drifted from the canonical embedded shape.
-func claudeFileNeedsUpgrade(existing []byte) bool {
-	_, changed, err := upgradeClaudeFile(existing)
-	if err != nil {
-		return false
-	}
-	return changed
 }
 
 // upgradeClaudeFile parses the existing Claude settings.json and patches

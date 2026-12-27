@@ -2,6 +2,10 @@ package main
 
 import (
 	"context"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -166,6 +170,177 @@ func TestPhase0ConfigDrift_IdleNamedSessionRestartsInPlaceWithoutCapVacancy(t *t
 	}
 	if got := all[0].Metadata["continuation_reset_pending"]; got != "" {
 		t.Fatalf("continuation_reset_pending = %q, want cleared after same-tick wake", got)
+	}
+}
+
+// TestPhase0ConfigDrift_UnresolvedNamedSessionIsLeftAsItIs holds that a pass that
+// cannot read the city's Claude settings leaves a named session alone: with no
+// template there is nothing to compare its hashes with. A folder in the place of
+// hooks/claude.json gives a read error that lasts on every system.
+func TestPhase0ConfigDrift_UnresolvedNamedSessionIsLeftAsItIs(t *testing.T) {
+	const identity = "worker"
+	for _, tc := range []struct {
+		name     string
+		mode     string
+		running  bool
+		meta     map[string]string
+		draining bool
+		// once the file can be read again
+		stops    int
+		started  int
+		resets   []string // the metadata an ordinary pass does not keep
+		restarts bool     // a changed configuration restarts it
+	}{
+		{name: "running, detached and idle", mode: "always", running: true, restarts: true},
+		{name: "asleep", mode: "always", started: 1},
+		{name: "asleep, on demand", mode: "on_demand"},
+		{
+			name: "ended by itself, on demand", mode: "on_demand", meta: map[string]string{"state": "active"},
+			resets: []string{"session_key", "started_config_hash"},
+		},
+		{
+			name: "a restart was asked for", mode: "always", running: true, meta: map[string]string{"restart_requested": "true"},
+			stops: 1, started: 1, resets: []string{"session_key"},
+		},
+		{
+			name: "suspended, its drain past the deadline", mode: "always", running: true, draining: true,
+			meta: map[string]string{"sleep_intent": "user-hold", "held_until": "2099-01-01T00:00:00Z"}, stops: 1,
+		},
+		{
+			name: "in the queue for its start, for longer than a create may age", mode: "always", started: 1,
+			meta: map[string]string{
+				"state": "start-pending", "pending_create_claim": "true",
+				"pending_create_started_at": "2026-03-08T11:49:00Z", "start_queued_at": "2026-03-08T11:49:00Z",
+			},
+		},
+		{
+			name: "ended while its stop was pending", mode: "always",
+			meta: map[string]string{"state": "draining", "state_reason": sessionpkg.DrainAckStopPendingReason},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probe := staleResumeKeyProbe
+			staleResumeKeyProbe = func(string, string, string) (bool, bool) { return true, true }
+			t.Cleanup(func() { staleResumeKeyProbe = probe })
+			t.Setenv("GC_CONVERGE_SHADOW", "1")
+			shadow := convergeShadowMetrics
+			t.Cleanup(func() { convergeShadowMetrics = shadow })
+			env := newReconcilerTestEnv()
+			env.cfg = &config.City{
+				Workspace:     config.Workspace{Name: "test-city"},
+				Providers:     map[string]config.ProviderSpec{"claude": {Command: "echo", PromptMode: "arg"}},
+				Agents:        []config.Agent{{Name: identity, Provider: "claude", MaxActiveSessions: intPtr(1)}},
+				NamedSessions: []config.NamedSession{{Template: identity, Mode: tc.mode}},
+			}
+			cityPath := t.TempDir()
+			hookFile := filepath.Join(cityPath, "hooks", "claude.json")
+			sessionName := config.NamedSessionRuntimeName(env.cfg.Workspace.Name, env.cfg.Workspace, identity)
+			session := env.createSessionBead(sessionName, identity)
+			env.setSessionMetadata(&session, map[string]string{
+				namedSessionMetadataKey:      "true",
+				namedSessionIdentityMetadata: identity,
+				namedSessionModeMetadata:     tc.mode,
+				"session_key":                "own-conversation",
+			})
+			if tc.running {
+				env.markSessionActive(&session)
+				if err := env.sp.Start(t.Context(), sessionName, runtime.Config{Command: "echo"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			env.setSessionMetadata(&session, tc.meta)
+			if tc.draining {
+				now := env.clk.Now()
+				env.dt.set(session.ID, &drainState{reason: "user-hold", generation: 1, startedAt: now.Add(-time.Hour), deadline: now.Add(-time.Minute)})
+			}
+
+			resolve := func() TemplateParams {
+				t.Helper()
+				info := env.sessionInfo(session.ID)
+				tp, _, err := resolvePreservedConfiguredNamedSessionTemplate(cityPath, "", env.cfg, env.sp, env.store, []sessionpkg.Info{info}, info, env.clk, &env.stderr)
+				if err != nil {
+					t.Fatalf("resolving the template: %v", err)
+				}
+				return tp
+			}
+			started := sessionCoreConfigForHashInfo(resolve(), env.sessionInfo(session.ID))
+			env.setSessionMetadata(&session, map[string]string{
+				"started_config_hash": runtime.CoreFingerprint(started),
+				"started_live_hash":   runtime.LiveFingerprint(started),
+			})
+			row := func() beads.Bead {
+				t.Helper()
+				got, err := env.store.Get(session.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return got
+			}
+			pass := func() {
+				env.stderr.Reset()
+				reconcileSessionBeadsAtPath(t.Context(), cityPath, []beads.Bead{row()}, env.desiredState,
+					configuredSessionNames(env.cfg, "", env.store), env.cfg, env.sp, env.store, newDrainOps(env.sp), nil, nil, nil, env.dt,
+					nil, false, nil, "", nil, env.clk, env.rec, 0, 0, &env.stdout, &env.stderr, env.startOptions...)
+			}
+
+			if err := os.MkdirAll(hookFile, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			before, starts := row(), env.sp.CountCalls("Start", sessionName)
+			for range 2 {
+				convergeShadowMetrics = newConvergeShadowCounters()
+				pass()
+				if snap := convergeShadowMetrics.snapshot(); snap.SessionsEvaluated != 0 || snap.survivingDivergences() != 0 {
+					t.Errorf("the shadow compared a session the pass decided nothing about: %s", snap.operatorSummary())
+				}
+				if got := env.sp.CountCalls("Stop", sessionName); got != 0 {
+					t.Fatalf("a pass without a template stopped the session %d times\n%s", got, env.stderr.String())
+				}
+				if got := env.sp.CountCalls("Start", sessionName); got != starts {
+					t.Fatalf("a pass without a template started the session\n%s", env.stderr.String())
+				}
+				if after := row(); after.Status != before.Status || !maps.Equal(after.Metadata, before.Metadata) {
+					t.Fatalf("a pass without a template changed the session\nbefore: %v\nafter:  %v\n%s", before.Metadata, after.Metadata, env.stderr.String())
+				}
+				if got := strings.Count(env.stderr.String(), "resolve preserved named session "+sessionName+": "); got != 1 {
+					t.Fatalf("the error of the resolve is in the log %d times, want once\n%s", got, env.stderr.String())
+				}
+				if ds := env.dt.get(session.ID); (ds != nil) != tc.draining {
+					t.Fatalf("drain = %+v, want it as it was", ds)
+				}
+			}
+
+			if err := os.Remove(hookFile); err != nil {
+				t.Fatal(err)
+			}
+			env.desiredState[sessionName] = resolve()
+			pass()
+			after := row()
+			if after.ID != before.ID || after.Status != "open" {
+				t.Fatalf("session %s is %s once the file can be read, want the same open one", after.ID, after.Status)
+			}
+			if got := env.sp.CountCalls("Stop", sessionName); got != tc.stops {
+				t.Errorf("%d stops once the file can be read, want %d\n%s", got, tc.stops, env.stderr.String())
+			}
+			if got := env.sp.CountCalls("Start", sessionName) - starts; got != tc.started {
+				t.Errorf("%d starts once the file can be read, want %d\n%s", got, tc.started, env.stderr.String())
+			}
+			for _, key := range []string{"session_key", "started_config_hash"} {
+				if same := after.Metadata[key] == before.Metadata[key]; same == slices.Contains(tc.resets, key) {
+					t.Errorf("%s: %q before, %q once the file can be read\n%s", key, before.Metadata[key], after.Metadata[key], env.stderr.String())
+				}
+			}
+			if !tc.restarts {
+				return
+			}
+
+			env.cfg.Agents[0].Args = []string{"--changed"}
+			env.desiredState[sessionName] = resolve()
+			pass()
+			if env.sp.CountCalls("Stop", sessionName) != 1 || !env.sp.IsRunning(sessionName) || row().Metadata["started_config_hash"] == before.Metadata["started_config_hash"] {
+				t.Errorf("a changed configuration did not restart the session\n%s", env.stderr.String())
+			}
+		})
 	}
 }
 
