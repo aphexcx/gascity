@@ -508,6 +508,34 @@ func TestCopyDirWithSkip_NotesNoHookAsGCs(t *testing.T) {
 	}
 }
 
+// TestCopyDirWithSkip_LeavesTheRecordBehind holds that a plain copy of a folder gc has
+// staged into brings no record along: it speaks of the other folder's hooks, and a pack
+// staged into the copy would take them out.
+func TestCopyDirWithSkip_LeavesTheRecordBehind(t *testing.T) {
+	template, pack, city := t.TempDir(), t.TempDir(), t.TempDir()
+	settings := filepath.Join(".claude", "settings.json")
+	for _, step := range []struct {
+		command string
+		into    string
+	}{{"a", template}, {"b", city}} {
+		if step.into == city {
+			if err := CopyDirWithSkip(template, city, nil, io.Discard); err != nil {
+				t.Fatalf("CopyDirWithSkip: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(city, ".claude", ".gc-staged")); !os.IsNotExist(err) {
+				t.Errorf("the copy has a record: %v", err)
+			}
+		}
+		writeFile(t, filepath.Join(pack, settings), `{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"`+step.command+`"}]}]}}`)
+		if err := CopyDirForProviders(pack, step.into, nil, io.Discard); err != nil {
+			t.Fatalf("CopyDirForProviders: %v", err)
+		}
+	}
+	if got, want := stagedCommands(t, filepath.Join(city, settings)), []string{"a", "b"}; !slices.Equal(got, want) {
+		t.Errorf("commands = %q, want %q", got, want)
+	}
+}
+
 func stagedCommands(t *testing.T, path string) []string {
 	t.Helper()
 	data, err := os.ReadFile(path)

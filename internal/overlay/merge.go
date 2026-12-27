@@ -83,7 +83,8 @@ func WithWrapBareHooks() MergeOption {
 }
 
 // withStagedRecord says that the base is a work folder's file and the overlay a layer
-// gc stages into it: under a matcher only the hooks that are gc's go.
+// gc stages into it: only the hooks that are gc's go, see stagedRecord.merge. The record
+// then names the hooks that are gc's in the result.
 func withStagedRecord(record *stagedRecord) MergeOption {
 	return func(c *mergeConfig) { c.staged = record }
 }
@@ -97,7 +98,8 @@ func withStagedRecord(record *stagedRecord) MergeOption {
 //   - Entries within a hook category: merged by identity key.
 //     Same identity → overlay replaces base entry. New identity → appended.
 //     Several overlay entries with one matcher all stand: they replace the
-//     base's entries of it together, never each other.
+//     base's entries of it together, never each other. In the places they take
+//     they keep their order.
 //   - Identity key extraction:
 //     1. "matcher" key → identity is the matcher value
 //     2. "command" key → identity is "cmd:<value>"
@@ -156,6 +158,10 @@ func MergeSettingsJSON(base, overlay []byte, opts ...MergeOption) ([]byte, error
 		}
 	}
 
+	if cfg.staged != nil {
+		cfg.staged.limitTo(result)
+	}
+
 	out, err := MarshalCanonicalJSON(result)
 	if err != nil {
 		return nil, fmt.Errorf("merge: marshaling result: %w", err)
@@ -211,10 +217,10 @@ func mergeHooksMap(base, over map[string]any, staged *stagedRecord) map[string]a
 		overArr, okOver := toSliceAny(v)
 		baseArr, okBase := toSliceAny(result[k])
 		switch {
+		case okOver && staged != nil:
+			result[k] = staged.merge(k, baseArr, overArr)
 		case !okOver || !okBase:
 			result[k] = v
-		case staged != nil:
-			result[k] = staged.merge(k, baseArr, overArr)
 		default:
 			result[k] = mergeHookArray(baseArr, overArr)
 		}
@@ -224,11 +230,11 @@ func mergeHooksMap(base, over map[string]any, staged *stagedRecord) map[string]a
 
 // mergeHookArray merges two arrays of hook entries by identity key. An overlay entry
 // takes the place of the base's last entry with its identity. One without a counterpart
-// is appended.
+// is appended. In the places they take, the overlay's entries keep their own order.
 //
 // Entries of the overlay never replace each other: those that share a matcher hold
 // different commands, and only one that repeats another whole is left out. Several of
-// one identity replace all the base's entries of it, or a file that is staged again
+// one identity replace all the base's entries of it, or a file that is merged again
 // would get them again.
 func mergeHookArray(base, over []any) []any {
 	base, _ = guardLines(base, over)
@@ -256,10 +262,12 @@ func mergeHookArray(base, over []any) []any {
 	}
 
 	overIdx := make(map[string]int) // overlay entry → index in result
+	var taken []int                 // the indexes in result of the overlay's entries, in its order
 	for _, entry := range over {
 		key, ok := hookEntryKey(entry)
 		if !ok {
 			// No identity → always append.
+			taken = append(taken, len(result))
 			result = append(result, entry)
 			continue
 		}
@@ -275,7 +283,18 @@ func mergeHookArray(base, over []any) []any {
 			result = append(result, nil)
 		}
 		result[idx] = entry
+		if _, repeated := overIdx[same]; !repeated {
+			taken = append(taken, idx)
+		}
 		overIdx[same] = idx
+	}
+
+	ordered := make([]any, 0, len(taken))
+	for _, idx := range taken {
+		ordered = append(ordered, result[idx])
+	}
+	for i, idx := range slices.Sorted(slices.Values(taken)) {
+		result[idx] = ordered[i]
 	}
 	return result
 }
@@ -442,18 +461,22 @@ func innerHooksKey(inner any) (string, bool) {
 func wrapBareHookEntries(hooks map[string]any) map[string]any {
 	out := make(map[string]any, len(hooks))
 	for category, v := range hooks {
-		arr, ok := toSliceAny(v)
-		if !ok {
+		if arr, ok := toSliceAny(v); ok {
+			out[category] = normalizeHookEntries(arr)
+		} else {
 			out[category] = v
-			continue
 		}
-		normalized := make([]any, len(arr))
-		for i, entry := range arr {
-			normalized[i] = normalizeHookEntry(entry)
-		}
-		out[category] = normalized
 	}
 	return out
+}
+
+// normalizeHookEntries returns the entries with each normalized by normalizeHookEntry.
+func normalizeHookEntries(entries []any) []any {
+	normalized := make([]any, len(entries))
+	for i, entry := range entries {
+		normalized[i] = normalizeHookEntry(entry)
+	}
+	return normalized
 }
 
 // normalizeHookEntry wraps a bare hook entry into {"matcher": "", "hooks":

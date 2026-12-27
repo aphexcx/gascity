@@ -117,13 +117,14 @@ func StageSessionOverlays(cfg Config, warnings io.Writer) error {
 		return nil
 	}
 	overlayProviders := EffectiveOverlayProviderNames(cfg)
+	oneStart := inOneStart(cfg)
 	for _, od := range cfg.PackOverlayDirs {
-		if err := StageProviderOverlayDir(od, cfg.WorkDir, overlayProviders, warnings, withCityOf(cfg)); err != nil {
+		if err := StageProviderOverlayDir(od, cfg.WorkDir, overlayProviders, warnings, oneStart); err != nil {
 			return fmt.Errorf("pack overlay %q -> %q: %w", od, cfg.WorkDir, err)
 		}
 	}
 	if cfg.OverlayDir != "" {
-		if err := StageProviderOverlayDir(cfg.OverlayDir, cfg.WorkDir, overlayProviders, warnings, withCityOf(cfg)); err != nil {
+		if err := StageProviderOverlayDir(cfg.OverlayDir, cfg.WorkDir, overlayProviders, warnings, oneStart); err != nil {
 			return fmt.Errorf("overlay %q -> %q: %w", cfg.OverlayDir, cfg.WorkDir, err)
 		}
 	}
@@ -208,17 +209,23 @@ type stageConfig struct {
 	preserve PreserveFunc
 	staged   map[string]bool
 	mu       *sync.Mutex
-	city     string
+	copyDir  func(srcDir, dstDir string, providers []string, skip func(relPath string, isDir bool) bool, stderr io.Writer) error
 }
 
-// withCityOf names the city of the session that cfg starts, by which staging knows
-// gc's own calls again after an install has written the city into them.
-func withCityOf(cfg Config) StageOption {
+// inOneStart makes the staging calls it is given to one: the layers of the start of the
+// session that cfg describes, in its city. Each knows what the ones before it have put
+// into a hook file, whether or not that can be noted beside the file.
+func inOneStart(cfg Config) StageOption {
 	city := cfg.Env["GC_CITY_PATH"]
 	if city == "" {
 		city = cfg.Env["GC_CITY"]
 	}
-	return func(c *stageConfig) { c.city = city }
+	staging := overlay.NewStaging(city)
+	return func(c *stageConfig) {
+		c.copyDir = func(srcDir, dstDir string, providers []string, skip func(relPath string, isDir bool) bool, stderr io.Writer) error {
+			return staging.CopyDirForProviders(srcDir, dstDir, providers, skip, stderr)
+		}
+	}
 }
 
 // WithPreserve installs a predicate consulted for every non-directory overlay
@@ -273,6 +280,7 @@ func StageProviderOverlayDirSkippingMergeable(srcDir, dstDir string, providers [
 // bodies.
 func stageProviderOverlayDir(srcDir, dstDir string, providers []string, skip func(relPath string, isDir bool) bool, warnings io.Writer, opts ...StageOption) error {
 	cfg := stageConfig{}
+	inOneStart(Config{})(&cfg)
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
@@ -311,7 +319,7 @@ func stageProviderOverlayDir(srcDir, dstDir string, providers []string, skip fun
 	}
 
 	var stderr bytes.Buffer
-	if err := overlay.StageDirForProviders(srcDir, dstDir, cfg.city, providers, skip, &stderr); err != nil {
+	if err := cfg.copyDir(srcDir, dstDir, providers, skip, &stderr); err != nil {
 		return err
 	}
 	nonfatal, fatal := splitOverlayWarnings(stderr.String())

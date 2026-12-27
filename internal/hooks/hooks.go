@@ -474,7 +474,7 @@ func installClaude(fs fsys.FS, cityDir string) error {
 	if err != nil {
 		return err
 	}
-	data, sourceKind, err := desiredClaudeSettings(files)
+	data, sourceKind, err := desiredClaudeSettings(cityDir, files)
 	if err != nil {
 		return err
 	}
@@ -605,7 +605,7 @@ const (
 	claudeSettingsSourceLegacyRuntime
 )
 
-func desiredClaudeSettings(files claudeSettingsFiles) ([]byte, claudeSettingsSourceKind, error) {
+func desiredClaudeSettings(cityDir string, files claudeSettingsFiles) ([]byte, claudeSettingsSourceKind, error) {
 	base, err := readEmbedded("config/claude.json")
 	if err != nil {
 		return nil, claudeSettingsSourceNone, err
@@ -658,11 +658,11 @@ func desiredClaudeSettings(files claudeSettingsFiles) ([]byte, claudeSettingsSou
 		return nil, claudeSettingsSourceNone, fmt.Errorf("upgrading Claude settings from %s: %w", overridePath, upgradeErr)
 	}
 
-	upgradedOverride, err = withEachClaudeCallOnce(upgradedOverride, overrideData, base, sourceKind == claudeSettingsSourceCityDotClaude)
+	upgradedOverride, err = withEachClaudeCallOnce(cityDir, upgradedOverride, overrideData, base, sourceKind == claudeSettingsSourceCityDotClaude)
 	if err != nil {
 		return nil, claudeSettingsSourceNone, fmt.Errorf("merging Claude settings from %s: %w", overridePath, err)
 	}
-	base, err = withoutClaudeLinesOf(upgradedOverride, base)
+	base, err = withoutClaudeLinesOf(cityDir, upgradedOverride, base)
 	if err != nil {
 		return nil, claudeSettingsSourceNone, fmt.Errorf("merging Claude settings from %s: %w", overridePath, err)
 	}
@@ -681,7 +681,12 @@ func desiredClaudeSettings(files claudeSettingsFiles) ([]byte, claudeSettingsSou
 // matchers that leave nothing out count as one. source is the file as it was read, and
 // settings what the upgrade made of it, entry for entry; project says that it is the
 // project's file.
-func withEachClaudeCallOnce(settings, source, template []byte, project bool) ([]byte, error) {
+//
+// Of two texts in the project's file the one that stays has the words it has there, if
+// they make the same call: a session in the city's root runs both of them, and a third
+// would be one more. An entry that repeats another whole goes too, bare or wrapped: the
+// next install would take it out.
+func withEachClaudeCallOnce(cityDir string, settings, source, template []byte, project bool) ([]byte, error) {
 	var doc, read, base any
 	if err := errors.Join(json.Unmarshal(settings, &doc), json.Unmarshal(source, &read), json.Unmarshal(template, &base)); err != nil {
 		return nil, fmt.Errorf("parsing Claude settings: %w", err)
@@ -689,22 +694,33 @@ func withEachClaudeCallOnce(settings, source, template []byte, project bool) ([]
 	type scope struct{ matcher, arguments string }
 	events, changed := claudeHookEvents(doc), false
 	for event := range events {
-		entries, _ := events[event].([]any)
+		entries, ok := events[event].([]any)
+		if !ok {
+			continue
+		}
 		readEntries, _ := claudeHookEvents(read)[event].([]any)
 		stays := make(map[scope]claudeCall)
 		second := make(map[int][]int) // entry → its hooks that go
-		for _, call := range claudeCallsOf(entries, readEntries, claudeHookEvents(base)[event], project) {
+		for _, call := range claudeCallsOf(cityDir, event, entries, readEntries, claudeHookEvents(base)[event], project) {
 			at := scope{call.matcher, call.arguments}
 			if other, ok := stays[at]; ok {
 				if call.rank >= other.rank {
 					call, other = other, call
 				}
 				second[other.entry] = append(second[other.entry], other.hook)
+				if project && call.sameAsRead {
+					hooks, _ := claudeEntryHooks(jsonObject(entries[call.entry]))
+					jsonObject(hooks[call.hook])["command"] = call.read
+				}
 			}
 			stays[at] = call
 		}
 		if len(second) > 0 {
 			events[event], changed = withoutHooks(entries, second), true
+			entries, _ = events[event].([]any)
+		}
+		if once := withoutRepeatedEntries(entries); len(once) < len(entries) {
+			events[event], changed = once, true
 		}
 	}
 	if !changed {
@@ -718,23 +734,26 @@ func withEachClaudeCallOnce(settings, source, template []byte, project bool) ([]
 type claudeCall struct {
 	entry, hook        int // where it stands
 	matcher, arguments string
-	rank               int // of two texts of one call the lower stays, or the first
+	rank               int    // of two texts of one call the lower stays, or the first
+	read               string // the command as the file has it
+	sameAsRead         bool   // the upgrade has not made another call of it
 }
 
 // claudeCallsOf returns the hooks of entries that make a call the template has under the
-// event. In doubt a hook is none: a call with a --city of its own is another call, and
-// so is one with something before or after it.
+// event. In doubt a hook is none: a call for another city is another call, and so is one
+// with something before or after it, and one that the file as it was read did not have as
+// a call of gc's.
 //
 // The text with a field of the city's own, a timeout for one, ranks first, then the
 // template's. gc never writes the project's file, and a session in the city's root reads
 // it beside gc's. So a text there that only the upgrade made ranks last, or that session
-// would run it as one more, and a call whose --city the upgrade took off is still none.
-func claudeCallsOf(entries, readEntries []any, template any, project bool) []claudeCall {
+// would run it as one more.
+func claudeCallsOf(cityDir, event string, entries, readEntries []any, template any, project bool) []claudeCall {
 	lines := make(map[string]string) // arguments → the template's line
 	for _, entry := range jsonObjects(template) {
 		for _, hook := range jsonObjects(entry["hooks"]) {
 			line, _ := hook["command"].(string)
-			if arguments, ok := overlay.GCCall(line, ""); ok {
+			if arguments, ok := overlay.GCCall(event, line, cityDir); ok {
 				lines[arguments] = line
 			}
 		}
@@ -751,15 +770,15 @@ func claudeCallsOf(entries, readEntries []any, template any, project bool) []cla
 		for j := range hooks {
 			hook := jsonObject(hooks[j])
 			command, _ := hook["command"].(string)
-			arguments, isCall := overlay.GCCall(command, "")
+			read, _ := jsonObject(readHooks[j])["command"].(string)
+			arguments, isCall := overlay.GCCall(event, command, cityDir)
+			readArguments, wasCall := overlay.GCCall(event, read, cityDir)
 			line, ofTemplate := lines[arguments]
-			readCommand, _ := jsonObject(readHooks[j])["command"].(string)
-			readArguments, _ := overlay.GCCall(readCommand, "")
-			if !isCall || !ofTemplate || project && strings.HasPrefix(readArguments, "--city") || hook["type"] != "command" {
+			if !isCall || !wasCall || !ofTemplate || hook["type"] != "command" {
 				continue
 			}
-			call := claudeCall{entry: i, hook: j, matcher: matcher, arguments: arguments}
-			if project && readCommand != command {
+			call := claudeCall{entry: i, hook: j, matcher: matcher, arguments: arguments, read: read, sameAsRead: arguments == readArguments}
+			if project && read != command {
 				call.rank += 4
 			}
 			if !hasOwnFields(entry) && !hasOwnFields(hook) {
@@ -808,6 +827,28 @@ func withoutHooks(entries []any, gone map[int][]int) []any {
 	return rest
 }
 
+// withoutRepeatedEntries returns the entries without each that says the same as one before
+// it, whether it wraps its hook or is a bare one.
+func withoutRepeatedEntries(entries []any) []any {
+	var once []any
+	seen := make(map[string]bool)
+	for _, entry := range entries {
+		whole := entry
+		if object := jsonObject(entry); object != nil {
+			if _, bare := claudeEntryHooks(object); bare {
+				whole = map[string]any{"matcher": "", "hooks": []any{entry}}
+			}
+		}
+		// This cannot fail for what was parsed from JSON.
+		text, _ := overlay.MarshalCanonicalJSON(whole)
+		if !seen[string(text)] {
+			once = append(once, entry)
+		}
+		seen[string(text)] = true
+	}
+	return once
+}
+
 // claudeHookEvents returns the events of a parsed settings file, or none.
 func claudeHookEvents(settings any) map[string]any {
 	events, _ := jsonObject(settings)["hooks"].(map[string]any)
@@ -829,7 +870,7 @@ func claudeMatcher(entry map[string]any) (string, bool) {
 // holds itself, in today's text or an older one, in an entry that runs every time: a
 // bare one, one without a matcher or one whose matcher leaves nothing out. The merge
 // tells entries apart by their matcher and would let the template's stand beside it.
-func withoutClaudeLinesOf(city, template []byte) ([]byte, error) {
+func withoutClaudeLinesOf(cityDir string, city, template []byte) ([]byte, error) {
 	var base map[string]any
 	if err := json.Unmarshal(template, &base); err != nil {
 		return nil, fmt.Errorf("parsing the Claude template: %w", err)
@@ -857,7 +898,7 @@ func withoutClaudeLinesOf(city, template []byte) ([]byte, error) {
 			for _, hook := range jsonObjects(hooks) {
 				if command, ok := hook["command"].(string); ok {
 					held = append(held, command)
-					if arguments, ok := overlay.GCCall(command, ""); ok && hook["type"] == "command" {
+					if arguments, ok := overlay.GCCall(event, command, cityDir); ok && hook["type"] == "command" {
 						calls[arguments] = true
 					}
 				}
@@ -867,7 +908,7 @@ func withoutClaudeLinesOf(city, template []byte) ([]byte, error) {
 		for _, entry := range jsonObjects(entries) {
 			hooks := slices.DeleteFunc(jsonObjects(entry["hooks"]), func(hook map[string]any) bool {
 				line, _ := hook["command"].(string)
-				if arguments, ok := overlay.GCCall(line, ""); ok && calls[arguments] {
+				if arguments, ok := overlay.GCCall(event, line, cityDir); ok && calls[arguments] {
 					return true
 				}
 				return slices.ContainsFunc(held, func(command string) bool {
@@ -954,36 +995,37 @@ func writeCodexHooksManaged(fs fsys.FS, cityDir, dst string, data []byte) error 
 	if normalized, _, err := normalizeCodexHookCommands(data, cityDir); err == nil {
 		data = normalized
 	}
-	if existing, err := fs.ReadFile(dst); err == nil {
-		upgraded, changed, upgradeErr := upgradeCodexHooks(existing, data, cityDir)
-		if upgradeErr != nil || !changed {
+	// The next session start has to know gc's own hooks again, by the words and the matcher
+	// they get here. That this cannot be noted is no reason to fail an install that has done
+	// its work: the start then leaves them in beside the pack's, until the next install.
+	var root any
+	existing, err := fs.ReadFile(dst)
+	if err != nil {
+		if _, statErr := fs.Stat(dst); statErr == nil {
 			return nil
 		}
-		if err := writeManagedData(fs, dst, upgraded); err != nil {
+		noteStaged := overlay.FollowStagedHooks(fs, dst, cityDir, nil)
+		if err := writeManagedData(fs, dst, data); err != nil {
 			return err
 		}
-		renameStagedCodexHooks(fs, cityDir, dst, existing)
-		return nil
-	} else if _, statErr := fs.Stat(dst); statErr == nil {
+		if json.Unmarshal(data, &root) == nil {
+			_ = noteStaged(root)
+		}
 		return nil
 	}
-	return writeManagedData(fs, dst, data)
-}
-
-// renameStagedCodexHooks tells the record of the Codex hook file which words the upgrade
-// has given the hooks that a session start put into it.
-//
-// An error is no reason to fail an install that has done its work: the next start then
-// leaves those hooks in beside the pack's, until the next install.
-func renameStagedCodexHooks(fs fsys.FS, cityDir, dst string, existing []byte) {
-	var root any
 	if json.Unmarshal(existing, &root) != nil {
-		return
+		return nil
 	}
-	upgradeCodexHookValue(root, "", cityDir)
-	if renamed, err := overlay.MarshalCanonicalJSON(root); err == nil {
-		_ = overlay.RenameStagedHooks(fs, dst, cityDir, existing, renamed)
+	noteStaged := overlay.FollowStagedHooks(fs, dst, cityDir, root)
+	upgraded, changed, err := upgradeCodexHookDoc(root, existing, data, cityDir)
+	if err != nil || !changed {
+		return nil
 	}
+	if err := writeManagedData(fs, dst, upgraded); err != nil {
+		return err
+	}
+	_ = noteStaged(root)
+	return nil
 }
 
 func writeManagedData(fs fsys.FS, dst string, data []byte) error {
@@ -1002,6 +1044,12 @@ func upgradeCodexHooks(existing, desired []byte, cityDir string) ([]byte, bool, 
 	if err := json.Unmarshal(existing, &root); err != nil {
 		return nil, false, err
 	}
+	return upgradeCodexHookDoc(root, existing, desired, cityDir)
+}
+
+// upgradeCodexHookDoc is upgradeCodexHooks for root, the parsed file existing, which it
+// changes in place.
+func upgradeCodexHookDoc(root any, existing, desired []byte, cityDir string) ([]byte, bool, error) {
 	hasManagedCommand := codexHookValueHasManagedCommand(root, "")
 	needsPreCompact := codexHookDocCanAddPreCompact(root)
 	changed := upgradeCodexHookValue(root, "", cityDir)
@@ -2065,7 +2113,13 @@ func commandBodyAfterCanonicalPrefix(command string) string {
 // All recognition paths require exact-body match — gc has only ever
 // emitted these tokens as the complete command body, never with
 // trailing args.
+//
+// Nor has it ever written which city a call in Claude's settings is for. A command that
+// says so is a person's, for whatever city.
 func isLegacyGCManagedCommand(event, command string) bool {
+	if namesItsCity(command) {
+		return false
+	}
 	body := commandBodyAfterCanonicalPrefix(command)
 	switch event {
 	case "PreCompact":
@@ -2082,6 +2136,18 @@ func isLegacyGCManagedCommand(event, command string) bool {
 		return equalsLegacyCommandBody(body, `gc nudge drain --inject`) ||
 			equalsLegacyCommandBody(body, `gc mail check --inject`) ||
 			codexManagedPromptTarget(body, "")
+	}
+	return false
+}
+
+// namesItsCity reports whether a hook command calls gc with a --city of its own.
+func namesItsCity(command string) bool {
+	words := shellquote.Split(command)
+	for i := 1; i < len(words); i++ {
+		program := words[i-1] == "gc" || words[i-1] == managedGCBinToken
+		if program && (words[i] == "--city" || strings.HasPrefix(words[i], "--city=")) {
+			return true
+		}
 	}
 	return false
 }
@@ -2162,8 +2228,9 @@ func upgradeClaudeHookCommand(event, command string) (string, bool) {
 			return prefix + sessionStartCurrentFormBody("", "gc"), true
 		}
 	case "UserPromptSubmit":
-		// A guarded line is the current form, whatever a person added to it.
-		if strings.Contains(command, overlay.GCBinGuard) {
+		// A guarded line is the current form, whatever a person added to it. One that says
+		// which city it is for is a person's, and would lose that here.
+		if strings.Contains(command, overlay.GCBinGuard) || namesItsCity(command) {
 			return "", false
 		}
 		return upgradeManagedPromptHookCommand(command, "", "")
