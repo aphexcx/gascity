@@ -134,6 +134,7 @@ go_test(
         "theme_test.go",
         "tmux_unit_test.go",
         "tool_context_open_test.go",
+        "tool_context_read_test.go",
         "tool_context_test.go",
     ],
     data = glob(

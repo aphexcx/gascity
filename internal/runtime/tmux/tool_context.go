@@ -184,10 +184,10 @@ func claimToolContext(path string) (bool, error) {
 // OfferToolContext leaves one message to the running session's next tool hook.
 // It is there before the look at the session, so that a hook at the turn's end
 // cannot miss it. False means that the caller still owns the ordinary delivery:
-// the session is idle, the message is too long to be shown whole by a hook, or
+// the session is idle, the message is empty or too long to be shown whole by a hook, or
 // nobody would look after a message that no hook takes ([OpenToolContext]).
 func OfferToolContext(city, id string, msg ToolContextMessage, idle func() (bool, error)) (bool, error) {
-	if blocks, n := toolContextBlocks(msg.Message); len(toolContextHead(n))+len(blocks) > toolContextWholeBytes {
+	if blocks, n := toolContextBlocks(msg.Message); msg.Message == "" || len(toolContextHead(n))+len(blocks) > toolContextWholeBytes {
 		return false, nil
 	}
 	if msg.CreatedAt.IsZero() {
@@ -237,15 +237,20 @@ func OfferToolContext(city, id string, msg ToolContextMessage, idle func() (bool
 	return false, probeErr
 }
 
+// errNoToolContextMessage is in the error for a file that was read and holds no
+// message. It never will, so nothing is lost when nobody reads it again.
+var errNoToolContextMessage = errors.New("the file holds no message")
+
 // readToolContext reads one waiting message. False means that somebody took it
-// or, with an error, that the file holds none.
+// or, with an error, that there is none to be had: errNoToolContextMessage, or a
+// read that failed and can succeed the next time.
 func readToolContext(path string) (msg ToolContextMessage, there bool, err error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return msg, false, nil
 	}
-	if err == nil {
-		err = json.Unmarshal(data, &msg)
+	if err == nil && (json.Unmarshal(data, &msg) != nil || msg.Message == "") {
+		err = errNoToolContextMessage
 	}
 	if err != nil {
 		return msg, false, fmt.Errorf("reading waiting message %s: %w", filepath.Base(path), err)
@@ -366,8 +371,9 @@ func StrandedToolContext(city string, now time.Time) ([]string, error) {
 
 // ReturnToolContext takes a session's waiting messages back from its hooks,
 // oldest first. give owns a message once it returns nil; name is the same for
-// every try of one message. A file without a message is put aside and reported,
-// and holds back none of the messages behind it.
+// every try of one message. A file without a message is put aside and reported. One
+// that could not be read waits for the next try. Neither holds back the messages
+// behind it.
 func ReturnToolContext(city, id string, give func(name string, msg ToolContextMessage) error) error {
 	paths, err := waitingToolContext(city, id)
 	if err != nil {
@@ -375,21 +381,36 @@ func ReturnToolContext(city, id string, give func(name string, msg ToolContextMe
 	}
 	var errs error
 	for _, path := range paths {
+		info, err := os.Stat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return errors.Join(errs, err)
+		}
 		if ok, err := claimToolContext(path); err != nil {
 			return errors.Join(errs, err)
 		} else if !ok {
 			continue
 		}
+		// The message waits on as long as it did, and does not count as a new one.
+		waitOn := func() error {
+			return errors.Join(os.Rename(path+toolContextClaimed, path), os.Chtimes(path, info.ModTime(), info.ModTime()))
+		}
 		msg, there, err := readToolContext(path + toolContextClaimed)
-		if err != nil {
+		if errors.Is(err, errNoToolContextMessage) {
 			errs = errors.Join(errs, err, os.Rename(path+toolContextClaimed, path+toolContextUnreadable))
+			continue
+		}
+		if err != nil {
+			errs = errors.Join(errs, err, waitOn())
 			continue
 		}
 		if !there {
 			continue
 		}
 		if err := give(strings.TrimSuffix(filepath.Base(path), toolContextReady), msg); err != nil {
-			return errors.Join(errs, err, os.Rename(path+toolContextClaimed, path))
+			return errors.Join(errs, err, waitOn())
 		}
 		if err := os.Remove(path + toolContextClaimed); err != nil {
 			return errors.Join(errs, err)
