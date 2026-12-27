@@ -99,32 +99,6 @@ func giveBackNudgeClaims(cityPath string, claimed []queuedNudge, wait time.Durat
 	})
 }
 
-// ackHookNudges records what a prompt hook has shown. The queue comes first: a
-// hook that is stopped, or whose store does not answer, while it closes the
-// nudges' records must not leave shown nudges in the queue, or the next prompt
-// shows them again. A record left open is closed by the sweep of stale ones.
-//
-// It returns the nudges of waits, which it leaves claimed. A wait learns from the
-// record that its nudge was delivered. With the nudge off the queue and the record
-// open, the wait would stay open until the sweep closes the record, and then queue
-// its nudge again. Those are for settleHookNudges.
-func ackHookNudges(cityPath string, shown []queuedNudge, recipient string) (acked, waits []queuedNudge, err error) {
-	for _, item := range shown {
-		if item.Source == "wait" {
-			waits = append(waits, item)
-		} else {
-			acked = append(acked, item)
-		}
-	}
-	if len(acked) == 0 {
-		return nil, waits, nil
-	}
-	err = withNudgeQueueState(cityPath, func(state *nudgeQueueState) error {
-		return dequeueSettledNudges(state, queuedNudgeIDs(acked), hookNudgeOutcome, time.Now(), func(queuedNudge) error { return nil }, recipient)
-	})
-	return acked, waits, err
-}
-
 const (
 	hookNudgeOutcome        = "accepted_for_injection"
 	hookNudgeCommitBoundary = "hook-transport-accepted"
