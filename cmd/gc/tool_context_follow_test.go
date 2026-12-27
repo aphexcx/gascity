@@ -72,15 +72,14 @@ func TestToolContextSweepFollowsTheConfiguration(t *testing.T) {
 		if _, text, _ := c.hook(t, `{"hook_event_name":"PostToolUse"}`); text == "" {
 			t.Fatal("the hook of a session that still runs with the setting gave nothing")
 		}
-		time.Sleep(time.Minute)
+		passBubbleTime(time.Minute)
 		if err := os.RemoveAll(filepath.Dir(open)); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Dir(open), nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(time.Hour)
-		synctest.Wait()
+		passBubbleTime(time.Hour)
 		if told := stderr.String(); told != "" {
 			t.Fatalf("looked again: %s", told)
 		}

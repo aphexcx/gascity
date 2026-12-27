@@ -10,7 +10,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
@@ -33,6 +32,13 @@ func (o *lockedOutput) String() string {
 	return o.text.String()
 }
 
+// passBubbleTime lets d pass on the fake clock of a synctest bubble, and what it
+// started come to rest. It takes no real time.
+func passBubbleTime(d time.Duration) {
+	<-time.After(d)
+	synctest.Wait()
+}
+
 // TestNoToolContextSweepWithoutTheSetting: with the setting on nowhere and nothing
 // left waiting the controller does not look at the folder again and again. A file
 // in the folder's place shows a look, because it is reported.
@@ -51,8 +57,7 @@ func TestNoToolContextSweepWithoutTheSetting(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(city, ".gc", "tool-context"), nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		time.Sleep(time.Hour)
-		synctest.Wait()
+		passBubbleTime(time.Hour)
 		if told := stderr.String(); told != "" {
 			t.Fatalf("the folder was looked at with the setting off: %s", told)
 		}
@@ -79,10 +84,9 @@ func TestToolContextLeftWhenTheSettingIsTakenAway(t *testing.T) {
 			t.Fatal(err)
 		}
 		var stderr lockedOutput
-		cs := &controllerState{cityPath: c.cityPath, cfg: &config.City{}, sp: c.pane, cityBeadStore: beads.Store(c.store.Store)}
+		cs := &controllerState{cityPath: c.cityPath, cfg: &config.City{}, sp: c.pane, cityBeadStore: c.store.Store}
 		cs.startToolContextSweep(ctx, &stderr)
-		time.Sleep(time.Hour)
-		synctest.Wait()
+		passBubbleTime(time.Hour)
 		if told := stderr.String(); told != "" {
 			t.Fatal(told)
 		}
