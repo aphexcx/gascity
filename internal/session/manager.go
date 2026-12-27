@@ -1283,6 +1283,9 @@ func (m *Manager) attach(ctx context.Context, id, resumeCommand string, hints ru
 			if err := m.ensureRunning(ctx, id, b, sessName, resumeCommand, hints); err != nil {
 				return err
 			}
+			if err := m.endSuspendHold(id, b); err != nil {
+				return err
+			}
 
 			return m.sp.Attach(sessName)
 		})

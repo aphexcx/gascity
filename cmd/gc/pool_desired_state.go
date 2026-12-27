@@ -375,7 +375,9 @@ func computePoolDesiredStatesAt(
 	// wake_mode="fresh" agent must not resume one of these stale rows — see the
 	// resume-tier guard below.
 	asleepSessionBeadIDs := make(map[string]bool)
-	quarantinedSessionBeadIDs := make(map[string]bool)
+	// keptOwnerSessionBeadIDs marks quarantined and suspended sessions, which
+	// stay the owners of their work although they are asleep.
+	keptOwnerSessionBeadIDs := make(map[string]bool)
 	for _, sb := range sessionInfos {
 		if sb.Closed {
 			continue
@@ -399,8 +401,8 @@ func computePoolDesiredStatesAt(
 		if sb.State == sessionpkg.StateAsleep {
 			asleepSessionBeadIDs[sb.ID] = true
 		}
-		if metadataTimeInFuture(sb.QuarantinedUntil, decisionTime) {
-			quarantinedSessionBeadIDs[sb.ID] = true
+		if metadataTimeInFuture(sb.QuarantinedUntil, decisionTime) || sessionpkg.IsSuspendHeldInfo(sb, decisionTime) {
+			keptOwnerSessionBeadIDs[sb.ID] = true
 		}
 	}
 
@@ -472,9 +474,9 @@ func computePoolDesiredStatesAt(
 				// already uses. A live (non-asleep) session still resumes;
 				// agents with unset or wake_mode="resume" are unaffected.
 				// (gastownhall/gascity#4849)
-				// Keep the owner during backoff so a fresh identity cannot bypass
-				// its quarantine. The reconciler gates the retained session's wake.
-				if agent.EffectiveWakeMode() == "fresh" && asleepSessionBeadIDs[sessionBeadID] && !quarantinedSessionBeadIDs[sessionBeadID] {
+				// Keep the owner during backoff or a suspend so a fresh identity
+				// cannot bypass it. The reconciler gates the retained session's wake.
+				if agent.EffectiveWakeMode() == "fresh" && asleepSessionBeadIDs[sessionBeadID] && !keptOwnerSessionBeadIDs[sessionBeadID] {
 					if _, ok := wakeRequestedTemplates[template]; ok {
 						continue
 					}
