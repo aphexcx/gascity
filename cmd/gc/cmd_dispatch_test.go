@@ -897,6 +897,18 @@ echo "bd:$*"
 		}
 	})
 
+	t.Run("bd close of a molecule's last step switch off", func(t *testing.T) {
+		env := setupCommentNoticeCity(t, false, moleculeState(nil))
+		assertSwitchOffBdBytes(t, "sess-worker", []string{"close", "t-last"}, "bd:close t-last\n")
+		state := env.loadState(t)
+		for _, id := range []string{"t-last", "t-root"} {
+			if rec := state.Beads[id]; rec.Status != "closed" || rec.Metadata["gc.comments_shown"] != "" {
+				t.Errorf("%s after a switch-off close = %+v, want it closed and unmarked", id, rec)
+			}
+		}
+		assertNoDispatchArtifacts(t, env.cityDir, nil, nil)
+	})
+
 	t.Run("sling with switch off and no lane groups preserves exact base bytes and errors", func(t *testing.T) {
 		f := setupSlingGroupTestCity(t, false, false, false, "")
 		bead := f.createTask(t, "plain switch-off bead", "open", "", nil)

@@ -33,6 +33,8 @@ type testFakeBdRecord struct {
 	UpdatedAt   string            `json:"updated_at"`
 	Assignee    string            `json:"assignee,omitempty"`
 	From        string            `json:"from,omitempty"`
+	Parent      string            `json:"parent,omitempty"`
+	Ephemeral   bool              `json:"ephemeral,omitempty"`
 	Description string            `json:"description,omitempty"`
 	Labels      []string          `json:"labels,omitempty"`
 	Metadata    map[string]string `json:"metadata,omitempty"`
@@ -386,6 +388,8 @@ if cmd == "list":
             if k == "mail.dedup_key" or k.endswith("dedup_key"):
                 fail_if("mail-lookup")
         elif a in ("--limit", "--parent", "--created-before") and j + 1 < len(args):
+            if a == "--parent":
+                fail_if("list-steps")
             j += 1
         j += 1
     if "gc:session" in raw_args or "--type=session" in raw_args or want_type == "session" or want_label == "gc:session":
@@ -548,7 +552,7 @@ if cmd == "update":
     sys.exit(0)
 
 if cmd in ("duplicate", "supersede"):
-    args = ["close", args[1]]
+    args = [cmd, args[1]]
     cmd = "close"
 
 if cmd == "close":
@@ -576,6 +580,22 @@ if cmd == "close":
     for bid in ids:
         if bid in st["beads"]:
             st["beads"][bid]["status"] = "closed"
+    if args[0] in ("close", "done"):
+        # Both bd routes close the root of a molecule in the same transaction as
+        # its last step (issueops.CloseRequest.AutoCloseMolecule).
+        def steps_closed(pid):
+            return all(r["status"] == "closed" and steps_closed(k) for k, r in st["beads"].items() if r.get("parent") == pid)
+        for bid in ids:
+            top, seen = st["beads"].get(bid), []
+            while top and top.get("parent") in st["beads"] and top["id"] not in seen:
+                seen.append(top["id"])
+                top = st["beads"][top["parent"]]
+            if top is None or top["id"] in seen or top["status"] == "closed":
+                continue
+            epic, template = top["issue_type"] == "epic", "template" in (top.get("labels") or [])
+            by_itself = top["issue_type"] == "molecule" or (epic and template) or (top.get("ephemeral") and (epic or template))
+            if by_itself and steps_closed(top["id"]):
+                top["status"] = "closed"
     save(st)
     if json_out:
         print(json.dumps([st["beads"][bid] for bid in ids if bid in st["beads"]]))
