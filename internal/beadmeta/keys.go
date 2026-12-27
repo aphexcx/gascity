@@ -224,7 +224,7 @@ const (
 	PoolRetryMetadataKey                = "gc.pool_retry" // each changed non-empty value grants three starts, even before refusal
 	RalphStepIDMetadataKey              = "gc.ralph_step_id"
 	ReasoningMetadataKey                = "gc.reasoning"
-	ReassignLogMetadataKey              = "gc.reassign_log" // one added line per --reassign that cleared a run record: when, by whom, the old values
+	ReassignLogMetadataKey              = "gc.reassign_log" // one added line per --reassign that cleared an assignee or a run record: when, by whom, the old values
 	RequiredArtifactMetadataKey         = "gc.required_artifact"
 	RequiredArtifactsMetadataKey        = "gc.required_artifacts"
 	ReviewGateMetadataKey               = "gc.review_gate"

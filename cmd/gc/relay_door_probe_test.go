@@ -299,7 +299,7 @@ func TestRelayDoorProbeReply(t *testing.T) {
 					t.Fatalf("target=%v refusal=%v", target, err)
 				}
 				c := relayProbeClient(t, target, door)
-				from := loadedCityName(cfg, city.cityPath) + "/" + remoteMailIdentity()
+				from := loadedCityName(cfg, city.cityPath) + "/" + remoteMailIdentity(city.cityPath, cfg)
 				subject := mail.ReplySubject("", original.Subject, "Answer")
 				var stdout, stderr bytes.Buffer
 				if code := sendRemoteReply(c, target, events.Discard, original.ID, recipient, from, subject, "Answer", true, false, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "reply without --notify") || calls.Load() != 0 {
