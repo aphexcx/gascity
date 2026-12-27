@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -38,6 +39,7 @@ const (
 	dispatchReasonStartFailed           dispatchReason = "start_failed"
 	dispatchReasonControllerUnreachable dispatchReason = "controller_unreachable"
 	dispatchReasonHolderGone            dispatchReason = "holder_gone"
+	dispatchReasonHolderStarting        dispatchReason = "holder_starting"
 )
 
 // dispatchExplainInput holds the read-only inputs for explainDispatch.
@@ -60,6 +62,10 @@ type dispatchExplainInput struct {
 	Unread      []string             // the scopes whose store the check did not read
 
 	UnreadSessions []string // those of them that failed, so a session may be missing for it
+
+	// Running asks the runtime whether a session is running, and whether that is
+	// known. The sling has nothing to ask with and leaves it nil.
+	Running func(sessionpkg.Info) (running, known bool)
 
 	// Optional sling-call context.
 	BeforeRoute     bool // the sling asks before it writes the route
@@ -243,11 +249,22 @@ func explainInProgressTicket(in dispatchExplainInput, base dispatchExplanation, 
 	if !found && assignee != "" && assignee != lookupKey {
 		holder, found = findDispatchSession(sessions, assignee)
 	}
+	liveness := in.sessionLiveness(holder)
 	var claim dispatchClaim
-	if found && dispatchSessionIsLive(holder) && claimedWorkStillHeldBy(b, holder.ID) {
+	if found && liveness.live() && claimedWorkStillHeldBy(b, holder.ID) {
 		claim = dispatchSessionLiveClaim(in, holder)
 		owns := claim.state == dispatchClaimHeld && claim.id == b.ID
 		if owns || !confirmEnabled && (claim.state != dispatchClaimHeld || claim.id == b.ID) {
+			if liveness == dispatchSessionStarting && in.Running != nil {
+				base.Reason = dispatchReasonHolderStarting
+				base.SessionID = holder.ID
+				base.Incarnation = strings.TrimSpace(holder.ContinuationEpoch)
+				base.ExitCode = 3
+				base.Action = "wait or inspect session"
+				base.Line = fmt.Sprintf("holder_starting: %s in progress under %s (still starting) after %s",
+					b.ID, holder.ID, formatDispatchAge(base.AgeSeconds, base.AgeApprox))
+				return base
+			}
 			base.Reason = dispatchReasonClaimed
 			base.SessionID = holder.ID
 			base.Incarnation = strings.TrimSpace(holder.ContinuationEpoch)
@@ -258,7 +275,7 @@ func explainInProgressTicket(in dispatchExplainInput, base dispatchExplanation, 
 	}
 	if confirmEnabled {
 		for _, s := range sessions {
-			if !claimedWorkStillHeldBy(b, s.ID) || !dispatchSessionIsLive(s) {
+			if !claimedWorkStillHeldBy(b, s.ID) || !in.sessionLiveness(s).live() {
 				continue
 			}
 			if other := dispatchSessionLiveClaim(in, s); other.state == dispatchClaimHeld && other.id == b.ID {
@@ -280,18 +297,20 @@ func explainInProgressTicket(in dispatchExplainInput, base dispatchExplanation, 
 	base.ExitCode = 3
 	base.Action = "reopen or reassign"
 	base.Line = fmt.Sprintf("holder_gone: %s in progress under %s (%s) after %s",
-		b.ID, holderLabel, describeGoneHolder(in, holder, found, claim), formatDispatchAge(base.AgeSeconds, base.AgeApprox))
+		b.ID, holderLabel, describeGoneHolder(in, holder, found, liveness, claim), formatDispatchAge(base.AgeSeconds, base.AgeApprox))
 	return base
 }
 
 // describeGoneHolder says why the session a ticket names does not hold it.
-func describeGoneHolder(in dispatchExplainInput, holder sessionpkg.Info, found bool, claim dispatchClaim) string {
+func describeGoneHolder(in dispatchExplainInput, holder sessionpkg.Info, found bool, liveness dispatchSessionLiveness, claim dispatchClaim) string {
 	switch {
 	// A ticket whose claim names a session is not held by the one its lane runs now.
 	case (!found || !claimedWorkStillHeldBy(in.Bead, holder.ID)) && len(in.UnreadSessions) > 0:
 		return "not found; not every session could be read: " + strings.Join(in.UnreadSessions, ", ")
-	case !found || !claimedWorkStillHeldBy(in.Bead, holder.ID) || !dispatchSessionIsLive(holder):
+	case !found || !claimedWorkStillHeldBy(in.Bead, holder.ID) || liveness == dispatchSessionDown:
 		return "not live"
+	case liveness == dispatchSessionRuntimeGone:
+		return "not live: its record says it is, but its runtime is not running"
 	case claim.state == dispatchClaimHeld:
 		return fmt.Sprintf("live, but it holds %s now", claim.id)
 	case claim.state == dispatchClaimLost:
@@ -391,7 +410,7 @@ func explainTargetLaneSessions(in dispatchExplainInput, base dispatchExplanation
 	idleClaims := make(map[string]dispatchClaim)
 
 	for _, s := range matched {
-		if dispatchSessionIsLive(s) {
+		if in.sessionLiveness(s).live() {
 			claim := dispatchSessionLiveClaim(in, s)
 			if in.keepsBusy(s, claim) {
 				liveBusy = append(liveBusy, dispatchBusySession{info: s, claim: claim})
@@ -415,6 +434,9 @@ func explainTargetLaneSessions(in dispatchExplainInput, base dispatchExplanation
 	// Row 11: Live idle session exists and has not claimed the routed ticket.
 	if len(liveIdle) > 0 {
 		s := liveIdle[0]
+		if i := slices.IndexFunc(liveIdle, func(s sessionpkg.Info) bool { return in.sessionLiveness(s) == dispatchSessionUp }); i > 0 {
+			s = liveIdle[i]
+		}
 		idleNames := doctorIdleInstancesForExplain(in.Cfg, base.Target, in.Bead, liveIdle)
 		startedAt := sessionAwakeStartTime(s)
 		base.Reason = dispatchReasonSessionStartedNoClaim
@@ -424,7 +446,10 @@ func explainTargetLaneSessions(in dispatchExplainInput, base dispatchExplanation
 		base.Action = "nudge or inspect session"
 		base.IdleInstances = idleNames
 		state := "is active and has not run its claim"
-		if !startedAt.IsZero() {
+		switch {
+		case in.sessionLiveness(s) == dispatchSessionStarting:
+			state = "is still starting"
+		case !startedAt.IsZero():
 			state = fmt.Sprintf("started %d s ago and has not run its claim", dispatchAgeSeconds(now, startedAt))
 		}
 		if claim := idleClaims[s.ID]; claim.state == dispatchClaimLost && !claim.unread() {
@@ -558,8 +583,12 @@ func explainTargetLaneSessions(in dispatchExplainInput, base dispatchExplanation
 		if strings.TrimSpace(a.WakeRequest) != "" || in.WakeRequested {
 			wakeNote = "wake requested"
 		}
-		base.Line = fmt.Sprintf("not claimed after %s: %s (%s is asleep; %s)",
-			formatDispatchAge(base.AgeSeconds, base.AgeApprox), base.BeadID, a.ID, wakeNote)
+		state := "is asleep"
+		if in.sessionLiveness(a) == dispatchSessionRuntimeGone {
+			state = "is live by its record, but its runtime is not running"
+		}
+		base.Line = fmt.Sprintf("not claimed after %s: %s (%s %s; %s)",
+			formatDispatchAge(base.AgeSeconds, base.AgeApprox), base.BeadID, a.ID, state, wakeNote)
 		return base
 	}
 	state := fmt.Sprintf("lane %s is asleep; no live session", base.Target)
@@ -671,6 +700,43 @@ func dispatchSessionIsLive(info sessionpkg.Info) bool {
 		return false
 	}
 	return true
+}
+
+// dispatchSessionLiveness is what is known of a session: its record's word, and
+// the runtime's where the check can ask it.
+type dispatchSessionLiveness int
+
+const (
+	dispatchSessionDown        dispatchSessionLiveness = iota // its record says it is not live
+	dispatchSessionUp                                         // live, for all that could be asked
+	dispatchSessionStarting                                   // its record says a start is pending or under way
+	dispatchSessionRuntimeGone                                // its record says it is live, and its runtime is not running
+)
+
+func (l dispatchSessionLiveness) live() bool {
+	return l == dispatchSessionUp || l == dispatchSessionStarting
+}
+
+// sessionLiveness asks the runtime about a session its record calls live. A
+// runtime that cannot answer proves nothing, and the record's word stands.
+func (in dispatchExplainInput) sessionLiveness(info sessionpkg.Info) dispatchSessionLiveness {
+	if !dispatchSessionIsLive(info) {
+		return dispatchSessionDown
+	}
+	var running, known bool
+	if in.Running != nil {
+		running, known = in.Running(info)
+	}
+	switch state := sessionpkg.State(strings.TrimSpace(info.MetadataState)); {
+	case running && known:
+		return dispatchSessionUp
+	case state == sessionpkg.StateCreating || state == sessionpkg.StateStartPending:
+		return dispatchSessionStarting
+	case known:
+		return dispatchSessionRuntimeGone
+	default:
+		return dispatchSessionUp
+	}
 }
 
 func dispatchSessionIsHeld(info sessionpkg.Info, now time.Time, confirmEnabled bool) bool {

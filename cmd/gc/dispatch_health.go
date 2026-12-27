@@ -85,6 +85,7 @@ type dispatchScanOptions struct {
 	MailStore        beads.Store
 	Events           events.Recorder
 	SessionIdleProbe func(sessionpkg.Info) (idle bool, known bool)
+	SessionRunning   func(sessionpkg.Info) (running bool, known bool)
 	MailPasteFunc    dispatchMailPasteFunc
 	MailTurnFunc     dispatchMailTurnFunc
 	VisitWork        func(beads.Store, beads.Bead) // called for each open or in-progress row of the city's and the rigs' stores
@@ -153,6 +154,7 @@ func buildDispatchHealth(opts dispatchScanOptions) (dispatchHealth, []dispatchEx
 			Work:           scan.work,
 			Unread:         unread,
 			UnreadSessions: health.SkippedScopes,
+			Running:        opts.SessionRunning,
 		})
 		if exp.Reason == dispatchReasonClaimed {
 			continue

@@ -368,6 +368,66 @@ func truthCommandLines(t *testing.T) []string {
 	return strings.Split(strings.TrimSpace(stdout.String()), "\n")[1:]
 }
 
+// A record that says "active" is no running session.
+
+func TestDispatchStatusAsksTheRuntimeAboutAHolder(t *testing.T) {
+	setup := func(t *testing.T, provider, state string) (ticket, waiting, sess beads.Bead) {
+		cityDir := truthCity(t, provider, "")
+		store := truthFileStore(t, filepath.Join(cityDir, ".gc", "beads.json"))
+		sess = truthCreate(t, store, makeDispatchSessionBead("", "lane", state, map[string]string{"session_name": "truth-lane"}))
+		ticket = truthCreate(t, store, truthClaimed("", "lane", sess.ID))
+		if err := store.SetMetadata(sess.ID, beadmeta.CurrentClaimBeadIDMetadataKey, ticket.ID); err != nil {
+			t.Fatal(err)
+		}
+		return ticket, truthCreate(t, store, truthTicket("", "lane", nil)), sess
+	}
+	lineOf := func(lines []string, id string) string {
+		for _, line := range lines {
+			if strings.Contains(line, ": "+id+" ") {
+				return line
+			}
+		}
+		return ""
+	}
+
+	t.Run("the runtime has exited", func(t *testing.T) {
+		ticket, waiting, sess := setup(t, "fake", "active")
+		lines := truthCommandLines(t)
+		if got := lineOf(lines, ticket.ID); !strings.HasPrefix(got, "holder_gone: "+ticket.ID+" in progress under "+sess.ID) || !strings.Contains(got, "runtime is not running") {
+			t.Errorf("line of the claimed ticket = %q, want holder_gone and its runtime; all: %q", got, lines)
+		}
+		if got := lineOf(lines, waiting.ID); !strings.HasPrefix(got, "not claimed after") || !strings.Contains(got, "runtime is not running") {
+			t.Errorf("line of the waiting ticket = %q, want its lane's runtime not running; all: %q", got, lines)
+		}
+	})
+	t.Run("the session is still being created", func(t *testing.T) {
+		ticket, _, sess := setup(t, "fake", "creating")
+		lines := truthCommandLines(t)
+		if got := lineOf(lines, ticket.ID); !strings.Contains(got, sess.ID) || !strings.Contains(got, "still starting") {
+			t.Errorf("line of the claimed ticket = %q, want a session that is still starting; all: %q", got, lines)
+		}
+	})
+	t.Run("a runtime that cannot answer proves nothing", func(t *testing.T) {
+		ticket, waiting, _ := setup(t, "fail", "active")
+		lines := truthCommandLines(t)
+		if got := lineOf(lines, ticket.ID); got != "" {
+			t.Errorf("line of the claimed ticket = %q, want none: its record stands", got)
+		}
+		if got := lineOf(lines, waiting.ID); !strings.HasPrefix(got, "queued: "+waiting.ID+" behind "+ticket.ID) {
+			t.Errorf("line of the waiting ticket = %q, want it queued behind %s", got, ticket.ID)
+		}
+	})
+}
+
+func TestDispatchStatusTellsAStartingSessionFromARunningOne(t *testing.T) {
+	opts := truthOptions(t, truthConfig(truthLane("worker-a")), truthStore(
+		truthTicket("gc-1", "rig/worker-a", nil),
+		makeDispatchSessionBead("sess-a", "rig/worker-a", "creating", nil),
+	))
+	requireStatusLines(t, truthStatus(t, opts),
+		"not claimed after 600 s: gc-1 (sess-a is still starting)")
+}
+
 // The ticket's own store says whether it is ready.
 
 // offeringStore is a store whose Ready offers what a test names, as bd's does

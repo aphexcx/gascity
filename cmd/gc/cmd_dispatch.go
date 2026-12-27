@@ -195,6 +195,7 @@ func loadDispatchCLIOptions(cmdLabel string, exitEarlyIfOff bool, stderr io.Writ
 		MailStore:        mailStore,
 		Events:           cliFactoryEventsRecorder(cityPath, cfg),
 		SessionIdleProbe: buildDispatchIdleProbe(cfg, cityPath),
+		SessionRunning:   buildDispatchRuntimeProbe(cfg, cityPath),
 		MailTurnFunc: func(recipient, sender, messageID string) error {
 			return askMailTurnInCity(cityPath, cfg, sender, messageID, func(sessions beads.Store, sp runtime.Provider) (nudgeTarget, error) {
 				return resolveNudgeTargetInCity(cityPath, cfg, sessions, recipient, sp)
@@ -204,6 +205,12 @@ func loadDispatchCLIOptions(cmdLabel string, exitEarlyIfOff bool, stderr io.Writ
 	return opts, cleanup, 0
 }
 
+// dispatchSessionProviderOverride is the runtime the environment names in place
+// of the city's own.
+func dispatchSessionProviderOverride() string {
+	return strings.TrimSpace(os.Getenv("GC_SESSION"))
+}
+
 // buildDispatchIdleProbe builds a best-effort non-blocking idle snapshot probe
 // for observing whether a live Claude session is currently in turn. Any
 // runtime that cannot answer SnapshotIdle fails closed (known=false).
@@ -211,7 +218,7 @@ func buildDispatchIdleProbe(cfg *config.City, cityPath string) func(sessionpkg.I
 	if cfg == nil {
 		return nil
 	}
-	providerName := strings.TrimSpace(os.Getenv("GC_SESSION"))
+	providerName := dispatchSessionProviderOverride()
 	if providerName == "" {
 		providerName = strings.TrimSpace(cfg.Session.Provider)
 	}
