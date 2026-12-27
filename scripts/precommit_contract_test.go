@@ -62,7 +62,7 @@ func TestShape(t *testing.T) {
 				"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.invalid",
 				"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.invalid",
 				// An ambient request for fixes must not affect the hook.
-				"LINT_FLAGS=--fix",
+				"LINT_FLAGS=--fix", "GC_HEAVY_SLOT=none",
 			}
 			git := func(args ...string) ([]byte, error) {
 				cmd := testCommand("git", args...)
@@ -79,6 +79,7 @@ func TestShape(t *testing.T) {
 			}
 			mustGit("init", "-q")
 			installBeadsChainForTempRepo(t, repoRoot(t), repo)
+			copyHeavySlotFiles(t, repo)
 			writeTestFile(t, filepath.Join(repo, "scripts/lib/go-toolchain.sh"), "gc_go_toolchain() { :; }\n")
 			// Unchanged outputs let a clean commit traverse the real hook's
 			// codegen staging; generators and vet are unrelated collaborators.
@@ -659,6 +660,7 @@ func TestPreCommitFailsClosedWhenGoBlockStagesSpecAsSideEffectAndNpmAbsent(t *te
 	// Toolchain selection has its own contract tests; this fixture owns the
 	// later spec-generation side effect and the missing-npm failure.
 	writeTestFile(t, filepath.Join(tmpRepo, "scripts", "lib", "go-toolchain.sh"), "gc_go_toolchain() { :; }\n")
+	copyHeavySlotFiles(t, tmpRepo)
 	runGit("add", "-A")
 	runGit("commit", "-m", "init")
 
@@ -684,6 +686,7 @@ exit 0
 	cmd := exec.Command("bash", hookPath)
 	cmd.Dir = tmpRepo
 	cmd.Env = []string{
+		"GC_HEAVY_SLOT=none",
 		"PATH=" + restrictedPathWithoutNpm(t, map[string]string{
 			"make": "#!/usr/bin/env bash\nexit 0\n",
 			// Stands in for format/lint/genspec/genclient/genschema/vet.

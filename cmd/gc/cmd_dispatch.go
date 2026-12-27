@@ -299,6 +299,9 @@ func runDispatchTick(opts dispatchScanOptions, _, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gc dispatch tick: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	unread := normalizeDispatchSkippedScopes(health.SkippedScopes, opts.UnopenedScopes)
+	prevHealth = prevHealth.withStoresNamed(opts.Cfg, health, unread)
+	health.keepUnread(prevHealth, unread)
 	if err := writeDispatchHealth(opts.CityPath, health); err != nil {
 		fmt.Fprintf(stderr, "gc dispatch tick: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
