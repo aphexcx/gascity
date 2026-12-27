@@ -59,9 +59,10 @@ type SlingOpts struct {
 	Force         bool
 	DryRun        bool
 	// Reassign releases held work before routing: it clears the assignee,
-	// reopens deferred or blocked beads, and clears a park and the ended run's
-	// record (RunRecordMetadataKeys). It keeps the old assignee and the record's
-	// old values in beadmeta.ReassignLogMetadataKey.
+	// reopens deferred or blocked beads, and clears a park
+	// (ParkReleaseMetadataKeys) and the ended run's record
+	// (RunRecordMetadataKeys). It keeps all their old values, and the route the
+	// sling writes over, in beadmeta.ReassignLogMetadataKey.
 	// An in_progress claim must be released by its owner first.
 	Reassign bool
 	// InlineText is set only by the CLI path for ad-hoc task text. API

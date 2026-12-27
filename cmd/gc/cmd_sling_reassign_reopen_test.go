@@ -2,9 +2,13 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -134,5 +138,63 @@ func TestCmdSlingReassignLogNamesTheCallingSession(t *testing.T) {
 	}
 	if log := got.Metadata[beadmeta.ReassignLogMetadataKey]; !strings.HasSuffix(log, ` reassigned by sess-caller; cleared gc.session_id="sess-ended"`) {
 		t.Fatalf("reassign log = %q, want the calling session and the cleared one", log)
+	}
+}
+
+// On a bd store, whose reads turn blocked and deferred into open, the release still
+// logs the status bd holds and the route the CLI's own router then writes over,
+// through the policy wrapper of the CLI and the cache the API puts before it.
+func TestReassignLogKeepsTheHoldAndRouteOfABdTicket(t *testing.T) {
+	for _, cached := range []bool{false, true} {
+		for _, status := range []string{"blocked", "deferred"} {
+			t.Run(fmt.Sprintf("%s, cached=%v", status, cached), func(t *testing.T) {
+				row := map[string]any{"id": "BL-42", "title": "work", "issue_type": "task", "status": status, "assignee": "human"}
+				metadata := map[string]string{beadmeta.RoutedToMetadataKey: "elsewhere"}
+				cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}}
+				store := wrapStoreWithBeadPolicies(beads.NewBdStore("/city", func(_, _ string, args ...string) ([]byte, error) {
+					switch {
+					case slices.Contains(args, "--help"):
+						return []byte("--if-assignee --if-status"), nil
+					case slices.Contains(args, "show"):
+						row["metadata"] = metadata
+						return json.Marshal([]map[string]any{row})
+					case slices.Contains(args, "update"):
+						before := maps.Clone(row)
+						for i, arg := range args[:len(args)-1] {
+							switch value := args[i+1]; arg {
+							case "--if-status", "--if-assignee":
+								if value != before[strings.TrimPrefix(arg, "--if-")] {
+									t.Errorf("bd update %q: the ticket was %v", args, before)
+								}
+							case "--status", "--assignee":
+								row[strings.TrimPrefix(arg, "--")] = value
+							case "--set-metadata":
+								key, v, _ := strings.Cut(value, "=")
+								metadata[key] = v
+							}
+						}
+					}
+					return []byte("[]"), nil
+				}), cfg)
+				if cached {
+					store = beads.NewCachingStoreForTest(store, nil)
+				}
+				deps, stdout, stderr := testDeps(cfg, runtime.NewFake(), newFakeRunner().run)
+				deps.Store, deps.Actor = store, "sess-caller"
+				opts := testOpts(config.Agent{Name: "worker", MaxActiveSessions: intPtr(1)}, "BL-42")
+				opts.NoConvoy, opts.Reassign = true, true
+
+				if code := doSling(opts, deps, store, stdout, stderr); code != 0 {
+					t.Fatalf("doSling = %d; stderr: %s", code, stderr.String())
+				}
+				if row["status"] != "open" || row["assignee"] != "" || metadata[beadmeta.RoutedToMetadataKey] != "worker" {
+					t.Errorf("bd holds %v, want it open, free and routed to worker", row)
+				}
+				want := fmt.Sprintf(` reassigned by sess-caller; cleared assignee="human" status=%q; old route gc.routed_to="elsewhere"`, status)
+				if log := metadata[beadmeta.ReassignLogMetadataKey]; !strings.HasSuffix(log, want) {
+					t.Errorf("reassign log = %q, want it to end with %q", log, want)
+				}
+			})
+		}
 	}
 }

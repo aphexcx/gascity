@@ -864,7 +864,7 @@ func TestPoolDemandInputsGoThroughStartDeferral(t *testing.T) {
 		{"session_lifecycle_parallel.go", "recordWorkStartSuccess(result, stderr)"},
 		{"session_lifecycle_parallel.go", "recordWorkStartSuccessFor(workStartFailures, info.TriggerBeadID, info.TriggerBeadStoreRef, stderr)"},
 		{"../../internal/sling/sling_core.go", "for _, key := range ParkReleaseMetadataKeys {"},
-		{"../../internal/sling/sling_core.go", "if err := reopenForReassign(child.ID, deps); err != nil {"},
+		{"../../internal/sling/sling_core.go", "if err := reopenForReassign(child.ID, writtenRoute(a, a.QualifiedName(), deps), deps); err != nil {"},
 		{"pool_desired_state.go", "poolNewDemandRequests(cfg, sessionInfos, ownedWorkBeads, resumeSessionBeadIDs, deferredTriggers, decisionTime)"},
 		{"pool_desired_state.go", "if deferredTriggers.contains(sb.TriggerBeadID, sb.TriggerBeadStoreRef) {"},
 		{"pool_desired_state.go", "sessionBeadHasAssignedWorkByAnyIdentityInfo(ownedWorkBeads, sb)"},

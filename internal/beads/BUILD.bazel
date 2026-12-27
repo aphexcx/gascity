@@ -164,6 +164,7 @@ go_test(
         "native_step_topology_test.go",
         "query_ids_test.go",
         "query_seek_test.go",
+        "raw_status_test.go",
         "ready_context_internal_test.go",
         "ready_exclusion_test.go",
         "retention_cost_test.go",

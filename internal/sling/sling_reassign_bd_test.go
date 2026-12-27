@@ -74,7 +74,7 @@ func TestReassignBdAssignmentGuards(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			err = reopenForReassignInStore(store, state.ID, before, "sess-caller")
+			err = reopenForReassignInStore(store, state.ID, before, "", "sess-caller")
 			if tc.claimDuringWrite {
 				if err == nil {
 					t.Fatal("reassignment succeeded over intervening claim")
@@ -122,7 +122,7 @@ func TestReassignBdValidatesCanonicalHold(t *testing.T) {
 			})
 			// The optimized SQL projection exposes normalized status but may
 			// omit deferral fields. The canonical read must govern the release.
-			err := reopenForReassignInStore(store, "bd-42", beads.Bead{ID: "bd-42", Status: "open", Assignee: "human"}, "sess-caller")
+			err := reopenForReassignInStore(store, "bd-42", beads.Bead{ID: "bd-42", Status: "open", Assignee: "human"}, "", "sess-caller")
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) || writes != 0 {
 					t.Fatalf("error=%v writes=%d", err, writes)
@@ -156,7 +156,7 @@ func TestReassignBdLogKeepsTheValueItClears(t *testing.T) {
 		return nil, fmt.Errorf("unexpected bd command: %v", args)
 	})
 	firstRead := beads.Bead{ID: "bd-42", Status: "open", Assignee: "human", Metadata: map[string]string{beadmeta.OutcomeMetadataKey: "fail"}}
-	if err := reopenForReassignInStore(store, "bd-42", firstRead, "sess-caller"); err != nil {
+	if err := reopenForReassignInStore(store, "bd-42", firstRead, "", "sess-caller"); err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{beadmeta.OutcomeMetadataKey + "=", beadmeta.FailureClassMetadataKey + "="} {
@@ -198,7 +198,7 @@ func TestReassignBdNamesTheHolderInTheReleasingWrite(t *testing.T) {
 				}
 				return nil, fmt.Errorf("unexpected bd command: %v", args)
 			})
-			if err := reopenForReassignInStore(store, row.ID, row, "sess-caller"); err != nil {
+			if err := reopenForReassignInStore(store, row.ID, row, "", "sess-caller"); err != nil {
 				t.Fatal(err)
 			}
 			if len(updates) != 1 {

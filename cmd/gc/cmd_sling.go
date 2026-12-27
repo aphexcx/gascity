@@ -115,9 +115,10 @@ A routed bead no worker will claim (blocked by another bead, open with a
 shipped gc.work_outcome, assigned to somebody the target does not serve, or
 routed to a lane whose starts keep failing) prints NOT CLAIMABLE with the
 cause and exits 4. --reassign releases the bead before routing it: it clears
-the assignee, a park, and the record an ended run left on it. The old assignee
-and the old values of that record stay in gc.reassign_log on the bead. It
-refuses a bead in progress, which its holder has to release first.
+the assignee, a blocked or deferred status, a park, and the record an ended run
+left on it. The old values, and a route the sling writes over, stay in
+gc.reassign_log on the bead. It refuses a bead in progress, which its holder has
+to release first.
 
 Examples:
   gc sling my-rig/worker BL-42              # route existing bead
@@ -174,7 +175,7 @@ Examples:
 	cmd.Flags().StringVar(&merge, "merge", "", "merge strategy: direct, mr, or local")
 	cmd.Flags().BoolVar(&noConvoy, "no-convoy", false, "skip auto-convoy creation")
 	cmd.Flags().BoolVar(&owned, "owned", false, "mark auto-convoy as owned (skip auto-close)")
-	cmd.Flags().BoolVar(&reassign, "reassign", false, "release the bead before routing: clear its assignee, a park, and an ended run's record; the old assignee and the record's old values stay in gc.reassign_log")
+	cmd.Flags().BoolVar(&reassign, "reassign", false, "release the bead before routing: clear its assignee, a blocked or deferred status, a park, and an ended run's record; the old values and a route written over stay in gc.reassign_log")
 	cmd.Flags().StringVar(&onFormula, "on", "", "attach wisp from formula to bead before routing")
 	cmd.Flags().BoolVarP(&dryRun, "dry-run", "n", false, "show what would be done without executing")
 	cmd.Flags().BoolVar(&noFormula, "no-formula", false, "suppress default formula (route raw bead)")

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/git"
+	"github.com/gastownhall/gascity/internal/sling"
 )
 
 type slingGroupTestFixture struct {
@@ -663,4 +665,40 @@ func TestSlingNamedLaneNeverMovedWithGroupListed(t *testing.T) {
 			t.Fatalf("switch-off sling wrote gc.dispatch_at=%q, want empty", got)
 		}
 	})
+}
+
+// With the confirm switch off a group sling still picks a lane before the release,
+// so its --reassign can free a ticket another lane held and write over that lane's
+// route. All the release takes stays readable on the ticket.
+func TestSlingGroupReassignKeepsWhatItTakes(t *testing.T) {
+	for _, status := range []string{"blocked", "deferred"} {
+		t.Run(status, func(t *testing.T) {
+			f := setupSlingGroupTestCity(t, false, true, false, "")
+			taken := map[string]string{beadmeta.RoutedToMetadataKey: "rig/worker-other"}
+			for _, keys := range [][]string{sling.ParkReleaseMetadataKeys, sling.RunRecordMetadataKeys} {
+				for _, key := range keys {
+					taken[key] = "old \"" + key + "\"\nvalue"
+				}
+			}
+			ticket := f.createTask(t, "held elsewhere", status, "old holder", taken)
+
+			var stdout, stderr bytes.Buffer
+			code := cmdSling([]string{"builders", ticket.ID}, false, false, false, "", nil, "", true, false, true, "", true, false, false, "", "", &stdout, &stderr)
+			if code != 0 {
+				t.Fatalf("cmdSling(builders, %s, --reassign) exit = %d, want 0; stdout=%q stderr=%q", ticket.ID, code, stdout.String(), stderr.String())
+			}
+
+			got := f.reloadRigBead(t, ticket.ID)
+			if route := got.Metadata[beadmeta.RoutedToMetadataKey]; got.Status != "open" || got.Assignee != "" || route != "rig/worker-a" {
+				t.Errorf("ticket = status %q assignee %q route %q, want it open, free and routed to rig/worker-a", got.Status, got.Assignee, route)
+			}
+			log := got.Metadata[beadmeta.ReassignLogMetadataKey]
+			taken["assignee"], taken["status"] = "old holder", status
+			for key, old := range taken {
+				if want := " " + key + "=" + strconv.Quote(old); strings.Count(log, want) != 1 {
+					t.Errorf("reassign log does not keep%s once: %q", want, log)
+				}
+			}
+		})
+	}
 }
