@@ -8,6 +8,8 @@ import (
 	"os/user"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
@@ -45,6 +47,15 @@ type convergenceScope struct {
 	// reconciliation failed but the controller kept running with an empty
 	// active index.
 	needsStartupReconcile bool
+}
+
+// reconcileAgain marks the scope for another reconcile after one that did not
+// get to fill the active index. The index is left empty and not ready, so the
+// city's start does not wait for it and no limit is counted from it.
+func (s *convergenceScope) reconcileAgain() {
+	s.needsStartupReconcile = true
+	s.adapter.activeIndex = map[string]string{}
+	s.adapter.indexReady.Store(false)
 }
 
 // logSuffix returns a human-readable scope qualifier for log lines: empty
@@ -218,6 +229,12 @@ func (cr *CityRuntime) convergenceScopes() []*convergenceScope {
 	return scopes
 }
 
+var errNoConvergence = errors.New("convergence not available (no bead store)")
+
+func unknownConvergenceCommandError(command string) error {
+	return fmt.Errorf("unknown convergence command: %q", command)
+}
+
 func unboundRigConvergenceError(rig string) error {
 	return fmt.Errorf("rig %q is registered but has no bead store; "+
 		"convergence loops require a bound rig", rig)
@@ -231,7 +248,7 @@ func unboundRigConvergenceError(rig string) error {
 // issue #2357).
 func (cr *CityRuntime) convergenceScopeForRig(rig string) (*convergenceScope, error) {
 	if cr.convScopes == nil {
-		return nil, fmt.Errorf("convergence not available (no bead store)")
+		return nil, errNoConvergence
 	}
 	if scope, ok := cr.convScopes[rig]; ok {
 		return scope, nil
@@ -353,12 +370,13 @@ func (cr *CityRuntime) convergenceTickScope(ctx context.Context, scope *converge
 
 // processConvergenceRequests drains the convergence request channel and
 // processes each command serially. Called from the event loop to serialize
-// CLI commands with tick-based processing.
+// CLI commands with tick-based processing. Commands still queued when ctx ends
+// are left to settleConvergenceRequests.
 func (cr *CityRuntime) processConvergenceRequests(ctx context.Context) {
 	if cr.convScopes == nil || cr.convergenceReqCh == nil {
 		return
 	}
-	for {
+	for ctx.Err() == nil {
 		select {
 		case req := <-cr.convergenceReqCh:
 			reply := cr.safeHandleConvergenceRequest(ctx, req)
@@ -366,6 +384,131 @@ func (cr *CityRuntime) processConvergenceRequests(ctx context.Context) {
 		default:
 			return
 		}
+	}
+}
+
+// convergenceSettleBudget is how long a stopping city waits for the checks of
+// the commands still queued, all of them together.
+var convergenceSettleBudget = time.Second
+
+// convergenceStoppingReply answers a command that the city did not carry out
+// before it stopped, and that it found no fault with or had no time to check.
+const convergenceStoppingReply = "the city is stopping and did not carry out this command; send it again when the city is running"
+
+// convergenceSettling is the checks settleConvergenceRequests makes, each on a
+// goroutine of its own. They read the city's stores, so shutdown() ends them
+// before it closes the storage binding.
+type convergenceSettling struct {
+	mu     sync.Mutex
+	ended  bool
+	checks sync.WaitGroup
+}
+
+// begin starts check, or reports false when shutdown() has ended the checks.
+func (s *convergenceSettling) begin(check func()) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ended {
+		return false
+	}
+	s.checks.Go(check)
+	return true
+}
+
+// end lets no further check begin and waits for the one in flight.
+func (s *convergenceSettling) end() {
+	s.mu.Lock()
+	s.ended = true
+	s.mu.Unlock()
+	s.checks.Wait()
+}
+
+// settleConvergenceRequests answers the commands the event loop did not carry
+// out before it ended: taken, which it had received, and those in the queue. A
+// command it would have refused gets its refusal, any other
+// convergenceStoppingReply. None is carried out: a gate condition cannot run
+// once the city's context has ended, and its failure would be stored as its
+// answer.
+//
+// The checks are waited for convergenceSettleBudget at most, and none is made
+// in a forced stop, after which the supervisor takes the store away. So a store
+// that does not answer cannot hold up the sessions' stop; the check in flight
+// then holds up only the end of shutdown(), as the delta lanes' store calls do.
+func (cr *CityRuntime) settleConvergenceRequests(taken ...convergenceRequest) {
+	budget, cancel := context.WithTimeout(context.Background(), convergenceSettleBudget)
+	defer cancel()
+	settle := func(req convergenceRequest) {
+		reply := convergenceReply{Error: convergenceStoppingReply}
+		checked := make(chan error, 1)
+		if budget.Err() == nil && !cr.forceStopRequested() &&
+			cr.convergenceSettling.begin(func() { checked <- cr.checkConvergenceRequest(req) }) {
+			select {
+			case err := <-checked:
+				if err != nil {
+					reply.Error = err.Error()
+				}
+			case <-budget.Done():
+			}
+		}
+		fmt.Fprintf(cr.stderr, "%s: convergence: %s %s: %s\n", //nolint:errcheck
+			cr.logPrefix, req.Command, req.BeadID, reply.Error)
+		req.replyCh <- reply
+	}
+	for _, req := range taken {
+		settle(req)
+	}
+	for {
+		select {
+		case req := <-cr.convergenceReqCh:
+			settle(req)
+		default:
+			return
+		}
+	}
+}
+
+// checkConvergenceRequest returns the error handleConvergenceRequest refuses
+// req with, or nil for a command it would carry out. It only reads the store.
+func (cr *CityRuntime) checkConvergenceRequest(req convergenceRequest) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("internal error (panic): %v", r)
+		}
+	}()
+	if cr.convScopes == nil {
+		if cr.cityBeadStore() != nil {
+			return nil // stopped before convergence was set up
+		}
+		return errNoConvergence
+	}
+	switch req.Command {
+	case "create":
+		_, params, err := cr.convergenceCreateParams(req)
+		if err != nil {
+			return err
+		}
+		return params.Validate()
+	case "approve", "iterate", "stop":
+		scope, err := cr.convergenceScopeForRig(req.Params["rig"])
+		if err != nil {
+			return err
+		}
+		switch req.Command {
+		case "approve":
+			return scope.handler.CheckApprove(req.BeadID)
+		case "iterate":
+			return scope.handler.CheckIterate(req.BeadID)
+		default:
+			return scope.handler.CheckStop(req.BeadID)
+		}
+	case "retry":
+		scope, maxIter, err := cr.convergenceRetrySource(req)
+		if err != nil {
+			return err
+		}
+		return scope.handler.CheckRetry(req.BeadID, maxIter)
+	default:
+		return unknownConvergenceCommandError(req.Command)
 	}
 }
 
@@ -392,7 +535,7 @@ func (cr *CityRuntime) safeHandleConvergenceRequest(ctx context.Context, req con
 // scope selected by the request's "rig" parameter.
 func (cr *CityRuntime) handleConvergenceRequest(ctx context.Context, req convergenceRequest) convergenceReply {
 	if cr.convScopes == nil {
-		return convergenceReply{Error: "convergence not available (no bead store)"}
+		return convergenceReply{Error: errNoConvergence.Error()}
 	}
 
 	// Use client-supplied username for audit attribution; fall back to
@@ -414,7 +557,7 @@ func (cr *CityRuntime) handleConvergenceRequest(ctx context.Context, req converg
 	case "retry":
 		return cr.handleConvergenceRetry(ctx, req)
 	default:
-		return convergenceReply{Error: fmt.Sprintf("unknown convergence command: %q", req.Command)}
+		return convergenceReply{Error: unknownConvergenceCommandError(req.Command).Error()}
 	}
 }
 
@@ -433,7 +576,7 @@ func (cr *CityRuntime) handleConvergenceLifecycle(ctx context.Context, scope *co
 	case "stop":
 		result, err = scope.handler.StopHandler(ctx, beadID, username, "")
 	default:
-		return convergenceReply{Error: fmt.Sprintf("unknown convergence command: %q", command)}
+		return convergenceReply{Error: unknownConvergenceCommandError(command).Error()}
 	}
 	if err != nil {
 		return convergenceReply{Error: err.Error()}
@@ -445,10 +588,25 @@ func (cr *CityRuntime) handleConvergenceLifecycle(ctx context.Context, scope *co
 // selects the bead store: empty creates the loop in the city/HQ store, a
 // rig name creates it in that rig's store.
 func (cr *CityRuntime) handleConvergenceCreate(ctx context.Context, req convergenceRequest) convergenceReply {
+	scope, params, err := cr.convergenceCreateParams(req)
+	if err != nil {
+		return convergenceReply{Error: err.Error()}
+	}
+	result, err := scope.handler.CreateHandler(ctx, params)
+	if err != nil {
+		return convergenceReply{Error: err.Error()}
+	}
+	return marshalReply(result)
+}
+
+// convergenceCreateParams returns the scope and the parameters of the loop a
+// create command asks for, or the error for a scope that is not there or a
+// target that can take no further loop. It only reads the store.
+func (cr *CityRuntime) convergenceCreateParams(req convergenceRequest) (*convergenceScope, convergence.CreateParams, error) {
 	rig := req.Params["rig"]
 	scope, err := cr.convergenceScopeForRig(rig)
 	if err != nil {
-		return convergenceReply{Error: err.Error()}
+		return nil, convergence.CreateParams{}, err
 	}
 
 	formula := req.Params["formula"]
@@ -463,14 +621,8 @@ func (cr *CityRuntime) handleConvergenceCreate(ctx context.Context, req converge
 		gateMode = convergence.GateModeManual
 	}
 
-	// Concurrency checks are scoped to this store: each bead store accounts
-	// for its own active convergence loops independently.
-	maxPerAgent := cr.convergenceMaxPerAgent()
-	if err := convergence.CheckConcurrencyLimits(scope.handler.Store, target, maxPerAgent); err != nil {
-		return convergenceReply{Error: err.Error()}
-	}
-	if err := convergence.CheckNestedConvergence(scope.handler.Store, "", target); err != nil {
-		return convergenceReply{Error: err.Error()}
+	if err := cr.checkConvergenceTarget(scope, target); err != nil {
+		return nil, convergence.CreateParams{}, err
 	}
 
 	// Build vars from params with "var." prefix.
@@ -481,7 +633,7 @@ func (cr *CityRuntime) handleConvergenceCreate(ctx context.Context, req converge
 		}
 	}
 
-	params := convergence.CreateParams{
+	return scope, convergence.CreateParams{
 		Formula:           formula,
 		Target:            target,
 		MaxIterations:     maxIter,
@@ -496,34 +648,58 @@ func (cr *CityRuntime) handleConvergenceCreate(ctx context.Context, req converge
 		Trigger:           req.Params["trigger"],
 		TriggerCondition:  req.Params["trigger_condition"],
 		Rig:               rig,
-	}
+	}, nil
+}
 
-	result, err := scope.handler.CreateHandler(ctx, params)
-	if err != nil {
-		return convergenceReply{Error: err.Error()}
+// checkConvergenceTarget returns the error that keeps target from taking one
+// more loop in scope. The limits are the scope's own: each bead store accounts
+// for its own active convergence loops independently.
+func (cr *CityRuntime) checkConvergenceTarget(scope *convergenceScope, target string) error {
+	if err := convergence.CheckConcurrencyLimits(scope.handler.Store, target, cr.convergenceMaxPerAgent()); err != nil {
+		return err
 	}
-	return marshalReply(result)
+	return convergence.CheckNestedConvergence(scope.handler.Store, "", target)
 }
 
 // handleConvergenceRetry processes a retry command. The retry loop is
 // created in the same scope as the source loop, selected by the request's
 // "rig" parameter.
 func (cr *CityRuntime) handleConvergenceRetry(ctx context.Context, req convergenceRequest) convergenceReply {
-	scope, err := cr.convergenceScopeForRig(req.Params["rig"])
+	scope, maxIter, err := cr.convergenceRetrySource(req)
 	if err != nil {
 		return convergenceReply{Error: err.Error()}
 	}
 
-	sourceBeadID := req.BeadID
+	username := req.User
+	if username == "" {
+		username = currentUsername()
+	}
+
+	result, err := scope.handler.RetryHandler(ctx, req.BeadID, username, maxIter)
+	if err != nil {
+		return convergenceReply{Error: err.Error()}
+	}
+	return marshalReply(result)
+}
+
+// convergenceRetrySource returns the scope of the loop a retry command names
+// and the iterations its retry gets, or the error for a scope that is not
+// there or a target that can take no further loop. It only reads the store.
+func (cr *CityRuntime) convergenceRetrySource(req convergenceRequest) (*convergenceScope, int, error) {
+	scope, err := cr.convergenceScopeForRig(req.Params["rig"])
+	if err != nil {
+		return nil, 0, err
+	}
+
 	maxIter := 0
 	if v, ok := convergence.DecodeInt(req.Params["max_iterations"]); ok && v > 0 {
 		maxIter = v
 	}
 
 	// Read source bead metadata once for both max_iterations and target.
-	meta, err := scope.handler.Store.GetMetadata(sourceBeadID)
+	meta, err := scope.handler.Store.GetMetadata(req.BeadID)
 	if err != nil {
-		return convergenceReply{Error: fmt.Sprintf("reading source bead: %v", err)}
+		return nil, 0, fmt.Errorf("reading source bead: %w", err)
 	}
 
 	// If no max_iterations specified, read from source bead.
@@ -536,27 +712,10 @@ func (cr *CityRuntime) handleConvergenceRetry(ctx context.Context, req convergen
 		}
 	}
 
-	target := meta[convergence.FieldTarget]
-
-	// Concurrency checks.
-	maxPerAgent := cr.convergenceMaxPerAgent()
-	if err := convergence.CheckConcurrencyLimits(scope.handler.Store, target, maxPerAgent); err != nil {
-		return convergenceReply{Error: err.Error()}
+	if err := cr.checkConvergenceTarget(scope, meta[convergence.FieldTarget]); err != nil {
+		return nil, 0, err
 	}
-	if err := convergence.CheckNestedConvergence(scope.handler.Store, "", target); err != nil {
-		return convergenceReply{Error: err.Error()}
-	}
-
-	username := req.User
-	if username == "" {
-		username = currentUsername()
-	}
-
-	result, err := scope.handler.RetryHandler(ctx, sourceBeadID, username, maxIter)
-	if err != nil {
-		return convergenceReply{Error: err.Error()}
-	}
-	return marshalReply(result)
+	return scope, maxIter, nil
 }
 
 // convergenceStartupReconcile runs convergence bead reconciliation on
@@ -576,8 +735,7 @@ func (cr *CityRuntime) convergenceStartupReconcile(ctx context.Context) {
 			cr.safeTick(run, trigger+"-retry")
 		}
 		if scope.adapter.activeIndex == nil {
-			scope.needsStartupReconcile = true
-			scope.adapter.activeIndex = map[string]string{}
+			scope.reconcileAgain()
 		}
 	}
 }
@@ -594,8 +752,7 @@ func (cr *CityRuntime) convergenceStartupReconcileScope(ctx context.Context, sco
 	if err != nil {
 		fmt.Fprintf(cr.stderr, "%s: convergence reconcile%s: listing beads: %v\n", //nolint:errcheck
 			cr.logPrefix, scope.logSuffix(), err)
-		scope.needsStartupReconcile = true
-		scope.adapter.activeIndex = map[string]string{}
+		scope.reconcileAgain()
 		return
 	}
 
@@ -610,8 +767,7 @@ func (cr *CityRuntime) convergenceStartupReconcileScope(ctx context.Context, sco
 		if err != nil {
 			fmt.Fprintf(cr.stderr, "%s: convergence reconciliation%s: %v\n", //nolint:errcheck
 				cr.logPrefix, scope.logSuffix(), err)
-			scope.needsStartupReconcile = true
-			scope.adapter.activeIndex = map[string]string{}
+			scope.reconcileAgain()
 			return
 		}
 		if report.Recovered > 0 || report.Errors > 0 {
@@ -625,8 +781,7 @@ func (cr *CityRuntime) convergenceStartupReconcileScope(ctx context.Context, sco
 	if err := scope.adapter.populateIndex(); err != nil {
 		fmt.Fprintf(cr.stderr, "%s: convergence: populating active index%s: %v\n", //nolint:errcheck
 			cr.logPrefix, scope.logSuffix(), err)
-		scope.needsStartupReconcile = true
-		scope.adapter.activeIndex = map[string]string{}
+		scope.reconcileAgain()
 		return
 	}
 	scope.needsStartupReconcile = false
