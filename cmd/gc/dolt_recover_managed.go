@@ -266,7 +266,7 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 		// Not even a dead server is replaced: this client could not tell
 		// whether the new one works, and would take it down again.
 		releaseProviderRecover(layout)
-		return report, fmt.Errorf("managed dolt not judged, this client cannot ask it: %w", probeErr)
+		return report, fmt.Errorf("managed dolt not judged, this client cannot ask it or read its answer: %w", probeErr)
 	case busy:
 		if probeErr == nil {
 			probeErr = fmt.Errorf("health check inconclusive: query ready %t, read-only %q", health.QueryReady, health.ReadOnly)
@@ -314,7 +314,7 @@ func recoverManagedDoltProcessWithOps(cityPath, host, port, user, logLevel strin
 	if managedDoltClientFault(err) {
 		// The new server passed start's own check. A client that can ask it judges it.
 		clearManagedDoltBusy(layout)
-		return report, fmt.Errorf("managed dolt restarted but not judged, this client cannot ask it: %w", err)
+		return report, fmt.Errorf("managed dolt restarted but not judged, this client cannot ask it or read its answer: %w", err)
 	}
 	if err != nil {
 		return report, ops.failedCleanup(cityPath, report.PID, report.Port, err)
@@ -465,8 +465,9 @@ func clearManagedDoltBusyIfIdle(layout managedDoltRuntimeLayout) {
 var managedDoltPresenceDialer = net.Dialer{Timeout: 250 * time.Millisecond}
 
 // recordedManagedDolt returns the city's own living server in its runtime
-// state, one on the requested port before any other, or the zero state without
-// one. An error means that this client cannot read a state file that is there.
+// state, or the zero state without one. A server on the requested port, if one
+// is named, comes before any other. An error means that this client cannot read
+// a state file that is there.
 func recordedManagedDolt(ctx context.Context, cityPath, requestedPort string, layout managedDoltRuntimeLayout, serverOwned func(int, managedDoltRuntimeLayout) (bool, error)) (doltRuntimeState, error) {
 	var other doltRuntimeState
 	for _, path := range []string{layout.StateFile, managedDoltStatePath(cityPath)} {
@@ -483,7 +484,7 @@ func recordedManagedDolt(ctx context.Context, cityPath, requestedPort string, la
 		} else if !owned {
 			continue
 		}
-		if strconv.Itoa(state.Port) == requestedPort {
+		if requestedPort == "" || strconv.Itoa(state.Port) == requestedPort {
 			return state, nil
 		}
 		if other.PID == 0 {
@@ -491,6 +492,22 @@ func recordedManagedDolt(ctx context.Context, cityPath, requestedPort string, la
 		}
 	}
 	return other, nil
+}
+
+// managedDoltLivesLimit bounds the look at the recorded server's process.
+const managedDoltLivesLimit = 5 * time.Second
+
+// managedDoltServerLives reports whether the city's recorded server is alive.
+// One that cannot be judged counts as alive.
+func managedDoltServerLives(cityPath string, layout managedDoltRuntimeLayout) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), managedDoltLivesLimit)
+	defer cancel()
+	recorded, err := recordedManagedDolt(ctx, cityPath, "", layout, recordedPIDIsManagedDolt)
+	if err != nil {
+		log.Printf("taking the city's managed dolt for alive, its runtime state cannot be read: %v", err)
+		return true
+	}
+	return recorded.PID > 0
 }
 
 // managedDoltPortRefuses reports whether nobody listens on the port. A dial

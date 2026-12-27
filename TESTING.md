@@ -580,7 +580,7 @@ all-source audit while staying outside untagged and Small debt.
 | Medium owner | `internal/doctor` package `doctor` | TestCustomTypesCheck_ServerBackedStoreIgnoresAmbientEndpoint: subprocess | ga-cp3hwi | doctor custom-types configured-store targeting regression proof is a checked Medium owner; the bd subprocess is confined to TestCustomTypesCheck_ServerBackedStoreIgnoresAmbientEndpoint, which runs two disposable loopback Dolt servers and proves ambient endpoint variables cannot redirect detection or repair | P0.4b | 2026-12-31 |
 | Medium owner | `internal/doctor` package `doctor` | TestCustomTypesCheck_TableDrift: subprocess | ga-cp3hwi | doctor custom-types config-CSV-vs-table drift detect+heal proof is a checked Medium owner; the bd and dolt subprocesses are confined to TestCustomTypesCheck_TableDrift, which manufactures and heals real table drift against a throwaway store | P0.4b | 2026-12-31 |
 | Medium owner | `internal/doctor` package `doctor` | TestCustomTypesCheck_TableDriftUsesTestOwnedDoltContext: subprocess | ga-cp3hwi | doctor custom-types test-owned-HOME dolt-isolation regression proof is a checked Medium owner; the bd subprocess is confined to TestCustomTypesCheck_TableDriftUsesTestOwnedDoltContext, which proves bd routes to an embedded, test-owned dolt store rather than a machine-level shared server | P0.4b | 2026-12-31 |
-| Medium owner | `internal/hooks` package `hooks` | TestClaudeTemplateHookCommandsFindGC: subprocess | ga-cp3hwi | the Claude template's hook lines are run with sh by a checked Medium subprocess owner; the one call site is confined to TestClaudeTemplateHookCommandsFindGC, which runs /bin/sh on each line of the embedded template with stand-ins for gc in temp folders: which gc answers is decided by the shell and PATH, so only a run can prove it | P0.4b | 2026-12-31 |
+| Medium owner | `internal/hooks` package `hooks` | TestHookCommandsFindGC: subprocess | ga-cp3hwi | the hook lines that carry the GC_BIN guard are run with their own shell by a checked Medium subprocess owner; the one call site is confined to TestHookCommandsFindGC, which runs sh or bash on each line of the embedded Claude, Codex, Copilot, Antigravity and Cursor files with stand-ins for gc in temp folders: which gc answers is decided by the shell and PATH, so only a run can prove it | P0.4b | 2026-12-31 |
 | Medium owner | `internal/hooks` package `hooks` | TestOverlayProviderHooksRunTheSessionsGC: subprocess | ga-cp3hwi | the provider hook files are run with their own interpreters by a checked Medium subprocess owner; the one call site is confined to TestOverlayProviderHooksRunTheSessionsGC, which starts sh, python3, node and bun on the installed hook files with a stand-in for gc in every place they look: which gc answers is decided by the shell, the script runtimes and PATH, so only a run can prove it | P0.4b | 2026-12-31 |
 | Medium owner | `internal/runtime/herdr` package `herdr` | TestServerAliveDetectsLiveServer: net_listen | ga-cp3hwi | herdr live-server liveness regression is a checked Medium stream-listener owner; the Unix stream listener is confined to TestServerAliveDetectsLiveServer and closed by test cleanup | P0.4c-listener | 2026-12-31 |
 | Medium owner | `internal/runtime/herdr` package `herdr` | TestServerAliveRejectsStaleSocket: net_listen | ga-cp3hwi | herdr stale-socket liveness regression is a checked Medium stream-listener owner; the Unix stream listener is confined to TestServerAliveRejectsStaleSocket and closed before liveness detection | P0.4c-listener | 2026-12-31 |
@@ -1173,6 +1173,75 @@ that invoke `go test` directly — `test-acceptance*`, `test-integration`,
 `test-integration-huma`, `test-worker-*`, `test-cover`, and similar — run
 unconfined even on slice-provisioned hosts.
 
+#### Heavy slots: whole runs wait their turn on a shared Mac
+
+A Mac that many lanes share can keep one queue for the heavy runs of all its
+repositories. The tool that keeps it is not part of this repository. Each Mac
+says once where it is, or that it has none:
+
+```bash
+git config --global gascity.heavySlotTool /absolute/path/to/heavy-slot.py
+git config --global gascity.heavySlotTool none
+```
+
+A Mac that says neither refuses these runs with one line, and so does one whose
+tool is not there or cannot run. Linux and hosted CI need no setting and take
+no slot. With `none` the push-gate slots below stay in force. With a tool they
+stand aside: no run holds one and waits for the other.
+
+One slot covers the whole hook or the whole `make` call, whatever it starts:
+
+- `pre-commit` when a Go file changed, and `make check-range` the same. A light
+  commit takes one only when it lints a file that only a Mac builds, or
+  generates the supervisor schema.
+- `pre-push` when a Go file changed.
+- Builds of `gc` (`make check-native-dependency-surface` makes one), vet, every
+  lint target, and every suite or shard of one. The list is in `GNUmakefile`,
+  which Make reads before the `Makefile`.
+- `scripts/test-local-parallel`, `scripts/test-go-test-shard` and
+  `scripts/test-integration-shard` when started directly.
+
+`make test-pkg`, `go test` on one named package, and formatting take none.
+
+A run that finds the slots taken says so and waits, for as long as it takes.
+The tool's own failures (64, 70 and 75) end the hook or target red. The queue
+shows each run under its ticket: `GC_HEAVY_SLOT_TICKET` if set, else the ID in
+the branch name, else the bead the lane was started for. Without any of these
+the run ends with one line that asks for `GC_HEAVY_SLOT_TICKET`.
+
+A Make goal that matches the list and has no rule (`lint-missing`) and a wrong
+shard number do not wait: they are refused at once.
+
+A commit that has to wait says so in one line, before anything is formatted or
+staged: its place in the queue, that the place is kept for an hour, and that a
+command in the foreground is cut at its limit, so run it again in the
+background. The commit is refused, with one line that names what changed, when
+one of these changed during the wait:
+
+- `HEAD`, the branch that it names, or the index.
+- A Go file of the commit, in the folder. The formatter stages it whole.
+- When the commit runs a generator, whatever the generators read or write in the
+  folder: any Go file, `go.mod`, `go.sum`, the `Makefile`, anything below
+  `scripts`, `cmd`, `examples`, `internal`, `pkg`, `schemas` and
+  `docs/reference/schema`, and `cli.md` and `config.md` in `docs/reference`.
+  Every full commit with a Go file runs them, and a light one with the
+  supervisor schema.
+
+Any other file can change while a commit waits, a document of the commit too:
+the commit holds what was staged. Once it has its slot, an edit is taken in as
+it is without a queue. `make check-range` is refused when `HEAD` or any file
+changed during its wait.
+
+A whole run typed by hand (`go test ./...`, `go vet ./...`, a test binary made
+with `go test -c`) goes through the tool too:
+`heavy-slot.py run --ticket ID --minutes N -- CMD`. From this checkout,
+`scripts/with-heavy-slot N -- CMD` finds the tool and the ticket by itself. Name
+more than 10 minutes: the tool ends a run that names less.
+
+`scripts/lib/heavy-slot.sh` has the rules, and `scripts/heavy_slot_test.go` and
+`scripts/heavy_slot_wait_test.go` the tests, which use a queue of their own. To
+run them against a real tool, set `GC_TEST_HEAVY_SLOT_TOOL` to its path.
+
 #### Cross-invocation concurrency bound via push-gate slots
 
 The three resource-control axes are orthogonal: (1) within-run job sizing
@@ -1255,7 +1324,8 @@ Do not wrap an already gated target (`test-fast-parallel`,
 `test-local-full-parallel`): nested acquisition can wait on its own slot.
 Other direct targets (`test-acceptance*`, `test-integration`,
 `test-integration-huma`, `test-worker-*`, `test-cover`) remain outside the bound
-unless invoked through the wrapper.
+unless invoked through the wrapper. On a Mac with a heavy-slot tool they wait
+there.
 
 This mechanism does not extend `bd` claim-lease heartbeats across the
 wait+run phases. An earlier draft of the originating bead (`ga-owh20p`)

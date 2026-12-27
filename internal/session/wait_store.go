@@ -41,37 +41,43 @@ var ErrNotSessionBead = errors.New("not a session bead")
 // ClearIdleWaitHold clears only wait-specific markers when no non-terminal wait
 // remains. The revision fence preserves lifecycle intents replaced concurrently;
 // unsupported conditional writes return an error without an unconditional fallback.
-func (s *Store) ClearIdleWaitHold(id string) error {
+// cleared names the markers that held a value and that this write emptied.
+func (s *Store) ClearIdleWaitHold(id string) (cleared []string, err error) {
 	b, err := s.store.Get(id)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	waits, err := s.WaitsForSession(id)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, wait := range waits {
 		if !IsWaitTerminalState(wait.State) {
-			return nil
+			return nil, nil
 		}
 	}
 	patch := make(map[string]string)
 	if b.Metadata["wait_hold"] != "" {
 		patch["wait_hold"] = ""
+		cleared = append(cleared, "wait_hold")
 	}
 	for _, key := range []string{"sleep_intent", "sleep_reason"} {
 		if b.Metadata[key] == string(SleepReasonWaitHold) {
 			patch[key] = ""
+			cleared = append(cleared, key)
 		}
 	}
 	if len(patch) == 0 {
-		return nil
+		return nil, nil
 	}
 	writer, ok := beads.ConditionalWriterFor(s.store.Store)
 	if !ok {
-		return beads.ErrConditionalWriteUnsupported
+		return nil, beads.ErrConditionalWriteUnsupported
 	}
-	return writer.UpdateIfMatch(id, b.Revision, beads.UpdateOpts{Metadata: patch})
+	if err := writer.UpdateIfMatch(id, b.Revision, beads.UpdateOpts{Metadata: patch}); err != nil {
+		return nil, err
+	}
+	return cleared, nil
 }
 
 // GetWait returns the WaitInfo projection of a durable wait bead. A missing bead

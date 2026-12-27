@@ -78,7 +78,7 @@ func newDispatchRuntimeProbe(build func() (runtime.Provider, error), bound time.
 
 func (p *dispatchRuntimeProbe) running(info sessionpkg.Info) (running, known bool) {
 	answer := p.ask(info)
-	return answer.Running, answer.known
+	return answer.Alive, answer.known
 }
 
 // alive is false, and known, for a session whose agent process ended and left the
@@ -118,8 +118,10 @@ func (p *dispatchRuntimeProbe) ask(info sessionpkg.Info) dispatchRuntimeAnswer {
 
 // observe believes "not running" only from a runtime that can answer: some
 // providers (tmux among them) say it when they cannot tell, and their list of
-// sessions then fails. A session the list still shows has ended only when the
-// provider vouches that what is left of it is dead.
+// sessions then fails, as it does when their server cannot be reached. A session
+// the list still shows has ended only when the provider vouches that what is left
+// of it is dead. A pane whose agent has exited runs no session; a provider that
+// does not know the agent's process, or cannot look, calls it alive.
 func (p *dispatchRuntimeProbe) observe(name string) (runtime.Liveness, bool) {
 	var none runtime.Liveness
 	obs, status, err := runtime.ObserveLivenessBounded(context.Background(), p.sp, name, p.processNames, p.bound)
@@ -136,7 +138,7 @@ func (p *dispatchRuntimeProbe) observe(name string) (runtime.Liveness, bool) {
 		p.listed = true
 		p.names, p.listErr = askDispatchRuntime(p, func() ([]string, error) { return p.sp.ListRunning("") })
 	}
-	if p.listErr != nil && !runtime.IsRuntimeServerAbsent(p.listErr) {
+	if p.listErr != nil {
 		return none, false
 	}
 	if !slices.Contains(p.names, name) {
