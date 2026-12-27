@@ -34,6 +34,18 @@ type SessionHold struct {
 	ReleaseID      string         `json:"release_id,omitempty"`
 	LeaseUntil     time.Time      `json:"lease_until,omitzero"`
 	RecoveryCutoff time.Time      `json:"recovery_cutoff,omitzero"`
+	// ReleaseSince is when the running release began, and is set until it sends its
+	// first line. Until then a line that was sent before ReleaseSince and waited
+	// elsewhere can join it. ReleaseLines counts the lines at the front of Pending
+	// that the release gives, those that joined it too.
+	ReleaseSince time.Time `json:"release_since,omitzero"`
+	ReleaseLines int       `json:"release_lines,omitempty"`
+}
+
+// endRelease lets no release go on, and leaves its lines to the hold.
+func (h *SessionHold) endRelease() {
+	h.ReleaseID, h.LeaseUntil = "", time.Time{}
+	h.ReleaseSince, h.ReleaseLines = time.Time{}, 0
 }
 
 // HeldDelivery retains the original payload and attribution after disposition.
@@ -72,7 +84,8 @@ func SetSessionHoldWithRecovery(cityPath, sessionID, reason string, now, cutoff 
 			h = &SessionHold{Since: now.UTC()}
 			state.SessionHolds[sessionID] = h
 		}
-		h.Reason, h.ReleaseID, h.LeaseUntil = reason, "", time.Time{}
+		h.Reason = reason
+		h.endRelease()
 		h.RecoveryCutoff = cutoff
 		if !cutoff.IsZero() {
 			for i := range state.Deliveries {
@@ -167,8 +180,9 @@ func SessionHeld(cityPath, sessionID string) (bool, error) {
 }
 
 // HoldWaiting gives a hold the lines that waited for its session somewhere else
-// when it began. They come before the arrivals that were sent after them. wait is
-// the caller's own limit on the wait for the lock. All lines are the hold's or none.
+// when it began. They come before the arrivals that were sent after them, also in a
+// release that has begun and has sent no line yet. wait is the caller's own limit on
+// the wait for the lock. All lines are the hold's or none.
 func HoldWaiting(cityPath, sessionID string, lines []HeldDelivery, wait time.Duration) (bool, error) {
 	if held, err := SessionHeld(cityPath, sessionID); err != nil || !held {
 		return false, err
@@ -181,9 +195,18 @@ func HoldWaiting(cityPath, sessionID string, lines []HeldDelivery, wait time.Dur
 		}
 		held = true
 		for _, line := range lines {
-			at := len(h.Pending)
-			// A release owns its snapshot prefix until it checkpoints.
-			for h.ReleaseID == "" && at > 0 && h.Pending[at-1].RequeuedAt.IsZero() && h.Pending[at-1].CreatedAt.After(line.CreatedAt) {
+			at, first := len(h.Pending), 0
+			switch {
+			case h.ReleaseID == "":
+			case !h.ReleaseSince.IsZero() && !line.CreatedAt.After(h.ReleaseSince):
+				at = h.ReleaseLines
+				h.ReleaseLines++
+			default:
+				// The line was sent after the release began, or the release sends its
+				// lines and cuts off as many from the front as it sent.
+				first = at
+			}
+			for at > first && h.Pending[at-1].RequeuedAt.IsZero() && h.Pending[at-1].CreatedAt.After(line.CreatedAt) {
 				at--
 			}
 			h.Pending = slices.Insert(h.Pending, at, line)
@@ -207,7 +230,9 @@ var ErrReplayLanded = errors.New("replay payload was pasted")
 
 // ReleaseSessionHold replays one snapshot, including at most 49 payloads
 // after the header. send waits for the turn to finish without the queue lock
-// and wraps ErrReplayLanded if a later step fails after a full paste.
+// and wraps ErrReplayLanded if a later step fails after a full paste. The snapshot
+// is what the hold has when the release begins, and what joins it until the header
+// is done ([HoldWaiting]).
 func ReleaseSessionHold(cityPath, sessionID string, now time.Time, send func(ReplayTurn) error) error {
 	token := rand.Text()
 	var snapshot *SessionHold
@@ -220,6 +245,7 @@ func ReleaseSessionHold(cityPath, sessionID string, now time.Time, send func(Rep
 			return errors.New("session release already running")
 		}
 		h.ReleaseID, h.LeaseUntil = token, time.Now().Add(releaseLease)
+		h.ReleaseSince, h.ReleaseLines = now.UTC(), len(h.Pending)
 		snapshot = h
 		return nil
 	})
@@ -230,6 +256,11 @@ func ReleaseSessionHold(cityPath, sessionID string, now time.Time, send func(Rep
 	turn := ReplayTurn{Header: true, Message: header, ID: token}
 	for {
 		sendErr := send(turn)
+		if turn.Header {
+			if plan, err = takeRelease(cityPath, sessionID, token, len(plan), now); err != nil {
+				return errors.Join(sendErr, err)
+			}
+		}
 		n := 0
 		if !turn.Header && (sendErr == nil || errors.Is(sendErr, ErrReplayLanded)) {
 			n++
@@ -257,6 +288,38 @@ func ReleaseSessionHold(cityPath, sessionID string, now time.Time, send func(Rep
 // from the last committed prefix, without a lock spanning runtime calls.
 const releaseLease = 15 * time.Minute
 
+// overLimit is the reason of a line that a release only lists, because it gives no
+// more than 49.
+const overLimit = "over limit"
+
+// takeRelease ends the time in which a waiting line can join the release, and plans
+// what it gives. From now on the front of the queue is the release's alone. held is
+// what the hold had when the release began: another gc that writes the queue
+// meanwhile may not know ReleaseLines.
+func takeRelease(cityPath, id, token string, held int, now time.Time) (plan []HeldDelivery, err error) {
+	err = WithState(cityPath, func(state *State) error {
+		h := state.SessionHolds[id]
+		if h == nil || h.ReleaseID != token {
+			return errors.New("session release superseded")
+		}
+		lines := max(held, h.ReleaseLines)
+		if lines > len(h.Pending) {
+			return errors.New("session hold lost its pending prefix")
+		}
+		snapshot := *h
+		snapshot.Pending = h.Pending[:lines]
+		_, plan = planRelease(&snapshot, now)
+		// The header has said which lines are over the limit. One that joined since can
+		// push another over it: what is over it now stays held for the next release.
+		if i := slices.IndexFunc(plan, func(d HeldDelivery) bool { return d.Reason == overLimit }); lines > held && i >= 0 {
+			plan = plan[:i]
+		}
+		h.ReleaseSince, h.ReleaseLines = time.Time{}, 0
+		return nil
+	})
+	return plan, err
+}
+
 func checkpointRelease(cityPath, id, token string, plan []HeldDelivery, completed int, answered bool) error {
 	return WithState(cityPath, func(state *State) error {
 		h := state.SessionHolds[id]
@@ -276,7 +339,7 @@ func checkpointRelease(cityPath, id, token string, plan []HeldDelivery, complete
 		}
 		h.LeaseUntil = time.Now().Add(releaseLease)
 		if !answered || completed == len(plan) {
-			h.ReleaseID, h.LeaseUntil = "", time.Time{}
+			h.endRelease()
 			if answered && len(h.Pending) == 0 {
 				now := time.Now().UTC()
 				resumeExpiry(state, id, h.Since, now)
@@ -326,7 +389,7 @@ func planRelease(h *SessionHold, now time.Time) (string, []HeldDelivery) {
 		case item.Key != "" && last[identity{item.Source, item.Key}] != i:
 			item.Reason = "superseded"
 		case count >= 49:
-			item.Reason = "over limit"
+			item.Reason = overLimit
 		default:
 			item.Outcome = "replayed"
 			count++

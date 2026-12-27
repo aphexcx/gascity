@@ -43,9 +43,21 @@ func (h *toolContextHook) run(now time.Time) error {
 	}
 	// An error here means that nobody knows whether the session is held: then its
 	// room lines wait, and only the others are given.
-	for moved := true; moved && err == nil; {
+	if err == nil {
+		err = h.holdRoomLines()
+	}
+	if errors.Is(err, errToolHookReleased) {
+		err = nil // the next hook gives them
+	}
+	return errors.Join(err, tmux.ConsumeToolContextIf(h.city, h.id, func(m tmux.ToolContextMessage) bool { return !isRoomLine(m) }, h.give))
+}
+
+// holdRoomLines moves the room lines that wait into the session's hold. The error is
+// errToolHookReleased when there is none any more.
+func (h *toolContextHook) holdRoomLines() error {
+	for moved := true; moved; {
 		moved = false
-		err = tmux.ConsumeToolContextIf(h.city, h.id, isRoomLine, func(_ string, given []tmux.ToolContextMessage) error {
+		err := tmux.ConsumeToolContextIf(h.city, h.id, isRoomLine, func(_ string, given []tmux.ToolContextMessage) error {
 			held, err := nudgequeue.HoldWaiting(h.city, h.id, h.deliveries(given), time.Until(h.lockBy))
 			if err == nil && !held {
 				return errToolHookReleased
@@ -53,11 +65,11 @@ func (h *toolContextHook) run(now time.Time) error {
 			moved = held
 			return err
 		})
+		if err != nil {
+			return err
+		}
 	}
-	if errors.Is(err, errToolHookReleased) {
-		err = nil // the next hook gives them
-	}
-	return errors.Join(err, tmux.ConsumeToolContextIf(h.city, h.id, func(m tmux.ToolContextMessage) bool { return !isRoomLine(m) }, h.give))
+	return nil
 }
 
 // give writes text under the queue's lock when it holds room lines, so that no
