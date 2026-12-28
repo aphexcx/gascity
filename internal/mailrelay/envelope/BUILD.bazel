@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "grant.go",
         "keys.go",
+        "layouts.go",
         "seal.go",
         "wire.go",
     ],
@@ -18,6 +19,7 @@ go_test(
     srcs = [
         "envelope_test.go",
         "grant_test.go",
+        "layouts_test.go",
         "testenv_import_test.go",
     ],
     data = glob(["testdata/**"]),

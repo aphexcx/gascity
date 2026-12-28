@@ -317,3 +317,48 @@ func TestSessionHoldReleaseCheckpoint(t *testing.T) {
 		t.Fatalf("interrupted release: %+v, %v", state, err)
 	}
 }
+
+// TestSessionHoldReleaseDropsAWithdrawnDelivery pins that a release goes on past
+// a payload its sender withdrew: it leaves the hold and is recorded as not sent,
+// with the reason. The sender is told what each payload refers to.
+func TestSessionHoldReleaseDropsAWithdrawnDelivery(t *testing.T) {
+	dir, now := t.TempDir(), time.Now().UTC()
+	if err := SetSessionHold(dir, "target", "paused", now); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []HeldDelivery{
+		{Message: "gone", Reference: &Reference{Kind: "mail", ID: "m1"}},
+		{Message: "stands", Reference: &Reference{Kind: "mail", ID: "m2"}},
+		{Message: "refers to nothing"},
+		{Message: "gone too", Reference: &Reference{Kind: "mail", ID: "m1"}},
+	} {
+		d.SessionID, d.Source, d.CreatedAt = "target", "session", now
+		if held, err := HoldDelivery(dir, d); !held || err != nil {
+			t.Fatalf("hold %q: %t, %v", d.Message, held, err)
+		}
+	}
+	err := ReleaseSessionHold(dir, "target", now, func(turn ReplayTurn) error {
+		if !turn.Header && turn.Source != "session" {
+			t.Errorf("source of %q = %q, want session", turn.Message, turn.Source)
+		}
+		if turn.Reference != nil && turn.Reference.ID == "m1" {
+			return fmt.Errorf("%w: mail-missing", ErrReplayWithdrawn)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := heldState(t, dir)
+	if state.SessionHolds["target"] != nil {
+		t.Fatalf("the session is still held: %+v", state.SessionHolds["target"])
+	}
+	var outcomes []string
+	for _, d := range state.HoldHistory {
+		outcomes = append(outcomes, d.Message+": "+d.Outcome+" "+d.Reason)
+	}
+	withdrawn := "withdrawn " + ErrReplayWithdrawn.Error() + ": mail-missing"
+	if want := []string{"gone: " + withdrawn, "stands: replayed ", "refers to nothing: replayed ", "gone too: " + withdrawn}; !slices.Equal(outcomes, want) {
+		t.Fatalf("history = %q, want %q", outcomes, want)
+	}
+}
