@@ -3,7 +3,9 @@ package beads
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	beadslib "github.com/steveyegge/beads"
@@ -69,7 +71,9 @@ func ReadEdgeVerdicts(store Store, id string) (map[string]EdgeVerdict, error) {
 			if err != nil {
 				return nil, fmt.Errorf("reading the children of %s: %w", dep.DependsOnID, err)
 			}
-			verdict = dep.gate(target, children)
+			if verdict, err = dep.gate(target, children); err != nil {
+				return nil, fmt.Errorf("reading the gate of %s on %s: %w", id, dep.DependsOnID, err)
+			}
 		case found:
 			verdict.Blocks = target.active()
 		default:
@@ -80,6 +84,55 @@ func ReadEdgeVerdicts(store Store, id string) (map[string]EdgeVerdict, error) {
 		}
 	}
 	return verdicts, nil
+}
+
+// ReadRecordedEdges returns the edges that a bead has in its store's records, of every
+// type. It names those onto a bead of another store too, which bd show, bd dep list and
+// a native store's DepList leave out for want of a row. A read that failed is an error
+// and no empty list; a store that does not implement the relation read has none.
+func ReadRecordedEdges(store Store, id string) ([]Dep, error) {
+	read := func(id string) ([]Dep, error) { return HandlesFor(store).Live.DepList(id, "down") }
+	if lister, ok := storeOfBlockedVerdict(store).(recordedEdgeLister); ok {
+		read = lister.recordedEdges
+	}
+	deps, err := read(id)
+	if isBdOperationUnsupported(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("reading the edges of %s: %w", id, err)
+	}
+	return deps, nil
+}
+
+// recordedEdgeLister is a store whose DepList leaves out edges that it has on record.
+type recordedEdgeLister interface {
+	recordedEdges(id string) ([]Dep, error)
+}
+
+var (
+	_ recordedEdgeLister = (*NativeDoltStore)(nil)
+	_ recordedEdgeLister = (*BdStore)(nil)
+)
+
+func (s *NativeDoltStore) recordedEdges(id string) ([]Dep, error) { return recordedEdgesOf(s, id) }
+
+func (s *BdStore) recordedEdges(id string) ([]Dep, error) { return recordedEdgesOf(s, id) }
+
+func recordedEdgesOf(reader edgeRowReader, id string) ([]Dep, error) {
+	rows, err := reader.edgeRowsByID([]string{id})
+	if err != nil {
+		return nil, err
+	}
+	i := slices.IndexFunc(rows, func(row edgeRow) bool { return row.ID == id })
+	if i < 0 {
+		return nil, ErrNotFound
+	}
+	deps := make([]Dep, 0, len(rows[i].Dependencies))
+	for _, dep := range rows[i].Dependencies {
+		deps = append(deps, Dep{IssueID: id, DependsOnID: dep.DependsOnID, Type: dep.Type})
+	}
+	return deps, nil
 }
 
 const edgeWaitsFor = "waits-for"
@@ -115,14 +168,12 @@ func (r edgeRow) active() bool {
 }
 
 // gate judges a waits-for edge. Its metadata can open it with the first child that has
-// closed, and can make it wait for the target itself too.
-func (d edgeRowDep) gate(target edgeRow, children []edgeRow) EdgeVerdict {
-	var meta struct {
-		Gate       string `json:"gate"`
-		AlsoBlocks bool   `json:"also_blocks"`
+// closed, and can make it wait for the target itself too. Metadata that is no JSON says
+// neither, and leaves the gate undecided.
+func (d edgeRowDep) gate(target edgeRow, children []edgeRow) (EdgeVerdict, error) {
+	if d.Metadata != "" && !json.Valid([]byte(d.Metadata)) {
+		return EdgeVerdict{}, errors.New("its metadata is not JSON")
 	}
-	// bd reads metadata it cannot parse as the gate of all children.
-	_ = json.Unmarshal([]byte(d.Metadata), &meta)
 	var open string
 	var anyClosed bool
 	for _, child := range children {
@@ -134,10 +185,25 @@ func (d edgeRowDep) gate(target edgeRow, children []edgeRow) EdgeVerdict {
 			open = child.ID
 		}
 	}
-	if open != "" && (meta.Gate != "any-children" || !anyClosed) {
-		return EdgeVerdict{Blocks: true, OpenChild: open}
+	if open != "" && (d.metadataText("gate") != "any-children" || !anyClosed) {
+		return EdgeVerdict{Blocks: true, OpenChild: open}, nil
 	}
-	return EdgeVerdict{Blocks: meta.AlsoBlocks && target.active()}
+	return EdgeVerdict{Blocks: d.metadataText("also_blocks") == "true" && target.active()}, nil
+}
+
+// metadataText is the value of a key as bd's SQL compares it, unquoted: a true and the
+// text "true" are one to it (JSON_UNQUOTE of JSON_EXTRACT in waitsForGateBlockedSQL). It
+// is empty for a key that is not there in this very spelling.
+func (d edgeRowDep) metadataText(key string) string {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal([]byte(d.Metadata), &fields) != nil {
+		return "" // no object, and so without the key
+	}
+	var text string
+	if json.Unmarshal(fields[key], &text) != nil {
+		return string(fields[key])
+	}
+	return text
 }
 
 // isChildOf reports whether the bead has the edge that bd's gate counts. bd's own

@@ -40,6 +40,7 @@ const (
 	dispatchReasonControllerUnreachable dispatchReason = "controller_unreachable"
 	dispatchReasonHolderGone            dispatchReason = "holder_gone"
 	dispatchReasonHolderStarting        dispatchReason = "holder_starting"
+	dispatchReasonHolderUnsettled       dispatchReason = "holder_unsettled"
 )
 
 // dispatchExplainInput holds the read-only inputs for explainDispatch.
@@ -243,17 +244,14 @@ func explainInProgressTicket(in dispatchExplainInput, base dispatchExplanation, 
 	b := in.Bead
 	holderID := strings.TrimSpace(b.Metadata[beadmeta.SessionIDMetadataKey])
 	assignee := strings.TrimSpace(b.Assignee)
-	lookupKey := holderID
-	if lookupKey == "" {
-		lookupKey = assignee
-	}
-	holder, claim, found := in.findHolder(sessions, lookupKey)
+	lookupKey := dispatchHolderKey(b)
+	holder, claim, found := in.findHolder(sessions, func(s dispatchSession) bool { return claimedWorkStillHeldBy(b, s.ID) && in.names(b, s) })
 	if !found && assignee != "" && assignee != lookupKey {
-		holder, claim, found = in.findHolder(sessions, assignee)
+		holder, claim, found = in.findHolder(sessions, func(s dispatchSession) bool { return dispatchSessionAnswersTo(s.Info, assignee) })
 	}
 	liveness := in.sessionLiveness(holder.Info)
 	if found && liveness.live() && claimedWorkStillHeldBy(b, holder.ID) {
-		if claim.holds(in) || !confirmEnabled && claim.state != dispatchClaimHeld && claim.state != dispatchClaimUnsettled {
+		if claim.holds(in) || !confirmEnabled && claim.state != dispatchClaimHeld && claim.state != dispatchClaimUnsettled && !in.holderUnsettled(sessions) {
 			if liveness == dispatchSessionStarting && in.Running != nil {
 				base.Reason = dispatchReasonHolderStarting
 				base.SessionID = holder.ID
@@ -288,10 +286,18 @@ func explainInProgressTicket(in dispatchExplainInput, base dispatchExplanation, 
 	if holderLabel == "" {
 		holderLabel = "unknown"
 	}
-	base.Reason = dispatchReasonHolderGone
-	base.Unread = !found && in.holderMayBeUnread(holderID)
 	base.SessionID = holderID
 	base.ExitCode = 3
+	if in.holderUnsettled(sessions) {
+		base.Reason = dispatchReasonHolderUnsettled
+		base.Unread = true
+		base.Action = "compare the session records"
+		base.Line = fmt.Sprintf("holder_unsettled: %s in progress under %s (more than one store has a session or a ticket of that id, and their records do not say which is meant) after %s",
+			b.ID, holderLabel, formatDispatchAge(base.AgeSeconds, base.AgeApprox))
+		return base
+	}
+	base.Reason = dispatchReasonHolderGone
+	base.Unread = !found && in.holderMayBeUnread(holderID)
 	base.Action = "reopen or reassign"
 	base.Line = fmt.Sprintf("holder_gone: %s in progress under %s (%s) after %s",
 		b.ID, holderLabel, describeGoneHolder(in, holder.Info, found, liveness, claim), formatDispatchAge(base.AgeSeconds, base.AgeApprox))
@@ -323,17 +329,30 @@ func describeGoneHolder(in dispatchExplainInput, holder sessionpkg.Info, found b
 	}
 }
 
-// findHolder finds the session a ticket names, with the claim on its record. An id
-// means the session of the ticket's own store. A session of another store is the
-// holder only when its record names this ticket, with one exception: gc keeps the
-// sessions it starts for a rig in the city's store, so one of those is taken for
-// the holder of a rig's ticket when the rig's store has no session of that id and
+// holderUnsettled reports whether a session that runs can hold the ticket, and the
+// records do not say if it does.
+func (in dispatchExplainInput) holderUnsettled(sessions []dispatchSession) bool {
+	return slices.ContainsFunc(sessions, func(s dispatchSession) bool {
+		if !in.names(in.Bead, s) || in.namesOther(dispatchLookup{work: in.Bead, home: in.home()}, s) {
+			return false
+		}
+		claim := in.claimOnTicket(s)
+		return claim.state == dispatchClaimUnsettled && claim.id == in.Bead.ID
+	})
+}
+
+// findHolder finds the session a ticket names, of those that are meant, with the claim on
+// its record. An id means the session of the ticket's own store. A session of another
+// store is the holder only when its record names this ticket, with one exception: gc
+// keeps the sessions it starts for a rig in the city's store, so one of those is taken
+// for the holder of a rig's ticket when the rig's store has no session of that id and
 // had none. Of two sessions of one id the ticket means the one whose name it records.
-func (in dispatchExplainInput) findHolder(sessions []dispatchSession, key string) (dispatchSession, dispatchClaim, bool) {
+func (in dispatchExplainInput) findHolder(sessions []dispatchSession, meant func(dispatchSession) bool) (dispatchSession, dispatchClaim, bool) {
 	home := in.home()
+	ticket := dispatchLookup{work: in.Bead, home: home}
 	var own, others []dispatchSession
 	for _, s := range sessions {
-		if !dispatchSessionAnswersTo(s.Info, key) || in.namesOther(in.Bead, s) {
+		if !meant(s) || in.namesOther(ticket, s) {
 			continue
 		}
 		if s.scope == "" || dispatchHome(s.scope) == home {
@@ -361,7 +380,7 @@ func (in dispatchExplainInput) findHolder(sessions []dispatchSession, key string
 	if i < 0 {
 		return dispatchSession{}, dispatchClaim{}, false
 	}
-	if in.meansItsOwn(dispatchLookup{work: in.Bead, home: home}, others[i]) { // that one has ended
+	if in.rival(ticket, others[i]) != dispatchRivalNone { // that one has ended
 		return dispatchSession{}, dispatchClaim{}, false
 	}
 	return others[i], claims[i], true
@@ -832,7 +851,7 @@ func dispatchSessionIsHeld(info sessionpkg.Info, now time.Time, confirmEnabled b
 }
 
 func dispatchLaneBusyClaim(in dispatchExplainInput, sessions []dispatchSession, target string) (string, bool) {
-	for _, s := range matchingTargetSessions(sessions, target) {
+	for _, s := range in.lane(sessions, target).sessions {
 		if !dispatchSessionIsLive(s.Info) {
 			continue
 		}
@@ -871,17 +890,13 @@ func detectWorkspaceBoundSession(in dispatchExplainInput, s dispatchSession, cur
 // confirm = "on" only.
 func dispatchNotReadyCause(in dispatchExplainInput, b beads.Bead, now time.Time) (string, error) {
 	reader := in.readyReader()
-	var blocker string
-	var err error
 	if in.BeforeRoute {
-		blocker = slingRefusedByEdge(in, reader, b)
-	} else {
-		blocker, err = dispatchBlockedBy(in, reader, b, now)
-	}
-	if err != nil {
+		if cause := slingRefusedByEdge(in, reader, b); cause != "" {
+			return cause, nil
+		}
+	} else if blocker, err := dispatchBlockedBy(in, reader, b, now); err != nil {
 		return "", err
-	}
-	if blocker != "" {
+	} else if blocker != "" {
 		return "is blocked by " + blocker, nil
 	}
 	if !dispatchExplainConfirmEnabled(in) {
@@ -941,6 +956,12 @@ func findDispatchSession(sessions []sessionpkg.Info, key string) (sessionpkg.Inf
 
 func dispatchSessionAnswersTo(s sessionpkg.Info, key string) bool {
 	return key != "" && (s.ID == key || strings.TrimSpace(s.SessionName) == key || strings.TrimSpace(s.Alias) == key)
+}
+
+// dispatchSessionHasName reports whether work is assigned to a session under key now, by
+// its configured identity too.
+func dispatchSessionHasName(s sessionpkg.Info, key string) bool {
+	return dispatchSessionAnswersTo(s, key) || key != "" && strings.TrimSpace(s.ConfiguredNamedIdentity) == key
 }
 
 // findDispatchAgentConfig finds the agent of a full name, or else the only one of

@@ -380,6 +380,7 @@ func pickSlingLaneGroup(in slingGroupPickInput) slingGroupPickResult {
 		RigStores:    in.RigStores,
 		Sessions:     in.Sessions,
 		WorkByID:     workByID,
+		BeforeRoute:  true,
 	}
 
 	type memberState struct {
@@ -526,7 +527,7 @@ func laneGroupMemberUnavailable(
 	member, currentBeadID string,
 	now time.Time,
 ) (string, bool) {
-	matched := matchingTargetSessions(sessions, member)
+	matched := explainIn.lane(sessions, member).sessions
 	for _, s := range matched {
 		if dispatchSessionIsLive(s.Info) {
 			return "", false

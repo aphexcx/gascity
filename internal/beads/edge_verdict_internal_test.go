@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -33,7 +34,7 @@ func edgeVerdictRows() []*beadslib.Issue {
 			edge("blocks", "b-open", ""), edge("blocks", "b-closed", ""), edge("conditional-blocks", "b-pinned", ""), edge("blocks", "other-9", ""),
 			edge("waits-for", "s-shut", "{}"), edge("waits-for", "s-done", `{"gate":"all-children"}`),
 			edge("waits-for", "s-any", `{"gate":"any-children"}`), edge("waits-for", "s-none", `{"gate":"any-children"}`),
-			edge("waits-for", "s-also", `{"gate":"all-children","also_blocks":true}`), edge("waits-for", "s-dotted", "not JSON"),
+			edge("waits-for", "s-also", `{"gate":"all-children","also_blocks":true}`), edge("waits-for", "s-dotted", "{}"),
 			under("p-1"), edge("related", "s-shut-too", ""),
 		),
 		row("p-1", beadslib.StatusOpen), row("w-2", beadslib.StatusOpen, under("p-1")),
@@ -137,5 +138,115 @@ func TestReadEdgeVerdictsJudgesEachEdgeByBdsRule(t *testing.T) {
 	failing := NewBdStore(t.TempDir(), func(_, _ string, _ ...string) ([]byte, error) { return nil, cut })
 	if got, err := ReadEdgeVerdicts(failing, "w-1"); !errors.Is(err, cut) || got != nil {
 		t.Errorf("a store that fails the read answers %+v, %v; want the failure", got, err)
+	}
+}
+
+// A gate's metadata means what it means to bd's SQL (waitsForGateBlockedSQL in the linked
+// library's internal/storage/issueops/blocked_state.go), which compares the unquoted text
+// of a key: a true and the text "true" are one, and a key counts in its own spelling alone.
+func TestReadEdgeVerdictsReadsTheMetadataOfAGateAsBdDoes(t *testing.T) {
+	const open, closed, pinned = beadslib.StatusOpen, beadslib.StatusClosed, beadslib.Status(bdStatusPinned)
+	both, done := []beadslib.Status{open, closed}, []beadslib.Status{closed}
+	for _, tc := range []struct {
+		metadata  string
+		spawner   beadslib.Status
+		children  []beadslib.Status
+		want      EdgeVerdict
+		undecided bool // the read is an error
+	}{
+		{`{"also_blocks":"true"}`, open, done, EdgeVerdict{Blocks: true}, false},
+		{`{"also_blocks":"true"}`, open, nil, EdgeVerdict{Blocks: true}, false},
+		{`{"also_blocks":"true"}`, closed, done, EdgeVerdict{}, false},
+		{`{"also_blocks":"true"}`, pinned, done, EdgeVerdict{}, false},
+		{`{"gate":"any-children","also_blocks":"true"}`, open, both, EdgeVerdict{Blocks: true}, false},
+		{`{"gate":"any-children","also_blocks":"true"}`, closed, both, EdgeVerdict{}, false},
+		{`{"gate":"any-children","also_blocks":true}`, open, both, EdgeVerdict{Blocks: true}, false},
+		{`{"also_blocks":"false"}`, open, done, EdgeVerdict{}, false},
+		{`{"also_blocks":"TRUE"}`, open, done, EdgeVerdict{}, false},
+		{`{"also_blocks":1}`, open, done, EdgeVerdict{}, false},
+		{`{"also_blocks":null}`, open, done, EdgeVerdict{}, false},
+		{`{"Also_Blocks":true}`, open, done, EdgeVerdict{}, false},
+		{`{"Gate":"any-children"}`, open, both, EdgeVerdict{Blocks: true, OpenChild: "s.0"}, false},
+		{`{"gate":5,"also_blocks":"true"}`, open, done, EdgeVerdict{Blocks: true}, false},
+		{`{"gate":5}`, open, both, EdgeVerdict{Blocks: true, OpenChild: "s.0"}, false},
+		{`["also_blocks"]`, open, done, EdgeVerdict{}, false},
+		{"", open, both, EdgeVerdict{Blocks: true, OpenChild: "s.0"}, false},
+		{"not JSON", open, done, EdgeVerdict{}, true},
+	} {
+		t.Run(fmt.Sprintf("%s, the spawner is %s, children %v", tc.metadata, tc.spawner, tc.children), func(t *testing.T) {
+			waiter := &beadslib.Issue{ID: "w", Status: open, Dependencies: []*beadslib.Dependency{{IssueID: "w", DependsOnID: "s", Type: "waits-for", Metadata: tc.metadata}}}
+			rows := []*beadslib.Issue{waiter, {ID: "s", Status: tc.spawner}}
+			for i, status := range tc.children {
+				id := fmt.Sprintf("s.%d", i)
+				rows = append(rows, &beadslib.Issue{ID: id, Status: status, Dependencies: []*beadslib.Dependency{{IssueID: id, DependsOnID: "s", Type: beadslib.DepParentChild}}})
+			}
+			store := newNativeDoltStoreForTest(&edgeVerdictStorage{nativeDoltMemStorage: newNativeDoltMemStorage(), find: func(ids []string, parent string) []*beadslib.Issue {
+				return slices.DeleteFunc(slices.Clone(rows), func(row *beadslib.Issue) bool {
+					return !slices.Contains(ids, row.ID) && (parent == "" || !strings.HasPrefix(row.ID, parent+"."))
+				})
+			}})
+			got, err := ReadEdgeVerdicts(store, "w")
+			if tc.undecided {
+				if err == nil || got != nil {
+					t.Errorf("verdicts = %+v, %v; want an error and none", got, err)
+				}
+				return
+			}
+			if want := map[string]EdgeVerdict{"s": tc.want}; err != nil || !maps.Equal(got, want) {
+				t.Errorf("verdicts = %+v, %v; want %+v", got, err, want)
+			}
+		})
+	}
+}
+
+// relationlessStore answers the relation read as a backend without one does.
+type relationlessStore struct {
+	*MemStore
+	err error
+}
+
+func (s relationlessStore) DepList(string, string) ([]Dep, error) { return nil, s.err }
+
+// The recorded edges are all of them, also one onto a bead of another store, and a read
+// that failed is no empty list.
+func TestReadRecordedEdgesLeavesNoneOut(t *testing.T) {
+	waiter := &beadslib.Issue{ID: "w-1", Status: beadslib.StatusOpen, Dependencies: []*beadslib.Dependency{
+		{IssueID: "w-1", DependsOnID: "other-9", Type: beadslib.DepBlocks}, {IssueID: "w-1", DependsOnID: "p-1", Type: beadslib.DepParentChild},
+	}}
+	want := []Dep{{IssueID: "w-1", DependsOnID: "other-9", Type: "blocks"}, {IssueID: "w-1", DependsOnID: "p-1", Type: "parent-child"}}
+	find := func(ids []string, _ string) []*beadslib.Issue {
+		if slices.Contains(ids, "w-1") {
+			return []*beadslib.Issue{waiter}
+		}
+		return nil
+	}
+	cut := errors.New("the read was cut off")
+	native := newNativeDoltStoreForTest(&edgeVerdictStorage{nativeDoltMemStorage: newNativeDoltMemStorage(), find: find})
+	bd := NewBdStore(t.TempDir(), func(_, _ string, args ...string) ([]byte, error) {
+		if args[0] != "list" {
+			return nil, errors.New("not expected: bd " + strings.Join(args, " "))
+		}
+		return edgeVerdictJSON(t, find(args, "")), nil
+	})
+	for _, tc := range []struct {
+		name  string
+		store Store
+		id    string
+		want  []Dep
+		err   error
+	}{
+		{"native", native, "w-1", want, nil},
+		{"native, without the bead", native, "w-2", nil, ErrNotFound},
+		{"cached", WorkStore{NewCachingStoreForTest(WorkStore{native}, nil)}, "w-1", want, nil},
+		{"bd", bd, "w-1", want, nil},
+		{"bd, without the bead", bd, "w-2", nil, ErrNotFound},
+		{"bd that fails", NewBdStore(t.TempDir(), func(_, _ string, _ ...string) ([]byte, error) { return nil, cut }), "w-1", nil, cut},
+		{"in memory", NewMemStoreFrom(1, []Bead{{ID: "w-1", Status: "open"}}, want), "w-1", want, nil},
+		{"a store that fails", relationlessStore{NewMemStore(), cut}, "w-1", nil, cut},
+		{"a store without the relation read", relationlessStore{NewMemStore(), errors.New(`operation "IssueRelations" not supported`)}, "w-1", nil, nil},
+	} {
+		if got, err := ReadRecordedEdges(tc.store, tc.id); !errors.Is(err, tc.err) || !slices.Equal(got, tc.want) {
+			t.Errorf("%s: edges = %+v, %v; want %+v, %v", tc.name, got, err, tc.want, tc.err)
+		}
 	}
 }
