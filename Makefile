@@ -688,14 +688,16 @@ GO_TEST_TIMEOUT ?=
 PARALLEL_REQUEST = CORE_SHARD_TOTAL=$(CORE_SHARD_TOTAL) LOCAL_TEST_JOBS=$(LOCAL_TEST_JOBS) CMD_GC_PROCESS_TOTAL=$(CMD_GC_PROCESS_TOTAL) GO_TEST_TIMEOUT=$(GO_TEST_TIMEOUT)
 
 ## test-fast-parallel: run the default fast suite with core packages and cmd/gc sharded locally
-test-fast-parallel:
+test-fast-parallel: check-test-fast-parallel
 	$(TEST_ENV) $(ICU_CHECK_ENV) TMPDIR="$${TMPDIR-}" GC_TEST_INNER_P="$${GC_TEST_INNER_P-}" LOCAL_TEST_LOG_DIR="$${LOCAL_TEST_LOG_DIR-}" GC_PUSH_GATE_NO_CAP="$${GC_PUSH_GATE_NO_CAP-}" PUSH_GATE_MAX_CONCURRENT="$${PUSH_GATE_MAX_CONCURRENT-}" PUSH_GATE_MAX_WAIT_SECONDS="$${PUSH_GATE_MAX_WAIT_SECONDS-}" PUSH_GATE_POLL_SECONDS="$${PUSH_GATE_POLL_SECONDS-}" $(PARALLEL_REQUEST) ./scripts/test-local-parallel fast
 
 # The request alone, the same for each of the four. GNUmakefile asks for it
-# before the goal waits.
+# before the goal waits, and each goal before its recipe. The runner reads it from
+# the environment, where Make puts what the caller set, as it is. So a recipe
+# gives a shell only what has passed here: numbers and a duration.
 .PHONY: check-test-fast-parallel check-test-cmd-gc-process-parallel check-test-integration-shards-parallel check-test-local-full-parallel
 check-test-fast-parallel:
-	@$(PARALLEL_REQUEST) ./scripts/test-local-parallel --check-only fast
+	@./scripts/test-local-parallel --check-only fast
 check-test-cmd-gc-process-parallel: check-test-fast-parallel
 check-test-integration-shards-parallel: check-test-fast-parallel
 check-test-local-full-parallel: check-test-fast-parallel
@@ -761,7 +763,7 @@ check-test-cover-cmdgc-shard:
 	@./scripts/test-go-test-shard --check-only ./cmd/gc $(CMD_GC_COVER_SHARD) $(CMD_GC_COVER_TOTAL)
 
 ## test-cmd-gc-process-parallel: run all cmd/gc process shards concurrently
-test-cmd-gc-process-parallel:
+test-cmd-gc-process-parallel: check-test-cmd-gc-process-parallel
 	LOCAL_TEST_JOBS=$(LOCAL_TEST_JOBS) CMD_GC_PROCESS_TOTAL=$(CMD_GC_PROCESS_TOTAL) ./scripts/test-local-parallel cmd-gc-process
 
 ## test-worker-core: run deterministic worker transcript and continuation conformance
@@ -939,11 +941,11 @@ test-integration-huma:
 test-integration-shards: test-integration-packages test-integration-review-formulas test-integration-bdstore test-integration-rest-smoke test-integration-rest-full
 
 ## test-integration-shards-parallel: run the CI integration shards concurrently
-test-integration-shards-parallel:
+test-integration-shards-parallel: check-test-integration-shards-parallel
 	LOCAL_TEST_JOBS=$(LOCAL_TEST_JOBS) ./scripts/test-local-parallel integration
 
 ## test-local-full-parallel: run fast unit, cmd/gc process, and integration shards concurrently
-test-local-full-parallel:
+test-local-full-parallel: check-test-local-full-parallel
 	CORE_SHARD_TOTAL=$(CORE_SHARD_TOTAL) LOCAL_TEST_JOBS=$(LOCAL_TEST_JOBS) CMD_GC_PROCESS_TOTAL=$(CMD_GC_PROCESS_TOTAL) ./scripts/test-local-parallel full
 
 ## test-integration-shards-cover: run the CI integration coverage shards sequentially
