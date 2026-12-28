@@ -28,6 +28,19 @@ const nudgeDraftPayloadOption = "@gc-nudge-draft-payload"
 // payload and retry owner are unchanged. Cleanup compares it atomically.
 const nudgeDraftGenerationOption = "@gc-nudge-draft-generation"
 
+// nudgeDraftSubmitOption marks a paste whose submit key went out: it holds the
+// paste's digest. The tmux command that sends the key writes it after the key,
+// and staging a fresh paste removes it. Without a retry receipt, an emptied
+// input line is read as a paste's submit only beside this mark
+// (recordLateNudgeSubmit): a paste that never got its Enter left the line some
+// other way. It is taken back when gc may have emptied a line it could not
+// read (forgetNudgeSubmit).
+const nudgeDraftSubmitOption = "@gc-nudge-draft-submit"
+
+// errNudgeDraftHookNotFirst reports an attachment hook that can no longer
+// invalidate provenance before a client's first key.
+var errNudgeDraftHookNotFirst = errors.New("draft ownership hook is not first")
+
 // nudgeDraftOwnershipHook invalidates provenance when a client attaches or switches sessions.
 // Invalidation runs before user hooks, which may block. Checking that ordering
 // on retry also detects another caller replacing or moving the clear.
@@ -52,7 +65,7 @@ func (t *Tmux) nudgeDraftOwnershipHook(session, target string, install bool) (st
 			continue
 		}
 		if !install {
-			return "", fmt.Errorf("draft ownership hook %q is not first", event)
+			return "", fmt.Errorf("%w: %q", errNudgeDraftHookNotFirst, event)
 		}
 		if strings.TrimSpace(hooks) == "" {
 			// A local array masks the inherited global array. Preserve its
@@ -90,7 +103,8 @@ func (t *Tmux) stageNudgeDraftProvenance(pane, message string, deliveryID ...str
 	if len(deliveryID) > 0 {
 		id = deliveryID[0]
 	}
-	if _, err := t.run("set-option", "-p", "-t", exactPaneTarget(pane), nudgeDraftGenerationOption, rand.Text()); err != nil {
+	if _, err := t.run("set-option", "-p", "-u", "-t", exactPaneTarget(pane), nudgeDraftSubmitOption, ";",
+		"set-option", "-p", "-t", exactPaneTarget(pane), nudgeDraftGenerationOption, rand.Text()); err != nil {
 		return err
 	}
 	if _, err := t.run("set-option", "-p", "-t", exactPaneTarget(pane), nudgeDraftIdentityOption,
@@ -235,7 +249,29 @@ func (t *Tmux) observeNudgeDraftRendering(ctx context.Context, target, message, 
 	if !observed || draft == "" {
 		return nudgeRendering{}, nil
 	}
-	collapsed := collapsedNudgeDraftMatches(draft, message) ||
+	var earlier []earlierPaste
+	if claude && !attachedStage {
+		if earlier, err = t.earlierNudgePastes(ctx, target); err != nil {
+			return nudgeRendering{}, err
+		}
+	}
+	_, together := showsOwnPastes(draft, payload, strings.TrimSpace(shape), earlier)
+	// A row that an earlier look of this wait has recorded.
+	together = together || (len(earlier) > 0 && parts[4] == runtime.NudgePayloadDigest(draft))
+	alone := len(earlier) > 0 && !together
+	if alone {
+		// An earlier paste shows before this one. Only a line that stays as it
+		// is can show this paste, and says then that the earlier ones are lost.
+		time.Sleep(earlierPasteGrace)
+		if content, err = t.runCtx(ctx, "capture-pane", "-p", "-e", "-J", "-t", exactPaneTarget(target), "-S", fmt.Sprintf("-%d", promptObservationLines)); err != nil {
+			return nudgeRendering{}, err
+		}
+		if reading = readNudgeComposer(content, prefix, claude); !reading.observed || reading.draft != draft {
+			return nudgeRendering{}, nil
+		}
+		lineReadEmpty = false // an earlier paste of gc can have put it there
+	}
+	collapsed := together || collapsedNudgeDraftMatches(draft, message) ||
 		(claude && lineReadEmpty && !attachedStage && claudeCollapsedPaste.MatchString(draft))
 	var clipped bool
 	if !collapsed {
@@ -250,14 +286,10 @@ func (t *Tmux) observeNudgeDraftRendering(ctx context.Context, target, message, 
 		// must never acquire a reusable rendering mark.
 		return nudgeRendering{draft: draft, clipped: clipped, hookPhase: hookPhase}, nil
 	}
-	if err := t.recordNudgeDraftRendering(ctx, target, payload, draft, parts, collapsed); err != nil {
+	if err := t.saveNudgeDraftShape(ctx, target, strings.TrimSpace(shape), payload, observedNudgeShape(parts, draft, collapsed && showsCollapsedPaste(draft)), alone); err != nil {
 		return nudgeRendering{}, err
 	}
 	return nudgeRendering{draft: draft, clipped: clipped, hookPhase: hookPhase}, nil
-}
-
-func (t *Tmux) recordNudgeDraftRendering(ctx context.Context, target, payload, draft string, parts []string, collapsed bool) error {
-	return t.saveNudgeDraftShape(ctx, target, strings.TrimSpace(strings.Join(parts, ":")), payload, observedNudgeShape(parts, draft, collapsed))
 }
 
 // observedNudgeShape fills a staged shape's rendering slots from the draft the
@@ -314,11 +346,18 @@ func lateInlineRenderingIs(draft string, newlines int, want string) bool {
 	return reads(1, newlines, rows[0])
 }
 
-func (t *Tmux) saveNudgeDraftShape(ctx context.Context, target, shape, payload, updated string) error {
+// saveNudgeDraftShape records the observed rendering of the current paste. alone
+// says that the line showed this paste and none of the earlier ones on record:
+// those are lost, and their list goes in the same command, so that no submit of
+// this rendering counts for them.
+func (t *Tmux) saveNudgeDraftShape(ctx context.Context, target, shape, payload, updated string, alone bool) error {
+	save := shellquote.Join([]string{"set-option", "-p", "-t", exactPaneTarget(target), nudgeDraftShapeOption, updated})
+	if alone {
+		save = shellquote.Join([]string{"set-option", "-p", "-t", exactPaneTarget(target), nudgeEarlierPastesOption, ""}) + " ; " + save
+	}
 	out, err := t.runCtx(ctx, "if-shell", "-F", "-t", exactPaneTarget(target),
 		fmt.Sprintf("#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},%s},#{==:#{session_attached},0}}}", nudgeDraftShapeOption, shape, nudgeDraftPayloadOption, payload),
-		shellquote.Join([]string{"set-option", "-p", "-t", exactPaneTarget(target), nudgeDraftShapeOption, updated}),
-		"display-message -p draft-ownership-changed")
+		save, "display-message -p draft-ownership-changed")
 	if err != nil {
 		return err
 	}
@@ -346,7 +385,7 @@ func (t *Tmux) recordResumedNudgeRendering(target, digest, draft string, clipped
 	if parts[4] == runtime.NudgePayloadDigest(draft) {
 		return nil
 	}
-	if err := t.recordNudgeDraftRendering(context.Background(), target, digest, draft, parts, false); err != nil {
+	if err := t.saveNudgeDraftShape(context.Background(), target, strings.TrimSpace(shape), digest, observedNudgeShape(parts, draft, false), false); err != nil {
 		return fmt.Errorf("%w: recording retry rendering: %w", ErrNudgeDraftDeferred, err)
 	}
 	return nil
@@ -378,9 +417,12 @@ func (t *Tmux) sendNudgeDraftSubmitSequence(target, message string, keys []strin
 // during the settle pause between two keys, and Enter on one picks its
 // highlighted option. A refused look is returned as it is, with no further key
 // sent.
+//
+// A leading Escape is left out while a turn runs (see submitKeysNow).
 func (t *Tmux) sendOwnedNudgeDraftSubmitSequence(target, digest string, keys []string, requireDetached bool, look func() error) (bool, error) {
 	condition := nudgeDraftDigestCondition(digest, requireDetached)
 	sent := false
+	keys = t.submitKeysNow(target, keys)
 	for i, key := range keys {
 		if i > 0 {
 			time.Sleep(nudgeSubmitKeySettle)
@@ -390,9 +432,14 @@ func (t *Tmux) sendOwnedNudgeDraftSubmitSequence(target, digest string, keys []s
 				return sent, err
 			}
 		}
-		out, err := t.run("if-shell", "-F", "-t", exactPaneTarget(target), condition,
-			shellquote.Join([]string{"send-keys", "-t", exactPaneTarget(target), key}),
-			"display-message -p draft-ownership-changed")
+		send := shellquote.Join([]string{"send-keys", "-t", exactPaneTarget(target), key})
+		if i == len(keys)-1 {
+			// The last key submits. Its mark follows it in the same tmux
+			// command, so gc cannot die between the two, and a key that the
+			// check or tmux refuses leaves no mark.
+			send += " ; " + shellquote.Join([]string{"set-option", "-p", "-t", exactPaneTarget(target), nudgeDraftSubmitOption, digest})
+		}
+		out, err := t.run("if-shell", "-F", "-t", exactPaneTarget(target), condition, send, "display-message -p draft-ownership-changed")
 		if err != nil {
 			return sent, err
 		}

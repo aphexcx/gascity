@@ -843,7 +843,7 @@ func cmdWaitSetStateResult(waitID, state string, stdout, stderr io.Writer) (wait
 				return result, 1
 			}
 		}
-		if err := clearSessionWaitHoldIfIdle(sessFront, w.SessionID); err != nil {
+		if _, err := clearSessionWaitHoldIfIdle(sessFront, w.SessionID); err != nil {
 			fmt.Fprintf(stderr, "gc wait: clearing session wait hold: %v\n", err) //nolint:errcheck
 			return result, 1
 		}
@@ -1255,7 +1255,7 @@ func prepareWaitWakeStateWithWaits(cityPath string, sessFront *sessionpkg.Store,
 				return nil, nil, err
 			}
 			waitCache.remove(wait.ID)
-			if err := clearSessionWaitHoldIfIdle(sessFront, sessionID); err != nil {
+			if _, err := clearSessionWaitHoldIfIdle(sessFront, sessionID); err != nil {
 				return nil, nil, err
 			}
 			continue
@@ -1276,7 +1276,7 @@ func prepareWaitWakeStateWithWaits(cityPath string, sessFront *sessionpkg.Store,
 					return nil, nil, err
 				}
 				waitCache.remove(wait.ID)
-				if err := clearSessionWaitHoldIfIdle(sessFront, sessionID); err != nil {
+				if _, err := clearSessionWaitHoldIfIdle(sessFront, sessionID); err != nil {
 					return nil, nil, err
 				}
 				continue
@@ -1285,13 +1285,13 @@ func prepareWaitWakeStateWithWaits(cityPath string, sessFront *sessionpkg.Store,
 		if state == waitStateReady {
 			// Wait-nudge shadow lookup rides the nudges class; the wait bead
 			// itself is session-class. Route each to its own store; identity today.
-			done, err := finalizeReadyWaitFromNudge(sessFront, nudges, wait, now, &nudgeState)
+			done, failed, err := finalizeReadyWaitFromNudge(sessFront, nudges, wait, now, &nudgeState)
 			if err != nil {
 				return nil, nil, err
 			}
 			if done {
 				waitCache.remove(wait.ID)
-				if err := clearSessionWaitHoldIfIdle(sessFront, sessionID); err != nil {
+				if err := clearFinalizedWaitHold(sessFront, wait, failed); err != nil {
 					return nil, nil, err
 				}
 				continue
@@ -1319,7 +1319,7 @@ func prepareWaitWakeStateWithWaits(cityPath string, sessFront *sessionpkg.Store,
 					return nil, nil, err
 				}
 				waitCache.remove(wait.ID)
-				if err := clearSessionWaitHoldIfIdle(sessFront, sessionID); err != nil {
+				if _, err := clearSessionWaitHoldIfIdle(sessFront, sessionID); err != nil {
 					return nil, nil, err
 				}
 				continue
@@ -1409,10 +1409,10 @@ func dispatchReadyWaitNudgesWithWaits(cityPath string, cfg *config.City, sessFro
 		if nudgeID == "" {
 			continue
 		}
-		if done, err := finalizeReadyWaitFromNudge(sessFront, nudges, wait, now, &nudgeState); err != nil {
+		if done, failed, err := finalizeReadyWaitFromNudge(sessFront, nudges, wait, now, &nudgeState); err != nil {
 			return err
 		} else if done {
-			if err := clearSessionWaitHoldIfIdle(sessFront, sessionID); err != nil {
+			if err := clearFinalizedWaitHold(sessFront, wait, failed); err != nil {
 				return err
 			}
 			continue
@@ -1492,38 +1492,58 @@ func cachedSessionCanReceiveWaitNudge(info sessionpkg.Info) bool {
 // finalizeReadyWaitFromNudge closes a ready wait once its shadow nudge reaches a
 // terminal state. sessFront is the session coordination-class front door for the
 // wait bead and cap-diagnostic stamp; nudges is the nudges-class store for the
-// shadow nudge lookup. Identity today (both wrap the same work store).
-func finalizeReadyWaitFromNudge(sessFront *sessionpkg.Store, nudges beads.NudgesStore, wait sessionpkg.WaitInfo, now time.Time, nudgeState *nudgeQueueState) (bool, error) {
+// shadow nudge lookup. Identity today (both wrap the same work store). failed
+// reports that the wait was failed because its nudge is dead, not closed because
+// it was delivered.
+func finalizeReadyWaitFromNudge(sessFront *sessionpkg.Store, nudges beads.NudgesStore, wait sessionpkg.WaitInfo, now time.Time, nudgeState *nudgeQueueState) (done, failed bool, err error) {
 	nudgeID := wait.NudgeID
 	if nudgeID == "" {
 		nudgeID = waitNudgeID(wait)
 	}
 	if nudgeID == "" {
-		return false, nil
+		return false, false, nil
 	}
 	if tombstone, ok := nudgeState.Tombstone(nudgeID); ok && tombstone.Source == "wait" && tombstone.SessionID == wait.SessionID &&
 		tombstone.Reference != nil && tombstone.Reference.Kind == "bead" && tombstone.Reference.ID == wait.ID {
-		return true, sessFront.FailWaitFromNudge(wait.ID, now, nudgeID, tombstone.TerminalReason, "")
+		return true, true, sessFront.FailWaitFromNudge(wait.ID, now, nudgeID, tombstone.TerminalReason, "")
+	}
+	// The queue knows of a delivery before the nudge's bead does.
+	if shadow, ok := nudgeState.DeliveredShadow(nudgeID); ok {
+		return true, false, sessFront.CloseWaitFromNudge(wait.ID, now, nudgeID, shadow.CommitBoundary)
 	}
 	nudge, ok, err := nudgeFrontDoor(nudges).FindIncludingTerminal(nudgeID)
 	if err != nil {
 		if beads.IsLookupLimitError(err) {
 			stampWaitLookupCapDiagnostic(sessFront, wait.SessionID, err, now, "ready-wait-finalize-nudge")
-			return false, nil
+			return false, false, nil
 		}
-		return false, err
+		return false, false, err
 	}
 	if !ok {
-		return false, err
+		return false, false, err
 	}
 	switch nudge.State {
-	case "injected", "accepted_for_injection":
-		return true, sessFront.CloseWaitFromNudge(wait.ID, now, nudgeID, nudge.CommitBoundary)
+	case "injected", "injected_unobserved", "accepted_for_injection":
+		return true, false, sessFront.CloseWaitFromNudge(wait.ID, now, nudgeID, nudge.CommitBoundary)
 	case "expired", "failed":
-		return true, sessFront.FailWaitFromNudge(wait.ID, now, nudgeID, nudge.TerminalReason, nudge.CommitBoundary)
+		return true, true, sessFront.FailWaitFromNudge(wait.ID, now, nudgeID, nudge.TerminalReason, nudge.CommitBoundary)
 	default:
-		return false, nil
+		return false, false, nil
 	}
+}
+
+// clearFinalizedWaitHold ends the hold of a wait that finalizeReadyWaitFromNudge
+// ended. No copy of the markers is kept, so when the wait failed a line says
+// which ones were cleared.
+func clearFinalizedWaitHold(sessFront *sessionpkg.Store, wait sessionpkg.WaitInfo, failed bool) error {
+	cleared, err := clearSessionWaitHoldIfIdle(sessFront, wait.SessionID)
+	if err != nil {
+		return err
+	}
+	if failed && len(cleared) > 0 && nudgeWarningWriter != nil {
+		fmt.Fprintf(nudgeWarningWriter, "gc wait: wait %q failed, its reminder is dead; %s\n", wait.ID, clearedHoldText(wait.SessionID, cleared)) //nolint:errcheck
+	}
+	return nil
 }
 
 func cancelWaitsForSession(sessFront *sessionpkg.Store, sessionID string) error {
@@ -1544,29 +1564,43 @@ func cancelWaitsForSession(sessFront *sessionpkg.Store, sessionID string) error 
 	return err
 }
 
-func clearSessionWaitHold(sessFront *sessionpkg.Store, sessionID string) error {
+// clearSessionWaitHold empties the session's wait-hold markers. cleared names
+// those that held a value when they were read just before the write.
+func clearSessionWaitHold(sessFront *sessionpkg.Store, sessionID string) (cleared []string, err error) {
 	if sessionID == "" {
-		return nil
+		return nil, nil
 	}
 	batch := map[string]string{
 		"wait_hold":    "",
 		"sleep_intent": "",
 	}
 	if sessFront != nil {
-		if markers, err := sessFront.PersistedMarkers(sessionID); err == nil && markers.SleepReason == string(sessionpkg.SleepReasonWaitHold) {
-			batch["sleep_reason"] = ""
+		if markers, err := sessFront.PersistedMarkers(sessionID); err == nil {
+			if markers.WaitHold != "" {
+				cleared = append(cleared, "wait_hold")
+			}
+			if markers.SleepIntent != "" {
+				cleared = append(cleared, "sleep_intent")
+			}
+			if markers.SleepReason == string(sessionpkg.SleepReasonWaitHold) {
+				batch["sleep_reason"] = ""
+				cleared = append(cleared, "sleep_reason")
+			}
 		}
 	}
-	return sessFront.ApplyPatch(sessionID, batch)
+	if err := sessFront.ApplyPatch(sessionID, batch); err != nil {
+		return nil, err
+	}
+	return cleared, nil
 }
 
-func clearSessionWaitHoldIfIdle(sessFront *sessionpkg.Store, sessionID string) error {
+func clearSessionWaitHoldIfIdle(sessFront *sessionpkg.Store, sessionID string) (cleared []string, err error) {
 	hasWaits, err := hasNonTerminalWaits(sessFront, sessionID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if hasWaits {
-		return nil
+		return nil, nil
 	}
 	return clearSessionWaitHold(sessFront, sessionID)
 }

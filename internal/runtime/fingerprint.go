@@ -22,6 +22,12 @@ type BreakdownV1 struct {
 	// OverlaySources records startup evidence for late-probed generated files.
 	// It is diagnostic metadata, not an input to the versioned core hash.
 	OverlaySources map[string]string `json:"overlay_sources,omitempty"`
+	// InstallAgentHooks records the hook installs that were selected at startup
+	// (HookInstallSelection). The core hash does not see the name of the session's
+	// own provider come or go among them. Like OverlaySources this is evidence and
+	// no input to the hash. An empty list says that none was selected, nil that the
+	// binary which wrote the breakdown did not record them.
+	InstallAgentHooks []string `json:"install_agent_hooks,omitzero"`
 }
 
 // BreakdownCopyEntry is the per-entry record for the CopyFiles slice in
@@ -515,11 +521,24 @@ func CoreFingerprintBreakdown(cfg Config) BreakdownV1 {
 		}
 	}
 	return BreakdownV1{
-		Version:        FingerprintVersion,
-		Fields:         fields,
-		CopyFiles:      copyEntries,
-		OverlaySources: OverlaySourceHashes(cfg),
+		Version:           FingerprintVersion,
+		Fields:            fields,
+		CopyFiles:         copyEntries,
+		OverlaySources:    OverlaySourceHashes(cfg),
+		InstallAgentHooks: HookInstallSelection(cfg),
 	}
+}
+
+// HookInstallSelection returns the hook installs cfg selects, each name once and
+// in sorted order. It is never nil, so that a breakdown without any can be told
+// from one that does not record them.
+func HookInstallSelection(cfg Config) []string {
+	selection := []string{}
+	for _, name := range cfg.InstallAgentHooks {
+		selection = appendOverlayProviderName(selection, name)
+	}
+	sort.Strings(selection)
+	return selection
 }
 
 // CoreFingerprintDriftFields returns sorted core fingerprint field names whose

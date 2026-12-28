@@ -304,6 +304,8 @@ func TestNudgeDeliveryPreservesUncertainDraft(t *testing.T) {
 						return "%0", nil
 					case slices.Contains(args, "show-hooks"):
 						return args[len(args)-1] + `[0] set-option -p -t "%0" @gc-nudge-draft-payload ''`, nil
+					case slices.Contains(args, "display-message") && strings.Contains(args[len(args)-1], "#{pane_title}"):
+						return strings.ReplaceAll(args[len(args)-1], "#{pane_title}", ""), nil
 					case slices.Contains(args, "display-message") && slices.Contains(args, "#{pane_width}"):
 						return "80", nil
 					case slices.Contains(args, "display-message") && slices.Contains(args, "#{session_attached}"):
@@ -317,7 +319,7 @@ func TestNudgeDeliveryPreservesUncertainDraft(t *testing.T) {
 						if lost {
 							return "draft-ownership-changed", nil
 						}
-						if strings.HasSuffix(args[len(args)-2], " Enter") {
+						if sentKey(args[len(args)-2], "Enter") {
 							submits++
 						}
 					}
@@ -483,6 +485,8 @@ func TestNudgeDeliveryRetriesPreservedDraftWithoutRepaste(t *testing.T) {
 						return "%0", nil
 					case slices.Contains(args, "display-message") && slices.Contains(args, "#{session_attached}"):
 						return "0", nil
+					case slices.Contains(args, "display-message") && strings.Contains(args[len(args)-1], "#{pane_title}"):
+						return strings.ReplaceAll(args[len(args)-1], "#{pane_title}", ""), nil
 					case slices.Contains(args, "show-hooks"):
 						return args[len(args)-1] + `[0] set-option -p -t "%0" @gc-nudge-draft-payload ''`, nil
 					case slices.Contains(args, "show-options") && slices.Contains(args, nudgeDraftPayloadOption):
@@ -491,7 +495,7 @@ func TestNudgeDeliveryRetriesPreservedDraftWithoutRepaste(t *testing.T) {
 						stored = args[len(args)-1]
 					case slices.Contains(args, "if-shell") && strings.Contains(args[len(args)-1], "set-option "):
 						stored = runtime.NudgePayloadDigest(message)
-					case (slices.Contains(args, "send-keys") && slices.Contains(args, "Enter")) || (slices.Contains(args, "if-shell") && strings.HasPrefix(args[len(args)-2], "send-keys ") && strings.HasSuffix(args[len(args)-2], " Enter")):
+					case (slices.Contains(args, "send-keys") && slices.Contains(args, "Enter")) || (slices.Contains(args, "if-shell") && sentKey(args[len(args)-2], "Enter")):
 						if accept {
 							history = append(history, draft)
 							draft, busy = "", true
@@ -935,7 +939,7 @@ func TestNudgeKeepsUnconfirmedSubmitErrorForRetryingCallers(t *testing.T) {
 func claudeEnterRefusedExecutor(message string) *fakeExecutor {
 	pane := claudeNeverBusyExecutor(message)
 	return &fakeExecutor{fn: func(args []string) (string, error) {
-		if slices.Contains(args, "if-shell") && strings.HasPrefix(args[len(args)-2], "send-keys ") && strings.HasSuffix(args[len(args)-2], " Enter") {
+		if slices.Contains(args, "if-shell") && sentKey(args[len(args)-2], "Enter") {
 			return "", errors.New("no current client")
 		}
 		return pane.fn(args)

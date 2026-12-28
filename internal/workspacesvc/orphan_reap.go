@@ -118,7 +118,7 @@ func (id orphanIdentity) parentIsSubreaper(ppid int) bool {
 // hard exits that match the service instance's identity. Best-effort: scan
 // or signal failures are logged and never block the spawn; on hosts without
 // /proc the sweep is a no-op.
-func reapOrphanedServiceProcesses(id orphanIdentity) {
+func reapOrphanedServiceProcesses(logger *log.Logger, id orphanIdentity) {
 	// The sweeper runs under the same subreaper that adopts this supervisor's
 	// orphans, so detect it from the sweeper's own ancestry. On a plain-init
 	// host this stays 0 and matchesLive keeps the strict ppid==1 rule.
@@ -127,8 +127,8 @@ func reapOrphanedServiceProcesses(id orphanIdentity) {
 	if len(pids) == 0 {
 		return
 	}
-	log.Printf("workspacesvc: terminating %d orphaned process(es) for service %q: %v", len(pids), id.serviceName, pids)
-	terminateOrphanedProcesses(id, pids)
+	logger.Printf("workspacesvc: terminating %d orphaned process(es) for service %q: %v", len(pids), id.serviceName, pids)
+	terminateOrphanedProcesses(logger, id, pids)
 }
 
 // detectUserSubreaperPID returns the pid of the `systemd --user` manager that
@@ -191,9 +191,9 @@ func findOrphanedServiceProcessesFrom(self int, id orphanIdentity) []int {
 // then SIGKILLs stragglers. The full identity is re-verified on every wait
 // pass and once more immediately before SIGKILL, so a pid recycled after
 // SIGTERM is dropped rather than SIGKILLed.
-func terminateOrphanedProcesses(id orphanIdentity, pids []int) {
+func terminateOrphanedProcesses(logger *log.Logger, id orphanIdentity, pids []int) {
 	for _, pid := range pids {
-		signalProcessOrGroup(pid, syscall.SIGTERM)
+		signalProcessOrGroup(logger, pid, syscall.SIGTERM)
 	}
 	remaining := pids
 	deadline := time.Now().Add(orphanReapTermWait)
@@ -208,18 +208,18 @@ func terminateOrphanedProcesses(id orphanIdentity, pids []int) {
 	if len(remaining) == 0 {
 		return
 	}
-	log.Printf("workspacesvc: SIGKILL %d orphaned straggler(s) for service %q: %v", len(remaining), id.serviceName, remaining)
+	logger.Printf("workspacesvc: SIGKILL %d orphaned straggler(s) for service %q: %v", len(remaining), id.serviceName, remaining)
 	for _, pid := range remaining {
-		signalProcessOrGroup(pid, syscall.SIGKILL)
+		signalProcessOrGroup(logger, pid, syscall.SIGKILL)
 	}
 }
 
 // signalProcessOrGroup signals the process group led by pid, falling back
 // to the process itself when pid is not a group leader. Unsafe targets are
 // refused outright.
-func signalProcessOrGroup(pid int, sig syscall.Signal) {
+func signalProcessOrGroup(logger *log.Logger, pid int, sig syscall.Signal) {
 	if unsafeSignalTarget(pid) {
-		log.Printf("workspacesvc: refusing to signal unsafe orphan-reap target pid %d", pid)
+		logger.Printf("workspacesvc: refusing to signal unsafe orphan-reap target pid %d", pid)
 		return
 	}
 	if err := syscall.Kill(-pid, sig); err == nil {

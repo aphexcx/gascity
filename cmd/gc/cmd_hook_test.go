@@ -31,6 +31,12 @@ func setHookRunExecutableForTest(t *testing.T) func() {
 	return restore
 }
 
+// hookTimeoutLine is what gc hook run prints when the gc command ran out of time.
+func hookTimeoutLine(command, timeout string) string {
+	return "gc hook run: gc " + command + " ran out of time after " + timeout +
+		" and its output was dropped; mail or work may be waiting\n"
+}
+
 func TestNewHookCmdUsesRoutedWorkHelp(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	cmd := newHookCmd(&stdout, &stderr)
@@ -1452,8 +1458,74 @@ func TestHookRunOptionalPackTimeout(t *testing.T) {
 	cmd.SetIn(strings.NewReader(""))
 	cmd.SetArgs([]string{"run", "--timeout", "1ns", "--timeout-exit-code", "0", "--optional-pack", "--", "missing", "hello"})
 	if err := cmd.Execute(); err != nil || stdout.Len() != 0 || !strings.Contains(stderr.String(), "timed out after 1ns") {
-		t.Fatalf("optional hook timeout: err=%v stdout=%q stderr=%q", err, stdout.String(), stderr.String())
+		t.Fatalf("optional hook timeout: err=%v stdout=%q stderr=%q, want nothing for the model: nobody looked for the command", err, stdout.String(), stderr.String())
 	}
+}
+
+// A model must not be told of a command that its city does not have. gc hook run
+// names an optional command that ran out of time only when its child has found it.
+func TestHookRunOptionalPackTimeoutNamesOnlyAFoundCommand(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not available")
+	}
+	previousExe, previousContext := hookRunExecutable, hookRunContext
+	t.Cleanup(func() { hookRunExecutable, hookRunContext = previousExe, previousContext })
+	// timeOut runs args as the child exe. Its time ends when the child has
+	// written the file running.
+	timeOut := func(t *testing.T, exe, running string, optional bool, args ...string) string {
+		t.Helper()
+		hookRunExecutable = func() (string, error) { return exe, nil }
+		hookRunContext = func(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+			return newMarkerTimeoutContext(parent, running, timeout)
+		}
+		var stdout, stderr bytes.Buffer
+		code := cmdHookRun(args, hookRunOptions{Timeout: time.Minute, OptionalPack: optional}, nil, &stdout, &stderr)
+		if _, err := os.Stat(running); err != nil {
+			t.Fatalf("the child never got to its end: %v; stderr=%s", err, stderr.String())
+		}
+		if code != 0 || !strings.Contains(stderr.String(), "timed out after 1m0s") {
+			t.Fatalf("exit %d stderr %q, want exit 0 and the time-out", code, stderr.String())
+		}
+		return stdout.String()
+	}
+
+	const found = `printf %s "$GC_HOOK_OPTIONAL_PACK"; `
+	for _, tc := range []struct {
+		name, script    string
+		optional, named bool
+	}{
+		{"still looking", "printf half", true, false},
+		{"found, no output yet", found + ":", true, true},
+		{"found, output cut off", found + "printf half", true, true},
+		{"not optional", "printf half", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			running := filepath.Join(t.TempDir(), "running")
+			script := tc.script + "; : > '" + running + "'; sleep 60"
+			want := ""
+			if tc.named {
+				want = hookTimeoutLine("-c "+script, "1m0s")
+			}
+			if got := timeOut(t, "sh", running, tc.optional, "-c", script); got != want {
+				t.Fatalf("stdout = %q, want %q", got, want)
+			}
+		})
+	}
+
+	// The real child reports a pack command before it runs it.
+	t.Run("real child", func(t *testing.T) {
+		city := setupPackExitCity(t)
+		running := filepath.Join(city, "running")
+		script := "#!/bin/sh\nprintf half\n: > '" + running + "'\nexec sleep 60\n"
+		if err := os.WriteFile(filepath.Join(city, "commands", "hello", "run.sh"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		args := []string{"--city", city, "backstage", "hello"}
+		want := hookTimeoutLine(strings.Join(args, " "), "1m0s")
+		if got := timeOut(t, reexecGCTestBinaryForTests(t), running, true, args...); got != want {
+			t.Fatalf("stdout = %q, want %q", got, want)
+		}
+	})
 }
 
 func TestHookRunTimesOutAndFailsOpenWhenConfigured(t *testing.T) {
@@ -1475,8 +1547,8 @@ func TestHookRunTimesOutAndFailsOpenWhenConfigured(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("cmdHookRun timeout took %s, want bounded below provider hook timeout", elapsed)
 	}
-	if stdout.Len() != 0 {
-		t.Fatalf("stdout = %q, want empty", stdout.String())
+	if want := hookTimeoutLine("-c sleep 10", "50ms"); stdout.String() != want {
+		t.Fatalf("stdout = %q, want %q", stdout.String(), want)
 	}
 	if !strings.Contains(stderr.String(), "timed out after 50ms") {
 		t.Fatalf("stderr = %q, want timeout diagnostic", stderr.String())
@@ -1532,7 +1604,7 @@ func TestHookRunForwardsStdinToChild(t *testing.T) {
 // TestHookRunDiscardsPartialStdoutOnTimeout guards the fail-open contract: a
 // child that prints partial injectable output and then wedges past the timeout
 // must not leak that partial output to the provider. The wrapper buffers child
-// stdout and discards it when the deadline fires.
+// stdout, discards it when the deadline fires, and says so.
 func TestHookRunDiscardsPartialStdoutOnTimeout(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {
 		t.Skip("sh not available")
@@ -1548,8 +1620,8 @@ func TestHookRunDiscardsPartialStdoutOnTimeout(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("cmdHookRun timeout code = %d, want fail-open 0; stderr=%s", code, stderr.String())
 	}
-	if stdout.Len() != 0 {
-		t.Fatalf("partial stdout leaked on timeout: stdout = %q, want empty", stdout.String())
+	if want := hookTimeoutLine("-c printf partial; sleep 10", "50ms"); stdout.String() != want {
+		t.Fatalf("stdout = %q, want only %q", stdout.String(), want)
 	}
 	if !strings.Contains(stderr.String(), "timed out after 50ms") {
 		t.Fatalf("stderr = %q, want timeout diagnostic", stderr.String())

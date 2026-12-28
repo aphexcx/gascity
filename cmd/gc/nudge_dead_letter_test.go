@@ -370,7 +370,7 @@ func TestNudgeReplayRefusesFinalizedSource(t *testing.T) {
 				t.Fatalf("dead-letter transition: dead=%d err=%v", len(state.Dead), err)
 			}
 			if source == "wait" {
-				if done, err := finalizeReadyWaitFromNudge(sessFront, nudges, wait, now, &state); err != nil || !done {
+				if done, _, err := finalizeReadyWaitFromNudge(sessFront, nudges, wait, now, &state); err != nil || !done {
 					t.Fatalf("finalize wait: done=%t err=%v", done, err)
 				}
 				if updated, err := sessFront.GetWait(wait.ID); err != nil || updated.State != waitStateFailed {
@@ -604,7 +604,7 @@ func TestNudgeDeadLetterExpiredDropRepairsWaitBeforePruning(t *testing.T) {
 				t.Fatalf("repaired receipt not pruned: state=%+v err=%v", state, err)
 			}
 			sessFront := cliSessionFrontDoor(store, nil, dir)
-			done, err := finalizeReadyWaitFromNudge(sessFront, nudges, wait, later, &state)
+			done, _, err := finalizeReadyWaitFromNudge(sessFront, nudges, wait, later, &state)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -697,7 +697,7 @@ func TestNudgeDeadLetterCapWaitDispatchBeforeRepair(t *testing.T) {
 	if err != nil || len(state.Dead) != 0 {
 		t.Fatalf("cap did not persist payload deletion: state=%+v err=%v", state, err)
 	}
-	if len(state.Tombstones) != 1 || !state.Tombstones[0].RepairPending || !state.Tombstones[0].DeletedAt.Equal(capTime) || !nudgeQueueNeedsStore(&state, capTime) {
+	if len(state.Tombstones) != 1 || !state.Tombstones[0].RepairPending || !state.Tombstones[0].DeletedAt.Equal(capTime) || !nudgeShadowsOwed(&state) {
 		t.Fatalf("pending repair not persisted or maintenance would skip it: %+v", state)
 	}
 	if !queuedNudgeExists(&state, waitNudgeID(wait)) {
@@ -764,7 +764,7 @@ func TestNudgeDeadLetterCapWaitDispatchBeforeRepair(t *testing.T) {
 		t.Fatalf("receipt expired before one hour from repair: %+v", state)
 	}
 	state = maintain(recoveredAt.Add(nudgequeue.DispositionRetention))
-	if len(state.Tombstones) != 0 || nudgeQueueNeedsStore(&state, recoveredAt.Add(nudgequeue.DispositionRetention)) {
+	if len(state.Tombstones) != 0 || nudgeShadowsOwed(&state) {
 		t.Fatalf("repaired receipt retained after its hour: %+v", state)
 	}
 	if strings.Count(warnings.String(), "retention cap") != 1 || mailCalls != 0 {
@@ -1389,4 +1389,335 @@ func TestSettledDeadLetterShadowIsReadOnce(t *testing.T) {
 	if len(state.Dead) != 0 || len(state.Tombstones) != 1 || state.Tombstones[0].ID != "unread" {
 		t.Fatalf("at the cap: dead=%+v tombstones=%+v, want one repair kept", state.Dead, state.Tombstones)
 	}
+}
+
+// deadWaitReminder is a session held by one wait whose reminder nobody took.
+type deadWaitReminder struct {
+	dir       string
+	store     *failingTerminalNudgeStore
+	nudges    beads.NudgesStore
+	sessFront *session.Store
+	wait      session.WaitInfo
+	id        string
+	clk       *clock.Fake
+	warnings  bytes.Buffer
+}
+
+func newDeadWaitReminder(t *testing.T, waitState string, markers map[string]string) *deadWaitReminder {
+	t.Helper()
+	store := &failingTerminalNudgeStore{MemStore: beads.NewMemStore()}
+	r := &deadWaitReminder{
+		dir: t.TempDir(), store: store, nudges: beads.NudgesStore{Store: store},
+		clk: &clock.Fake{Time: time.Date(2026, 3, 2, 4, 5, 6, 0, time.UTC)},
+	}
+	r.sessFront = cliSessionFrontDoor(store, nil, r.dir)
+	oldWriter, oldNotify, oldLoss, oldOpen := nudgeWarningWriter, nudgeDeadLetterNotify, nudgeDeadLetterLossNotify, openNudgeWorkStore
+	t.Cleanup(func() {
+		nudgeWarningWriter, nudgeDeadLetterNotify, nudgeDeadLetterLossNotify, openNudgeWorkStore = oldWriter, oldNotify, oldLoss, oldOpen
+	})
+	noMail := func(string, queuedNudge, io.Writer) error { return nil }
+	nudgeWarningWriter, nudgeDeadLetterNotify, nudgeDeadLetterLossNotify = &r.warnings, noMail, noMail
+	openNudgeWorkStore = func(string, string) (beads.Store, error) { return store, nil }
+
+	metadata := map[string]string{"session_name": "worker", "agent_name": "worker", "continuation_epoch": "1", "state": "awake"}
+	for key, value := range markers {
+		metadata[key] = value
+	}
+	owner, err := store.Create(beads.Bead{Type: sessionBeadType, Labels: []string{sessionBeadLabel}, Metadata: metadata})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.wait = r.addWait(t, owner.ID, waitState)
+	r.id = waitNudgeID(r.wait)
+	item := newQueuedNudgeWithOptions("worker", "the wait is over", "wait", r.clk.Now(), queuedNudgeOptions{
+		ID: r.id, SessionID: owner.ID, ContinuationEpoch: "1", Reference: &nudgeReference{Kind: "bead", ID: r.wait.ID},
+	})
+	if err := enqueueQueuedNudgeWithStoreAndClock(r.dir, r.nudges, item, r.clk); err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func (r *deadWaitReminder) addWait(t *testing.T, sessionID, state string) session.WaitInfo {
+	t.Helper()
+	b, err := r.store.Create(beads.Bead{
+		Type: waitBeadType, Labels: []string{waitBeadLabel, "session:" + sessionID},
+		Metadata: map[string]string{
+			"session_id": sessionID, "session_name": "worker", "state": state, "registered_epoch": "1", "delivery_attempt": "1",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return session.WaitInfoFromBead(b)
+}
+
+// tidy is the queue's own pass, which asks no store.
+func (r *deadWaitReminder) tidy(t *testing.T) {
+	t.Helper()
+	if err := withNudgeQueueState(r.dir, func(state *nudgeQueueState) error {
+		return tidyNudgeQueue(r.dir, state, r.clk.Now(), r.clk.Now().Add(nudgeEnqueueMaintenanceBudget), r.clk)
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (r *deadWaitReminder) repair() error {
+	return repairNudgeShadows(r.dir, func() *nudgequeue.Store { return nudgeFrontDoor(r.nudges) }, r.clk.Now(), r.clk)
+}
+
+// loseRecord lets the reminder expire, leaves it to no repair for seven days and
+// deletes its record: what is left of it is a tombstone.
+func (r *deadWaitReminder) loseRecord(t *testing.T) {
+	t.Helper()
+	r.clk.Advance(defaultQueuedNudgeTTL)
+	r.tidy(t)
+	r.clk.Advance(nudgequeue.DeadLetterRetention)
+	r.tidy(t)
+	state, err := nudgequeue.LoadState(r.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tombstone, ok := state.Tombstone(r.id)
+	if !ok || !tombstone.RepairPending {
+		t.Fatalf("the reminder left no tombstone to repair: %+v", state)
+	}
+	if err := r.store.Delete(tombstone.BeadID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// expireWithRecord lets the reminder expire and the repair close its record.
+func (r *deadWaitReminder) expireWithRecord(t *testing.T) {
+	t.Helper()
+	r.clk.Advance(defaultQueuedNudgeTTL)
+	r.tidy(t)
+	if err := r.repair(); err != nil {
+		t.Fatal(err)
+	}
+	shadow, found, err := nudgeFrontDoor(r.nudges).FindIncludingTerminal(r.id)
+	if err != nil || !found || shadow.State != "expired" || shadow.Open {
+		t.Fatalf("the repair did not close the reminder's record: %+v found=%t err=%v", shadow, found, err)
+	}
+}
+
+// expireWithoutRecordID is expireWithRecord for a reminder whose queue entry
+// names no record.
+func (r *deadWaitReminder) expireWithoutRecordID(t *testing.T) {
+	t.Helper()
+	if err := nudgequeue.WithState(r.dir, func(state *nudgeQueueState) error {
+		state.Pending[0].BeadID = ""
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r.expireWithRecord(t)
+}
+
+func (r *deadWaitReminder) prepareWaits() error {
+	_, err := prepareWaitWakeStateWithSnapshot(r.dir, r.sessFront, r.store, r.nudges, r.clk.Now(), nil)
+	return err
+}
+
+func (r *deadWaitReminder) dispatchWaits() error {
+	return dispatchReadyWaitNudgesWithSnapshot(r.dir, nil, r.sessFront, r.nudges, r.clk.Now(), nil)
+}
+
+// lines returns what pass wrote on the warning output, one entry for each line.
+func (r *deadWaitReminder) lines(t *testing.T, pass func() error) []string {
+	t.Helper()
+	r.warnings.Reset()
+	if err := pass(); err != nil {
+		t.Fatal(err)
+	}
+	return slices.Collect(strings.Lines(r.warnings.String()))
+}
+
+func (r *deadWaitReminder) requireEnd(t *testing.T, wantMarkers map[string]string) {
+	t.Helper()
+	wait, err := r.store.Get(r.wait.ID)
+	if err != nil || wait.Status != "closed" || wait.Metadata["state"] != waitStateFailed ||
+		wait.Metadata["nudge_id"] != r.id || wait.Metadata["last_error"] != "expired" {
+		t.Errorf("wait: status %q, metadata %v (%v); want it failed by its reminder", wait.Status, wait.Metadata, err)
+	}
+	owner, err := r.store.Get(r.wait.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"wait_hold", "sleep_intent", "sleep_reason"} {
+		if got := owner.Metadata[key]; got != wantMarkers[key] {
+			t.Errorf("session's %s = %q, want %q", key, got, wantMarkers[key])
+		}
+	}
+}
+
+func heldByWait() map[string]string {
+	return map[string]string{"wait_hold": "true", "sleep_intent": "wait-hold", "sleep_reason": "wait-hold"}
+}
+
+// The repair of a tombstone ends the hold of the wait it belongs to. No copy of
+// the markers is kept, so its line is what says whose they were.
+func TestNudgeTombstoneRepairNamesTheHoldItCleared(t *testing.T) {
+	operatorHold := map[string]string{"wait_hold": "true", "sleep_intent": "user-hold", "sleep_reason": "wait-hold"}
+	for _, tc := range []struct {
+		name        string
+		waitState   string
+		markers     map[string]string
+		anotherWait bool
+		wantReason  string
+		wantCleared string
+		wantMarkers map[string]string
+	}{
+		{name: "ended wait", waitState: waitStateFailed, markers: heldByWait(), wantReason: "terminal wait reference", wantCleared: ": cleared wait_hold, sleep_intent, sleep_reason"},
+		{name: "open wait at the ceiling", waitState: waitStatePending, markers: heldByWait(), wantReason: "seven-day missing-shadow ceiling; wait finalized", wantCleared: ": cleared wait_hold, sleep_intent, sleep_reason"},
+		{name: "ended wait, another open", waitState: waitStateFailed, markers: heldByWait(), anotherWait: true, wantReason: "terminal wait reference", wantMarkers: heldByWait()},
+		{name: "open wait at the ceiling, another open", waitState: waitStatePending, markers: heldByWait(), anotherWait: true, wantReason: "seven-day missing-shadow ceiling; wait finalized", wantMarkers: heldByWait()},
+		{name: "ended wait, another's sleep marker", waitState: waitStateFailed, markers: operatorHold, wantReason: "terminal wait reference", wantCleared: ": cleared wait_hold, sleep_reason", wantMarkers: map[string]string{"sleep_intent": "user-hold"}},
+		{name: "ended wait, no markers", waitState: waitStateFailed, wantReason: "terminal wait reference"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newDeadWaitReminder(t, waitStatePending, tc.markers)
+			if tc.anotherWait {
+				r.addWait(t, r.wait.SessionID, waitStatePending)
+			}
+			if tc.waitState == waitStateFailed {
+				if err := r.sessFront.FailWaitFromNudge(r.wait.ID, r.clk.Now(), r.id, "expired", ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r.loseRecord(t)
+			if tc.waitState == waitStatePending {
+				if early := r.lines(t, r.repair); len(early) != 0 {
+					t.Errorf("lines before the ceiling: %q", early)
+				}
+				r.clk.Advance(nudgequeue.DeadLetterRetention)
+			}
+			got := r.lines(t, r.repair)
+			want := fmt.Sprintf("gc nudge: tombstone %q repaired: %s; session %q%s\n", r.id, tc.wantReason, r.wait.SessionID, tc.wantCleared)
+			if len(got) != 1 || got[0] != want {
+				t.Errorf("lines of the repair:\n got %q\nwant %q", got, want)
+			}
+			r.requireEnd(t, tc.wantMarkers)
+		})
+	}
+}
+
+// A clear the store refused is not told as done; the pass that does it tells it.
+func TestNudgeTombstoneRepairTellsNoHoldItCouldNotClear(t *testing.T) {
+	r := newDeadWaitReminder(t, waitStatePending, heldByWait())
+	r.loseRecord(t)
+	r.clk.Advance(nudgequeue.DeadLetterRetention)
+	r.store.failID = r.wait.SessionID
+	if got := r.lines(t, r.repair); len(got) != 1 || !strings.Contains(got[0], "retaining terminal intent") || strings.Contains(got[0], "cleared") {
+		t.Errorf("lines of the refused clear: %q", got)
+	}
+	r.requireEnd(t, heldByWait())
+	r.store.failID = ""
+	want := fmt.Sprintf("gc nudge: tombstone %q repaired: terminal wait reference; session %q: cleared wait_hold, sleep_intent, sleep_reason\n", r.id, r.wait.SessionID)
+	if got := r.lines(t, r.repair); len(got) != 1 || got[0] != want {
+		t.Errorf("lines of the next repair:\n got %q\nwant %q", got, want)
+	}
+	r.requireEnd(t, nil)
+}
+
+// The wait loop fails a ready wait whose reminder is dead and ends its hold. The
+// line is the only trace: a reminder with a record leaves no tombstone.
+func TestDeadReminderFailsItsWaitAndNamesTheHoldItCleared(t *testing.T) {
+	kills := []struct {
+		name string
+		kill func(*deadWaitReminder, *testing.T)
+	}{
+		{"tombstone", (*deadWaitReminder).loseRecord},
+		{"queued without a record id", (*deadWaitReminder).expireWithoutRecordID},
+		{"with its record", (*deadWaitReminder).expireWithRecord},
+	}
+	loops := []struct {
+		name string
+		pass func(*deadWaitReminder) error
+	}{
+		{"prepare", (*deadWaitReminder).prepareWaits},
+		{"dispatch", (*deadWaitReminder).dispatchWaits},
+	}
+	for _, tc := range []struct {
+		name        string
+		markers     map[string]string
+		anotherWait bool
+		wantCleared string
+		wantMarkers map[string]string
+	}{
+		{name: "held", markers: heldByWait(), wantCleared: "wait_hold, sleep_intent, sleep_reason"},
+		{name: "another wait open", markers: heldByWait(), anotherWait: true, wantMarkers: heldByWait()},
+		{name: "no markers"},
+		{name: "operator's sleep marker", markers: map[string]string{"wait_hold": "true", "sleep_intent": "user-hold"}, wantCleared: "wait_hold, sleep_intent"},
+		{name: "asleep for another reason", markers: map[string]string{"wait_hold": "true", "sleep_reason": "idle-timeout"}, wantCleared: "wait_hold", wantMarkers: map[string]string{"sleep_reason": "idle-timeout"}},
+	} {
+		for _, kill := range kills {
+			for _, loop := range loops {
+				t.Run(tc.name+"/"+kill.name+"/"+loop.name, func(t *testing.T) {
+					r := newDeadWaitReminder(t, waitStateReady, tc.markers)
+					if tc.anotherWait {
+						r.addWait(t, r.wait.SessionID, waitStatePending)
+					}
+					kill.kill(r, t)
+					var want []string
+					if tc.wantCleared != "" {
+						want = []string{fmt.Sprintf("gc wait: wait %q failed, its reminder is dead; session %q: cleared %s\n", r.wait.ID, r.wait.SessionID, tc.wantCleared)}
+					}
+					if got := r.lines(t, func() error { return loop.pass(r) }); !slices.Equal(got, want) {
+						t.Errorf("lines of the wait loop:\n got %q\nwant %q", got, want)
+					}
+					r.requireEnd(t, tc.wantMarkers)
+					if again := r.lines(t, func() error { return loop.pass(r) }); len(again) != 0 {
+						t.Errorf("the next pass wrote %q", again)
+					}
+				})
+			}
+		}
+	}
+}
+
+// Only a dead reminder has a line: a delivered one ends its wait and the hold as
+// ordered, and a clear the store refused did not happen.
+func TestWaitLoopTellsNoOtherHold(t *testing.T) {
+	for name, deliver := range map[string]func(*deadWaitReminder) error{
+		"delivered by its record": func(r *deadWaitReminder) error {
+			return nudgeFrontDoor(r.nudges).Terminalize(queuedNudge{ID: r.id}, "injected", "", "", r.clk.Now())
+		},
+		"delivered by the queue": func(r *deadWaitReminder) error {
+			return nudgequeue.WithState(r.dir, func(state *nudgeQueueState) error {
+				state.OweDeliveredShadows([]nudgequeue.DeliveredShadow{{ID: r.id, Outcome: "injected", DeliveredAt: r.clk.Now()}})
+				return nil
+			})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newDeadWaitReminder(t, waitStateReady, heldByWait())
+			if err := deliver(r); err != nil {
+				t.Fatal(err)
+			}
+			if got := r.lines(t, r.prepareWaits); len(got) != 0 {
+				t.Errorf("lines for a delivered reminder: %q", got)
+			}
+			if wait, err := r.sessFront.GetWait(r.wait.ID); err != nil || wait.State != waitStateClosed {
+				t.Errorf("the delivered reminder left its wait %q (%v)", wait.State, err)
+			}
+			owner, err := r.store.Get(r.wait.SessionID)
+			if err != nil || owner.Metadata["wait_hold"] != "" {
+				t.Errorf("the delivered reminder left the session held: %v (%v)", owner.Metadata, err)
+			}
+		})
+	}
+	t.Run("clear refused", func(t *testing.T) {
+		r := newDeadWaitReminder(t, waitStateReady, heldByWait())
+		r.expireWithRecord(t)
+		r.store.failID = r.wait.SessionID
+		r.warnings.Reset()
+		if err := r.prepareWaits(); err == nil {
+			t.Error("the refused clear was not returned")
+		}
+		if r.warnings.Len() != 0 {
+			t.Errorf("lines for a clear that failed: %q", r.warnings.String())
+		}
+		r.requireEnd(t, heldByWait())
+	})
 }

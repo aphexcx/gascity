@@ -377,6 +377,13 @@ LINT_BASE ?= origin/main
 LINT_CHANGED_REF ?= HEAD
 LINT_CHANGED_SCOPE ?= worktree
 LINT_FLAGS ?=
+# Without a limit a lint of the whole tree takes 15 GB and leaves a hosted runner
+# of 16 GB with under 300 MB, so some runs lose their runner. 8GiB leaves 6 GB
+# free. 6GiB leaves hardly more, because the linter then still takes 8 GB, and
+# costs two to three minutes of garbage collection. "off" removes the limit;
+# 0 means zero bytes.
+LINT_GOMEMLIMIT ?= 8GiB
+LINT_ENV = GOFLAGS="$(QUALITY_GATE_GOFLAGS)" GOMEMLIMIT=$(LINT_GOMEMLIMIT)
 QUALITY_GATE_GOFLAGS = $$(go env GOFLAGS | sed -E 's/(^|[[:space:]])-mod=[^[:space:]]+//g') -mod=readonly
 # npm dependencies can contain Go packages. Keep them out of repository gates
 # without introducing a module boundary around the embedded dashboard.
@@ -409,14 +416,14 @@ lint-full: $(GOLANGCI_LINT)
 	pkgs="$(LINT_PKGS)" || exit $$?; \
 	[ -n "$$pkgs" ] || exit 0; \
 	GOFLAGS="$(QUALITY_GATE_GOFLAGS)" $(CHECK_ICU) --lint $(LINT_FLAGS) -- $$pkgs || exit $$?; \
-	GOFLAGS="$(QUALITY_GATE_GOFLAGS)" $(GOLANGCI_LINT) run $(LINT_FLAGS) $$pkgs
+	$(LINT_ENV) $(GOLANGCI_LINT) run $(LINT_FLAGS) $$pkgs
 
 ## lint-new: run golangci-lint for issues introduced since LINT_BASE
 lint-new: $(GOLANGCI_LINT)
 	pkgs="$(LINT_PKGS)" || exit $$?; \
 	[ -n "$$pkgs" ] || exit 0; \
 	GOFLAGS="$(QUALITY_GATE_GOFLAGS)" $(CHECK_ICU) --lint $(LINT_FLAGS) -- $$pkgs || exit $$?; \
-	GOFLAGS="$(QUALITY_GATE_GOFLAGS)" $(GOLANGCI_LINT) run $(LINT_FLAGS) --new-from-merge-base=$(LINT_BASE) --whole-files $$pkgs
+	$(LINT_ENV) $(GOLANGCI_LINT) run $(LINT_FLAGS) --new-from-merge-base=$(LINT_BASE) --whole-files $$pkgs
 
 ## check-range: run every pre-commit check over the committed change BASE..HEAD (BASE: a full commit sha)
 ## This is .githooks/pre-commit itself, aimed at commits instead of at the index.
@@ -432,6 +439,7 @@ lint-fix:
 ## lint-changed: run golangci-lint only for packages touched by changed Go files
 lint-changed: $(GOLANGCI_LINT)
 	@export GOFLAGS="$(QUALITY_GATE_GOFLAGS)"; \
+	export GOMEMLIMIT="$(LINT_GOMEMLIMIT)"; \
 	files= dirs=; \
 	case "$(LINT_CHANGED_SCOPE)" in \
 		staged) \
@@ -491,19 +499,19 @@ lint-changed: $(GOLANGCI_LINT)
 
 ## lint-affected: lint packages affected by changed Go build inputs or embedded files
 lint-affected: $(GOLANGCI_LINT)
-	@GOFLAGS="$(QUALITY_GATE_GOFLAGS)" $(ICU_CHECK_ENV) "$(CI_STATIC_SELECT)" lint-affected "$(GOLANGCI_LINT)" "$(CI_STATIC_GO)" $(LINT_FLAGS)
+	@$(LINT_ENV) $(ICU_CHECK_ENV) "$(CI_STATIC_SELECT)" lint-affected "$(GOLANGCI_LINT)" "$(CI_STATIC_GO)" $(LINT_FLAGS)
 
 ## fmt-check: fail if formatting would change files
 fmt-check: $(GOLANGCI_LINT)
-	GOFLAGS="$(QUALITY_GATE_GOFLAGS)" $(GOLANGCI_LINT) fmt --diff ./...
+	$(LINT_ENV) $(GOLANGCI_LINT) fmt --diff ./...
 
 ## fmt-check-changed: fail if formatting would change a regular changed Go file
 fmt-check-changed: $(GOLANGCI_LINT)
-	@GOFLAGS="$(QUALITY_GATE_GOFLAGS)" "$(CI_STATIC_SELECT)" fmt-check-changed "$(GOLANGCI_LINT)"
+	@$(LINT_ENV) "$(CI_STATIC_SELECT)" fmt-check-changed "$(GOLANGCI_LINT)"
 
 ## fmt: auto-fix formatting
 fmt: $(GOLANGCI_LINT)
-	$(GOLANGCI_LINT) fmt ./...
+	GOMEMLIMIT=$(LINT_GOMEMLIMIT) $(GOLANGCI_LINT) fmt ./...
 
 .PHONY: fmt-staged-go
 fmt-staged-go: $(GOLANGCI_LINT)
@@ -528,6 +536,10 @@ vet:
 ## city-wide (ga-w2kh1r). Do not add them. For a bare `go test` that bypasses
 ## this wrapper, internal/testenv scrubs these vars at test-binary init in every
 ## covered package (enforced by TestRequiresDedicatedTestenvImportFile).
+##
+## GC_HEAVY_SLOT is always set below this line. A whole run has its heavy slot
+## by now (GNUmakefile), and a short one needs none. A Make target or a hook
+## that a test starts must not ask for another: scripts/lib/heavy-slot.sh.
 GOPATH_VAL    := $(shell $(GO_TOOLCHAIN_ENV) go env GOPATH)
 GOCACHE_VAL   := $(shell $(GO_TOOLCHAIN_ENV) go env GOCACHE)
 GOMODCACHE_VAL := $(shell $(GO_TOOLCHAIN_ENV) go env GOMODCACHE)
@@ -545,6 +557,7 @@ TEST_ENV = env -i \
 	OBSERVABLE_TEST_LOG="$${OBSERVABLE_TEST_LOG-}" \
 	OBSERVABLE_FAILURE_LINES="$${OBSERVABLE_FAILURE_LINES-}" \
 	GC_TEST_NO_SLICE="$${GC_TEST_NO_SLICE-}" \
+	GC_HEAVY_SLOT="$${GC_HEAVY_SLOT:-none}" \
 	GC_TEST_BD="$${GC_TEST_BD-}" \
 	XDG_RUNTIME_DIR="$$XDG_RUNTIME_DIR" \
 	GOPATH="$(GOPATH_VAL)" \
@@ -722,6 +735,13 @@ CMD_GC_COVER_TOTAL ?= 6
 CMD_GC_COVER_SHARD ?= 1
 test-cmd-gc-process-shard:
 	$(TEST_ENV) GC_FAST_UNIT=0 GO_TEST_COUNT=1 GO_TEST_TIMEOUT=20m ./scripts/test-go-test-shard ./cmd/gc $(CMD_GC_PROCESS_SHARD) $(CMD_GC_PROCESS_TOTAL)
+
+# The shard number alone. GNUmakefile asks for it before the goal waits.
+.PHONY: check-test-cmd-gc-process-shard check-test-cover-cmdgc-shard
+check-test-cmd-gc-process-shard:
+	@./scripts/test-go-test-shard --check-only ./cmd/gc $(CMD_GC_PROCESS_SHARD) $(CMD_GC_PROCESS_TOTAL)
+check-test-cover-cmdgc-shard:
+	@./scripts/test-go-test-shard --check-only ./cmd/gc $(CMD_GC_COVER_SHARD) $(CMD_GC_COVER_TOTAL)
 
 ## test-cmd-gc-process-parallel: run all cmd/gc process shards concurrently
 test-cmd-gc-process-parallel:

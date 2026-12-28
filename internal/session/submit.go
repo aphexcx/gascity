@@ -178,6 +178,7 @@ func (m *Manager) submit(ctx context.Context, id, message, resumeCommand string,
 			}
 			resuming := State(b.Metadata["state"]) == StateSuspended || !running
 			delivery, err := m.sendLocked(ctx, id, b, sessName, message, resumeCommand, hints, usesImmediateDefaultSubmit(b, resuming))
+			outcome.Queued = delivery.Queued
 			return submitDelivered(sessName, delivery, err)
 		}
 	})
@@ -741,7 +742,7 @@ func ensureSessionSubmitPoller(cityPath, agentName, sessionName string) error {
 		if err != nil {
 			return err
 		}
-		if isGoTestExecutable(exe) {
+		if nudgepoller.IsGoTestExecutable(exe) {
 			return fmt.Errorf("refusing to start nudge poller with Go test binary %q", exe)
 		}
 		cmd := exec.Command(exe, nudgepoller.CommandArgs(cityPath, sessionName, agentName)...)
@@ -766,16 +767,6 @@ func ensureSessionSubmitPoller(cityPath, agentName, sessionName string) error {
 		}
 		return nil
 	})
-}
-
-func isGoTestExecutable(path string) bool {
-	// The running bazel test binary drops the .test suffix but keeps the
-	// <target>_test name and exports TEST_SRCDIR; probes that exec a renamed
-	// spy binary must not match.
-	if os.Getenv("TEST_SRCDIR") != "" && path == os.Args[0] && strings.HasSuffix(filepath.Base(path), "_test") {
-		return true
-	}
-	return strings.HasSuffix(filepath.Base(path), ".test")
 }
 
 func sessionSubmitPollerPIDPath(cityPath, sessionName, agentName string) string {

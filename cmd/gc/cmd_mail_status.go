@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -113,9 +114,14 @@ func runMailStatus(opts dispatchScanOptions, msgID string, jsonOut bool, stdout,
 		fmt.Fprintf(stderr, "gc mail status: %v\n", err) //nolint:errcheck
 		return 1
 	}
-	var sessions []sessionpkg.Info
-	if opts.SessionStore != nil {
-		sessions, _ = sessionFrontDoor(opts.SessionStore).List("all", "")
+	if b.Type != "message" {
+		fmt.Fprintf(stderr, "gc mail status: %s is no mail (its type is %s)\n", b.ID, b.Type) //nolint:errcheck
+		return 1
+	}
+	sessions, err := listMailStatusSessions(opts)
+	if err != nil {
+		fmt.Fprintf(stderr, "gc mail status: %v\n", err) //nolint:errcheck
+		return 1
 	}
 	now := opts.Now.UTC()
 	if now.IsZero() {
@@ -133,6 +139,20 @@ func runMailStatus(opts dispatchScanOptions, msgID string, jsonOut bool, stdout,
 	return 0
 }
 
+// listMailStatusSessions reads the sessions a mail's delivery state is judged by.
+// Without them an acknowledged mail would read as overdue, so a failure ends the
+// command.
+func listMailStatusSessions(opts dispatchScanOptions) ([]sessionpkg.Info, error) {
+	if opts.SessionStore == nil {
+		return nil, nil
+	}
+	sessions, err := sessionFrontDoor(opts.SessionStore).List("all", "")
+	if err != nil {
+		return nil, fmt.Errorf("listing sessions: %w", err)
+	}
+	return sessions, nil
+}
+
 func cmdMailSentWithJSON(unacked bool, from string, jsonOut bool, stdout, stderr io.Writer) int {
 	opts, cleanup, code := loadDispatchCLIOptions("gc mail sent", false, stderr)
 	if code != 0 {
@@ -147,15 +167,19 @@ func runMailSent(opts dispatchScanOptions, unacked bool, from string, jsonOut bo
 		fmt.Fprintln(stderr, "gc mail sent: mail store unavailable") //nolint:errcheck
 		return 1
 	}
-	var sessions []sessionpkg.Info
-	if opts.SessionStore != nil {
-		sessions, _ = sessionFrontDoor(opts.SessionStore).List("all", "")
+	sessions, err := listMailStatusSessions(opts)
+	if err != nil {
+		fmt.Fprintf(stderr, "gc mail sent: %v\n", err) //nolint:errcheck
+		return 1
 	}
 	senderAddrs := resolveSentSenderFilter(opts, from)
 
+	// Mail is stored in the ephemeral tier, which a query has to name: only the
+	// city's own store widens one that does not.
 	msgs, err := opts.MailStore.List(beads.ListQuery{
 		Type:          "message",
 		IncludeClosed: !unacked,
+		TierMode:      beads.TierBoth,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "gc mail sent: listing messages: %v\n", err) //nolint:errcheck
@@ -330,7 +354,15 @@ func computeMailDeliveryStatus(
 		return res
 	}
 
-	// 2. Acked: either final "read", or shown to the reader's live matching incarnation.
+	// 2. Acked: either final "read", or shown to the reader's live matching
+	// incarnation. A read that left only its mark comes first: an acknowledgement
+	// beside it is an earlier one, of the mail being shown.
+	if mailIsRead(b) && !mailIsAckedRead(b) {
+		res.State = mailStateAcked
+		res.Detail = "read; no acknowledgement was recorded"
+		res.Line = fmt.Sprintf("%s to %s: acked (%s)", b.ID, b.Assignee, res.Detail)
+		return res
+	}
 	if mailIsCurrentlyAcked(b, readerSess, readerFound) {
 		res.State = mailStateAcked
 		ackBy := res.AckSession
@@ -348,6 +380,15 @@ func computeMailDeliveryStatus(
 			res.Detail = fmt.Sprintf("shown to incarnation %s, not read", res.AckIncarnation)
 			res.Line = fmt.Sprintf("%s to %s: acked %s by %s (%s)", b.ID, b.Assignee, res.AckAt, ackBy, res.Detail)
 		}
+		return res
+	}
+
+	// A person's mail waits until the person reads it. No turn brings that on, so
+	// no bound applies.
+	if isPersonMailAddress(b.Assignee) {
+		res.State = mailStatePending
+		res.Detail = "waiting for a person to read it"
+		res.Line = fmt.Sprintf("%s to %s: pending (%s)", b.ID, b.Assignee, res.Detail)
 		return res
 	}
 
@@ -378,14 +419,19 @@ func computeMailDeliveryStatus(
 	}
 
 	// 4. In-flight: a reminder/paste attempt was recorded, or a prior incarnation
-	// saw the mail before handing off/restarting with it still unread.
-	if len(attempts) > 0 || res.AckAt != "" {
+	// saw the mail before handing off/restarting with it still unread. A turn that
+	// could not be requested delivered nothing.
+	made := slices.DeleteFunc(slices.Clone(attempts), func(a mailAttempt) bool { return a.How == mailAttemptNotifyFailed })
+	if len(made) > 0 || res.AckAt != "" {
 		res.State = mailStateInFlight
-		if res.AckAt != "" && res.AckIncarnation != "" {
+		switch {
+		case res.AckAt != "" && res.AckIncarnation != "":
 			res.Detail = fmt.Sprintf("previously shown to incarnation %s; awaiting current incarnation", res.AckIncarnation)
-		} else {
-			last := attempts[len(attempts)-1]
+		case len(made) > 0:
+			last := made[len(made)-1]
 			res.Detail = fmt.Sprintf("last %s at %s", last.How, last.At)
+		default:
+			res.Detail = "previously shown at " + res.AckAt
 		}
 		res.Line = fmt.Sprintf("%s to %s: in_flight (%s)", b.ID, b.Assignee, res.Detail)
 		return res
@@ -393,9 +439,12 @@ func computeMailDeliveryStatus(
 
 	// 5. Pending: stored, waiting for wake or first reminder.
 	res.State = mailStatePending
-	if readerFound && !dispatchSessionIsLive(readerSess) {
+	switch {
+	case readerFound && !dispatchSessionIsLive(readerSess):
 		res.Detail = fmt.Sprintf("session %s is %s", readerSess.ID, readerSess.State)
-	} else {
+	case len(attempts) > 0:
+		res.Detail = "stored; no turn could be requested at " + attempts[len(attempts)-1].At
+	default:
 		res.Detail = "stored"
 	}
 	res.Line = fmt.Sprintf("%s to %s: pending (%s)", b.ID, b.Assignee, res.Detail)

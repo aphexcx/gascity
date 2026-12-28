@@ -104,6 +104,7 @@ type cityPackManifestBody struct {
 
 func newImportCmd(stdout, stderr io.Writer) *cobra.Command {
 	addCmd := newImportAddCmd(stdout, stderr)
+	upgradeCmd := newImportUpgradeCmd(stdout, stderr)
 	cmd := &cobra.Command{
 		Use:   "import",
 		Short: "Manage pack imports",
@@ -129,9 +130,9 @@ func newImportCmd(stdout, stderr io.Writer) *cobra.Command {
 			if cmd.HasSubCommands() {
 				return nil // bare command groups print help, without validation
 			}
-			if cmd == addCmd {
-				// The add checks the caches its packs.lock names before it
-				// writes anything, so the result it printed is final.
+			if cmd == addCmd || cmd == upgradeCmd {
+				// These check the caches their packs.lock names before they
+				// write it, so the result they printed is final.
 				return nil
 			}
 			// Mutation commands keep their repair behavior: validate the resulting
@@ -150,7 +151,7 @@ func newImportCmd(stdout, stderr io.Writer) *cobra.Command {
 		newImportRemoveCmd(stdout, stderr),
 		newImportCheckCmd(stdout, stderr),
 		newImportInstallCmd(stdout, stderr),
-		newImportUpgradeCmd(stdout, stderr),
+		upgradeCmd,
 		newImportListCmd(stdout, stderr),
 		newImportStatusCmd(stdout, stderr),
 		newImportWhyCmd(stdout, stderr),
@@ -1084,6 +1085,19 @@ func doImportUpgrade(cityPath, target string, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintf(stderr, "gc import upgrade: %v\n", err) //nolint:errcheck
 		printCredentialHint(stderr, err)
+		return 1
+	}
+	// A running city's config watcher reads a new packs.lock a moment after it
+	// is written, so the write comes last. The check reads the new lock from
+	// memory, after the sync above repaired the caches it names.
+	staged := fsys.NewOverlay(fsys.OSFS{})
+	if err := writeImportLockfile(staged, cityPath, lock); err != nil {
+		fmt.Fprintf(stderr, "gc import upgrade: %v\n", err) //nolint:errcheck
+		return 1
+	}
+	if err := config.ValidatePresentRemoteCachesFS(staged, cityPath); err != nil {
+		fmt.Fprintf(stderr, "gc import upgrade: %v\n", err)                                                                        //nolint:errcheck
+		fmt.Fprintln(stderr, "packs.lock was not changed. Run the upgrade again: it repairs a damaged cache before it checks it.") //nolint:errcheck
 		return 1
 	}
 	if err := writeImportLockfile(fsys.OSFS{}, cityPath, lock); err != nil {

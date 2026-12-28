@@ -236,8 +236,9 @@ func recordBDExecTelemetry(name, dir string, args []string, start time.Time, out
 		}
 	}
 	TraceBDCall("go:bdstore.runner", dir, args, start, traceExit, err)
+	subcommand, _ := SplitBDGlobalFlags(args)
 	telemetry.RecordBDCall(context.Background(),
-		args, float64(time.Since(start).Milliseconds()),
+		subcommand, args, float64(time.Since(start).Milliseconds()),
 		err, out, stderr)
 }
 
@@ -813,12 +814,31 @@ func execEnvFor(name string, baseEnv []string, overrides map[string]string, args
 		baseEnv = append(envWithout(baseEnv, bdAutoBackupOptOutEnvKey), bdAutoBackupOptOutEnvKey+"=false")
 	}
 	env := mergeEnv(baseEnv, overrides)
-	if name == "bd" && len(args) > 0 && args[0] == "list" && slices.Contains(args[1:], "--id") {
+	if name == "bd" && bdListHasIDFlag(args) {
 		// bd applies directory.labels even to --id. Clear just that config
 		// map for this child. --skip-labels would also strip returned labels.
 		env = append(envWithout(env, "BD_DIRECTORY_LABELS"), "BD_DIRECTORY_LABELS={}")
 	}
 	return env
+}
+
+// bdListHasIDFlag skips separate values emitted by listViaBDList. In
+// particular, a parent ID can itself look like a flag.
+func bdListHasIDFlag(args []string) bool {
+	if len(args) == 0 || args[0] != "list" {
+		return false
+	}
+	for i := 1; i < len(args); i++ {
+		switch args[i] {
+		case "--id":
+			return true
+		case "--parent", "--limit", "--created-before", "--metadata-field":
+			i++
+		case "--":
+			return false
+		}
+	}
+	return false
 }
 
 // envWithout returns a copy of environ with all entries for the given key removed.
@@ -954,6 +974,7 @@ type bdIssue struct {
 	Ephemeral       bool         `json:"ephemeral,omitempty"`
 	NoHistory       bool         `json:"no_history,omitempty"`
 	DeferUntil      *time.Time   `json:"defer_until,omitempty"`
+	Pinned          bool         `json:"pinned,omitempty"`
 	IsBlocked       optionalBool `json:"is_blocked,omitempty"`
 	// Revision carries bd's optimistic-concurrency token for ConditionalWriter.
 	// Older bd versions omit it, so it decodes to 0; toBead stamps it onto the
@@ -1165,6 +1186,7 @@ func (b *bdIssue) toBead() Bead {
 		DeferUntil:           cloneTimePtr(b.DeferUntil),
 		IsBlocked:            b.IsBlocked.ptr(),
 		IndefinitelyDeferred: indefinitelyDeferred,
+		CollapsedStatus:      collapsedBdStatus(b.Status, b.Pinned),
 		Revision:             int64(b.Revision),
 	}
 }
@@ -1296,6 +1318,26 @@ func mapBdStatus(s string) string {
 // deferral remains governed by DeferUntil so it can become ready after expiry.
 func normalizedBdReadState(status string, deferUntil *time.Time) (string, bool) {
 	return mapBdStatus(status), status == "deferred" && deferUntil == nil
+}
+
+// The bd statuses besides deferred and bdStatusPinned that bd's ready leaves out
+// and mapBdStatus reads as open. pinned is also a flag of its own on a row of any
+// status.
+const (
+	bdStatusBlocked = "blocked"
+	bdStatusHooked  = "hooked"
+)
+
+// collapsedBdStatus returns the status mapBdStatus loses, or "" when it loses
+// none. deferred is not one: normalizedBdReadState and DeferUntil keep it.
+func collapsedBdStatus(status string, pinned bool) string {
+	if pinned {
+		return bdStatusPinned
+	}
+	if status == "deferred" || status == "" || mapBdStatus(status) == status {
+		return ""
+	}
+	return status
 }
 
 type optionalBool struct {
@@ -3029,12 +3071,14 @@ func isIDOnlyExactListQuery(query ListQuery) bool {
 		!query.CreatedBefore.IsZero() || !query.UpdatedBefore.IsZero() || query.SeekAfter != nil {
 		return false
 	}
-	for _, id := range query.IDs {
-		if id == "" || strings.HasPrefix(id, "-") || !isBareBdQueryValue(id) {
-			return false
-		}
-	}
-	return true
+	return !slices.ContainsFunc(query.IDs, func(id string) bool { return !IsBatchReadID(id) })
+}
+
+// IsBatchReadID reports whether id has the form of a bead id, so that a query for
+// a list of ids can name it. One id of another form in the list makes a bd-backed
+// store read everything it holds and pick the rows afterwards.
+func IsBatchReadID(id string) bool {
+	return id != "" && !strings.HasPrefix(id, "-") && isBareBdQueryValue(id)
 }
 
 func uniqueBdQueryIDs(ids []string) []string {

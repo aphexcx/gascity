@@ -19,7 +19,9 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/mail"
 	"github.com/gastownhall/gascity/internal/mail/beadmail"
+	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
 
@@ -108,7 +110,11 @@ func (a *commentAdd) tellHolders(stderr io.Writer) error {
 		return keep(err)
 	}
 	defer release()
-	holders, err := liveTicketHolders(front, ticket.Bead)
+	holders, err := a.ledger.holders(front, ticket.Bead)
+	var elsewhere *heldElsewhereError
+	if errors.As(err, &elsewhere) {
+		return err // nothing is kept either: this city has nobody to send it to
+	}
 	if err != nil {
 		return keep(err)
 	}
@@ -320,9 +326,12 @@ func (n commentNotices) sendTo(holder sessionpkg.Info, c bdComment, senderSessio
 		subject += ": " + line
 	}
 
+	// To the holder's session by ID: its name can have been another session's,
+	// which still reads the mail for it. A notice an earlier gc stored under the
+	// name is found by the same key.
 	to := firstNonEmpty(sessionpkg.MailboxAddressFromInfo(holder), holder.ID)
 	key := fmt.Sprintf("comment:%s:%s", n.ticket.ID, c.ID)
-	msg, existed, err := beadmail.NewWithStores(mailStore, sessStore).SendDedupedIncludingArchived(from, to, subject, c.Text, key)
+	msg, existed, err := beadmail.NewWithStores(mailStore, sessStore).SendDedupedIncludingArchived(from, holder.ID, subject, c.Text, key)
 	if err != nil {
 		return err
 	}
@@ -340,6 +349,8 @@ func (n commentNotices) sendTo(holder sessionpkg.Info, c bdComment, senderSessio
 		mailSentAtMetadataKey:        time.Now().UTC().Format(time.RFC3339),
 		mailReaderSessionMetadataKey: holder.ID,
 		mailReaderTicketMetadataKey:  n.ticket.ID,
+		mail.ToSessionIDMetadataKey:  holder.ID,
+		mail.ToDisplayMetadataKey:    to,
 	}
 	if senderSession != "" {
 		meta[mailSenderSessionMetadataKey] = senderSession
@@ -351,6 +362,7 @@ func (n commentNotices) sendTo(holder sessionpkg.Info, c bdComment, senderSessio
 		return fmt.Errorf("marking mail %s for notify: %w", msg.ID, err)
 	}
 
+	msg.To, msg.ToSessionID = to, holder.ID // as the stored message now reads
 	rec := cliFactoryEventsRecorder(cityPath, cfg)
 	rec.Record(events.Event{
 		Type:    events.MailSent,
@@ -373,13 +385,13 @@ func (n commentNotices) sendTo(holder sessionpkg.Info, c bdComment, senderSessio
 		fmt.Fprintf(n.stderr, "gc bd: %s has mail %s about the comment on %s, but could not be woken for it: %s\n", holder.ID, msg.ID, n.ticket.ID, terminalSafe(err.Error())) //nolint:errcheck // best-effort stderr
 		return nil
 	}
-	attempt := encodeMailAttempts([]mailAttempt{{
+	// The holder may have read its mail while the wake was under way.
+	if err := recordMailAttempt(mailStore, msg.ID, mailAttempt{
 		Session:     holder.ID,
 		Incarnation: strings.TrimSpace(holder.ContinuationEpoch),
 		At:          time.Now().UTC().Format(time.RFC3339),
-		How:         "notify",
-	}})
-	if err := mailStore.SetMetadata(msg.ID, mailAttemptsMetadataKey, attempt); err != nil {
+		How:         mailAttemptNotify,
+	}); err != nil {
 		fmt.Fprintf(n.stderr, "gc bd: could not record the wake for mail %s: %s\n", msg.ID, terminalSafe(err.Error())) //nolint:errcheck // best-effort stderr
 	}
 	return nil
@@ -392,6 +404,15 @@ func (n commentNotices) sendTo(holder sessionpkg.Info, c bdComment, senderSessio
 var commentNoticeWake = wakeCommentHolder
 
 func wakeCommentHolder(cityPath string, cfg *config.City, holder sessionpkg.Info, sender, messageID string) error {
+	return askMailTurnInCity(cityPath, cfg, sender, messageID, func(beads.Store, runtime.Provider) (nudgeTarget, error) {
+		return resolveNudgeTargetFromSessionInfo(cityPath, cfg, holder), nil
+	})
+}
+
+// askMailTurnInCity asks for the turn the stored mail messageID wants, in the
+// city the caller names and not the one its shell is in. recipient answers from
+// that city's session records and runtime.
+func askMailTurnInCity(cityPath string, cfg *config.City, sender, messageID string, recipient func(beads.Store, runtime.Provider) (nudgeTarget, error)) error {
 	store, opened, err := openNudgeBeadStoreOwned(cityPath)
 	if err != nil {
 		return err
@@ -404,7 +425,11 @@ func wakeCommentHolder(cityPath string, cfg *config.City, holder sessionpkg.Info
 	if err != nil {
 		return err
 	}
-	return sendMailNotifyWithWorker(resolveNudgeTargetFromSessionInfo(cityPath, cfg, holder), store.Store, sp, sender, messageID)
+	target, err := recipient(cliSessionStore(store.Store, cfg, cityPath), sp)
+	if err != nil {
+		return err
+	}
+	return sendMailNotifyWithWorker(target, store.Store, sp, sender, messageID)
 }
 
 // pendingCommentNotice is the value of one gc.comment_notice_pending.* key: a
@@ -545,7 +570,7 @@ func sendPendingNoticesOf(opts dispatchScanOptions, item pendingCommentTicket, s
 		return err
 	}
 	defer release()
-	holders, err := liveTicketHolders(front, ticket.Bead)
+	holders, err := ledger.holders(front, ticket.Bead)
 	if err != nil || len(holders) == 0 {
 		return err
 	}
@@ -587,6 +612,23 @@ func resolveHookClaimCommentCount(bead beads.Bead, opts hookClaimOptions, dir st
 	return &n
 }
 
+// dispatchOverdueKey tells one overdue item from another: two stores can each
+// hold a ticket of one id.
+type dispatchOverdueKey struct{ kind, store, id string }
+
+func dispatchOverdueKeyOf(item dispatchHealthItem) dispatchOverdueKey {
+	return dispatchOverdueKey{kind: item.Kind, store: item.Store, id: item.ID}
+}
+
+// dispatchOverdueEvent is the event of an item that became overdue or was cleared.
+// One outside the city's own store names its store.
+func dispatchOverdueEvent(item dispatchHealthItem, message string) events.Event {
+	if item.Store != "" {
+		message += " [" + item.Store + "]"
+	}
+	return events.Event{Type: events.DispatchOverdue, Actor: "dispatch", Subject: item.ID, Message: message}
+}
+
 // emitDispatchOverdueTransitions records one dispatch.overdue event when an
 // item enters overdue state or clears back from overdue, preventing per-tick
 // event spam while preserving transition history in the event log.
@@ -602,37 +644,28 @@ func emitDispatchOverdueTransitions(opts dispatchScanOptions, prev dispatchHealt
 		return
 	}
 
-	prevOverdue := make(map[string]dispatchHealthItem)
-	if hadPrev {
-		for _, item := range prev.Items {
+	overdue := func(health dispatchHealth) map[dispatchOverdueKey]bool {
+		keys := make(map[dispatchOverdueKey]bool)
+		for _, item := range health.Items {
 			if item.State == string(dispatchItemStateOverdue) {
-				prevOverdue[item.Kind+":"+item.ID] = item
+				keys[dispatchOverdueKeyOf(item)] = true
 			}
 		}
+		return keys
 	}
-	currOverdue := make(map[string]dispatchHealthItem)
+	if !hadPrev {
+		prev = dispatchHealth{}
+	}
+	was, is := overdue(prev), overdue(curr)
 	for _, item := range curr.Items {
-		if item.State == string(dispatchItemStateOverdue) {
-			key := item.Kind + ":" + item.ID
-			currOverdue[key] = item
-			if _, wasOverdue := prevOverdue[key]; !wasOverdue {
-				rec.Record(events.Event{
-					Type:    events.DispatchOverdue,
-					Actor:   "dispatch",
-					Subject: item.ID,
-					Message: fmt.Sprintf("overdue:%s:%s", item.Kind, item.Reason),
-				})
-			}
+		if key := dispatchOverdueKeyOf(item); is[key] && !was[key] {
+			rec.Record(dispatchOverdueEvent(item, fmt.Sprintf("overdue:%s:%s", item.Kind, item.Reason)))
 		}
 	}
-	for key, item := range prevOverdue {
-		if _, stillOverdue := currOverdue[key]; !stillOverdue {
-			rec.Record(events.Event{
-				Type:    events.DispatchOverdue,
-				Actor:   "dispatch",
-				Subject: item.ID,
-				Message: fmt.Sprintf("cleared:%s", item.Kind),
-			})
+	for _, item := range prev.Items {
+		if key := dispatchOverdueKeyOf(item); was[key] && !is[key] {
+			was[key] = false
+			rec.Record(dispatchOverdueEvent(item, "cleared:"+item.Kind))
 		}
 	}
 }

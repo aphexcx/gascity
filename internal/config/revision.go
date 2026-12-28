@@ -290,11 +290,16 @@ type WatchTarget struct {
 	Path                string
 	Recursive           bool
 	DiscoverConventions bool
+	// Entries names the entries directly below Path that the loader reads or
+	// looks for; a change of any other entry there changes no configuration.
+	// Nil says nothing about the entries, so each of them counts.
+	Entries []string
 }
 
 // WatchTargets returns the set of paths that should be watched for config
 // changes. Config source directories are shallow; city roots discover
-// convention subdirectories; pack roots and convention roots are recursive.
+// convention subdirectories and name the entries that count; pack roots and
+// convention roots are recursive.
 func WatchTargets(prov *Provenance, cfg *City, cityRoot string) []WatchTarget {
 	seen := make(map[string]int)
 	var targets []WatchTarget
@@ -365,10 +370,36 @@ func WatchTargets(prov *Provenance, cfg *City, cityRoot string) []WatchTarget {
 		addTarget(dir, true, false)
 	}
 
+	for i := range targets {
+		if targets[i].DiscoverConventions {
+			targets[i].Entries = cityRootConfigEntries(prov, cityRoot)
+		}
+	}
+
 	sort.Slice(targets, func(i, j int) bool {
 		return targets[i].Path < targets[j].Path
 	})
 	return targets
+}
+
+// cityRootConfigEntries names what the loader reads directly in the city root:
+// the sources of this load, the files it looks for even when they are absent,
+// and the convention folders. A config file that is a link to a file beside it
+// counts under both names, because a write reports the file it lands in.
+func cityRootConfigEntries(prov *Provenance, cityRoot string) []string {
+	names := append([]string{packFile, "packs.lock"}, conventionDiscoveryDirNames...)
+	for _, src := range prov.Sources {
+		if pathutil.SamePath(filepath.Dir(src), cityRoot) {
+			names = append(names, filepath.Base(src))
+		}
+	}
+	for _, name := range names {
+		resolved, err := filepath.EvalSymlinks(filepath.Join(cityRoot, name))
+		if err == nil && pathutil.SamePath(filepath.Dir(resolved), cityRoot) {
+			names = append(names, filepath.Base(resolved))
+		}
+	}
+	return appendUnique(nil, names...)
 }
 
 func revisionPackDir(ref, declDir, cityRoot string) (string, bool) {

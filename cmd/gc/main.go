@@ -213,7 +213,7 @@ func runWithRootCommandOptionsAndLifecycle(args []string, stdout, stderr io.Writ
 	if options.discoverPackCommands {
 		materializePackCommandTreeForArgs(root, args, execStdout, stderr)
 	}
-	if os.Getenv("GC_HOOK_CALLBACK_LANE") == "1" && os.Getenv(optionalPackHookEnv) == "1" {
+	if commandFound := os.Getenv(optionalPackHookEnv); os.Getenv("GC_HOOK_CALLBACK_LANE") == "1" && commandFound != "" {
 		// Scope the opt-in to this invocation. A pack may itself call gc.
 		if err := os.Unsetenv(optionalPackHookEnv); err != nil {
 			fmt.Fprintf(stderr, "gc hook run: clearing optional pack marker: %v\n", err) //nolint:errcheck
@@ -222,6 +222,7 @@ func runWithRootCommandOptionsAndLifecycle(args []string, stdout, stderr io.Writ
 		if optionalPackHookMissing(root, args) {
 			return 0
 		}
+		_, _ = io.WriteString(stdout, commandFound) //nolint:errcheck // gc hook run takes it out again
 	}
 	lifecycleBinding := bindProductMetricsInvocationLifecycle(root, args, lifecycle)
 	classification := lifecycleBinding.classification
@@ -1632,6 +1633,10 @@ func openStoreResultAtForCityWithAuthority(storePath, cityPath string, modeOverr
 	return openStoreResultAtForCityWithConfig(storePath, cityPath, nil, modeOverride, haveMode, authoritative, longLived)
 }
 
+// openScopeStore picks and opens the backend of a scope. A test replaces it to
+// give a gc process a store whose writes stall.
+var openScopeStore = beads.OpenStoreAtForCity
+
 // openStoreResultAtForCityWithConfig is openStoreResultAtForCityWithAuthority
 // with the city config supplied by a caller that already loaded it. A nil
 // config is loaded here, which is what every caller outside the bd scope
@@ -1671,7 +1676,7 @@ func openStoreResultAtForCityWithConfig(storePath, cityPath string, cfg *config.
 		mode = modeOverride
 	}
 	checker, logger := storePreflight(runtimeCityPath, provider)
-	result, err := beads.OpenStoreAtForCity(context.Background(), beads.StoreOpenOptions{
+	result, err := openScopeStore(context.Background(), beads.StoreOpenOptions{
 		ScopeRoot:         scopeRoot,
 		CityPath:          runtimeCityPath,
 		Provider:          provider,

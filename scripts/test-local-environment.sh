@@ -49,7 +49,7 @@ chmod +x "$scratch/bin/xargs" "$scratch/bin/uname" "$scratch/bin/getconf"
 PATH="$(printf '%s\n' "$PATH" | tr ':' '\n' | grep -v '/libexec/git-core$' | paste -s -d : -)"
 export PATH="$scratch/bin:$PATH"
 export GC_ENV_TEST_OS=Darwin GC_ENV_TEST_USER_TMP="$scratch/user-tmp/"
-export LOCAL_TEST_JOBS=1 CMD_GC_PROCESS_TOTAL=1 GC_PUSH_GATE_NO_CAP=1 GC_TEST_NO_SLICE=1
+export LOCAL_TEST_JOBS=1 CMD_GC_PROCESS_TOTAL=1 GC_PUSH_GATE_NO_CAP=1 GC_TEST_NO_SLICE=1 GC_HEAVY_SLOT=none
 # The probe starts no real test jobs. Disable host cleanup in the direct
 # runner and carry that setting through Make's env -i boundary as well.
 export GC_TEST_NO_ORPHAN_SWEEP=1 EXTRA_TEST_ENV=GC_TEST_NO_ORPHAN_SWEEP=1

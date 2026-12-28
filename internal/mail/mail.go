@@ -222,6 +222,16 @@ type FilingProvider interface {
 	SendFiling(from, to, subject, body, key, bodyHash string) (Message, error)
 }
 
+// RedirectedReplier is an optional [Provider] capability: a reply that goes to
+// someone other than the original's sender, for a sender that has ended and
+// whose work another recipient has taken over. Callers fall back to Send, which
+// starts a thread of its own.
+type RedirectedReplier interface {
+	// ReplyTo is [Provider.Reply] addressed to to: the reply inherits the
+	// original's ThreadID and has ReplyTo set to its ID.
+	ReplyTo(id, from, to, subject, body string) (Message, error)
+}
+
 // Provider is the internal interface for mail backends and the canonical
 // domain seam for mail: every mail caller speaks mail.Message (and
 // [HandoffIntent]) here, never a raw message bead. The translation between mail
