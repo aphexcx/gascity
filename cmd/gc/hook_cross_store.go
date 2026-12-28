@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -15,11 +16,11 @@ type hookStore struct {
 	dir string
 	env []string
 	// command overrides the shared work query for this store, and is empty on
-	// every store production builds: one command is run against each leg in
-	// turn. It was set by scopeFederatedHookStores when that pinned the
-	// city-wide reader to the primary and left the extras on the single-store
-	// command; the extras are dropped now, so nothing sets it. Retired with the
-	// rest of that mechanism in ga-gu4xg.
+	// every store production builds: one command is run against each leg. It was
+	// set by scopeFederatedHookStores when that pinned the city-wide reader to the
+	// primary and left the extras on the single-store command; the extras are
+	// dropped now, so nothing sets it. Retired with the rest of that mechanism in
+	// ga-gu4xg.
 	command string
 }
 
@@ -120,6 +121,21 @@ func hookWorkQueryStores(cityPath string, cfg *config.City, a *config.Agent, age
 	// entry reaches the CITY store and root-only beads assigned to the agent
 	// stay invisible. Best-effort tertiary; see appendCityHookStore.
 	return appendCityHookStore(stores, cityPath, cfg, a, identityOverrides)
+}
+
+// distinctHookStores drops a store that is already in the list. A rig agent's
+// list names its rig store twice, once as the store of its rig and once as the
+// agent's own work dir.
+func distinctHookStores(stores []hookStore) []hookStore {
+	var distinct []hookStore
+	for _, st := range stores {
+		if !slices.ContainsFunc(distinct, func(kept hookStore) bool {
+			return kept.command == st.command && sameHookStore(kept, st)
+		}) {
+			distinct = append(distinct, st)
+		}
+	}
+	return distinct
 }
 
 // hookIdentityEnvKeys are the identity overrides that must stay constant across
@@ -649,68 +665,6 @@ func hookRankCandidate(row map[string]any) hookCandidateRank {
 		rank.priority = int(p)
 	}
 	return rank
-}
-
-// claimStoreWithFallback re-validates the discovery-selected store for
-// claim-time freshness, then falls back to federated re-selection across all
-// stores when that store has emptied since discovery. It exists because
-// gc hook --claim selects the first store with ready work, then must commit to
-// one store for the claim mutation. Re-running only the selected store would
-// drain as "no work" whenever its claimable row was taken between discovery and
-// claim — even though a later federated store still has ready routed work. The
-// returned output is the work-query result the claim should act on, paired with
-// the store it came from so the mutation runs against that store's bd context.
-// (The narrow window between this re-validation and the bd update --claim is
-// still handled by the claim itself skipping rows it cannot take.)
-//
-// A re-validation error on the selected store is surfaced only when that store
-// is the primary (own) store; a federated store erroring at claim time is
-// best-effort and falls through to re-selection, mirroring bestStoreWithWork's
-// emit-on-timeout contract so a flaky rig store can't wedge the claim.
-//
-// # One leg means nothing to fall back TO, so there is nothing to re-validate
-//
-// The whole reason to re-read is the LATER store: draining as "no work" when a
-// federated peer still has ready routed work is the strand this exists to
-// prevent. A single-leg fan-out — every federated city after S3, where the
-// primary's reader answers for the whole plan — has no later store, so the
-// second read can only pay another full city-wide query for a row the claim
-// itself re-checks anyway (`bd update --claim` skips rows it cannot take). On
-// mc's topology that read is the more expensive half of the claim.
-//
-// discovered is the output selection already read from this store, moments ago.
-func claimStoreWithFallback(command string, stores []hookStore, selected, primary hookStore, discovered string, run hookStoreRunner) (string, hookStore, error) {
-	if len(stores) == 1 {
-		return discovered, selected, nil
-	}
-	selectedOut, err := run(hookStoreCommand(selected, command), selected.dir, selected.env)
-	if err != nil {
-		if sameHookStore(selected, primary) {
-			return "", hookStore{}, err
-		}
-		return bestStoreWithWork(command, stores, primary, run)
-	}
-	ready := filterUnreadyHookCandidates(normalizeWorkQueryOutput(strings.TrimSpace(selectedOut)), time.Now())
-	if workQueryHasReadyWork(ready) {
-		return selectedOut, selected, nil
-	}
-	return bestStoreWithWork(command, stores, primary, run)
-}
-
-// hookClaimReadsPerTick counts the work-query runs one claim attempt performs
-// over a given leg set: one to select, and one to re-validate unless there is
-// nothing to fall back to. It exists so the cost this slice removes is asserted
-// rather than described (TestFederatedClaimTickIssuesOneWorkQueryRun).
-//
-// It is a CEILING, not a measurement. A tier-0 hit in the primary store
-// short-circuits bestStoreWithWork before the later legs run, and each RUN is
-// itself a tier ladder that exits on its first hit — so a real tick reads this
-// many times or fewer, never more. Do not quote it as an observed number.
-func hookClaimReadsPerTick(stores []hookStore) int {
-	if len(stores) == 1 {
-		return 1
-	}
-	return len(stores) + 1
 }
 
 // isZeroHookStore reports whether s is the zero hookStore that bestStoreWithWork
