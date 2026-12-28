@@ -803,10 +803,10 @@ func (c *CachingStore) refreshTxTouchedBeads(ids []string, closed map[string]str
 // (Title, Status, Type, Priority, Description, ParentID, Assignee, Metadata,
 // Labels, RemoveLabels). See gastownhall/gascity#1978 Phase 1.
 //
-// held=true beside it says that the status is a write all the same: bd's
-// indefinite "deferred" status normalizes to open, and so do blocked, hooked and
-// a ledger's own statuses. An explicit open update is the operation that
-// releases such a bead, so it must reach the backing store.
+// held=true beside it says that the status is a write all the same: bd's blocked
+// and hooked and a ledger's own statuses normalize to open. An explicit open
+// update is the operation that releases such a bead, so it must reach the
+// backing store.
 //
 // The short-circuit path skips the deduplication that
 // applyUpdateOptsToBead performs on the non-short-circuit pass. Cached
@@ -835,8 +835,16 @@ func (c *CachingStore) updateMatchesCached(id string, opts UpdateOpts) (matches,
 	if opts.Title != nil && b.Title != *opts.Title {
 		return false, false
 	}
-	if opts.Status != nil && b.Status != *opts.Status {
-		return false, false
+	if opts.Status != nil {
+		if b.Status != *opts.Status {
+			return false, false
+		}
+		// bd's indefinite "deferred" status normalizes to open. An explicit
+		// open update is nevertheless the operation that removes the deferral,
+		// so it must reach the backing store.
+		if *opts.Status == "open" && b.IndefinitelyDeferred {
+			return false, false
+		}
 	}
 	if opts.Type != nil && b.Type != *opts.Type {
 		return false, false
@@ -887,7 +895,7 @@ func (c *CachingStore) updateMatchesCached(id string, opts UpdateOpts) (matches,
 			}
 		}
 	}
-	held = opts.Status != nil && *opts.Status == "open" && (b.IndefinitelyDeferred || b.CollapsedStatus != "")
+	held = opts.Status != nil && *opts.Status == "open" && b.CollapsedStatus != ""
 	return true, held
 }
 

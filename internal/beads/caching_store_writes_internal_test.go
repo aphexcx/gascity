@@ -870,37 +870,47 @@ func TestCachingStoreUpdateToOpenReachesBdForAHeldBead(t *testing.T) {
 	}
 }
 
-// TestCachingStoreUpdateToOpenKeepsWhatAnotherProcessWrote: for a bead bd holds,
-// an update whose other fields equal the cached ones releases it and writes
-// nothing else. The cache can be behind bd, and those fields would go over what
-// another process has written since.
+// TestCachingStoreUpdateToOpenKeepsWhatAnotherProcessWrote: for a bead bd holds
+// by its status, an update whose other fields equal the cached ones releases it
+// and writes nothing else. The cache can be behind bd, and those fields would go
+// over what another process has written since. The end of a deferral carries the
+// whole request, as it did before.
 func TestCachingStoreUpdateToOpenKeepsWhatAnotherProcessWrote(t *testing.T) {
 	t.Parallel()
 
 	open, nobody, someone := "open", "", "worker-2"
 	for _, tc := range []struct {
 		name         string
+		held         string
 		opts         UpdateOpts
 		wantSent     []string
 		wantAssignee string
 	}{
 		{
 			name:         "the assignee equals the cached one",
+			held:         "blocked",
 			opts:         UpdateOpts{Status: &open, Assignee: &nobody},
 			wantSent:     []string{"bd", "update", "--json", "bd-held", "--status", "open"},
 			wantAssignee: "worker-1",
 		},
 		{
 			name:         "the assignee is a change",
+			held:         "blocked",
 			opts:         UpdateOpts{Status: &open, Assignee: &someone},
 			wantSent:     []string{"bd", "update", "--json", "bd-held", "--status", "open", "--assignee", "worker-2"},
 			wantAssignee: "worker-2",
+		},
+		{
+			name:     "a deferral ends with the whole request",
+			held:     "deferred",
+			opts:     UpdateOpts{Status: &open, Assignee: &nobody},
+			wantSent: []string{"bd", "update", "--json", "bd-held", "--status", "open", "--assignee", ""},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			ledger := &fakeBdLedger{rows: []bdLedgerRow{{id: "bd-held", status: "blocked"}}}
+			ledger := &fakeBdLedger{rows: []bdLedgerRow{{id: "bd-held", status: tc.held}}}
 			cache, _ := primedBdCache(t, ledger)
 			ledger.rows[0].assignee = "worker-1"
 			ledger.calls = nil
