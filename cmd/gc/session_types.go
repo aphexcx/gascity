@@ -385,6 +385,11 @@ const (
 	// quarantine.
 	defaultMaxWakeAttempts = 5
 
+	// maxFailedResumes is how many starts in a row may bring a named session's
+	// provider up on its stored conversation and see it end at once before the next
+	// start makes a new conversation.
+	maxFailedResumes = 3
+
 	// rateLimitPeekLines is the amount of pane scrollback inspected before a
 	// rapid dead process is classified as a crash. Known provider rate-limit
 	// screens are short, so 120 lines favors robust detection over shaving a

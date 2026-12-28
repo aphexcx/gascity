@@ -82,6 +82,15 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
 
 ### Fixed
 
+- **A named session keeps its conversation over an update that changed its
+  configuration.** When a city came back with other skills or another model, a
+  named session that was stopped with it started in a new conversation. It now
+  resumes the one it had, once, under the new configuration. It still gets a new
+  conversation where the old one cannot be taken up again, for example after a
+  change of the provider family or when its file is gone, and the log says which
+  case it was. A named session whose conversation ends right after three starts in
+  a row gets a new one too. It was tried again without end before.
+
 - **`gc-mail-relay` leaves a dead connection to the relay at once.** All
   requests share one HTTP/2 connection. When it went dead without closing,
   every read and every publish ran into its limit on that same connection for

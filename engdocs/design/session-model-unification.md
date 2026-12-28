@@ -1449,13 +1449,16 @@ Rules:
   generic-cap vacancy mid-restart
 - creating sessions that must restart stay within the same guarded
   start/restart path rather than creating a second bead
-- non-live non-terminal sessions repair drift in place, mark
-  continuation reset as needed, and use the fresh provider conversation
-  on their next start
+- non-live non-terminal sessions repair drift in place. A configured named
+  session whose conversation can be taken up again keeps it: the new
+  fingerprint is recorded and the next start resumes. Any other marks
+  continuation reset as needed and uses the fresh provider conversation
+  on its next start
 - reserved-but-unmaterialized identities update their projected config
   state without forcing materialization
 - restart uses the unified continuation-reset path
-- the next wake creates a fresh provider conversation
+- after a continuation reset the next wake creates a fresh provider
+  conversation
 
 For named sessions:
 
