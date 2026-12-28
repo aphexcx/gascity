@@ -75,6 +75,13 @@ var ErrNudgeSubmitUnconfirmed = errors.New("nudge: payload delivered to tmux but
 // a second paste. A caller that carries evidence reads the verdict instead.
 var ErrNudgeNotSubmitted = fmt.Errorf("%w: the payload is still in the input line", ErrNudgeSubmitUnconfirmed)
 
+// ErrNudgeAwaitsTurnEnd accompanies [ErrNudgeSubmitUnconfirmed] for a delivery
+// with [NudgeDelivery.AwaitsTurnEnd]: a retry submits the payload once the turn
+// is over. A queue retries as for any unconfirmed submit and counts no failed
+// attempt: a turn can outlast all of them, and a nudge that ran out of them
+// gives up the ownership that submits its row.
+var ErrNudgeAwaitsTurnEnd = errors.New("nudge: the payload waits in the input line for the end of the running turn")
+
 // ErrNudgeDraftUnowned means a preserved draft lacks evidence tying it to the
 // pending payload. A queue must bound these deferrals and surface exhaustion.
 var ErrNudgeDraftUnowned = errors.New("nudge: draft has no matching paste provenance")
@@ -86,7 +93,8 @@ var ErrNudgeDraftUnmatched = errors.New("nudge: owned draft does not match the p
 // ErrNudgePasteUnseen marks a hold on an empty composer: the terminal accepted
 // an earlier paste in full and the composer never showed it. It accompanies
 // ErrNudgeDraftUnmatched. The runtime ends this hold itself once the composer
-// has stayed empty, with no client attached, for its configured limit.
+// has stayed empty, with no client attached, for its configured limit, and the
+// program in the pane still draws.
 var ErrNudgePasteUnseen = errors.New("nudge: earlier paste accepted but never shown")
 
 // ErrNudgeDraftOwnershipLost is a terminal delivery failure: the prior paste
@@ -144,6 +152,10 @@ type NudgeDelivery struct {
 	// by a caller that only had [Provider.Nudge]); otherwise one of the
 	// NudgeSubmit constants.
 	Submit NudgeSubmit
+	// AwaitsTurnEnd says of an unsubmitted payload that the runtime read it in
+	// the input line, unchanged, in one row with earlier pastes of its own, while
+	// a turn ran in the session.
+	AwaitsTurnEnd bool
 	// Held is present when preserved composer input prevented delivery.
 	Held *NudgeHeld
 }
@@ -181,11 +193,17 @@ func (d NudgeDelivery) UnconfirmedSubmitError(target string) error {
 	if d.Submit == NudgeSubmitOwnershipLost {
 		return fmt.Errorf("%w: session %q", ErrNudgeDraftOwnershipLost, target)
 	}
-	if d.Landed() && d.Submit == NudgeSubmitNotSubmitted {
-		return fmt.Errorf("%w: session %q", ErrNudgeNotSubmitted, target)
+	var unconfirmed error
+	switch {
+	case d.Landed() && d.Submit == NudgeSubmitNotSubmitted:
+		unconfirmed = ErrNudgeNotSubmitted
+	case d.Landed() && d.Submit == NudgeSubmitUnconfirmed:
+		unconfirmed = ErrNudgeSubmitUnconfirmed
+	default:
+		return nil
 	}
-	if d.Landed() && d.Submit == NudgeSubmitUnconfirmed {
-		return fmt.Errorf("%w: session %q", ErrNudgeSubmitUnconfirmed, target)
+	if d.AwaitsTurnEnd {
+		return fmt.Errorf("%w: session %q: %w", unconfirmed, target, ErrNudgeAwaitsTurnEnd)
 	}
-	return nil
+	return fmt.Errorf("%w: session %q", unconfirmed, target)
 }

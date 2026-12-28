@@ -3935,7 +3935,9 @@ func failedQueuedNudge(item queuedNudge, cause error, now time.Time) (queuedNudg
 		item.DraftHoldAttempts++
 	}
 	if !errors.Is(cause, tmux.ErrNudgeDraftDeferred) || held {
-		item.Attempts++
+		if !errors.Is(cause, runtime.ErrNudgeAwaitsTurnEnd) {
+			item.Attempts++
+		}
 		item.LastAttemptAt = now.UTC()
 	}
 	item.LastError = cause.Error()

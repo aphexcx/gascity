@@ -82,6 +82,16 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
 
 ### Fixed
 
+- **gc's own unsent pastes no longer block a Claude session's reminders.** Two of
+  them side by side in the input box counted as a person's draft, and every later
+  reminder waited behind them until somebody cleared the box. gc now remembers
+  each paste the box has not shown and submits such a row when the turn ends,
+  each message once. While the turn runs, such a row costs its queued reminder no
+  delivery attempt. A Claude Code that draws nothing gets no second paste: it
+  has not read the first one yet. After somebody clears the box, the queue goes
+  on at once where gc had seen input in it. Text that gc cannot prove to be its
+  own stays, and holds the queue as before.
+
 - Senders no longer wait on the nudge queue's lock behind its dead letters.
   Every enqueue, claim and release re-read the bead of every dead letter with the
   queue locked, up to two seconds each time. A dead letter's bead is now read

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	goruntime "runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -2654,6 +2655,8 @@ func paneShowsStagedDraft(lines []string, m stagedDraftMarker) bool {
 type paneSubmitObservation struct {
 	busy    bool
 	drafted bool
+	// turnRuns is paneShowsRunningTurn. Only observeOwnedPaste sets it.
+	turnRuns bool
 }
 
 // stagedDraftOutcome is the result of recoverStagedDraft.
@@ -3171,7 +3174,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			digest := runtime.NudgePayloadDigest(message)
 			stored = strings.TrimSpace(stored)
 			if err == nil && stored == resetNudgePayload(digest, deliveryID) {
-				delivery.Submit = runtime.NudgeSubmitNotSubmitted
+				delivery.Submit, delivery.AwaitsTurnEnd = runtime.NudgeSubmitNotSubmitted, false
 			} else if ownershipLost || err != nil || (stored != digest && stored != "pending:"+digest && stored != "attached:"+digest) {
 				log.Printf("tmux nudge: cannot retain draft ownership for %q: %v", target, err)
 				delivery.Submit = runtime.NudgeSubmitOwnershipLost
@@ -3226,6 +3229,14 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 				log.Printf("tmux nudge: checking completed paste for %q: %v", target, err)
 			}
 		}
+		if clearProvenance && waitForRender && ownSubmitKeySent && delivery.Submit != runtime.NudgeSubmitOwnershipLost {
+			// Without these receipts the marks stay, and the next delivery reads
+			// the submit from them (recordLateNudgeSubmit).
+			if err := t.settleEarlierPastes(target); err != nil {
+				log.Printf("tmux nudge: target=%q: %v", target, err)
+				clearProvenance = false
+			}
+		}
 		if clearProvenance {
 			if err := t.clearNudgeDraftProvenance(target, runtime.NudgePayloadDigest(message)); err != nil {
 				log.Printf("tmux nudge: clearing submitted draft provenance for %q: %v", target, err)
@@ -3255,8 +3266,12 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	verifySubmit = submitVerifyEligibleFamily(family)
 	waitForRender = family == "claude"
 	idleBeforePaste := false
+	turnBeforePaste := false
 	resumeDraft := false
 	lineReadEmpty := false
+	// pasteOverdue says that an earlier paste of gc was never shown and makes
+	// way for this one, with its marks still in place (holdForUnseenNudgePaste).
+	pasteOverdue := false
 	// turnInTitle reports a turn that only the title of a codex pane shows. Read
 	// as idle, it would leave a message that joined it unconfirmed, and the
 	// caller would send the message again.
@@ -3316,15 +3331,25 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			}
 		}
 		if draft != "" {
-			collapsed := strings.Contains(draft, "[Pasted text #")
+			collapsed := showsCollapsedPaste(draft)
+			if waitForRender && !collapsed {
+				// A row of several short pastes of gc is known, like a
+				// placeholder, by the rendering on record alone.
+				earlier, err := t.earlierNudgePastes(context.Background(), target)
+				if err != nil {
+					return runtime.NudgeDelivery{}, fmt.Errorf("%w: %w", ErrNudgeDraftDeferred, err)
+				}
+				collapsed = len(earlier) > 0
+			}
 			deferred := ErrNudgeDraftDeferred
 			if collapsed {
 				deferred = errors.Join(deferred, runtime.ErrNudgeDraftUnowned)
 				// The placeholder's line count is Claude Code's own. Whose
 				// paste it is comes from the mark and the recorded rendering,
-				// both checked below.
-				if t.cfg.DisableOpaquePasteRecovery || !claudeCollapsedPaste.MatchString(draft) {
-					return runtime.NudgeDelivery{}, fmt.Errorf("%w: target %q holds a collapsed paste with a different or ambiguous shape", deferred, target)
+				// both checked below. That rendering can be a row of several
+				// pastes of gc (showsOwnPastes).
+				if t.cfg.DisableOpaquePasteRecovery {
+					return runtime.NudgeDelivery{}, fmt.Errorf("%w: target %q holds a collapsed paste and paste recovery is off", deferred, target)
 				}
 			}
 			if _, err := t.nudgeDraftOwnershipHook(session, target, false); err != nil {
@@ -3374,7 +3399,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			resumeDraft = true
 			renderingRecorded = true // the matching owned draft is visible now
 			rendering = nudgeRendering{draft: draft, clipped: clipped}
-			if id, _, err := t.nudgeDraftIdentity(session, target, runtime.NudgePayloadDigest(message)); err != nil {
+			if id, _, err := t.nudgeDraftIdentity(session, target, runtime.NudgePayloadDigest(message), waitForRender); err != nil {
 				return runtime.NudgeDelivery{}, err
 			} else if id != "" && id != deliveryID {
 				heldState = "own_paste"
@@ -3403,28 +3428,49 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 					if err != nil {
 						return runtime.NudgeDelivery{}, err
 					}
+					if waitForRender {
+						if err := t.settleEarlierPastes(target); err != nil {
+							return runtime.NudgeDelivery{}, fmt.Errorf("%w: %w", ErrNudgeDraftDeferred, err)
+						}
+					}
 					return runtime.NudgeDelivery{Delivered: true, Bytes: len(message), Submit: runtime.NudgeSubmitUnverified}, nil
 				}
 			}
 			if waitForRender {
-				if held, err := t.holdForUnseenNudgePaste(target, time.Now()); err != nil {
+				held, err := t.holdForUnseenNudgePaste(target, time.Now())
+				if err != nil {
 					return runtime.NudgeDelivery{Held: held}, err
 				}
+				if held != nil {
+					// The look whether the client draws takes time, and one
+					// that goes on meanwhile shows the paste.
+					content, err = t.run("capture-pane", "-p", "-e", "-J", "-t", exactPaneTarget(target), "-S", fmt.Sprintf("-%d", promptObservationLines))
+					if err != nil {
+						return runtime.NudgeDelivery{Held: held}, fmt.Errorf("%w: reading composer after an overdue paste: %w", ErrNudgeDraftDeferred, err)
+					}
+					if reading := read(content); !reading.observed || reading.draft != "" {
+						return runtime.NudgeDelivery{Held: held}, fmt.Errorf("%w: composer changed at the end of the wait for an earlier paste", ErrNudgeDraftDeferred)
+					}
+				}
+				pasteOverdue = held != nil && !t.cfg.DisableOpaquePasteRecovery
 				// A paste that got its Enter here and is gone was submitted late.
 				// Its owner's receipt must exist before these marks are cleared.
-				owner, err := t.recordLateNudgeSubmit(session, target, read, prompt.check)
+				owners, err := t.recordLateNudgeSubmit(session, target, read, prompt.check)
 				if err != nil {
 					return runtime.NudgeDelivery{}, err
 				}
-				if owner != "" && owner == deliveryID {
+				if deliveryID != "" && slices.Contains(owners, deliveryID) {
 					return runtime.NudgeDelivery{Delivered: true, Bytes: len(message), Submit: runtime.NudgeSubmitUnverified}, nil
 				}
 			}
-			if _, err := t.run("set-option", "-p", "-t", exactPaneTarget(target), nudgeDraftPayloadOption, ""); err != nil {
-				return runtime.NudgeDelivery{}, fmt.Errorf("%w: clearing empty draft provenance for %q: %w", ErrNudgeDraftDeferred, target, err)
-			}
-			if _, err := t.run("set-option", "-p", "-t", exactPaneTarget(target), nudgeHeldOption, ""); err != nil {
-				return runtime.NudgeDelivery{}, fmt.Errorf("clearing resolved composer hold: %w", err)
+			// The marks of an overdue paste stand until the next one is staged.
+			if !pasteOverdue {
+				if _, err := t.run("set-option", "-p", "-t", exactPaneTarget(target), nudgeDraftPayloadOption, ""); err != nil {
+					return runtime.NudgeDelivery{}, fmt.Errorf("%w: clearing empty draft provenance for %q: %w", ErrNudgeDraftDeferred, target, err)
+				}
+				if _, err := t.run("set-option", "-p", "-t", exactPaneTarget(target), nudgeHeldOption, ""); err != nil {
+					return runtime.NudgeDelivery{}, fmt.Errorf("clearing resolved composer hold: %w", err)
+				}
 			}
 		}
 		paneLines := strings.Split(runtime.RenderPeek(content).Output, "\n")
@@ -3433,6 +3479,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			log.Printf("tmux nudge: target=%q reason=title_unread; a running turn cannot be ruled out: %v", target, err)
 		}
 		idleBeforePaste = !paneContainsBusyIndicator(paneLines) && !titled && err == nil
+		turnBeforePaste = waitForRender && paneShowsRunningTurn(paneLines)
 		lineReadEmpty = observed && draft == ""
 		// A paste or a resumed submit whose Enter lands in a prompt's hook
 		// phase can be queued behind the whole turn. Defer both, after the
@@ -3491,8 +3538,12 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			}
 		}
 		provenancePane := ""
+		var unshown unshownPasteMarks
 		if verifySubmit {
 			pane, err := t.nudgeDraftOwnershipHook(session, target, true)
+			if err == nil && waitForRender && !t.cfg.DisableOpaquePasteRecovery {
+				unshown, err = t.keepUnshownPaste(pane, deliveryID)
+			}
 			if err == nil {
 				err = t.stageNudgeDraftProvenance(pane, message, deliveryID)
 			}
@@ -3510,9 +3561,13 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 		// the composer reads, the survey check, the reservation read and the
 		// staging above take time, and a paste into a prompt is read as menu
 		// input. A refusal retires the mark staged above, so no mark stands
-		// for a paste that was never sent.
+		// for a paste that was never sent. An unshown paste gets its own back.
 		if err := prompt.check(); err != nil {
-			if provenancePane != "" {
+			restored, restoreErr := t.restoreUnshownPaste(provenancePane, message, unshown)
+			if restoreErr != nil {
+				log.Printf("tmux nudge: target=%q: %v", target, restoreErr)
+			}
+			if provenancePane != "" && !restored {
 				if clearErr := t.clearNudgeDraftProvenance(provenancePane, runtime.NudgePayloadDigest(message)); clearErr != nil {
 					log.Printf("tmux nudge: retiring the staged mark of a paste a look refused for %q: %v", target, clearErr)
 				}
@@ -3602,7 +3657,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 	// gets no key.
 	sendSubmit := func() error {
 		if verifySubmit && t.cfg.NudgeReservationInvalidated != nil {
-			if _, _, err := t.nudgeDraftIdentity(session, target, runtime.NudgePayloadDigest(message)); err != nil {
+			if _, _, err := t.nudgeDraftIdentity(session, target, runtime.NudgePayloadDigest(message), waitForRender); err != nil {
 				return err
 			}
 		}
@@ -3702,7 +3757,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 					// The paste is seen and kept; a retry finds this owned
 					// draft and sends the submit only, as for an unseen paste.
 					log.Printf("tmux nudge: target=%q digest=%s reason=hook_phase; the paste is in the input line and the hook phase outlasted the wait, no submit sent", target, runtime.NudgePayloadDigest(message))
-					return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitUnconfirmed}, errNudgeAwaitingRender
+					return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitUnconfirmed, AwaitsTurnEnd: t.standsInOwnRow(target)}, errNudgeAwaitingRender
 				}
 				if renderErr != nil {
 					log.Printf("tmux nudge: recording pasted rendering for %q: %v", target, renderErr)
@@ -3840,6 +3895,9 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			recheckBusy := submitted && deliveryID != "" && proof == nudgeSubmitUnreadable
 			if proof == nudgeSubmitStillInLine || recheckBusy {
 				submitted = false
+				// awaitsTurn says that a turn runs around the unchanged paste. One
+				// look can miss it: the signs of a turn go for a moment between tools.
+				awaitsTurn := false
 				// A look that refused a re-send above stopped the re-sends of
 				// this delivery (see lookRefused). The recheck below is not one
 				// of them: it may press Enter once more only after a look of
@@ -3879,12 +3937,14 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 						log.Printf("tmux nudge: target=%q digest=%s reason=prompt_look_refused; submit=%s and a permission prompt is up, no key sent: %v", target, runtime.NudgePayloadDigest(message), refused, retryErr)
 						return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: refused}, retryErr
 					}
-					if retryErr != nil {
+					turnRuns := errors.Is(retryErr, errNudgeTurnRuns)
+					if retryErr != nil && !turnRuns {
 						log.Printf("tmux nudge: rechecking retained paste for %q: %v", target, retryErr)
 					}
 					switch status {
 					case runtime.NudgeSubmitNotSubmitted:
 						proof = nudgeSubmitStillInLine
+						awaitsTurn = turnRuns || (retryErr == nil && turnBeforePaste)
 					case runtime.NudgeSubmitUnconfirmed:
 						if proof == nudgeSubmitUnreadable {
 							return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: status}, nil
@@ -3904,7 +3964,7 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 				if rendering.draft != recordedDraft {
 					recordErr = t.recordResumedNudgeRendering(target, runtime.NudgePayloadDigest(message), rendering.draft, rendering.clipped)
 				}
-				return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitNotSubmitted}, recordErr
+				return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: runtime.NudgeSubmitNotSubmitted, AwaitsTurnEnd: awaitsTurn && t.standsInOwnRow(target)}, recordErr
 			}
 		}
 		return runtime.NudgeDelivery{Delivered: true, Bytes: payloadBytes, Submit: submit}, nil
@@ -5712,6 +5772,10 @@ var (
 	// claudeTurnDoneRe matches the row a finished turn leaves, such as
 	// "✻ Worked for 4s": a glyph, a word, then "for" and its duration.
 	claudeTurnDoneRe = regexp.MustCompile(`^[^\p{L}\p{N}\s] \S+ for [0-9]`)
+	// claudeSpinnerRe matches the row of a running turn, such as
+	// "✶ Stewing… (1h 2m 40s · ↓ 264 tokens)": from column 0, a glyph, what the
+	// turn does ending in "…", then its time.
+	claudeSpinnerRe = regexp.MustCompile(`^[^\p{L}\p{N}\s] .*… \(`)
 )
 
 // paneShowsPromptHookPhase reports whether a busy Claude Code pane's live
@@ -5721,6 +5785,23 @@ var (
 // top frame; the walk up to it stops at a finished turn's row or a
 // transcript row, so text quoting the words is never read.
 func paneShowsPromptHookPhase(lines []string) bool {
+	status, footer := claudeLiveRows(lines)
+	return paneContainsBusyIndicator(footer) && claudeHookPhaseStatusRe.MatchString(status)
+}
+
+// paneShowsRunningTurn reports whether a Claude Code pane's live rows say that
+// a turn runs: the footer, or the spinner just above the composer. Unlike
+// paneContainsBusyIndicator over a whole capture it reads no transcript, which
+// can quote the busy words on an idle pane.
+func paneShowsRunningTurn(lines []string) bool {
+	status, footer := claudeLiveRows(lines)
+	return paneContainsBusyIndicator(footer) || claudeSpinnerRe.MatchString(status)
+}
+
+// claudeLiveRows returns the spinner row just above the composer of a Claude
+// Code pane, if there is one, and the footer rows under it. Both are empty when
+// the composer's frame is not on screen.
+func claudeLiveRows(lines []string) (status string, footer []string) {
 	top, bottom := -1, -1
 	for i := len(lines) - 1; i >= 0 && top < 0; i-- {
 		if !composerFrameBoundary(lines[i]) {
@@ -5732,9 +5813,10 @@ func paneShowsPromptHookPhase(lines []string) bool {
 			top = i
 		}
 	}
-	if top < 0 || !paneContainsBusyIndicator(lines[bottom+1:]) {
-		return false
+	if top < 0 {
+		return "", nil
 	}
+	footer = lines[bottom+1:]
 	read := 0
 	for i := top - 1; i >= 0 && read < claudeStatusRows; i-- {
 		row := strings.TrimRight(lines[i], " \t")
@@ -5744,14 +5826,12 @@ func paneShowsPromptHookPhase(lines []string) bool {
 		read++
 		switch {
 		case strings.HasPrefix(row, "⏺"), strings.HasPrefix(row, "❯"), claudeTurnDoneRe.MatchString(row):
-			return false // a transcript row or a finished turn's row: all above it is transcript
-		case claudeHookPhaseStatusRe.MatchString(row):
-			return true
+			return "", footer // a transcript row or a finished turn's row: all above it is transcript
 		case strings.Contains(row, "… ("):
-			return false // the spinner shows something else
+			return row, footer
 		}
 	}
-	return false
+	return "", footer
 }
 
 // paneContainsBusyIndicator checks captured pane lines for signs that the agent
