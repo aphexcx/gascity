@@ -933,6 +933,25 @@ func TestAsleepNamedSessionResumesAfterReleaseFollowsDirectStart(t *testing.T) {
 	}
 }
 
+// A pass can hold a snapshot from before such a start. Its repair carries on the
+// record the session has by then, not the missing one of the snapshot.
+func TestGeneratedHookRepairKeepsARecordNewerThanItsSnapshot(t *testing.T) {
+	c := newHookRollCity(t, "pi", false, earlierPiRelease(t, 0), underOwnName("pi"))
+	c.sleep()
+	c.startedByEarlierRelease()
+	snapshot := c.env.sessionInfo(c.id)
+	c.direct(directStarts["attach"])
+
+	cfg := sessionCoreConfigForHashInfo(c.desired[c.name], snapshot)
+	if _, err := silentRebaselineSessionHashes(snapshot, sessionFrontDoor(c.env.store), cfg, snapshot.CoreHashBreakdown, true); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := hookInstallRecord(t, c.metadata("core_hash_breakdown")); got != `[]` {
+		t.Errorf("the repair left the installs %q, want those of the start", got)
+	}
+}
+
 // A start without the controller leaves the fingerprint of the controller's start
 // in place, so it leaves the installs that belong to it too: a setting switched
 // between the two is still a change. Attaching to a session that runs starts

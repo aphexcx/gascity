@@ -653,7 +653,7 @@ func (m *Manager) ensureRunning(ctx context.Context, id string, b beads.Bead, se
 		// Before the wait below, which a caller may cut short. The session runs
 		// either way, so a failed record does not fail the start.
 		if err := m.recordHookInstalls(id, cfg); err != nil {
-			log.Printf("session: %q was started, but not which hook installs it was started with: %v", id, err)
+			log.Printf("session: %q was started, but its hook installs could not be recorded: %v", id, err)
 		}
 	}
 

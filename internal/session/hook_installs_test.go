@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
@@ -121,6 +122,65 @@ func TestStartLeavesAFingerprintStoredMeanwhile(t *testing.T) {
 		if got := row.Metadata[key]; got != want {
 			t.Errorf("%s = %q, want the controller's %q", key, got, want)
 		}
+	}
+}
+
+// refusingStore refuses to change a fingerprint's breakdown.
+type refusingStore struct{ *beads.MemStore }
+
+func (s *refusingStore) CompareAndSetMetadataKey(id, key, expected, next string) (bool, error) {
+	if key == "core_hash_breakdown" {
+		return false, errors.New("the store is down")
+	}
+	return s.MemStore.CompareAndSetMetadataKey(id, key, expected, next)
+}
+
+// The record is made before a caller can cut the start's wait short, it needs no
+// compare-and-set, and a store that refuses it does not fail the start.
+func TestStartRecordsHookInstallsWhateverFollows(t *testing.T) {
+	plain := beads.NewMemStore()
+	plain.DisableConditionalWrites = true
+	canceled := func(context.Context, string) error { return context.Canceled }
+	for _, tc := range []struct {
+		name     string
+		store    beads.Store
+		waiter   StaleKeyDetectionWaiter
+		err      error
+		recorded bool
+	}{
+		{name: "wait cut short", store: beads.NewMemStore(), waiter: canceled, err: context.Canceled, recorded: true},
+		{name: "store without a compare-and-set", store: plain, waiter: immediateStaleKeyDetectionWaiter, recorded: true},
+		{name: "store refuses", store: &refusingStore{MemStore: beads.NewMemStore()}, waiter: immediateStaleKeyDetectionWaiter},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sp := runtime.NewFake()
+			mgr := NewManagerWithOptions(tc.store, sp, WithStaleKeyDetectionWaiter(tc.waiter))
+			info, err := mgr.CreateSession(t.Context(), CreateOptions{BeadOnly: true, Template: "runner", Provider: "codex", Command: "launch", WorkDir: t.TempDir()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.store.SetMetadataBatch(info.ID, map[string]string{"state": "asleep", "session_key": "conversation-1", "started_config_hash": "h0", "core_hash_breakdown": `{"version":"` + runtime.FingerprintVersion + `"}`}); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := mgr.Start(t.Context(), info.ID, "launch", runtime.Config{Command: "launch", InstallAgentHooks: []string{}}); !errors.Is(err, tc.err) {
+				t.Fatalf("Start = %v, want %v", err, tc.err)
+			}
+
+			if !sp.IsRunning(info.SessionName) {
+				t.Error("the session does not run")
+			}
+			row, err := tc.store.Get(info.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(row.Metadata["core_hash_breakdown"], `"install_agent_hooks":[]`); got != tc.recorded {
+				t.Errorf("recorded = %t, want %t: %s", got, tc.recorded, row.Metadata["core_hash_breakdown"])
+			}
+			if tc.err == nil && row.Metadata["state"] != string(StateActive) {
+				t.Errorf("state = %q, want active", row.Metadata["state"])
+			}
+		})
 	}
 }
 
