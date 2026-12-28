@@ -120,12 +120,15 @@ type Store interface {
 	PourSpeculativeWisp(parentID, formula, idempotencyKey string, vars map[string]string, evaluatePrompt string) (string, error)
 
 	// ActivateWisp publishes a previously speculative wisp for agent work, and
-	// takes a wisp off hold.
+	// takes a wisp off hold. An assignee, a route, a type or a status that somebody
+	// has given it since stays.
 	ActivateWisp(id string) error
 
 	// HoldWisp keeps a wisp, with all that lies below it, from being offered as
 	// ready work and from being claimed, until ActivateWisp. Nothing else of it
-	// changes. What somebody has in hand or has deferred is left alone.
+	// changes. What somebody has in hand is left alone, and so is a bead whose
+	// status in the store is neither open nor in progress. So is, on a bd store, one
+	// that has a pin or a date to wake on: a hold would cost it that.
 	HoldWisp(id string) error
 
 	// FindByIdempotencyKey looks up a wisp by its idempotency key.

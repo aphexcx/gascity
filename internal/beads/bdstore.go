@@ -975,6 +975,7 @@ type bdIssue struct {
 	DependencyCount *int         `json:"dependency_count,omitempty"`
 	Ephemeral       bool         `json:"ephemeral,omitempty"`
 	NoHistory       bool         `json:"no_history,omitempty"`
+	Pinned          bool         `json:"pinned,omitempty"`
 	DeferUntil      *time.Time   `json:"defer_until,omitempty"`
 	IsBlocked       optionalBool `json:"is_blocked,omitempty"`
 	// Revision carries bd's optimistic-concurrency token for ConditionalWriter.
