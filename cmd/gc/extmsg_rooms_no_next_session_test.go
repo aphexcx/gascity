@@ -56,6 +56,8 @@ type seatCity struct {
 // newSeatCity must run in a synctest bubble: its clock is the bubble's.
 func newSeatCity(t *testing.T, mode, dispatcher string) *seatCity {
 	t.Helper()
+	// The home that all tests share is gone after the test of the environment's scrub.
+	t.Setenv("GC_HOME", t.TempDir())
 	w := &controllerMessageWakeFixture{cityPath: t.TempDir(), store: beads.NewMemStore(), sp: runtime.NewFake()}
 	path := filepath.Join(w.cityPath, "city.toml")
 	if err := os.WriteFile(path, []byte(`[workspace]
