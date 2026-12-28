@@ -1,8 +1,10 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"iter"
 	"slices"
 	"strings"
 	"time"
@@ -248,6 +250,7 @@ func dispatchHomeOfRef(ref string) string {
 type dispatchLookup struct {
 	work   beads.Bead
 	home   string // the home of the store that gave the ticket
+	own    bool   // that store is the one of the ticket being explained
 	found  bool
 	unread []string // the scopes not read, when the ticket was not found
 	failed bool     // some store could not be read
@@ -293,6 +296,28 @@ func (in dispatchExplainInput) workLegs() []dispatchWorkLeg {
 	return legs
 }
 
+// claimLegs are the stores the ticket of a session's record is looked up in, in one
+// order for every ticket a check explains. Of the copies of a ticket the one in the
+// graph store comes first, which is where gc finds the owner of a claim
+// (sessionOwnsLiveClaim): a migration put it there and left the other behind.
+func (in dispatchExplainInput) claimLegs() []dispatchWorkLeg {
+	if in.Work == nil {
+		return in.workLegs()
+	}
+	legs := slices.Clone(in.Work)
+	slices.SortStableFunc(legs, func(a, b dispatchWorkLeg) int {
+		return cmp.Compare(dispatchCopyRank(a.scope), dispatchCopyRank(b.scope))
+	})
+	return legs
+}
+
+func dispatchCopyRank(scope string) int {
+	if scope == dispatchGraphScope {
+		return 0
+	}
+	return 1
+}
+
 // home is the home of the ticket being explained.
 func (in dispatchExplainInput) home() string {
 	for _, leg := range in.workLegs() {
@@ -310,23 +335,37 @@ func lookupDispatchWork(in dispatchExplainInput, id, home string) dispatchLookup
 	if id == "" {
 		return dispatchLookup{}
 	}
-	elsewhere := func(scope string) bool { return home != "" && dispatchHome(scope) != home }
 	if b, ok := in.WorkByID[id]; ok && (home == "" || home == in.home()) {
-		return dispatchLookup{work: b, home: in.home(), found: true}
+		return dispatchLookup{work: b, home: in.home(), own: true, found: true}
 	}
+	return in.lookupIn(in.workLegs(), id, home)
+}
+
+// lookupClaimed finds the ticket that a session's record means, in the order of
+// claimLegs.
+func (in dispatchExplainInput) lookupClaimed(id, home string) dispatchLookup {
+	if in.Work == nil {
+		return lookupDispatchWork(in, id, home)
+	}
+	return in.lookupIn(in.claimLegs(), id, home)
+}
+
+func (in dispatchExplainInput) lookupIn(legs []dispatchWorkLeg, id, home string) dispatchLookup {
+	elsewhere := func(scope string) bool { return home != "" && dispatchHome(scope) != home }
 	var out dispatchLookup
 	var read bool
-	for _, leg := range in.workLegs() {
+	for _, leg := range legs {
 		if elsewhere(leg.scope) {
 			continue
 		}
 		read = true
-		if b, ok := leg.rows[id]; ok {
-			return dispatchLookup{work: b, home: dispatchHome(leg.scope), found: true}
+		b, ok := leg.rows[id]
+		var err error
+		if !ok {
+			b, err = readDispatchBead(leg.store, id)
 		}
-		b, err := readDispatchBead(leg.store, id)
 		if err == nil {
-			return dispatchLookup{work: b, home: dispatchHome(leg.scope), found: true}
+			return dispatchLookup{work: b, home: dispatchHome(leg.scope), own: leg.store == in.WorkStore, found: true}
 		}
 		if !errors.Is(err, beads.ErrNotFound) {
 			out.failed = true
@@ -398,7 +437,7 @@ const (
 	dispatchClaimHeld                                // the session holds it
 	dispatchClaimGivenUp                             // the ticket says the session does not hold it
 	dispatchClaimLost                                // no store gave the ticket: see lookup
-	dispatchClaimUnsettled                           // more than one store has a ticket of that id that names the session
+	dispatchClaimUnsettled                           // more than one store has a ticket or a session it can mean, and no record says which
 )
 
 // dispatchClaim is the ticket a session's record names, by its last claim or
@@ -465,15 +504,81 @@ func dispatchSessionLiveClaim(in dispatchExplainInput, s dispatchSession) dispat
 	return noted
 }
 
-func claimOf(s dispatchSession, id string, got dispatchLookup) dispatchClaim {
+// claimOf judges the ticket that a session's record means, by the ticket. One of
+// another store is not the session's when it names somebody else, and neither is any
+// that has nothing but another session's name.
+func (in dispatchExplainInput) claimOf(s dispatchSession, id string, got dispatchLookup) dispatchClaim {
 	claim := dispatchClaim{state: dispatchClaimLost, id: id, lookup: got}
 	if got.found {
 		claim.state = dispatchClaimGivenUp
-		if claimedWorkStillHeldBy(got.work, s.ID) {
+		key := dispatchHolderKey(got.work)
+		byNameAlone := strings.TrimSpace(got.work.Assignee) == "" && key == dispatchRecordedName(got.work)
+		somebodyElses := key != "" && (got.home != dispatchHome(s.scope) || byNameAlone) && !in.names(got.work, s)
+		if claimedWorkStillHeldBy(got.work, s.ID) && !somebodyElses && !in.namesOther(got.work, s) {
 			claim.state = dispatchClaimHeld
 		}
 	}
 	return claim
+}
+
+// names reports whether a ticket names a session for its holder. Where the assignee
+// was the session's before and is another's now, it is the other's.
+func (in dispatchExplainInput) names(b beads.Bead, s dispatchSession) bool {
+	rank := dispatchRankOfName(b, s.Info)
+	return rank != dispatchNoName && !slices.ContainsFunc(in.Scanned, func(other dispatchSession) bool { return dispatchRankOfName(b, other.Info) > rank })
+}
+
+// dispatchNameRank orders the names under which a ticket can mean a session: what the
+// session is called now comes before what it was called.
+type dispatchNameRank int
+
+const (
+	dispatchNoName       dispatchNameRank = iota
+	dispatchFormerAlias                   // an alias it had
+	dispatchNameBeside                    // its name, which the ticket records beside an assignee
+	dispatchIdentityName                  // its configured identity
+	dispatchPresentName                   // its id, its name or its alias
+)
+
+func dispatchRankOfName(b beads.Bead, s sessionpkg.Info) dispatchNameRank {
+	key, recorded := dispatchHolderKey(b), dispatchRecordedName(b)
+	switch {
+	case key == "":
+		return dispatchNoName
+	case dispatchSessionAnswersTo(s, key):
+		return dispatchPresentName
+	case strings.TrimSpace(s.ConfiguredNamedIdentity) == key:
+		return dispatchIdentityName
+	case recorded != "" && recorded == strings.TrimSpace(s.SessionNameMetadata):
+		return dispatchNameBeside
+	case slices.Contains(sessionpkg.AssigneeIdentities(s), key):
+		return dispatchFormerAlias
+	default:
+		return dispatchNoName
+	}
+}
+
+// dispatchRecordedName is the name of the session that claimed a ticket, which gc hook
+// --claim writes beside the session's id. Two stores can give two sessions one id, and
+// then the name tells which of them the ticket means.
+func dispatchRecordedName(b beads.Bead) string {
+	return strings.TrimSpace(b.Metadata[beadmeta.SessionNameMetadataKey])
+}
+
+// namesOther reports whether a ticket's record means another session of s's id: the one
+// that has the recorded name, open or ended, or one whose name gc has emptied since. A
+// session alone under its id is meant under any name, for it can have been renamed since.
+func (in dispatchExplainInput) namesOther(b beads.Bead, s dispatchSession) bool {
+	name, own := dispatchRecordedName(b), strings.TrimSpace(s.SessionNameMetadata)
+	if name == "" || own == "" || name == own {
+		return false
+	}
+	for other := range in.namesakes("", s.ID) {
+		if other.name == name || other.name == "" {
+			return true
+		}
+	}
+	return false
 }
 
 // stampedClaim is the ticket gc hook --claim last wrote on the session's record,
@@ -497,23 +602,43 @@ func (in dispatchExplainInput) notedClaim(s dispatchSession, id, home string) di
 
 // startedClaim judges the ticket a session was started for. When its record names no
 // store, a session of the city can mean the ticket of another store, for gc keeps the
-// sessions it starts for a rig there, and one of a rig only an id that by its prefix
-// is not the rig's own.
+// sessions it starts for a rig there. One of a rig means the rig's own, unless the id
+// by its prefix is not the rig's or the rig has no such ticket.
 func (in dispatchExplainInput) startedClaim(s dispatchSession, id, home string) dispatchClaim {
-	if own := dispatchHome(s.scope); home == "" && own != dispatchCityScope && dispatchScopeMayHold(in.Cfg, own, id) {
-		home = own
-	}
 	if home != "" {
-		return claimOf(s, id, lookupDispatchWork(in, id, home))
+		return in.claimAt(s, id, home)
 	}
-	return in.claimByID(s, id, "", false)
+	own := dispatchHome(s.scope)
+	if own == dispatchCityScope || !dispatchScopeMayHold(in.Cfg, own, id) {
+		return in.claimByID(s, id, "", false)
+	}
+	claim := in.claimAt(s, id, own)
+	if claim.state == dispatchClaimLost && !claim.unread() {
+		// The rig has no such ticket, and one elsewhere is the session's if it names it.
+		other := in.claimByID(s, id, "", false)
+		if other.state == dispatchClaimUnsettled || other.state == dispatchClaimHeld && in.names(other.lookup.work, s) {
+			return other
+		}
+	}
+	return claim
+}
+
+// claimAt judges the ticket of an id in one home.
+func (in dispatchExplainInput) claimAt(s dispatchSession, id, home string) dispatchClaim {
+	own, others, _ := in.ticketsOfID(s, id, home, false)
+	if len(own) > 0 {
+		return own[0].claim
+	}
+	if len(others) > 0 {
+		return others[0].claim
+	}
+	return in.claimOf(s, id, in.lookupClaimed(id, home))
 }
 
 // dispatchNamedTicket is a ticket of the id that a session's record names.
 type dispatchNamedTicket struct {
 	claim   dispatchClaim
-	key     string // the session the ticket names
-	holder  bool   // the ticket is held, and under this session
+	holder  bool // the ticket is held, and under this session
 	scope   string
 	created time.Time
 }
@@ -521,36 +646,40 @@ type dispatchNamedTicket struct {
 // claimByID judges the ticket that a session means by an id which two stores can
 // give. The tickets settle it, and never the order of the stores: the one of the
 // session's own home that it holds by the ticket's own word, else the one of another
-// home that is held under its id where that home has no session of the id itself,
-// else the one of its own home, else the only other one there is.
+// home that is held under its id and can mean no session of that home (rival), else the
+// one of its own home, else the only other one there is.
 //
 // noted says that the session wrote the id when it claimed. Then a ticket held under
 // its id is its own also beside another session of the id, if no other ticket can be
-// meant.
+// meant and no record says that the other one claimed it. Where the note can mean the
+// ticket of its own home as well, or both sessions have it, nothing settles it. The note
+// outlives the work, so a ticket of its own home that is done explains it.
 func (in dispatchExplainInput) claimByID(s dispatchSession, id, home string, noted bool) dispatchClaim {
 	own, others, extra := in.ticketsOfID(s, id, home, noted)
 	if len(own) > 0 && own[0].holder {
 		return own[0].claim
 	}
 	held := slices.DeleteFunc(slices.Clone(others), func(t dispatchNamedTicket) bool { return !t.holder })
-	mine := held
-	if !noted || len(own) > 0 || len(held) > 1 {
-		mine = slices.DeleteFunc(slices.Clone(held), func(t dispatchNamedTicket) bool {
-			return in.homeHasSession(t.claim.lookup.home, t.key)
-		})
-	}
-	if len(mine) == 0 && len(own) == 0 && noted {
-		mine = held
+	explained := slices.ContainsFunc(own, func(t dispatchNamedTicket) bool { return t.claim.lookup.work.Status == "closed" })
+	var mine []dispatchNamedTicket
+	var open bool
+	for _, t := range held {
+		rival := in.rival(t.claim.lookup, s)
+		if rival == dispatchRivalNone || rival == dispatchRivalSilent && noted && len(own) == 0 && len(held) == 1 {
+			mine = append(mine, t)
+			continue
+		}
+		open = open || noted && (len(own) == 0 || !explained && rival != dispatchRivalHolds)
 	}
 	switch {
 	case len(mine) == 1:
 		return mine[0].claim
-	case len(mine) > 1:
+	case len(mine) > 1 || open:
 		return dispatchClaim{state: dispatchClaimUnsettled, id: id}
 	case len(own) > 0 && (!extra || home != "" || len(others) > 0 || own[0].claim.state == dispatchClaimHeld):
 		return own[0].claim
 	case len(own) > 0 || len(others) == 0:
-		return claimOf(s, id, lookupDispatchWork(in, id, home))
+		return in.claimOf(s, id, in.lookupClaimed(id, home))
 	}
 	rest := slices.DeleteFunc(others, func(t dispatchNamedTicket) bool { return t.holder })
 	switch len(rest) {
@@ -566,13 +695,15 @@ func (in dispatchExplainInput) claimByID(s dispatchSession, id, home string, not
 }
 
 // ticketsOfID reads the tickets of an id from the stores a session's record can mean:
-// those of the session's own home, the one it holds first, and one for each other
-// home. extra says that a store of the session's was read beside the ones at hand.
+// those of the session's own home, the ticket itself before a copy of it (claimLegs),
+// and one for each other home. extra says that the session's own home is not that of the
+// ticket gc sling asks about, and that a store of it was read all the same.
 func (in dispatchExplainInput) ticketsOfID(s dispatchSession, id, home string, noted bool) (own, others []dispatchNamedTicket, extra bool) {
-	legs := in.workLegs()
+	legs := in.claimLegs()
 	if in.Work == nil && s.store != nil && !slices.ContainsFunc(legs, func(leg dispatchWorkLeg) bool { return leg.store == s.store }) {
-		// gc sling reads the sessions from a store that can hold their tickets too.
-		legs, extra = append(legs, dispatchWorkLeg{scope: dispatchCityScope, store: s.store}), true
+		// gc sling reads the sessions from a store that can hold their tickets too. In a
+		// split city that is the graph store.
+		legs, extra = append([]dispatchWorkLeg{{scope: dispatchCityScope, store: s.store}}, legs...), in.home() != dispatchCityScope
 	}
 	for _, leg := range legs {
 		at := dispatchHome(leg.scope)
@@ -588,7 +719,7 @@ func (in dispatchExplainInput) ticketsOfID(s dispatchSession, id, home string, n
 		if !atHand && (in.Work != nil && !mine || !dispatchScopeMayHold(in.Cfg, at, id)) {
 			continue
 		}
-		if !atHand || noted && !dispatchSessionAnswersTo(s.Info, dispatchHolderKey(b)) {
+		if !atHand || noted && !in.names(b, s) {
 			// The session can have claimed it since the rows were read.
 			if live, err := readDispatchBead(leg.store, id); err == nil {
 				b = live
@@ -596,64 +727,131 @@ func (in dispatchExplainInput) ticketsOfID(s dispatchSession, id, home string, n
 				continue
 			}
 		}
-		t := dispatchNamedTicket{claim: claimOf(s, id, dispatchLookup{work: b, home: at, found: true}), key: dispatchHolderKey(b), scope: leg.scope, created: b.CreatedAt}
-		t.holder = t.claim.state == dispatchClaimHeld && dispatchSessionAnswersTo(s.Info, t.key)
+		t := dispatchNamedTicket{claim: in.claimOf(s, id, dispatchLookup{work: b, home: at, found: true}), scope: leg.scope, created: b.CreatedAt}
+		t.holder = t.claim.state == dispatchClaimHeld && in.names(b, s)
 		if mine {
 			own = append(own, t)
 			continue
 		}
-		copied := slices.IndexFunc(others, func(have dispatchNamedTicket) bool {
+		if !slices.ContainsFunc(others, func(have dispatchNamedTicket) bool {
 			return dispatchIsCopy(have.scope, have.created, t.scope, t.created)
-		})
-		switch {
-		case copied < 0:
+		}) {
 			others = append(others, t)
-		case t.rank() < others[copied].rank():
-			others[copied] = t
 		}
 	}
-	// The one that is held stands before a copy that a migration left.
-	slices.SortStableFunc(own, func(a, b dispatchNamedTicket) int { return a.rank() - b.rank() })
 	return own, others, extra
 }
 
-func (t dispatchNamedTicket) rank() int {
-	switch {
-	case t.holder:
-		return 0
-	case t.claim.state == dispatchClaimHeld:
-		return 1
-	default:
-		return 2
-	}
-}
-
 // dispatchHolderKey is the session a ticket names for its holder: the id that gc hook
-// --claim writes, or else the assignee.
+// --claim writes, or else the assignee, or else the name written beside the id.
 func dispatchHolderKey(b beads.Bead) string {
-	if id := strings.TrimSpace(b.Metadata[beadmeta.SessionIDMetadataKey]); id != "" {
-		return id
-	}
-	return strings.TrimSpace(b.Assignee)
+	return cmp.Or(strings.TrimSpace(b.Metadata[beadmeta.SessionIDMetadataKey]), strings.TrimSpace(b.Assignee), dispatchRecordedName(b))
 }
 
-// homeHasSession reports whether a home has a session of its own that a ticket there
-// names by key, or had the one of that id.
-func (in dispatchExplainInput) homeHasSession(home, key string) bool {
-	if slices.ContainsFunc(in.Scanned, func(s dispatchSession) bool {
-		return dispatchHome(s.scope) == home && dispatchSessionAnswersTo(s.Info, key)
-	}) {
-		return true
+// dispatchRival is what speaks for another session where a ticket names one of another
+// home.
+type dispatchRival int
+
+const (
+	dispatchRivalNone   dispatchRival = iota // the ticket's home has and had none that it can mean
+	dispatchRivalSilent                      // it has or had one, whose record does not name the ticket
+	dispatchRivalClaims                      // that one's record names the ticket too
+	dispatchRivalHolds                       // and it runs
+)
+
+// rival judges whether a ticket that names s can mean a session of the ticket's own home
+// as well, or one that home had. It cannot where the recorded name is that of s and not
+// of the other; one whose name gc has emptied since says nothing against s.
+func (in dispatchExplainInput) rival(got dispatchLookup, s dispatchSession) dispatchRival {
+	name := dispatchRecordedName(got.work)
+	byName := name != "" && name == strings.TrimSpace(s.SessionNameMetadata)
+	out := dispatchRivalNone
+	for other := range in.namesakes(got.home, dispatchHolderKey(got.work)) {
+		if byName && other.name != name {
+			continue
+		}
+		found := dispatchRivalSilent
+		if other.ticket() == got.work.ID {
+			if found = dispatchRivalClaims; other.live {
+				found = dispatchRivalHolds
+			}
+		}
+		out = max(out, found)
 	}
-	if home == dispatchCityScope && in.SessionStore != nil && dispatchStoreHasSession(in.SessionStore, key) {
-		return true
+	return out
+}
+
+// dispatchNamesake is a session of a home that a ticket names, or the record of one that
+// has ended.
+type dispatchNamesake struct {
+	name   string // empty where the record has none
+	live   bool
+	ticket func() string // the id of its home's ticket that its record names, by its last claim or else by the ticket it was started for
+}
+
+// namesakes are the sessions of a home, or of every one where it is empty, that a ticket
+// names by key: the open ones, and the records of those that had that id. A record that a
+// second handle on a store shows again is none beside the first.
+func (in dispatchExplainInput) namesakes(home, key string) iter.Seq[dispatchNamesake] {
+	ticketOf := func(home, stamped, trigger, ref string) string {
+		trigger = strings.TrimSpace(trigger)
+		if stamped != "" && stamped != trigger {
+			return stamped
+		}
+		if startedIn := dispatchHomeOfRef(ref); startedIn != "" && startedIn != home {
+			return "" // that one is another store's
+		}
+		return trigger
 	}
-	return slices.ContainsFunc(in.workLegs(), func(leg dispatchWorkLeg) bool {
-		return dispatchHome(leg.scope) == home && leg.store != in.SessionStore && dispatchStoreHasSession(leg.store, key)
-	})
+	return func(yield func(dispatchNamesake) bool) {
+		for _, s := range in.Scanned {
+			at := dispatchHome(s.scope)
+			if home != "" && at != home || !dispatchSessionHasName(s.Info, key) {
+				continue
+			}
+			if !yield(dispatchNamesake{
+				name: strings.TrimSpace(s.SessionNameMetadata), live: in.sessionLiveness(s.Info).live(),
+				ticket: func() string { return ticketOf(at, in.stampedClaim(s), s.TriggerBeadID, s.TriggerBeadStoreRef) },
+			}) {
+				return
+			}
+		}
+		stores := in.workLegs()
+		if in.SessionStore != nil {
+			stores = append([]dispatchWorkLeg{{scope: dispatchCityScope, store: in.SessionStore}}, slices.DeleteFunc(stores, func(leg dispatchWorkLeg) bool { return leg.store == in.SessionStore })...)
+		}
+		for _, leg := range stores {
+			at := dispatchHome(leg.scope)
+			if home != "" && at != home || !dispatchScopeMayHold(in.Cfg, at, key) {
+				continue
+			}
+			b, had := dispatchStoreSession(leg.store, key)
+			if !had || slices.ContainsFunc(in.Scanned, func(s dispatchSession) bool {
+				return s.ID == b.ID && (s.scope == leg.scope || dispatchIsCopy(s.scope, s.CreatedAt, leg.scope, b.CreatedAt))
+			}) {
+				continue
+			}
+			// gc sling scans the city's sessions alone, so this one can be open.
+			info := sessionpkg.Info{ID: b.ID, Closed: b.Status == "closed", MetadataState: b.Metadata["state"], SleepReason: b.Metadata["sleep_reason"]}
+			if !yield(dispatchNamesake{
+				name: strings.TrimSpace(b.Metadata["session_name"]), live: in.sessionLiveness(info).live(),
+				ticket: func() string {
+					return ticketOf(at, strings.TrimSpace(b.Metadata[beadmeta.CurrentClaimBeadIDMetadataKey]), b.Metadata[beadmeta.TriggerBeadIDMetadataKey], b.Metadata[beadmeta.TriggerBeadStoreRefMetadataKey])
+				},
+			}) {
+				return
+			}
+		}
+	}
 }
 
 func dispatchStoreHasSession(store beads.Store, id string) bool {
+	_, had := dispatchStoreSession(store, id)
+	return had
+}
+
+// dispatchStoreSession is the record of a session in a store, open or closed.
+func dispatchStoreSession(store beads.Store, id string) (beads.Bead, bool) {
 	b, err := readDispatchBead(store, id)
-	return err == nil && sessionpkg.IsSessionBeadOrRepairable(b)
+	return b, err == nil && sessionpkg.IsSessionBeadOrRepairable(b)
 }

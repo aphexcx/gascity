@@ -24,9 +24,10 @@ const slingExitNotClaimable = 4
 // the store's own Ready answer leaves it out, returns the one line that names
 // why: the ticket it is blocked by (and what holds that one), or a shipped
 // gc.work_outcome left on the open ticket from an earlier round
-// (beads.ExplainReadyExclusion). A ticket that answer offers can still wait on
-// the target itself (slingTargetWillNotServeLine). A ticket with neither cause is
-// never reported, so it is confirmed and woken as any other.
+// (beads.ExplainReadyExclusion), or, with [dispatch] confirm = "on", a parent that
+// waits at a gate (slingHeldByParent). A ticket that answer offers can still wait on
+// the target itself (slingTargetWillNotServeLine). A ticket with none of these causes
+// is never reported, so it is confirmed and woken as any other.
 //
 // Only a route of the ticket itself is read: a formula launch, a graph
 // workflow, a batch expansion and a dry run route something else or nothing.
@@ -52,6 +53,11 @@ func slingNotClaimableLine(opts slingOpts, deps slingDeps, result sling.SlingRes
 		if err == nil {
 			if excluded {
 				return formatSlingNotClaimable(ticket.ID, exclusion), true
+			}
+			if slingConfirmActive(deps.Cfg) {
+				if parent := slingHeldByParent(deps, ticket); parent != "" {
+					return fmt.Sprintf("NOT CLAIMABLE: %s is blocked by %s", ticket.ID, parent), true
+				}
 			}
 			return slingTargetWillNotServeLine(opts.Target, deps, ticket, stderr)
 		}

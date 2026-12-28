@@ -111,6 +111,7 @@ go_test(
         "conditional_writes_resolve_internal_test.go",
         "corpus_decoder_test.go",
         "dep_metadata_test.go",
+        "edge_verdict_internal_test.go",
         "event_payload_contract_test.go",
         "event_payload_test.go",
         "exec_timeout_linux_test.go",

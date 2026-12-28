@@ -3,6 +3,9 @@ package beads
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -518,5 +521,55 @@ func TestReadBlockedVerdictOnABdStore(t *testing.T) {
 	}
 	if got[0].IsBlocked == nil || *got[0].IsBlocked || got[1].IsBlocked == nil || !*got[1].IsBlocked || got[2].IsBlocked != nil {
 		t.Errorf("verdicts = %+v, want met, blocked and none for the pinned one; bd was asked %q", got, asked)
+	}
+}
+
+// The verdict is read for a status and for a refusal, so nothing of it may change the
+// store: bd opens one for writing in every read without its strict flag.
+func TestReadBlockedVerdictOpensABdStoreReadOnly(t *testing.T) {
+	const (
+		sql     = `sql ` + "select id,is_blocked from issues where status <> 'closed' union all select id,is_blocked from wisps where status <> 'closed'" + ` --json`
+		pinned  = "list --json --all --include-infra --limit 0 --status=pinned"
+		blocked = "blocked --json"
+	)
+	for _, tc := range []struct {
+		name, metadata string
+		embedded       bool // bd refuses its sql verb there
+		want           []string
+	}{
+		{"a server", `{"backend":"dolt","dolt_mode":"server"}`, false, []string{"version", "--readonly " + sql, "--readonly " + pinned}},
+		{"an embedded store", `{"backend":"dolt","dolt_mode":"embedded"}`, true, []string{"version", "--readonly " + sql, "--readonly " + blocked, "--readonly " + pinned}},
+		{"a proxied server, which refuses the flag", `{"backend":"dolt","dolt_mode":"proxied-server"}`, false, []string{"version", sql, pinned}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(dir, ".beads"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, ".beads", "metadata.json"), []byte(tc.metadata), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var asked []string
+			runner := func(_, _ string, args ...string) ([]byte, error) {
+				asked = append(asked, strings.Join(args, " "))
+				switch verb := strings.TrimPrefix(asked[len(asked)-1], "--readonly "); {
+				case verb == "version":
+					return []byte("bd version 1.4.0"), nil
+				case strings.HasPrefix(verb, "sql") && tc.embedded:
+					return nil, errors.New("Error: 'bd sql' is not yet supported in embedded mode")
+				case strings.HasPrefix(verb, "sql"):
+					return []byte(`[{"id":"w-1","is_blocked":0}]`), nil
+				default:
+					return []byte(`[]`), nil
+				}
+			}
+			got, err := ReadBlockedVerdict(NewBdStore(dir, runner), []Bead{{ID: "w-1", Status: "open"}})
+			if err != nil || got[0].IsBlocked == nil || *got[0].IsBlocked {
+				t.Errorf("the verdict = %+v, %v; want one that nothing blocks w-1", got, err)
+			}
+			if !slices.Equal(asked, tc.want) {
+				t.Errorf("bd was asked\n%s\nwant\n%s", strings.Join(asked, "\n"), strings.Join(tc.want, "\n"))
+			}
+		})
 	}
 }

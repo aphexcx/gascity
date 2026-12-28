@@ -253,7 +253,8 @@ func (h *dispatchHealth) count() {
 // it overdue. An overdue ticket whose own store is among the unread scopes is kept
 // as it was. One that seems to wait its turn only because a session's ticket could
 // not be read stays overdue. A ticket whose holder may live in an unread store is
-// not overdue until that store is read.
+// not overdue until that store is read, and neither is one whose holder the records do
+// not settle until they do.
 func (h *dispatchHealth) keepUnread(prev dispatchHealth, unread []string) {
 	was := make(map[dispatchOverdueKey]bool)
 	for _, item := range prev.Items {
@@ -274,7 +275,7 @@ func (h *dispatchHealth) keepUnread(prev dispatchHealth, unread []string) {
 		case !item.unread:
 		case wasOverdue:
 			item.State = string(dispatchItemStateOverdue)
-		case item.Reason == string(dispatchReasonHolderGone):
+		case item.Reason == string(dispatchReasonHolderGone), item.Reason == string(dispatchReasonHolderUnsettled):
 			item.State = string(dispatchItemStateQueued)
 		}
 	}

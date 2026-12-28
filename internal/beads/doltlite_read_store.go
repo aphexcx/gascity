@@ -832,6 +832,18 @@ func (s *DoltliteReadStore) enrichReadyProjectionForCache(items []Bead) ([]Bead,
 	return items, nil
 }
 
+// recordedEdges keeps the embedded BdStore's bd command out: this store's DepList reads
+// its own tables of edges, whole.
+func (s *DoltliteReadStore) recordedEdges(id string) ([]Dep, error) { return s.DepList(id, "down") }
+
+// readBlockedVerdict and the two reads below keep the embedded BdStore from judging
+// by bd's rule: this store's own Ready goes by the status of an edge's target alone.
+func (s *DoltliteReadStore) readBlockedVerdict(items []Bead) ([]Bead, error) { return items, nil }
+
+func (s *DoltliteReadStore) edgeRowsByID([]string) ([]edgeRow, error) { return nil, nil }
+
+func (s *DoltliteReadStore) edgeRowsOfChildren(string) ([]edgeRow, error) { return nil, nil }
+
 func (s *DoltliteReadStore) queryDeps(where, value string) ([]Dep, error) {
 	var deps []Dep
 	for _, table := range []string{"dependencies", "wisp_dependencies"} {

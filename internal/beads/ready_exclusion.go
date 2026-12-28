@@ -303,17 +303,20 @@ func ReopenedWorkRecordReset(prior Bead) map[string]string {
 // IsBlocked stays nil where there is no verdict beside the state of the blockers
 // themselves: in file, memory and DoltLite stores, behind a wrapper that declares no
 // inner store, and for a bead that bd has pinned, whose is_blocked it never sets. It
-// only reads. On an error the items come back as they were.
+// only reads, and bd opens the store read-only for it where the store's kind lets it
+// (BdStore.readOnlyArgs). On an error the items come back as they were.
 func ReadBlockedVerdict(store Store, items []Bead) ([]Bead, error) {
-	store = followConditionalWritesResolveTarget(store)
-	if cache, ok := store.(*CachingStore); ok {
-		store = followConditionalWritesResolveTarget(cache.Backing())
-	}
-	reader, ok := store.(readyProjectionEnrichmentStore)
-	if !ok {
+	store = storeOfBlockedVerdict(store)
+	var read func([]Bead) ([]Bead, error)
+	switch reader := store.(type) {
+	case blockedVerdictReader:
+		read = reader.readBlockedVerdict
+	case readyProjectionEnrichmentStore:
+		read = reader.enrichReadyProjectionForCache
+	default:
 		return items, nil
 	}
-	judged, err := reader.enrichReadyProjectionForCache(items)
+	judged, err := read(items)
 	if err != nil {
 		return items, err
 	}
@@ -329,6 +332,21 @@ func ReadBlockedVerdict(store Store, items []Bead) ([]Bead, error) {
 		}
 	}
 	return judged, nil
+}
+
+// blockedVerdictReader is a store that reads the verdict otherwise than its cache's
+// column.
+type blockedVerdictReader interface {
+	readBlockedVerdict(items []Bead) ([]Bead, error)
+}
+
+// storeOfBlockedVerdict is the store behind the wrappers and the cache of one.
+func storeOfBlockedVerdict(store Store) Store {
+	store = followConditionalWritesResolveTarget(store)
+	if cache, ok := store.(*CachingStore); ok {
+		store = followConditionalWritesResolveTarget(cache.Backing())
+	}
+	return store
 }
 
 // pinnedBeadLister is a store whose beads can have bd's status pinned, which a Bead
@@ -358,7 +376,7 @@ func (s *NativeDoltStore) pinnedBeadIDs() (map[string]bool, error) {
 }
 
 func (s *BdStore) pinnedBeadIDs() (map[string]bool, error) {
-	out, err := s.runBDTransientRead("list", "--json", "--all", "--include-infra", "--limit", "0", "--status="+bdStatusPinned)
+	out, err := s.runBDTransientRead(s.readOnlyArgs("list", "--json", "--all", "--include-infra", "--limit", "0", "--status="+bdStatusPinned)...)
 	if err != nil {
 		return nil, fmt.Errorf("bd list: %w", err)
 	}

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -434,6 +435,102 @@ func TestSlingGroupPicksFirstFreeLane(t *testing.T) {
 			t.Fatalf("not-ready group sling routed bead to %q", after.Metadata[beadmeta.RoutedToMetadataKey])
 		}
 	})
+}
+
+// A lane of a group is judged by the sessions that take its work, as the same lane is by
+// name. Beside the seat that has the lane's own name, a session opened by hand is none:
+// what it holds does not make the lane busy, and the seat gets its wake.
+func TestSlingGroupJudgesALaneByItsSeats(t *testing.T) {
+	until := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+	const lanes = `
+[[agent]]
+name = "pool"
+dir = "rig"
+max_active_sessions = 2
+
+[[named_session]]
+template = "pool"
+dir = "rig"
+mode = "always"
+
+[[lane_group]]
+name = "solo"
+lanes = ["rig/pool"]
+
+[[lane_group]]
+name = "pair"
+lanes = ["rig/pool", "rig/worker-a"]
+`
+	for _, tc := range []struct {
+		name   string
+		target string
+		seat   map[string]string // what the record of the seat says beside
+		byHand map[string]string // the same of the session opened by hand
+		routed bool              // the work that one holds is routed to the lane
+		picked string            // the lane that gets the ticket
+		line   string            // what a sling to a group says first
+		woken  bool              // the seat gets a wake, with the switch on
+	}{
+		{name: "the lane by name, for comparison", target: "rig/pool", picked: "rig/pool", woken: true},
+		{name: "the only lane of a group", target: "solo", picked: "rig/pool", line: "picked: lane rig/pool of solo\n", woken: true},
+		{name: "the first lane of a group", target: "pair", picked: "rig/pool", line: "picked: lane rig/pool of pair\n", woken: true},
+		{
+			name: "a held session opened by hand", target: "pair", byHand: map[string]string{"state": "asleep", "held_until": until},
+			picked: "rig/pool", line: "picked: lane rig/pool of pair\n", woken: true,
+		},
+		{
+			name: "a held seat beside a session opened by hand that runs", target: "pair", seat: map[string]string{"held_until": until},
+			picked: "rig/worker-a", line: "picked: lane rig/worker-a of pair (rig/pool is held)\n",
+		},
+		{
+			name: "work of the lane that is under way", target: "pair", routed: true,
+			picked: "rig/worker-a", line: "picked: lane rig/worker-a of pair (rig/pool holds ",
+		},
+	} {
+		for _, confirm := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, confirm %v", tc.name, confirm), func(t *testing.T) {
+				f := setupSlingGroupTestCity(t, confirm, true, false, "")
+				path := filepath.Join(f.cityDir, "city.toml")
+				city, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, append(city, lanes...), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				seat := truthCreate(t, f.cityStore, truthNamed("", "rig/pool", "asleep", tc.seat))
+				byHand := truthCreate(t, f.cityStore, truthByHand("active", tc.byHand))
+				var route string
+				if tc.routed {
+					route = "rig/pool"
+				}
+				held := f.createTask(t, "separate work", "in_progress", byHand.ID, map[string]string{beadmeta.SessionIDMetadataKey: byHand.ID, beadmeta.RoutedToMetadataKey: route})
+				if err := f.cityStore.SetMetadata(byHand.ID, beadmeta.CurrentClaimBeadIDMetadataKey, held.ID); err != nil {
+					t.Fatal(err)
+				}
+				ticket := f.createTask(t, "fresh", "open", "", nil)
+				defer setSlingConfirmFlags(false, true)()
+				var stdout, stderr bytes.Buffer
+				code := cmdSling([]string{tc.target, ticket.ID}, false, false, false, "", nil, "", true, false, false, "", true, false, false, "", "", &stdout, &stderr)
+				if got := f.reloadRigBead(t, ticket.ID).Metadata[beadmeta.RoutedToMetadataKey]; code != 0 || got != tc.picked || !strings.Contains(stdout.String(), tc.line) {
+					t.Errorf("gc sling %s --no-wait = %d, %q %q, routed to %q; want 0, %q and %s", tc.target, code, stdout.String(), stderr.String(), got, tc.line, tc.picked)
+				}
+				for id, want := range map[string]bool{seat.ID: tc.woken && confirm, byHand.ID: false} {
+					cityStore, err := openStoreAtForCity(f.cityDir, f.cityDir)
+					if err != nil {
+						t.Fatal(err)
+					}
+					b, err := cityStore.Get(id)
+					if err := errors.Join(err, closeBeadStoreHandle(cityStore)); err != nil {
+						t.Fatal(err)
+					}
+					if got := b.Metadata["wake_request"] != ""; got != want {
+						t.Errorf("wake requested of %s (%s) = %v, want %v", id, b.Metadata["alias"], got, want)
+					}
+				}
+			})
+		}
+	}
 }
 
 func TestSlingGroupBranchWorktreeAffinity(t *testing.T) {
