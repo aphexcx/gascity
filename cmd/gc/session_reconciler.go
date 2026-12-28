@@ -1701,11 +1701,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 	// fold advances rows[i].Info so the snapshot build below projects the healed
 	// values without re-reading the bead (the coherence the old raw mirror
 	// provided for the later re-projection).
-	// The end of a quarantine also clears the count of failed starts. The drift
-	// repair of a session at rest asks for it later in this pass.
-	lastStartDied := make(map[string]bool)
 	for i := range rows {
-		lastStartDied[rows[i].Info.ID] = lastStartDiedInfo(rows[i].Info)
 		rows[i].Info = healExpiredTimersInfo(rows[i].Info, sessFront, clk)
 	}
 	// Phase 0b: retire duplicate configured-named sessions — Info twin over the
@@ -3283,6 +3279,9 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		// Info unchanged when no stability event was recorded, so the assignment on the
 		// true branch is the only snapshot advance. Pre-pass-masked (STEP6-PREPASS-AUDIT group 2).
 		if stabInfo, stab := checkStability(infoByID[id], cfg, alive, dt, sessFront, clk, nil); stab {
+			if startCameUp(infoByID[id]) {
+				stabInfo = countFailedResume(stabInfo, sessFront, name, stderr)
+			}
 			tick.set(id, stabInfo)
 			continue // rapid exit recorded, skip further processing
 		}
@@ -3739,7 +3738,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 							continue
 						}
 						driftedFields := runtime.CoreFingerprintDriftFieldsFromJSON(infoByID[id].CoreHashBreakdown, agentCfg)
-						lostReason := conversationLostReason(infoByID[id], tp, cfg, driftedFields, cityPath, lastStartDied[id])
+						lostReason := conversationLostReason(infoByID[id], tp, cfg, driftedFields, cityPath)
 						if lostReason == "" {
 							// The next start reads the new configuration anyway, so it
 							// only has to be recorded here: a stale hash would call the
@@ -6530,10 +6529,9 @@ func namedSessionActiveUseReasonInfo(info sessionpkg.Info, sp runtime.Provider, 
 // under the old one's key. A provider whose files gc cannot find by that key is
 // treated alike, for nothing shows then that a resume would work.
 //
-// lastStartDied is lastStartDiedInfo of the row as this pass found it: a
-// conversation that did not survive its last start is not tried again under a new
-// configuration.
-func conversationLostReason(info sessionpkg.Info, tp TemplateParams, cfg *config.City, driftedFields []string, cityPath string, lastStartDied bool) string {
+// A conversation that ended right after its last start is not tried again under a
+// new configuration. A start that failed before its launch does not count.
+func conversationLostReason(info sessionpkg.Info, tp TemplateParams, cfg *config.City, driftedFields []string, cityPath string) string {
 	key := strings.TrimSpace(info.SessionKey)
 	provider := tp.ResolvedProvider
 	switch {
@@ -6541,7 +6539,7 @@ func conversationLostReason(info sessionpkg.Info, tp TemplateParams, cfg *config
 		return "no_conversation"
 	case info.WakeMode == "fresh":
 		return "wake_mode_fresh"
-	case lastStartDied:
+	case failedResumes(info) > 0:
 		return "last_start_died"
 	case startedOnOtherTemplate(info, tp, cfg, driftedFields):
 		return "template_changed"
@@ -6556,12 +6554,6 @@ func conversationLostReason(info sessionpkg.Info, tp TemplateParams, cfg *config
 		return "conversation_not_found"
 	}
 	return ""
-}
-
-// lastStartDiedInfo reports whether the session's last start failed. The row does
-// not say whether that start reached the conversation.
-func lastStartDiedInfo(info sessionpkg.Info) bool {
-	return sessionWakeAttemptsInfo(info) > 0
 }
 
 // startedOnOtherTemplate reports whether another agent definition stands behind

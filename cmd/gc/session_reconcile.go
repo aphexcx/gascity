@@ -732,12 +732,58 @@ func recordWakeFailure(info sessionpkg.Info, sessFront *sessionpkg.Store, clk cl
 	return info
 }
 
-// clearWakeFailures resets crash counter and quarantine for a stable session. It
-// returns the snapshot Info advanced by the clear (write-returns-Info, front-door
-// migration Step 6d), or the input Info unchanged when there is nothing to clear
-// (both fields already absent/zero) or the persist failed.
+// failedResumes returns how many starts in a row ended at once on the
+// conversation the session has now.
+func failedResumes(info sessionpkg.Info) int {
+	count, found := strings.CutPrefix(info.FailedResumes, info.SessionKey+":")
+	if !found || info.SessionKey == "" {
+		return 0
+	}
+	n, _ := strconv.Atoi(count)
+	return n
+}
+
+// startCameUp reports whether the session's last wake brought its provider up. A
+// start that failed before its launch says nothing about the conversation.
+func startCameUp(info sessionpkg.Info) bool {
+	woke, wokeErr := time.Parse(time.RFC3339, info.LastWokeAt)
+	came, cameErr := time.Parse(time.RFC3339, info.CreationCompleteAt)
+	return wokeErr == nil && cameErr == nil && !came.Before(woke)
+}
+
+// countFailedResume counts a start that brought the provider of a configured
+// named session up on its stored conversation and saw it end at once. At the
+// maxFailedResumes-th in a row it drops the conversation, although its file lies
+// on disk: the session would try it for good, through every quarantine. The
+// caller has recorded the failure with recordWakeFailure, which leaves a key only
+// where the file is.
+func countFailedResume(info sessionpkg.Info, sessFront *sessionpkg.Store, name string, stderr io.Writer) sessionpkg.Info {
+	if !isNamedSessionInfo(info) || info.SessionKey == "" {
+		return info
+	}
+	failed := failedResumes(info) + 1
+	patch := sessionpkg.MetadataPatch{sessionpkg.FailedResumesMetadataKey: info.SessionKey + ":" + strconv.Itoa(failed)}
+	if failed >= maxFailedResumes {
+		patch = sessionpkg.ConversationResetPatch(true)
+		patch[sessionpkg.FailedResumesMetadataKey] = ""
+	}
+	next, err := sessFront.ApplyPatchInfo(info, patch)
+	if err != nil {
+		fmt.Fprintf(stderr, "session reconciler: counting a failed start of the conversation of %s: %v\n", name, err) //nolint:errcheck
+		return info
+	}
+	if failed >= maxFailedResumes {
+		fmt.Fprintf(stderr, "session reconciler: gave up the conversation of %s after %d failed starts in a row; the next start makes a new one (old=%s)\n", name, failed, info.SessionKey) //nolint:errcheck
+	}
+	return next
+}
+
+// clearWakeFailures resets the crash counters and quarantine for a stable session.
+// It returns the snapshot Info advanced by the clear (write-returns-Info,
+// front-door migration Step 6d), or the input Info unchanged when there is nothing
+// to clear (all fields already absent/zero) or the persist failed.
 func clearWakeFailures(info sessionpkg.Info, sessFront *sessionpkg.Store) sessionpkg.Info {
-	batch := make(map[string]string, 2)
+	batch := make(map[string]string, 3)
 	// WakeAttemptsMetadata (the raw string mirror), not the parsed WakeAttempts int:
 	// the != "0" distinction distinguishes an absent counter from a persisted "0".
 	if info.WakeAttemptsMetadata != "" && info.WakeAttemptsMetadata != "0" {
@@ -745,6 +791,9 @@ func clearWakeFailures(info sessionpkg.Info, sessFront *sessionpkg.Store) sessio
 	}
 	if info.QuarantinedUntil != "" {
 		batch["quarantined_until"] = ""
+	}
+	if info.FailedResumes != "" {
+		batch[sessionpkg.FailedResumesMetadataKey] = ""
 	}
 	if len(batch) == 0 {
 		return info
