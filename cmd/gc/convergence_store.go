@@ -67,8 +67,9 @@ const (
 var errConvergenceUnchecked = errors.New("the store may not be asked")
 
 // convergenceCheckStore is a scope's store as the checks of a stopping city read
-// it. An open bead comes from gc's cache when that is up to date. Anything else
-// is read from the backing store, as reads allows, and past the cache: a cached
+// it. An open bead comes from gc's cache when that is up to date, and so do the
+// loops that have not ended when it holds every open bead. Anything else is read
+// from the backing store, as reads allows, and past the cache: a cached
 // read refreshes the row and publishes the close it finds. One bead is read as a
 // list of one id, because on a bd store a Get is bd show, which moves
 // .beads/last-touched, the bead a later bd command without an id acts on.
@@ -82,15 +83,29 @@ func (s convergenceCheckStore) Get(id string) (beads.Bead, error) {
 		// Such an id names no bead, and a bd store would read them all to say so.
 		return beads.Bead{}, fmt.Errorf("getting bead %q: %w", id, beads.ErrNotFound)
 	}
-	if cache, ok := storeLayer[*beads.CachingStore](s.Store); ok {
-		if rows, _ := cache.CachedList(beads.ListQuery{IDs: []string{id}, TierMode: beads.TierBoth}); len(rows) == 1 {
-			return rows[0], nil
-		}
+	if rows, _ := s.cachedList(beads.ListQuery{IDs: []string{id}}); len(rows) == 1 {
+		return rows[0], nil
 	}
 	return beads.ReadExactID(s, id)
 }
 
+// cachedList answers query from gc's cache, for both tiers. It reports false when
+// there is no cache, or none that can answer for the store.
+func (s convergenceCheckStore) cachedList(query beads.ListQuery) ([]beads.Bead, bool) {
+	cache, ok := storeLayer[*beads.CachingStore](s.Store)
+	if !ok {
+		return nil, false
+	}
+	query.TierMode = beads.TierBoth
+	return cache.CachedList(query)
+}
+
 func (s convergenceCheckStore) List(query beads.ListQuery) ([]beads.Bead, error) {
+	if query.Type == "convergence" {
+		if loops, ok := s.cachedList(query); ok {
+			return loops, nil
+		}
+	}
 	if s.reads == checkCacheOnly {
 		return nil, errConvergenceUnchecked
 	}
@@ -331,6 +346,43 @@ func (a *convergenceStoreAdapter) wispRecipe(formulaName string, vars map[string
 	return recipe, cookVars, nil
 }
 
+// beadStatusDeferred is bd's status for work that is put off until somebody says
+// otherwise. No store offers such work as ready or lets a worker claim it.
+const beadStatusDeferred = "deferred"
+
+func (a *convergenceStoreAdapter) HoldWisp(id string) error {
+	b, err := a.store.Get(id)
+	if err != nil {
+		return err
+	}
+	// A worker can claim an open bead, and one in progress that nobody has.
+	if (b.Status == "open" && !b.IndefinitelyDeferred) || (b.Status == "in_progress" && b.Assignee == "") {
+		status := beadStatusDeferred
+		if err := a.store.Update(id, beads.UpdateOpts{
+			Status:   &status,
+			Metadata: map[string]string{convergence.FieldHeldStatus: b.Status},
+		}); err != nil {
+			return fmt.Errorf("deferring bead %q: %w", id, err)
+		}
+	}
+	children, err := a.wispChildren(id)
+	if err != nil {
+		return fmt.Errorf("listing children to hold %q: %w", id, err)
+	}
+	for _, child := range children {
+		if err := a.HoldWisp(child.ID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// wispChildren returns all that lies directly below a bead of a wisp: closed ones
+// too, which may have open ones below them, and those of either tier.
+func (a *convergenceStoreAdapter) wispChildren(id string) ([]beads.Bead, error) {
+	return a.store.Children(id, beads.IncludeClosed, beads.WithBothTiers)
+}
+
 func (a *convergenceStoreAdapter) ActivateWisp(id string) error {
 	return a.activateDeferredAssignees(id)
 }
@@ -354,6 +406,12 @@ func (a *convergenceStoreAdapter) activateDeferredAssignees(id string) error {
 	if typ := b.Metadata[molecule.DeferredTypeMetadataKey]; typ != "" && b.Type != typ {
 		update.Type = &typ
 	}
+	if held := b.Metadata[convergence.FieldHeldStatus]; held != "" {
+		metadata[convergence.FieldHeldStatus] = ""
+		if b.Status == beadStatusDeferred || b.IndefinitelyDeferred {
+			update.Status = &held // else somebody has moved it on since
+		}
+	}
 	if len(metadata) > 0 {
 		update.Metadata = metadata
 	}
@@ -363,7 +421,7 @@ func (a *convergenceStoreAdapter) activateDeferredAssignees(id string) error {
 		}
 	}
 
-	children, err := a.store.Children(id, beads.IncludeClosed)
+	children, err := a.wispChildren(id)
 	if err != nil {
 		return fmt.Errorf("listing children for activation %q: %w", id, err)
 	}

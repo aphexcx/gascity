@@ -134,12 +134,20 @@ func (h *Handler) CheckIterate(beadID string) error {
 	if err != nil {
 		return err
 	}
+	// A wisp that is there already is taken up without its formula.
+	nextKey := IdempotencyKey(beadID, iterationCount+1)
+	named, err := h.namedNextWisp(beadID, nextKey, meta[FieldPendingNextWisp])
+	if err != nil {
+		return fmt.Errorf("pouring next wisp for bead %q: %w", beadID, err)
+	}
+	if named != "" {
+		return nil
+	}
 	pourErr := h.Store.CheckPour(meta[FieldFormula], ExtractVars(meta), meta[FieldEvaluatePrompt])
 	if pourErr == nil {
 		return nil
 	}
-	// A wisp that is there already is taken up without its formula.
-	if _, poured, err := h.Store.FindByIdempotencyKey(IdempotencyKey(beadID, iterationCount+1)); err == nil && poured {
+	if _, poured, err := h.Store.FindByIdempotencyKey(nextKey); err == nil && poured {
 		return nil
 	}
 	return fmt.Errorf("pouring next wisp for bead %q: %w", beadID, pourErr)
@@ -179,8 +187,9 @@ func (h *Handler) checkIterate(beadID string) (meta map[string]string, iteration
 }
 
 // IterateHandler processes an operator's request to continue iterating a
-// convergence loop that is in the waiting_manual state. It pours a new
-// wisp and transitions the loop back to active state.
+// convergence loop that is in the waiting_manual state. It takes up the wisp
+// that the loop names as pending, or pours a new one, and transitions the
+// loop back to active state.
 //
 // Write ordering contract: last_processed_wisp is NOT written here because
 // the new wisp hasn't been processed yet — it will be written when the
@@ -196,28 +205,17 @@ func (h *Handler) IterateHandler(_ context.Context, beadID, username, _ string) 
 	// Read the last processed wisp for verdict scoping.
 	lastProcessedWisp := meta[FieldLastProcessedWisp]
 
-	// Pour next wisp with idempotency key BEFORE any state mutations.
-	// If PourWisp fails, the bead stays in waiting_manual (safe to retry).
+	// Take up the next wisp with its idempotency key BEFORE any state mutations.
+	// If that fails, the bead stays in waiting_manual (safe to retry).
 	nextIteration := iterationCount + 1
-	nextKey := IdempotencyKey(beadID, nextIteration)
-	formula := meta[FieldFormula]
-	vars := ExtractVars(meta)
-	evaluatePrompt := meta[FieldEvaluatePrompt]
-
-	nextWispID, err := h.Store.PourWisp(beadID, formula, nextKey, vars, evaluatePrompt)
+	nextWispID, err := h.takeUpNextWisp(beadID, IdempotencyKey(beadID, nextIteration), meta)
 	if err != nil {
-		// Check if wisp was created despite the error.
-		existingID, found, lookupErr := h.Store.FindByIdempotencyKey(nextKey)
-		if lookupErr == nil && found {
-			nextWispID = existingID
-		} else {
-			return HandlerResult{}, fmt.Errorf("pouring next wisp for bead %q: %w", beadID, err)
-		}
+		return HandlerResult{}, fmt.Errorf("pouring next wisp for bead %q: %w", beadID, err)
 	}
 
-	// PourWisp succeeded — now mutate state.
-	// Clear verdict (scoped to last processed wisp) after PourWisp so it's
-	// preserved if PourWisp fails and the operator retries.
+	// The wisp is there — now mutate state.
+	// Clear verdict (scoped to last processed wisp) only now, so it's
+	// preserved if there is no wisp and the operator retries.
 	if lastProcessedWisp != "" && meta[FieldAgentVerdictWisp] == lastProcessedWisp {
 		if err := h.Store.SetMetadata(beadID, FieldAgentVerdict, ""); err != nil {
 			return HandlerResult{}, fmt.Errorf("clearing agent verdict: %w", err)
@@ -238,6 +236,7 @@ func (h *Handler) IterateHandler(_ context.Context, beadID, username, _ string) 
 	if err := h.Store.SetMetadata(beadID, FieldActiveWisp, nextWispID); err != nil {
 		return HandlerResult{}, fmt.Errorf("setting active wisp: %w", err)
 	}
+	h.clearPendingName(beadID, nextWispID, meta)
 
 	// Emit ConvergenceManualIterate event.
 	iterPayload := ManualActionPayload{
@@ -513,7 +512,8 @@ type standInWisp struct {
 	// keep is the wisp that the loop names as pending after this one, where this
 	// one is a guess: no processed iteration says which one comes next, so the
 	// pending wisp may follow the one that is gone. The end of the loop, or its
-	// wait for a person, does not delete it.
+	// wait for a person, does not delete it. It is on hold until the loop goes on
+	// with it.
 	keep string
 }
 

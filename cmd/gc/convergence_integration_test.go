@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/convergence"
@@ -1220,6 +1221,8 @@ type bdStandIn struct {
 	calls    []string // the arguments of each command, in order
 	listings []string // those of each listing, without --readonly
 	deleted  []string // the ids deleted, in order
+
+	failUpdates bool // from then on every update fails
 }
 
 type bdStandInRow struct {
@@ -1230,10 +1233,11 @@ type bdStandInRow struct {
 	Parent    string            `json:"parent,omitempty"`
 	CreatedAt time.Time         `json:"created_at"`
 	Metadata  map[string]string `json:"metadata"`
+	IsBlocked bool              `json:"is_blocked"`
 }
 
 func (bd *bdStandIn) add(b beads.Bead) {
-	bd.rows = append(bd.rows, bdStandInRow{b.ID, b.Title, b.Status, b.Type, b.ParentID, b.CreatedAt, b.Metadata})
+	bd.rows = append(bd.rows, bdStandInRow{b.ID, b.Title, b.Status, b.Type, b.ParentID, b.CreatedAt, b.Metadata, false})
 }
 
 func (bd *bdStandIn) run(_, _ string, args ...string) ([]byte, error) {
@@ -1264,6 +1268,9 @@ func (bd *bdStandIn) run(_, _ string, args ...string) ([]byte, error) {
 		}
 		return json.Marshal([]bdStandInRow{row})
 	case "update": // --json ID --set-metadata KEY=VALUE ...
+		if bd.failUpdates {
+			return nil, errors.New("injected update failure")
+		}
 		at := slices.IndexFunc(bd.rows, func(r bdStandInRow) bool { return r.ID == args[2] })
 		if at < 0 {
 			return nil, fmt.Errorf("no issue found matching %q", args[2])
@@ -1388,8 +1395,9 @@ func (s *failOnceStore) SetMetadata(id, key, value string) error {
 // last, so gc goes by the highest closed wisp it finds. A wisp of the iteration
 // after that one is pending: the listings of such a store leave it out, because
 // it is ephemeral, and the loop names it. Where the loop ends, or waits for a
-// person, that wisp stays as it was. Where the loop goes on, it is its next wisp.
-// It is deleted as ever where the loop's active wisp is there.
+// person, that wisp stays as it was, but on hold, so that nobody can claim it.
+// Where the loop goes on, it is its next wisp. It is deleted as ever where the
+// loop's active wisp is there.
 func TestConvergence_RecoveryKeepsThePendingSuccessor(t *testing.T) {
 	const (
 		gone, next = "gcg-gone", "gcg-next"
@@ -1480,8 +1488,11 @@ func TestConvergence_RecoveryKeepsThePendingSuccessor(t *testing.T) {
 			after, err := graph.Get(next)
 			switch tc.wantNext {
 			case "kept":
-				if err != nil || !reflect.DeepEqual(after, before) {
-					t.Errorf("the pending wisp is now %+v (%v), want it left as it was: %+v", after, err, before)
+				if err != nil || !reflect.DeepEqual(withoutHold(after), withoutHold(before)) {
+					t.Errorf("the pending wisp is now %+v (%v), want it left as it was but for its hold: %+v", after, err, before)
+				}
+				if claimable := claimableOf(t, graph, next); len(claimable) != 0 {
+					t.Errorf("of the pending wisp, a worker finds %v, want nothing", claimable)
 				}
 			case "active":
 				if err != nil || after.Status != "open" || meta[convergence.FieldActiveWisp] != next {
@@ -1494,6 +1505,304 @@ func TestConvergence_RecoveryKeepsThePendingSuccessor(t *testing.T) {
 			}
 			if _, err := graph.Get(wisp.ID); err != nil {
 				t.Errorf("the closed wisp: %v", err)
+			}
+		})
+	}
+}
+
+// heldStatusKey is the mark on a held row: the status to give back to it.
+const heldStatusKey = "convergence.held_status"
+
+// withoutHold returns b without what the hold of a kept wisp writes: its status,
+// the mark, and the time and revision of the write.
+func withoutHold(b beads.Bead) beads.Bead {
+	b.Status, b.UpdatedAt, b.Revision = "", time.Time{}, 0
+	b.Metadata = maps.Clone(b.Metadata)
+	delete(b.Metadata, heldStatusKey)
+	return b
+}
+
+// claimableOf returns which of ids the store offers as ready work, in either tier,
+// and which a worker gets by asking for them. The latter are claimed from then on.
+func claimableOf(t *testing.T, store *beads.SQLiteStore, ids ...string) []string {
+	t.Helper()
+	ready, err := store.Ready(beads.ReadyQuery{TierMode: beads.TierBoth})
+	if err != nil {
+		t.Fatalf("reading the ready work: %v", err)
+	}
+	var claimable []string
+	for _, id := range ids {
+		if slices.ContainsFunc(ready, func(b beads.Bead) bool { return b.ID == id }) {
+			claimable = append(claimable, id+" is ready")
+		}
+		if _, ok, err := store.Claim(id, "some-worker"); err != nil {
+			t.Fatalf("claiming %s: %v", id, err)
+		} else if ok {
+			claimable = append(claimable, id+" was claimed")
+		}
+	}
+	return claimable
+}
+
+// vaporFormulas is a folder with vapor-flow, a formula that makes a single graph
+// bead, so that it can be poured in a graph store of its own.
+func vaporFormulas(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	text := "formula = \"vapor-flow\"\nversion = 1\nphase = \"vapor\"\n\n[[steps]]\nid = \"work\"\ntitle = \"Work\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "vapor-flow.toml"), []byte(text), 0o644); err != nil {
+		t.Fatalf("writing the formula: %v", err)
+	}
+	return dir
+}
+
+// keptSuccessorCity is a city whose convergence loop, gcg-loop, has lost its
+// active wisp, as in TestConvergence_RecoveryKeepsThePendingSuccessor. The loop
+// names next as its pending wisp. state is what it holds beside that.
+func keptSuccessorCity(t *testing.T, state map[string]string, next beads.Bead, steps ...beads.Bead) (*CityRuntime, *beads.SQLiteStore) {
+	t.Helper()
+	ownConditionHome(t)
+	graph := openSessionPurgeSQLiteStore(t)
+	loop, wisp := dueConvergenceLoop(t, "gcg-loop", "3", convergence.GateModeCondition)
+	loop.Status = "in_progress"
+	maps.Copy(loop.Metadata, map[string]string{
+		convergence.FieldActiveWisp:      "gcg-gone",
+		convergence.FieldFormula:         "vapor-flow",
+		convergence.FieldGateOutcomeWisp: wisp.ID,
+		convergence.FieldPendingNextWisp: next.ID,
+	})
+	maps.Copy(loop.Metadata, state)
+	next.ParentID, next.Ephemeral = loop.ID, true
+	for _, b := range append([]beads.Bead{loop, wisp, next}, steps...) {
+		if _, err := graph.Create(b); err != nil {
+			t.Fatalf("creating %s: %v", b.ID, err)
+		}
+	}
+	cr, _ := setupConvergenceRuntime(t)
+	cr.convScopes[""] = cr.newConvergenceScope("", graph, cr.cityPath, []string{vaporFormulas(t)}, true)
+	checkConditionHome(t)
+	return cr, graph
+}
+
+// keptSuccessor is the wisp of gcg-loop's second iteration, as an open task.
+func keptSuccessor() beads.Bead {
+	return makeGCBeadWithMetadata("gcg-next", time.Now(), "open", "task", map[string]string{
+		beadmeta.KindMetadataKey: beadmeta.KindWisp,
+		"idempotency_key":        convergence.IdempotencyKey("gcg-loop", 2),
+	})
+}
+
+// waitsForAPerson is a first iteration after which the loop waits for a person.
+func waitsForAPerson() map[string]string {
+	return map[string]string{
+		convergence.FieldGateOutcome:       convergence.GateTimeout,
+		convergence.FieldGateTimeoutAction: convergence.TimeoutActionManual,
+	}
+}
+
+// waitsForATrigger is one after which it waits for its trigger, which then fires.
+func waitsForATrigger(t *testing.T) map[string]string {
+	t.Helper()
+	condition := filepath.Join(t.TempDir(), "trigger.sh")
+	if err := os.WriteFile(condition, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("writing the trigger condition: %v", err)
+	}
+	return map[string]string{
+		convergence.FieldGateOutcome:      convergence.GateFail,
+		convergence.FieldTrigger:          convergence.TriggerEvent,
+		convergence.FieldTriggerCondition: condition,
+	}
+}
+
+// loopCommand returns the giving of one command about gcg-loop.
+func loopCommand(command string) func(*testing.T, *CityRuntime) {
+	return func(t *testing.T, cr *CityRuntime) {
+		t.Helper()
+		if reply := sendAndReceive(t, cr, convergenceRequest{Command: command, BeadID: "gcg-loop", User: "someone"}); reply.Error != "" {
+			t.Errorf("the %s command answered %q", command, reply.Error)
+		}
+	}
+}
+
+// loopTick is a tick, in which the trigger of a loop that waits for it is asked.
+func loopTick(t *testing.T, cr *CityRuntime) { cr.convergenceTick(t.Context()) }
+
+// TestConvergence_WaitingLoopGoesOnWithTheKeptSuccessor is a loop that waits after
+// such a recovery and names the pending wisp it kept. When a person has it
+// iterate, or its trigger fires, it goes on with that wisp. No listing shows the
+// wisp, but it is the only one of the second iteration.
+func TestConvergence_WaitingLoopGoesOnWithTheKeptSuccessor(t *testing.T) {
+	const next = "gcg-next"
+	for _, tc := range []struct {
+		name  string
+		state map[string]string
+		waits string
+		goOn  func(*testing.T, *CityRuntime)
+	}{
+		{"iterate", waitsForAPerson(), convergence.StateWaitingManual, loopCommand("iterate")},
+		{"trigger", waitsForATrigger(t), convergence.StateWaitingTrigger, loopTick},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cr, graph := keptSuccessorCity(t, tc.state, keptSuccessor())
+			loop := func() map[string]string {
+				b, err := graph.Get("gcg-loop")
+				if err != nil {
+					t.Fatalf("reading the loop: %v", err)
+				}
+				return b.Metadata
+			}
+			cr.convergenceStartupReconcile(t.Context())
+			if got := loop(); got[convergence.FieldState] != tc.waits || got[convergence.FieldPendingNextWisp] != next {
+				t.Fatalf("the loop is %q and names %q as pending, want %q and %q", got[convergence.FieldState], got[convergence.FieldPendingNextWisp], tc.waits, next)
+			}
+
+			tc.goOn(t, cr)
+
+			wisps, err := graph.List(beads.ListQuery{ParentID: "gcg-loop", IncludeClosed: true, TierMode: beads.TierBoth})
+			if err != nil {
+				t.Fatalf("listing the loop's wisps: %v", err)
+			}
+			var second []string
+			for _, b := range wisps {
+				if b.Metadata["idempotency_key"] == convergence.IdempotencyKey("gcg-loop", 2) {
+					second = append(second, b.ID+" "+b.Status)
+				}
+			}
+			if want := []string{next + " open"}; !slices.Equal(second, want) {
+				t.Errorf("the wisps of the second iteration are %v, want %v", second, want)
+			}
+			got := loop()
+			if got[convergence.FieldState] != convergence.StateActive || got[convergence.FieldActiveWisp] != next || got[convergence.FieldPendingNextWisp] != "" {
+				t.Errorf("the loop is %q with the active wisp %q and the pending one %q, want it active with %q and none",
+					got[convergence.FieldState], got[convergence.FieldActiveWisp], got[convergence.FieldPendingNextWisp], next)
+			}
+			if got, want := claimableOf(t, graph, next), []string{next + " is ready", next + " was claimed"}; !slices.Equal(got, want) {
+				t.Errorf("of the wisp that the loop goes on with, a worker finds %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// TestConvergence_KeptSuccessorIsOnHold is a pending wisp that a recovery keeps,
+// with rows below it. While the loop waits, and once it has ended, a worker finds
+// none of the open ones. When the loop goes on with the wisp, each row has the
+// status back that it had.
+func TestConvergence_KeptSuccessorIsOnHold(t *testing.T) {
+	step := func(id, parent, status, assignee string, ephemeral bool) beads.Bead {
+		b := makeGCBeadWithMetadata(id, time.Now(), status, "task", map[string]string{"note": "of " + id})
+		b.ParentID, b.Assignee, b.Ephemeral = parent, assignee, ephemeral
+		b.Description, b.Labels = "what "+id+" is for", []string{"kept"}
+		return b
+	}
+	steps := []beads.Bead{
+		step("gcg-open", "gcg-next", "open", "", false),
+		step("gcg-open-below", "gcg-open", "open", "", true),
+		step("gcg-closed", "gcg-next", "closed", "", false),
+		step("gcg-closed-below", "gcg-closed", "open", "", true),
+		step("gcg-assigned", "gcg-next", "open", "some-worker", false),
+		step("gcg-unowned", "gcg-next", "in_progress", "", false),
+		step("gcg-deferred", "gcg-next", "deferred", "", false),
+		step("gcg-taken", "gcg-next", "in_progress", "another-worker", false),
+	}
+	ids := []string{"gcg-next"}
+	for _, b := range steps {
+		ids = append(ids, b.ID)
+	}
+	held := []string{"gcg-next", "gcg-open", "gcg-open-below", "gcg-closed-below", "gcg-assigned", "gcg-unowned"}
+
+	// The wisp as gc pours it ahead of a gate's answer, its assignment put off.
+	pours := beads.NewMemStore()
+	pouredID, err := newConvergenceStoreAdapter(pours, []string{vaporFormulas(t)}, true).
+		PourSpeculativeWisp("gcg-loop", "vapor-flow", convergence.IdempotencyKey("gcg-loop", 2), nil, "")
+	if err != nil {
+		t.Fatalf("pouring the speculative wisp: %v", err)
+	}
+	speculative, err := pours.Get(pouredID)
+	if err != nil {
+		t.Fatalf("reading the speculative wisp: %v", err)
+	}
+	if speculative.Type != "gate" || speculative.Metadata[molecule.DeferredTypeMetadataKey] != "task" {
+		t.Fatalf("the speculative wisp is a %q put off as a %q, want a gate put off as a task", speculative.Type, speculative.Metadata[molecule.DeferredTypeMetadataKey])
+	}
+	speculative.ID = "gcg-next"
+	putOff := keptSuccessor()
+	putOff.Status = "deferred" // by somebody, before gc held anything
+
+	approved := map[string]string{convergence.FieldGateOutcome: convergence.GatePass}
+	for _, tc := range []struct {
+		name  string
+		next  beads.Bead
+		state map[string]string
+		ends  func(*testing.T, *CityRuntime) // ends the waiting loop, nil if nothing does
+		goOn  func(*testing.T, *CityRuntime) // has it go on with the wisp, nil if nothing does
+	}{
+		{"task, the loop is approved", keptSuccessor(), approved, nil, nil},
+		{"task, the loop waits and is approved", keptSuccessor(), waitsForAPerson(), loopCommand("approve"), nil},
+		{"task, the loop waits and is stopped", keptSuccessor(), waitsForAPerson(), loopCommand("stop"), nil},
+		{"task, the loop waits and iterates", keptSuccessor(), waitsForAPerson(), nil, loopCommand("iterate")},
+		{"task, the loop waits and its trigger fires", keptSuccessor(), waitsForATrigger(t), nil, loopTick},
+		{"speculative task, the loop is approved", speculative, approved, nil, nil},
+		{"speculative task, the loop waits and iterates", speculative, waitsForAPerson(), nil, loopCommand("iterate")},
+		{"deferred task, the loop waits and iterates", putOff, waitsForAPerson(), nil, loopCommand("iterate")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cr, graph := keptSuccessorCity(t, tc.state, tc.next, steps...)
+			read := func() map[string]beads.Bead {
+				rows := make(map[string]beads.Bead)
+				for _, id := range ids {
+					b, err := graph.Get(id)
+					if err != nil {
+						t.Fatalf("reading %s: %v", id, err)
+					}
+					rows[id] = b
+				}
+				return rows
+			}
+			before := read()
+
+			cr.convergenceStartupReconcile(t.Context())
+			if tc.ends != nil {
+				tc.ends(t, cr)
+			}
+			for id, b := range read() {
+				want := before[id]
+				status, mark := want.Status, ""
+				if slices.Contains(held, id) && status != "deferred" {
+					status, mark = "deferred", want.Status
+				}
+				if b.Status != status || b.Metadata[heldStatusKey] != mark {
+					t.Errorf("the kept %s is %q with the mark %q, want %q and %q", id, b.Status, b.Metadata[heldStatusKey], status, mark)
+				}
+				if !reflect.DeepEqual(withoutHold(b), withoutHold(want)) {
+					t.Errorf("the kept %s is now %+v, want it left as it was but for its hold: %+v", id, b, want)
+				}
+			}
+			if claimable := claimableOf(t, graph, ids...); len(claimable) != 0 {
+				t.Errorf("of the kept wisp, a worker finds %v, want nothing", claimable)
+			}
+			if tc.goOn == nil {
+				return
+			}
+
+			tc.goOn(t, cr)
+			for id, b := range read() {
+				want := before[id]
+				if b.Status != want.Status || b.Metadata[heldStatusKey] != "" {
+					t.Errorf("%s is %q again with the mark %q, want %q and none", id, b.Status, b.Metadata[heldStatusKey], want.Status)
+				}
+				if want.Type == "gate" {
+					want.Type = "task" // it is no longer put off
+				}
+				if !reflect.DeepEqual(withoutHold(b), withoutHold(want)) {
+					t.Errorf("%s is now %+v, want it as it was: %+v", id, b, want)
+				}
+			}
+			var want []string
+			if tc.next.Status == "open" {
+				want = []string{"gcg-next is ready", "gcg-next was claimed"}
+			}
+			if got := claimableOf(t, graph, "gcg-next"); !slices.Equal(got, want) {
+				t.Errorf("of the wisp that the loop goes on with, a worker finds %v, want %v", got, want)
 			}
 		})
 	}

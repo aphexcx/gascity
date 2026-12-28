@@ -822,13 +822,15 @@ func execEnvFor(name string, baseEnv []string, overrides map[string]string, args
 	return env
 }
 
-// bdListHasIDFlag skips separate values emitted by listViaBDList. In
-// particular, a parent ID can itself look like a flag.
+// bdListHasIDFlag reports whether args are a bd list, behind any global flags,
+// that names the beads it asks for. It skips separate values emitted by
+// listViaBDList. In particular, a parent ID can itself look like a flag.
 func bdListHasIDFlag(args []string) bool {
-	if len(args) == 0 || args[0] != "list" {
+	verb, args := SplitBDGlobalFlags(args)
+	if verb != "list" {
 		return false
 	}
-	for i := 1; i < len(args); i++ {
+	for i := 0; i < len(args); i++ {
 		switch args[i] {
 		case "--id":
 			return true

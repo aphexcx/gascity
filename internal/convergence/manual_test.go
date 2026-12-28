@@ -3,7 +3,9 @@ package convergence
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -581,6 +583,100 @@ func TestIterateHandler_PourWispFailure(t *testing.T) {
 	}
 	if !contains(err.Error(), "pouring next wisp") {
 		t.Errorf("error should mention pouring wisp, got: %v", err)
+	}
+}
+
+// TestWaitingLoopResolvesTheNamedWisp is a waiting loop that names a pending wisp
+// and is to go on, by a person's word or by its trigger. No listing shows that
+// wisp. If it is the wisp of the next iteration, the loop goes on with it, and
+// stops naming it as pending once it is the active one. Any other name is left
+// alone, and a wisp is poured. A wisp that cannot be read is no reason to pour a
+// second one: nothing changes. The check of an iterate command says the same.
+func TestWaitingLoopResolvesTheNamedWisp(t *testing.T) {
+	const named, poured = "wisp-named", "wisp-poured"
+	next := IdempotencyKey("root-1", 2)
+	unavailable := errors.New("store unavailable")
+	for _, tc := range []struct {
+		name                string
+		status, parent, key string // of the named wisp; without a status it is gone
+		readErr             error
+		want                string // the active wisp; "" if the loop goes on waiting
+	}{
+		{"next wisp", "open", "root-1", next, nil, named},
+		{"next wisp, on hold", "deferred", "root-1", next, nil, named},
+		{"next wisp, closed", "closed", "root-1", next, nil, poured},
+		{"wisp of another iteration", "open", "root-1", IdempotencyKey("root-1", 3), nil, poured},
+		{"wisp of another loop", "open", "root-2", next, nil, poured},
+		{"wisp gone", "", "", "", nil, poured},
+		{"wisp cannot be read", "open", "root-1", next, unavailable, ""},
+	} {
+		for _, road := range []string{"iterate", "trigger"} {
+			t.Run(tc.name+"/"+road, func(t *testing.T) {
+				meta := map[string]string{FieldPendingNextWisp: named}
+				if road == "trigger" {
+					maps.Copy(meta, map[string]string{
+						FieldState: StateWaitingTrigger, FieldWaitingReason: "", FieldCityPath: t.TempDir(),
+						FieldTrigger: TriggerEvent, FieldTriggerCondition: writeTriggerScript(t, 0),
+					})
+				}
+				handler, store, _ := setupWaitingManualHandler(t, meta)
+				if tc.status != "" {
+					store.addBead(named, tc.status, tc.parent, tc.key, nil)
+				}
+				store.FindByIdempotencyKeyFunc = func(string) (string, bool, error) { return "", false, nil }
+				store.PourWispFunc = func(parentID, _, key string, _ map[string]string, _ string) (string, error) {
+					store.addBead(poured, "open", parentID, key, nil)
+					return poured, nil
+				}
+				if tc.readErr != nil {
+					store.GetBeadFunc = func(id string) (BeadInfo, error) {
+						if id == named {
+							return BeadInfo{}, tc.readErr
+						}
+						return store.beads[id].info, nil
+					}
+				}
+				before := records(store)
+
+				var err error
+				if road == "trigger" {
+					_, err = handler.HandleTrigger(context.Background(), "root-1")
+				} else {
+					checked := handler.CheckIterate("root-1")
+					if after := records(store); after != before {
+						t.Errorf("the check changed the store:\n%s\nwas\n%s", after, before)
+					}
+					_, err = handler.IterateHandler(context.Background(), "root-1", "alice", "")
+					if fmt.Sprint(checked) != fmt.Sprint(err) {
+						t.Errorf("the check says %v, the handler %v", checked, err)
+					}
+				}
+
+				if !errors.Is(err, tc.readErr) {
+					t.Fatalf("the loop was to go on and reports %v, want %v", err, tc.readErr)
+				}
+				if tc.want == "" {
+					if after := records(store); after != before {
+						t.Errorf("the store changed:\n%s\nwas\n%s", after, before)
+					}
+					return
+				}
+				got, _ := store.GetMetadata("root-1")
+				if got[FieldActiveWisp] != tc.want || got[FieldState] != StateActive {
+					t.Errorf("the loop is %q with the active wisp %q, want it active with %q", got[FieldState], got[FieldActiveWisp], tc.want)
+				}
+				if !slices.Equal(store.ActivatedWispIDs, []string{tc.want}) {
+					t.Errorf("activated wisps = %v, want [%s]", store.ActivatedWispIDs, tc.want)
+				}
+				cleared := slices.Index(store.WriteLog, FieldPendingNextWisp)
+				switch {
+				case tc.want == named && (got[FieldPendingNextWisp] != "" || cleared < slices.Index(store.WriteLog, FieldActiveWisp)):
+					t.Errorf("the loop names %q as pending after the writes %v, want none, cleared after the active wisp", got[FieldPendingNextWisp], store.WriteLog)
+				case tc.want == poured && (got[FieldPendingNextWisp] != named || cleared >= 0):
+					t.Errorf("the loop names %q as pending after the writes %v, want %q left alone", got[FieldPendingNextWisp], store.WriteLog, named)
+				}
+			})
+		}
 	}
 }
 

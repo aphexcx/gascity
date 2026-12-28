@@ -3,6 +3,7 @@ package convergence
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -593,6 +594,57 @@ func TestReconcile_Active_MissingActiveWisp_RepairsOpenReplacementMetadata(t *te
 	meta, _ := store.GetMetadata("root-1")
 	if meta[FieldActiveWisp] != "wisp-replacement" {
 		t.Fatalf("active_wisp = %q, want %q", meta[FieldActiveWisp], "wisp-replacement")
+	}
+}
+
+// TestReconcile_KeptWispThatCannotBeHeld is a recovery that keeps the loop's
+// pending wisp, in a store that fails to put it on hold. The loop does not end
+// then, and nothing has changed: the next recovery is this one again, and ends it.
+func TestReconcile_KeptWispThatCannotBeHeld(t *testing.T) {
+	rec, store, _ := setupReconciler(t)
+	store.addBead("root-1", "in_progress", "", "", map[string]string{
+		FieldState:           StateActive,
+		FieldFormula:         "test-formula",
+		FieldMaxIterations:   "3",
+		FieldIteration:       "1",
+		FieldGateMode:        GateModeCondition,
+		FieldGateCondition:   "/gate/answered-already",
+		FieldGateOutcome:     GatePass,
+		FieldGateOutcomeWisp: "wisp-iter-1",
+		FieldActiveWisp:      "wisp-gone",
+		FieldPendingNextWisp: "wisp-iter-2",
+	})
+	store.addBead("wisp-iter-1", "closed", "root-1", IdempotencyKey("root-1", 1), nil)
+	store.addBead("wisp-iter-2", "open", "", IdempotencyKey("root-1", 2), nil)
+	store.beads["wisp-iter-2"].info.ParentID = "root-1" // no listing shows it
+	before := records(store)
+	unavailable := errors.New("store unavailable")
+	var asked []string
+	store.HoldWispFunc = func(id string) error {
+		asked = append(asked, id)
+		return unavailable
+	}
+
+	report, err := rec.ReconcileBeads(context.Background(), []string{"root-1"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got := report.Details[0].Error; !errors.Is(got, unavailable) || strings.Join(asked, " ") != "wisp-iter-2" {
+		t.Errorf("the recovery was to hold %v and reports %v, want wisp-iter-2 and %v", asked, got, unavailable)
+	}
+	if after := records(store); after != before {
+		t.Errorf("the recovery changed the store:\n%s\nwas\n%s", after, before)
+	}
+
+	store.HoldWispFunc = nil
+	if report, err = rec.ReconcileBeads(context.Background(), []string{"root-1"}); err != nil || report.Details[0].Error != nil {
+		t.Fatalf("the next recovery reports %v, %v", err, report.Details[0].Error)
+	}
+	if meta, _ := store.GetMetadata("root-1"); meta[FieldState] != StateTerminated {
+		t.Errorf("the next recovery left the loop %q, want %q", meta[FieldState], StateTerminated)
+	}
+	if _, err := store.GetBead("wisp-iter-2"); err != nil {
+		t.Errorf("the pending wisp: %v", err)
 	}
 }
 

@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/beads"
 )
 
 // IdempotencyKeyPrefix returns the prefix for all convergence wisp keys
@@ -112,8 +114,14 @@ type Store interface {
 	// be activated after a nonterminal gate outcome adopts it.
 	PourSpeculativeWisp(parentID, formula, idempotencyKey string, vars map[string]string, evaluatePrompt string) (string, error)
 
-	// ActivateWisp publishes a previously speculative wisp for agent work.
+	// ActivateWisp publishes a previously speculative wisp for agent work, and
+	// takes a wisp off hold.
 	ActivateWisp(id string) error
+
+	// HoldWisp keeps a wisp, with all that lies below it, from being offered as
+	// ready work and from being claimed, until ActivateWisp. Nothing else of it
+	// changes. What somebody has in hand or has deferred is left alone.
+	HoldWisp(id string) error
 
 	// FindByIdempotencyKey looks up a wisp by its idempotency key.
 	FindByIdempotencyKey(key string) (string, bool, error)
@@ -217,6 +225,14 @@ func (h *Handler) handleWispClosed(ctx context.Context, rootBeadID, wispID, keep
 	}
 	if wispIteration <= lastProcessedIteration {
 		return HandlerResult{Action: ActionSkipped}, nil
+	}
+
+	// Nobody works on keep unless the loop goes on with it, which takes it off
+	// hold. It is held first, so that no way out of here leaves it to a worker.
+	if keep != "" {
+		if err := h.Store.HoldWisp(keep); err != nil {
+			return HandlerResult{}, fmt.Errorf("holding pending wisp %q: %w", keep, err)
+		}
 	}
 
 	// Step 3: Derive iteration.
@@ -976,16 +992,68 @@ func (h *Handler) deleteBeadSubtree(id string) error {
 	return nil
 }
 
+// validPendingNextWisp is namedNextWisp for a loop that forgets a name which leads
+// to no such wisp, or to one that could not be read.
 func (h *Handler) validPendingNextWisp(rootBeadID, nextKey, pendingID string) string {
+	wispID, err := h.namedNextWisp(rootBeadID, nextKey, pendingID)
+	if pendingID != "" && (err != nil || wispID == "") {
+		_ = h.Store.SetMetadata(rootBeadID, FieldPendingNextWisp, "")
+	}
+	return wispID
+}
+
+// namedNextWisp returns pendingID, which the loop names as its pending wisp, if
+// that is its wisp of nextKey and not closed, and "" if it is not. It only reads.
+// The listings of a store may leave such a wisp out, so FindByIdempotencyKey does
+// not stand in for it, and a wisp that could not be read is an error.
+func (h *Handler) namedNextWisp(rootBeadID, nextKey, pendingID string) (string, error) {
 	if pendingID == "" {
-		return ""
+		return "", nil
 	}
 	info, err := h.Store.GetBead(pendingID)
-	if err != nil || info.ParentID != rootBeadID || info.IdempotencyKey != nextKey || info.Status == "closed" {
-		_ = h.Store.SetMetadata(rootBeadID, FieldPendingNextWisp, "")
-		return ""
+	switch {
+	case errors.Is(err, beads.ErrNotFound):
+		return "", nil
+	case err != nil:
+		return "", fmt.Errorf("reading pending wisp %q: %w", pendingID, err)
+	case info.ParentID != rootBeadID || info.IdempotencyKey != nextKey || info.Status == "closed":
+		return "", nil
 	}
-	return pendingID
+	return pendingID, nil
+}
+
+// takeUpNextWisp returns the wisp of nextKey, ready to be worked on, for a loop
+// that goes on after it has waited: the one that the loop names as pending, or
+// else the one that PourWisp finds or makes. It writes nothing on the loop.
+func (h *Handler) takeUpNextWisp(rootBeadID, nextKey string, meta map[string]string) (string, error) {
+	wispID, err := h.namedNextWisp(rootBeadID, nextKey, meta[FieldPendingNextWisp])
+	if err != nil {
+		return "", err
+	}
+	if wispID == "" {
+		wispID, err = h.Store.PourWisp(rootBeadID, meta[FieldFormula], nextKey, ExtractVars(meta), meta[FieldEvaluatePrompt])
+		if err != nil {
+			// Check if the wisp was created despite the error.
+			existingID, found, lookupErr := h.Store.FindByIdempotencyKey(nextKey)
+			if lookupErr != nil || !found {
+				return "", err
+			}
+			wispID = existingID
+		}
+	}
+	if err := h.Store.ActivateWisp(wispID); err != nil {
+		return "", fmt.Errorf("activating wisp %q: %w", wispID, err)
+	}
+	return wispID, nil
+}
+
+// clearPendingName has a loop no longer name activeWispID as pending, once it is
+// the active wisp. It is best effort: validPendingNextWisp clears a name that is
+// left behind.
+func (h *Handler) clearPendingName(rootBeadID, activeWispID string, meta map[string]string) {
+	if meta[FieldPendingNextWisp] == activeWispID {
+		_ = h.Store.SetMetadata(rootBeadID, FieldPendingNextWisp, "")
+	}
 }
 
 // CheckNestedConvergence validates that creating a new convergence loop

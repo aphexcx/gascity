@@ -43,6 +43,10 @@ const (
 	FieldTriggerCondition  = "convergence.trigger_condition"
 )
 
+// FieldHeldStatus marks a bead of a wisp that Store.HoldWisp put on hold, with
+// the status that Store.ActivateWisp gives back to it. No loop has this field.
+const FieldHeldStatus = "convergence.held_status"
+
 // VarPrefix is the metadata key prefix for template variables.
 const VarPrefix = "var."
 

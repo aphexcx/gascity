@@ -1800,6 +1800,94 @@ func TestStoppedCityStartsNoBdUpkeep(t *testing.T) {
 	}
 }
 
+// TestStoppedCityCountsTheLoopsInItsCache is a command queued in a city that stops
+// before it has indexed its loops, on a bd store without a strict read-only mode.
+// gc's cache holds every open bead of that store, so the loops are counted there:
+// the limit goes first, as ever, and bd is run only for a loop that has ended,
+// which the cache does not hold. A cache that holds a part, or is not sure of a
+// bead, counts nothing.
+func TestStoppedCityCountsTheLoopsInItsCache(t *testing.T) {
+	const full = "per-agent limit reached (2/2 active loops)"
+	create := func(target, gateMode string) convergenceRequest {
+		return convergenceRequest{Command: "create", User: "someone", Params: map[string]string{
+			"formula": "test-formula", "target": target, "gate_mode": gateMode,
+		}}
+	}
+	retry := func(id string) convergenceRequest {
+		return convergenceRequest{Command: "retry", BeadID: id, User: "someone"}
+	}
+	const whole, part, unsure = "whole", "holds a part", "not sure of a bead"
+	for _, tc := range []struct {
+		name   string
+		cache  string
+		forced bool
+		req    convergenceRequest
+		want   string
+		source string // the one loop that bd is asked for
+	}{
+		{"unknown gate mode, agent at its limit", whole, false, create("busy", "guess"), full, ""},
+		{"unknown gate mode", whole, false, create("idle", "guess"), `"guess"`, ""},
+		{"nothing wrong", whole, false, create("idle", ""), convergenceStoppingReply, ""},
+		{"active source, agent at its limit", whole, false, retry("gc-active"), full, ""},
+		{"waiting source", whole, false, retry("gc-waiting"), `state is "waiting_manual", expected "terminated"`, ""},
+		{"ended source, agent at its limit", whole, false, retry("gc-failed-busy"), full, "gc-failed-busy"},
+		{"forced stop, unknown gate mode, agent at its limit", whole, true, create("busy", "guess"), full, ""},
+		{"unknown gate mode, agent at its limit", part, false, create("busy", "guess"), `"guess"`, ""},
+		{"unknown gate mode, agent at its limit", unsure, false, create("busy", "guess"), `"guess"`, ""},
+	} {
+		t.Run("cache "+tc.cache+"/"+tc.name, func(t *testing.T) {
+			withConvergenceSettleBudget(t, stopSweepWait)
+			dir := t.TempDir()
+			if err := os.Mkdir(filepath.Join(dir, ".beads"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, ".beads", "metadata.json"), []byte(`{"backend":"dolt","dolt_mode":"proxied-server"}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			bd := &bdStandIn{}
+			for _, b := range allBeads(t, seedQueuedCommandLoops(t)) {
+				bd.add(b)
+			}
+			cached := beads.NewCachingStoreForTest(beads.NewBdStore(dir, bd.run), nil)
+			prime := func() error { return cached.Prime(t.Context()) }
+			if tc.cache == part {
+				prime = cached.PrimeActive
+			}
+			if err := prime(); err != nil {
+				t.Fatalf("priming the cache: %v", err)
+			}
+			if _, ok := cached.CachedList(beads.ListQuery{AllowScan: true, TierMode: beads.TierBoth}); ok != (tc.cache != part) {
+				t.Fatalf("the primed cache holds every open bead: %t, want %t; bd was asked\n     %s", ok, !ok, strings.Join(bd.calls, "\n     "))
+			}
+			if tc.cache == unsure {
+				bd.failUpdates = true
+				if err := cached.SetMetadataBatch("gc-waiting", map[string]string{"note": "lost"}); err == nil {
+					t.Fatal("the write that leaves the cache unsure did not fail")
+				}
+			}
+			cr, _ := setupConvergenceRuntime(t)
+			cr.convScopes[""] = cr.newConvergenceScope("", wrapStoreWithBeadPolicies(cached, cr.cfg), cr.cityPath, []string{sharedTestFormulaDir}, false)
+			cr.forceStopShutdown = &atomic.Bool{}
+			cr.forceStopShutdown.Store(tc.forced)
+			tc.req.replyCh = make(chan convergenceReply, 1)
+			var want []string
+			if tc.source != "" {
+				want = []string{"list --json --all --include-infra --include-gates --include-templates --limit 0 --id " + tc.source}
+			}
+			before := len(bd.calls)
+
+			cr.settleConvergenceRequests(tc.req)
+			if reply := <-tc.req.replyCh; !strings.Contains(reply.Error, tc.want) {
+				t.Errorf("answered %q, want an error with %q", reply.Error, tc.want)
+			}
+			cr.convergenceSettling.end()
+			if calls := bd.calls[before:]; !slices.Equal(calls, want) {
+				t.Errorf("bd was asked\n     %s\nwant %s", strings.Join(calls, "\n     "), strings.Join(want, "\n     "))
+			}
+		})
+	}
+}
+
 // TestForcedStopRefusesAWorkFormulaInTheGraphStore is a create queued in a city
 // whose loops live in a store for graph beads only, with a formula that makes
 // work beads. Its refusal needs no store.
