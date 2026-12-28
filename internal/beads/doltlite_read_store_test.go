@@ -2280,6 +2280,21 @@ func TestDoltliteDependencySnapshotCompletenessIsGuarded(t *testing.T) {
 	}
 }
 
+// The recorded edges of a DoltLite store are those of its own tables, and no answer of the
+// bd command it carries for its writes.
+func TestDoltliteRecordedEdgesComeFromItsOwnTables(t *testing.T) {
+	store, closeStore := newTestDoltliteReadStore(t)
+	defer closeStore()
+	store.BdStore = NewBdStore(t.TempDir(), func(_, _ string, args ...string) ([]byte, error) {
+		t.Errorf("not expected: bd %q", args)
+		return []byte("[]"), nil
+	})
+	edges, err := ReadRecordedEdges(store, "gc-child")
+	if err != nil || len(edges) != 1 || edges[0].IssueID != "gc-child" || edges[0].DependsOnID != "gc-parent" {
+		t.Errorf("edges = %+v, %v; want the one onto gc-parent", edges, err)
+	}
+}
+
 func TestDoltliteCachingStoreReadsParkedTicketsWithoutBd(t *testing.T) {
 	at := time.Unix(1000, 0)
 	row := func(id, status string) testDoltliteIssue {
