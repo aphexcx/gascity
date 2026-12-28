@@ -4,10 +4,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -35,15 +38,17 @@ const (
 )
 
 var (
-	errSeatDied    = fmt.Errorf("the pane is gone: %w", runtime.ErrSessionDiedDuringStartup)
-	errSeatNoStart = errors.New("the program was not found")
-	errSeatNoModel = errors.New("the provider answered model_not_found")
+	errSeatDied     = fmt.Errorf("the pane is gone: %w", runtime.ErrSessionDiedDuringStartup)
+	errSeatNoStart  = errors.New("the program was not found")
+	errSeatNoModel  = errors.New("the provider answered model_not_found")
+	errSeatNoLaunch = fmt.Errorf("the work directory is not ready: %w", runtime.ErrPreStartFailed)
 )
 
 // seatCity is a city with one configured named session, whose API server and
 // controller share one state. The controller runs whole passes over a fake runtime.
 type seatCity struct {
 	*failedStartRoomsFixture
+	cr   *CityRuntime
 	log  *lockedBuffer
 	pass func()
 }
@@ -103,10 +108,11 @@ mode = "`+mode+`"
 	cr := &CityRuntime{
 		cityPath: w.cityPath, cityName: "wake-city", cfg: w.cfg, sp: w.sp,
 		dops: newDrainOps(w.sp), rec: w.events, sessionDrains: newDrainTracker(),
-		stdout: c.log, stderr: c.log,
+		logPrefix: "gc start", stdout: c.log, stderr: c.log,
 		buildFnWithSessionBeads: supervisorBuildAgentsFnWithSessionBeads(w.cityPath, "wake-city", c.log),
 	}
 	cr.setControllerState(cs)
+	c.cr = cr
 	var dirty atomic.Bool
 	provider, running := "", make(map[string]bool)
 	c.pass = func() {
@@ -134,6 +140,19 @@ func (c *seatCity) passes() {
 	for range seatPasses {
 		<-time.After(seatPassEvery)
 		c.pass()
+	}
+}
+
+// sleep puts the seat's running session to sleep: its rooms keep an open session,
+// and the next start is a wake.
+func (c *seatCity) sleep(t *testing.T) {
+	t.Helper()
+	id := c.seat(t).ID
+	if err := c.sp.Stop("runner"); err != nil {
+		t.Fatal(err)
+	}
+	if err := sessionFrontDoor(c.store).ApplyPatch(id, session.SleepPatch(time.Now(), "idle")); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -185,25 +204,33 @@ func (c *seatCity) poll(t *testing.T) {
 	}
 }
 
-// roomSession returns the session that a room names, and fails when the room is
-// closed. bound and grouped are the rooms that the seat is bound to and joined by.
+// route returns the session that a line into a room is addressed to, and fails when
+// the room is closed. bound and grouped are the rooms that the seat is bound to and
+// joined by.
+func (c *seatCity) route(t *testing.T, room extmsg.ConversationRef) string {
+	t.Helper()
+	if room.ConversationID == "bound" {
+		binding, err := c.rooms.Bindings.ResolveByConversation(t.Context(), room)
+		if err != nil || binding == nil || binding.SessionID == "" {
+			t.Fatalf("%s room binding = %+v, %v, want an open one", room.ConversationID, binding, err)
+		}
+		return binding.SessionID
+	}
+	route, err := c.rooms.Groups.ResolveInbound(t.Context(), extmsg.ExternalInboundMessage{Conversation: room})
+	if err != nil || route == nil || route.TargetSessionID == "" {
+		t.Fatalf("%s room route = %+v, %v, want an open participant", room.ConversationID, route, err)
+	}
+	return route.TargetSessionID
+}
+
+// roomSession returns the one session that is a member of an open room.
 func (c *seatCity) roomSession(t *testing.T, room extmsg.ConversationRef) string {
 	t.Helper()
 	members := roomMembers(t, c.rooms, room)
 	if len(members) != 1 {
 		t.Fatalf("%s room members = %v, want the seat's session", room.ConversationID, members)
 	}
-	if room.ConversationID == "bound" {
-		binding, err := c.rooms.Bindings.ResolveByConversation(t.Context(), room)
-		if err != nil || binding == nil || binding.SessionID == "" {
-			t.Fatalf("%s room binding = %+v, %v, want an open one", room.ConversationID, binding, err)
-		}
-	} else {
-		route, err := c.rooms.Groups.ResolveInbound(t.Context(), extmsg.ExternalInboundMessage{Conversation: room})
-		if err != nil || route == nil || route.TargetSessionID == "" {
-			t.Fatalf("%s room route = %+v, %v, want an open participant", room.ConversationID, route, err)
-		}
-	}
+	c.route(t, room)
 	return members[0]
 }
 
@@ -222,14 +249,41 @@ func (c *seatCity) queued(t *testing.T, text string) (items []nudgequeue.Item) {
 	return items
 }
 
-// pasted counts the copies of a line that a session got.
-func (c *seatCity) pasted(text string) (n int) {
-	for _, call := range c.sp.SnapshotCalls() {
-		if call.Method == "Nudge" {
-			n += strings.Count(call.Message, "): "+text+"\n")
+// inboundEvent is what an event says about a line that came in from a room.
+type inboundEvent struct {
+	Type    string
+	Subject string
+	Payload extmsg.InboundEventPayload
+}
+
+// inboundEvents returns the events about lines from rooms, oldest first.
+func (c *seatCity) inboundEvents(t *testing.T) (inbound []inboundEvent) {
+	t.Helper()
+	all, err := c.events.List(events.Filter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, event := range all {
+		if strings.HasPrefix(event.Type, events.ExtMsgInbound) {
+			said := inboundEvent{Type: event.Type, Subject: event.Subject}
+			if err := json.Unmarshal(event.Payload, &said.Payload); err != nil {
+				t.Fatal(err)
+			}
+			inbound = append(inbound, said)
 		}
 	}
-	return n
+	return inbound
+}
+
+// pasted counts the copies of a line by the runtime session that got them.
+func (c *seatCity) pasted(text string) map[string]int {
+	copies := make(map[string]int)
+	for _, call := range c.sp.SnapshotCalls() {
+		if n := strings.Count(call.Message, "): "+text+"\n"); call.Method == "Nudge" && n > 0 {
+			copies[call.Name] += n
+		}
+	}
+	return copies
 }
 
 // logged counts the entries of the city's log that say whose message item is and how
@@ -275,19 +329,9 @@ func TestLineToASeatWithoutANextSessionIsNeverSilentlyLost(t *testing.T) {
 			t.Fatalf("the name is not quarantined after %d failed starts: %+v, %v", defaultMaxWakeAttempts, episode, err)
 		}
 	}
-	// asleep is a seat that ran and went to sleep: its rooms keep an open session, and
-	// the start that fails is a wake.
-	asleep := func(t *testing.T, c *seatCity) {
-		id := c.seat(t).ID
-		if err := c.sp.Stop("runner"); err != nil {
-			t.Fatal(err)
-		}
-		if err := sessionFrontDoor(c.store).ApplyPatch(id, session.SleepPatch(time.Now(), "idle")); err != nil {
-			t.Fatal(err)
-		}
-	}
+	asleep := func(t *testing.T, c *seatCity) { c.sleep(t) }
 	asleepAndSuspended := func(t *testing.T, c *seatCity) {
-		asleep(t, c)
+		c.sleep(t)
 		suspendAgent(t, c)
 	}
 	for _, tc := range []struct {
@@ -311,6 +355,8 @@ func TestLineToASeatWithoutANextSessionIsNeverSilentlyLost(t *testing.T) {
 		{"on demand, ran before, next start works", "on_demand", "", nil, asleep, nil},
 		{"on demand, ran before, no start works", "on_demand", "", nil, asleep, errSeatDied},
 		{"on demand, ran before, provider refuses the model", "on_demand", "", nil, asleep, errSeatNoModel},
+		{"always, ran before, start fails before its launch", "always", "", nil, asleep, errSeatNoLaunch},
+		{"on demand, ran before, start fails before its launch", "on_demand", "", nil, asleep, errSeatNoLaunch},
 		{"on demand, agent suspended, next start works", "on_demand", "", errSeatDied, suspendAgent, nil},
 		{"on demand, agent suspended, no start works", "on_demand", "", errSeatDied, suspendAgent, errSeatDied},
 		{"on demand, ran before, agent suspended", "on_demand", "", nil, asleepAndSuspended, errSeatDied},
@@ -331,12 +377,59 @@ func TestLineToASeatWithoutANextSessionIsNeverSilentlyLost(t *testing.T) {
 				}
 
 				rooms := map[string]extmsg.ConversationRef{"line for the bound room": bound, "line for the grouped room": grouped}
+				answers := make(map[string]extmsg.InboundDelivery)
 				say := func(text string, room extmsg.ConversationRef) nudgequeue.Item {
-					answer, waiting := c.say(t, room, text).Delivery, c.queued(t, text)
-					if len(answer.Members) != 1 || answer.Members[0].Status != extmsg.InboundDeliveryPending || c.seatRow(t, answer.Members[0].SessionID).Closed || len(waiting) != 1 {
+					target, member, before := c.route(t, room), c.roomSession(t, room), len(c.inboundEvents(t))
+					result, seat, waiting := c.say(t, room, text), c.seat(t), c.queued(t, text)
+					answer := *result.Delivery
+					if len(answer.Members) != 1 || len(waiting) != 1 {
 						t.Fatalf("%s: answer = %+v, %d waiting, want one that waits for a session to come", text, answer, len(waiting))
 					}
+					got := answer.Members[0]
+					if answer.Status != extmsg.InboundDeliveryPending || answer.DeliveredBytes != 0 || answer.Terminal || answer.ReceiptID == "" || got.Status != extmsg.InboundDeliveryPending || got.Error != "queued for the replacement session; do not resend" {
+						t.Errorf("%s: answer = %+v, want one that is pending, and why", text, answer)
+					}
+					if result.TargetSessionID != target || got.Selector != member || got.SessionID != seat.ID {
+						t.Errorf("%s: the answer names target %s, member %s and session %s, want the room's %s and %s and the open session %s", text, result.TargetSessionID, got.Selector, got.SessionID, target, member, seat.ID)
+					}
+					want := inboundEvent{events.ExtMsgInbound, target, extmsg.InboundEventPayload{Provider: room.Provider, ConversationID: room.ConversationID, Actor: "User", TargetSession: target}}
+					if emitted := c.inboundEvents(t)[before:]; !slices.Equal(emitted, []inboundEvent{want}) {
+						t.Errorf("%s: events = %+v, want the one %+v", text, emitted, want)
+					}
+					answers[text] = answer
 					return waiting[0]
+				}
+				// receipts looks at what gc keeps for whoever asks after the answer: the
+				// answer itself without its reason. A later delivery does not change it.
+				receipts := func(when string) {
+					for text, answer := range answers {
+						kept, err := extmsg.DefaultInboundReceipts().ReadReceipt(c.cityPath, "wake-city", "", answer.ReceiptID)
+						if err != nil {
+							t.Fatal(err)
+						}
+						want, member := answer, answer.Members[0]
+						member.Error = ""
+						want.Members = []extmsg.InboundDeliveryMember{member}
+						if kept.State != extmsg.InboundReceiptConcluded || !slices.Equal(kept.SessionIDs, []string{member.SessionID}) || kept.Delivery == nil || !reflect.DeepEqual(*kept.Delivery, want) {
+							t.Errorf("%s, %s: the kept receipt = %+v with delivery %+v, want a concluded one with %+v", text, when, kept, kept.Delivery, want)
+						}
+					}
+				}
+				// arrived looks for every line in the one session that started, once.
+				arrived := func(when string) {
+					next := c.seat(t)
+					if next.State != session.StateActive || !c.sp.IsRunning(next.SessionName) {
+						t.Errorf("%s: the seat's session %s is %s, running = %v, want one that runs", when, next.ID, next.State, c.sp.IsRunning(next.SessionName))
+					}
+					for text, room := range rooms {
+						if got := c.roomSession(t, room); got != next.ID {
+							t.Errorf("%s: %s room names %s, want the session that started, %s", when, room.ConversationID, got, next.ID)
+						}
+						if pasted, waiting := c.pasted(text), len(c.queued(t, text)); !maps.Equal(pasted, map[string]int{next.SessionName: 1}) || waiting != 0 {
+							t.Errorf("%s: %s: pasted %v, %d waiting, want one copy in the session that started, %s", when, text, pasted, waiting, next.SessionName)
+						}
+					}
+					receipts(when)
 				}
 				repair := func() {
 					c.failStarts(nil)
@@ -354,8 +447,15 @@ func TestLineToASeatWithoutANextSessionIsNeverSilentlyLost(t *testing.T) {
 					wantLogged = 1
 					for text, room := range rooms {
 						c.roomSession(t, room)
-						if pasted, waiting := c.pasted(text), len(c.queued(t, text)); pasted != 0 || waiting != 1 {
-							t.Errorf("%s: %d pasted, %d waiting, want one that waits", text, pasted, waiting)
+						if pasted, waiting := c.pasted(text), len(c.queued(t, text)); len(pasted) != 0 || waiting != 1 {
+							t.Errorf("%s: pasted %v, %d waiting, want one that waits", text, pasted, waiting)
+						}
+					}
+					receipts("after the failed start")
+					if errors.Is(tc.nextStart, runtime.ErrPreStartFailed) {
+						// Nothing was launched, so the row still says that the session ran before.
+						if row := c.seat(t); row.ID != first.ID || row.StartedConfigHash == "" {
+							t.Errorf("the seat's session %s has started hash %q, want %s with the hash of its first start", row.ID, row.StartedConfigHash, first.ID)
 						}
 					}
 					// The kept lines go to the first session that starts, with the line
@@ -365,24 +465,17 @@ func TestLineToASeatWithoutANextSessionIsNeverSilentlyLost(t *testing.T) {
 					say("line after the repair", bound)
 					c.passes()
 				}
+				arrived("after the first start that works")
 				// A line that wakes the healthy seat is not one that waits.
 				repair()
-				asleep(t, c)
+				c.sleep(t)
 				rooms["line for the sleeping seat"] = grouped
 				healthy := say("line for the sleeping seat", grouped)
 				c.passes()
 				if got := c.logged(healthy); got != 0 {
 					t.Errorf("the city's log says %d times that the line for the healthy seat waits, want 0", got)
 				}
-				next := c.seat(t)
-				for text, room := range rooms {
-					if got := c.roomSession(t, room); got != next.ID {
-						t.Errorf("%s room names %s, want the session that started, %s", room.ConversationID, got, next.ID)
-					}
-					if pasted, waiting := c.pasted(text), len(c.queued(t, text)); pasted != 1 || waiting != 0 {
-						t.Errorf("%s: %d pasted, %d waiting, want one copy in the session that started", text, pasted, waiting)
-					}
-				}
+				arrived("after another sleep and wake")
 				for text, item := range items {
 					if got := c.logged(item); got != wantLogged {
 						t.Errorf("%s: the city's log says %d times that it waits, want %d", text, got, wantLogged)

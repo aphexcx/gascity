@@ -2,71 +2,143 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/nudgequeue"
 	"github.com/gastownhall/gascity/internal/session"
 )
 
-// messageWaitReportedAfter is how long a message waits for a named session of which
-// none runs before the city's log says so. Most starts take less, and of a slower one
-// the entry is true as well.
-const messageWaitReportedAfter = 5 * time.Minute
+const (
+	// messageWaitReportedAfter is how long a message is queued for a named session, and
+	// no active record of one is seen, before the city's log names the message.
+	messageWaitReportedAfter = 5 * time.Minute
 
-// messageWait is what the controller knows of a queued message for a named session
-// of which none runs.
-type messageWait struct {
-	since    time.Time // the first pass that found none running
-	reported bool
+	// messageLookEvery and messageLookBytes bound what the looks for waiting messages
+	// read of the queue: one look in messageLookEvery at most, and no more than
+	// messageLookBytes in that time on average, for a longer queue is read less often.
+	messageLookEvery = time.Minute
+	messageLookBytes = 1 << 20
+)
+
+// lookForWaitingMessages is one controller tick of reportWaitingMessages: the queue is
+// read when the next look is due, and the sessions are looked at in any case.
+func (cr *CityRuntime) lookForWaitingMessages(configured map[string]bool, sessions *sessionBeadSnapshot, now time.Time) {
+	if now.Before(cr.messageLookDue) {
+		cr.noteInactiveNames(configured, sessions, now)
+		return
+	}
+	cr.reportWaitingMessages(configured, sessions, now)
 }
 
-// reportWaitingMessages writes to the city's log the queued messages for a configured
-// named session of which none has run for messageWaitReportedAfter: one entry for each
-// message, and another only when a session of the name ran and stopped in between.
+// noteInactiveNames notes since when no active record of a session is seen for each
+// configured name. It returns false when there is no such name, or the sessions could
+// not be read.
+func (cr *CityRuntime) noteInactiveNames(configured map[string]bool, sessions *sessionBeadSnapshot, now time.Time) bool {
+	if len(configured) == 0 {
+		cr.inactiveNames, cr.messageWaits = nil, nil
+		return false
+	}
+	if sessions == nil || sessions.LoadError() != nil {
+		return false
+	}
+	active := make(map[string]bool)
+	for _, info := range sessions.OpenInfos() {
+		if info.State == session.StateActive {
+			active[namedSessionIdentityInfo(info)] = true
+		}
+	}
+	inactive := make(map[string]time.Time)
+	for name := range configured {
+		if active[name] {
+			continue
+		}
+		since, known := cr.inactiveNames[name]
+		if !known {
+			since = now
+		}
+		inactive[name] = since
+	}
+	cr.inactiveNames = inactive
+	return true
+}
+
+// reportWaitingMessages reads the queue and writes one line to the city's log for each
+// message that has been queued for a configured named session for
+// messageWaitReportedAfter, when no active record of a session of that name was seen in
+// that time. A message gets another line only when one was seen in between. All this is
+// kept in memory, so a controller that starts again also names a message again.
 //
-// The rooms of such a session stay open, and a line into one of them asks for the
-// session's next start. When that start fails, or is not tried because the agent is
-// suspended, the line waits for the start after it. Its sender was answered "pending"
-// at once, and nothing starts an on-demand session again until somebody asks for it,
-// so without this entry nobody learns that the line is still there. The queue's own
-// word comes when the message expires, and not always in this log: another session's
-// poller can be the one that expires it.
+// The line says what was seen. It gives no cause, for a message can be queued on
+// purpose for a session that sleeps, and it says nothing of a delivery: that is decided
+// elsewhere, and a message can expire while its session is busy.
 //
 // configured is the set of qualified names of the city's configured named sessions,
 // sessions the snapshot of the open ones.
 func (cr *CityRuntime) reportWaitingMessages(configured map[string]bool, sessions *sessionBeadSnapshot, now time.Time) {
-	if sessions == nil || sessions.LoadError() != nil {
-		return // This pass does not know which sessions run.
-	}
-	queue, err := nudgequeue.LoadQueueOnly(cr.cityPath)
-	if err != nil {
-		fmt.Fprintf(cr.stderr, "%s: looking for waiting messages: %v\n", cr.logPrefix, err) //nolint:errcheck
+	if !cr.noteInactiveNames(configured, sessions, now) {
 		return
 	}
-	running := make(map[string]bool)
-	for _, info := range sessions.OpenInfos() {
-		if info.State == session.StateActive {
-			running[namedSessionIdentityInfo(info)] = true
+	cr.messageLookDue = now.Add(messageLookPause(cr.cityPath))
+	queue, err := nudgequeue.LoadQueueOnly(cr.cityPath)
+	if err != nil {
+		if text := err.Error(); text != cr.messageLookError && cr.logWaitingMessages("looking for waiting messages: "+text) {
+			cr.messageLookError = text
 		}
+		return
 	}
-	waits := make(map[string]messageWait)
+	cr.messageLookError = ""
+
+	waits := make(map[string]time.Time)
 	for _, item := range queue.Pending {
 		// A named session's messages are queued under its qualified name.
-		if !configured[item.Agent] || running[item.Agent] || isReminder(item) {
+		inactive, waiting := cr.inactiveNames[item.Agent]
+		if !waiting || isReminder(item) {
 			continue
 		}
-		wait, known := cr.messageWaits[item.ID]
-		if !known {
-			wait.since = now
+		logged := cr.messageWaits[item.ID]
+		if !logged.Equal(inactive) && now.Sub(inactive) >= messageWaitReportedAfter && now.Sub(item.CreatedAt) >= messageWaitReportedAfter &&
+			cr.logWaitingMessages(waitingMessageLine(item, inactive, now)) {
+			logged = inactive
 		}
-		if !wait.reported && now.Sub(wait.since) >= messageWaitReportedAfter {
-			wait.reported = true
-			fmt.Fprintf(cr.stderr, "session reconciler: message %s for %q waits since %s and no session of that name runs; it goes to the next one that starts before %s\n", //nolint:errcheck
-				item.ID, item.Agent, item.CreatedAt.Format(time.RFC3339), item.ExpiresAt.Format(time.RFC3339))
+		waits[item.ID] = logged
+	}
+	for _, item := range queue.InFlight {
+		// A claim that fails gives the message back, and it is still the same wait.
+		if logged, known := cr.messageWaits[item.ID]; known {
+			waits[item.ID] = logged
 		}
-		waits[item.ID] = wait
 	}
 	cr.messageWaits = waits
+}
+
+// messageLookPause returns how long the look that reads the queue now puts off the next
+// one: messageLookEvery for each messageLookBytes of the queue's file that it begins.
+func messageLookPause(cityPath string) time.Duration {
+	begun := int64(1)
+	// A file that cannot be examined cannot be read either, and the read says so.
+	if file, err := os.Stat(nudgequeue.StatePath(cityPath)); err == nil {
+		begun = max(begun, (file.Size()+messageLookBytes-1)/messageLookBytes)
+	}
+	return time.Duration(begun) * messageLookEvery
+}
+
+// logWaitingMessages writes a line to the city's log, which cities of one supervisor
+// share, and reports whether it was written.
+func (cr *CityRuntime) logWaitingMessages(line string) bool {
+	_, err := fmt.Fprintf(cr.stderr, "%s: city '%s': %s\n", cr.logPrefix, cr.cityName, line)
+	return err == nil
+}
+
+// waitingMessageLine says what was seen of a message by now, and of the session it is
+// queued for since inactive. It never shows the text.
+func waitingMessageLine(item nudgequeue.Item, inactive, now time.Time) string {
+	expiry := "nominal expiry"
+	if !item.ExpiresAt.IsZero() && !item.ExpiresAt.After(now) {
+		expiry = "past its nominal expiry"
+	}
+	return fmt.Sprintf("message %s for %q is queued since %s, %s %s; no active record of a session of that name was seen since %s",
+		item.ID, item.Agent, item.CreatedAt.Format(time.RFC3339), expiry, item.ExpiresAt.Format(time.RFC3339), inactive.UTC().Format(time.RFC3339))
 }
 
 // isReminder reports whether a queued message only points at something that has a
