@@ -3000,6 +3000,7 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, result DesiredStat
 			fmt.Fprintf(cr.stderr, "scaleCheck: %s = %d\n", tmpl, count) //nolint:errcheck
 		}
 	}
+	beforeSweep := sessionBeads.OpenInfos()
 	// #3288: defer the undesired-pool-session sweep on the boot tick. The sweep
 	// probes each sweepable candidate against the city store + N rig stores × 2
 	// statuses × identifiers, each a `bd` read (listWispsTier fires two
@@ -3086,6 +3087,7 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, result DesiredStat
 		withReadyAssignedFlags(readyAssignedFlagsForBeads(result.ReadyAssigned, awakeAssignedWorkBeads, awakeAssignedStoreRefs)),
 		withPoolStartDeferrals(result.PoolStartDeferredTriggers, awakeAssignedStoreRefs),
 		withRefusedPoolCreates(result.refusedPoolCreates),
+		withPoolPlacesWanted(result.poolPlacesWanted.stillWanted(cr.cfg, beforeSweep, openInfos)),
 		withCityPoolDemandTemplates(result.cityPoolDemandTemplates()),
 		// The legs this tick read the surviving assigned work through. The
 		// orphan-close tie-break releases a held claim through its own leg

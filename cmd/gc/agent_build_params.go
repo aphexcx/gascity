@@ -30,6 +30,7 @@ type agentBuildParams struct {
 	poolHistory        poolSlotHistory
 	poolSlotAlerts     []poolSlotAlert
 	refusedPoolCreates refusedPoolCreates
+	poolPlacesWanted   poolPlaces
 
 	city      *config.City
 	cityName  string

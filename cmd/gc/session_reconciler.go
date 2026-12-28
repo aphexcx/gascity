@@ -2346,6 +2346,15 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					})
 				}
 				continue
+			case reconcileOpts.poolStartDeferredTriggers.refusedWorkerAwaitsRetryInfo(infoPostHeal, cfg, assignedWorkBeads, reconcileOpts.assignedWorkStoreRefs) &&
+				!reconcileOpts.poolPlacesWanted.take(cfg, infoPostHeal):
+				if trace != nil {
+					trace.RecordDecision(TraceSitePoolStartDeferred, TraceReasonStartBackoff, TraceOutcomeKeptOpen, infoPostHeal.Template, name, traceRecordPayload{
+						"trigger_bead": infoPostHeal.TriggerBeadID,
+						"state":        infoPostHeal.MetadataState,
+					})
+				}
+				continue
 			default:
 				if dops != nil {
 					if acked, _ := dops.isDrainAcked(name); acked {

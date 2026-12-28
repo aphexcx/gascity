@@ -423,6 +423,9 @@ func shouldReturnImmediatelyAfterRoute(exp dispatchExplanation, b beads.Bead, de
 		return true
 	case dispatchReasonStartFailed:
 		deferReason, until, deferred := workStartDeferral(b, time.Now().UTC())
+		if !deferred && b.Status == "in_progress" {
+			return false // its holder's next start is due
+		}
 		if !deferred || deferReason == TraceReasonParked {
 			return true
 		}
