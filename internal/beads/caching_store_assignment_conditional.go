@@ -18,6 +18,21 @@ func (c *CachingStore) UpdateIfAssignmentMatches(id string, expected Bead, opts 
 		return false, ErrConditionalWriteUnsupported
 	}
 	updated, err := writer.UpdateIfAssignmentMatches(id, expected, opts)
+	return c.afterAssignmentUpdate(id, updated, err)
+}
+
+func (c *CachingStore) updateIfStoredStatus(id, status, assignee string, opts UpdateOpts) (bool, error) {
+	writer, ok := c.conditionalBacking().(storedStatusWriter)
+	if !ok {
+		return false, ErrConditionalWriteUnsupported
+	}
+	updated, err := writer.updateIfStoredStatus(id, status, assignee, opts)
+	return c.afterAssignmentUpdate(id, updated, err)
+}
+
+// afterAssignmentUpdate brings the cache in line with a guarded update that the
+// backing store has answered, and passes that answer on.
+func (c *CachingStore) afterAssignmentUpdate(id string, updated bool, err error) (bool, error) {
 	if err != nil {
 		c.applyConditionalWriteFailure(id, err)
 		return updated, err

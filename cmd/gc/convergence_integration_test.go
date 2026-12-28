@@ -1222,9 +1222,11 @@ type bdStandIn struct {
 	listings []string // those of each listing, without --readonly
 	deleted  []string // the ids deleted, in order
 
-	failUpdates  bool                         // from then on every update fails
-	revisions    bool                         // it knows --if-revision and gives each row added since a revision
-	beforeUpdate func(row *bdStandInRow) bool // sees the row of each update before it is written, until it returns true
+	failUpdates bool // from then on every update fails
+	revisions   bool // it knows --if-revision and gives each row added since a revision
+
+	afterShow func(row *bdStandInRow)                           // is called when a row has been shown
+	onUpdate  func(row *bdStandInRow, write func() error) error // stands in for write, which is an update of a row
 }
 
 type bdStandInRow struct {
@@ -1348,6 +1350,10 @@ func (bd *bdStandIn) run(_, _ string, args ...string) ([]byte, error) {
 		}
 		row := bd.rows[at]
 		switch verb {
+		case "show":
+			if bd.afterShow != nil {
+				bd.afterShow(&bd.rows[at])
+			}
 		case "delete":
 			bd.deleted = append(bd.deleted, id)
 			bd.rows = slices.Delete(bd.rows, at, at+1)
@@ -1363,10 +1369,12 @@ func (bd *bdStandIn) run(_, _ string, args ...string) ([]byte, error) {
 		if row == nil {
 			return nil, fmt.Errorf("no issue found matching %q", args[2])
 		}
-		if bd.beforeUpdate != nil && bd.beforeUpdate(row) {
-			bd.beforeUpdate = nil
+		write := func() error { return bd.write(row, args[3:]) }
+		if onUpdate := bd.onUpdate; onUpdate != nil {
+			inner := write
+			write = func() error { return onUpdate(row, inner) }
 		}
-		if err := bd.write(row, args[3:]); err != nil {
+		if err := write(); err != nil {
 			return nil, err
 		}
 		return json.Marshal([]bdStandInRow{*row})
@@ -2086,7 +2094,8 @@ func TestConvergence_KeptSuccessorKeepsWhatOnlyBdKnows(t *testing.T) {
 // worker, route and type gc withheld when it poured the wisp. While the loop waits,
 // somebody gives that step a worker, a route, a type or a status of their own, from
 // another process, so that gc's cache does not have it. When the loop goes on, that
-// stays, and gc fills in only what is still withheld.
+// stays, and gc fills in only what is still withheld. A second activation, as after
+// a crash, changes nothing.
 func TestConvergence_GoingOnKeepsWhatSomebodyDecided(t *testing.T) {
 	const step = "gcg-step"
 	withheld := makeGCBeadWithMetadata(step, time.Now().UTC(), "open", "gate", map[string]string{
@@ -2097,6 +2106,12 @@ func TestConvergence_GoingOnKeepsWhatSomebodyDecided(t *testing.T) {
 	})
 	withheld.ParentID = "gcg-next"
 	set := func(value string) *string { return &value }
+	again := func(t *testing.T, cr *CityRuntime) {
+		t.Helper()
+		if err := hqScope(t, cr).adapter.ActivateWisp("gcg-next"); err != nil {
+			t.Errorf("activating the wisp again: %v", err)
+		}
+	}
 	outcome := func(status, issueType, assignee, route, executionRoute string) string {
 		return fmt.Sprintf("status=%s type=%s assignee=%s route=%s execution-route=%s", status, issueType, assignee, route, executionRoute)
 	}
@@ -2149,6 +2164,10 @@ func TestConvergence_GoingOnKeepsWhatSomebodyDecided(t *testing.T) {
 				t.Fatalf("reading the step: %v", err)
 			}
 			check(t, b.Status, b.Type, b.Assignee, b.Metadata)
+			again(t, cr)
+			if after, err := graph.Get(step); err != nil || !reflect.DeepEqual(after, b) {
+				t.Errorf("activated again, the step is %+v (%v), want it as it was: %+v", after, err, b)
+			}
 		})
 		for _, revisions := range []bool{true, false} {
 			for _, atOnce := range []bool{false, true} {
@@ -2179,45 +2198,147 @@ func TestConvergence_GoingOnKeepsWhatSomebodyDecided(t *testing.T) {
 						}
 					}
 					if atOnce {
-						bd.beforeUpdate = func(row *bdStandInRow) bool { decide(row); return row.ID == step }
+						bd.onUpdate = func(row *bdStandInRow, write func() error) error {
+							if row.ID == step {
+								decide(row)
+								bd.onUpdate = nil
+							}
+							return write()
+						}
 					} else {
 						decide(bd.row(step))
 					}
 					loopCommand("iterate")(t, cr)
-					row := bd.row(step)
+					row := *bd.row(step)
 					check(t, row.Status, row.Type, row.Assignee, row.Metadata)
+					again(t, cr)
+					if after := *bd.row(step); !reflect.DeepEqual(after, row) {
+						t.Errorf("activated again, the step is %+v, want it as it was: %+v", after, row)
+					}
 				})
 			}
 		}
 	}
 }
 
-// TestConvergence_HoldLeavesATicketTakenMeanwhile is a step that a worker takes on
-// between gc's look at it and the write of its hold.
+// lookedAtStore is a graph store in which somebody takes a step on right after gc
+// has looked at it.
+type lookedAtStore struct {
+	*beads.SQLiteStore
+	step  string
+	taken bool
+}
+
+func (s *lookedAtStore) Get(id string) (beads.Bead, error) {
+	b, err := s.SQLiteStore.Get(id)
+	if id == s.step && !s.taken {
+		s.taken = true
+		if _, ok, claimErr := s.Claim(id, "some-worker"); !ok || claimErr != nil {
+			return b, fmt.Errorf("taking the step on: %t, %w", ok, claimErr)
+		}
+	}
+	return b, err
+}
+
+// TestConvergence_HoldLeavesATicketTakenMeanwhile is a step below a kept wisp that
+// somebody takes on, blocks or pins after gc has looked at it and before the hold
+// is written. The step stays as they made it, and the wisp is on hold.
 func TestConvergence_HoldLeavesATicketTakenMeanwhile(t *testing.T) {
 	step := makeGCBeadWithMetadata("gcg-step", time.Now().UTC(), "open", "task", map[string]string{})
 	step.ParentID = "gcg-next"
-	for _, revisions := range []bool{true, false} {
-		t.Run(fmt.Sprintf("revisions=%t", revisions), func(t *testing.T) {
-			bd := &bdStandIn{revisions: revisions}
-			cr := keptSuccessorOnBd(t, bd, waitsForAPerson(), keptSuccessor(), step)
-			bd.beforeUpdate = func(row *bdStandInRow) bool {
-				if row.ID != step.ID {
-					return false
+	check := func(t *testing.T, status, assignee, mark, wisp string, want []string) {
+		t.Helper()
+		if got := []string{status, assignee}; !slices.Equal(got, want) || mark != "" {
+			t.Errorf("the step has the status and assignee %q and the mark %q, want %q and none", got, mark, want)
+		}
+		if wisp != "deferred" {
+			t.Errorf("the pending wisp is %q, want it on hold", wisp)
+		}
+	}
+	for _, made := range [][]string{{"in_progress", "some-worker"}, {"blocked", ""}, {"pinned", ""}} {
+		for _, revisions := range []bool{true, false} {
+			for _, moment := range []string{"after gc looks", "before gc writes"} {
+				t.Run(fmt.Sprintf("bd/%s/revisions=%t/%s", made[0], revisions, moment), func(t *testing.T) {
+					bd := &bdStandIn{revisions: revisions}
+					cr := keptSuccessorOnBd(t, bd, waitsForAPerson(), keptSuccessor(), step)
+					decide := func(row *bdStandInRow) {
+						if row.ID == step.ID {
+							bd.afterShow, bd.onUpdate = nil, nil
+							if err := bd.write(row, []string{"--status", made[0], "--assignee", made[1]}); err != nil {
+								t.Errorf("making the step %q: %v", made[0], err)
+							}
+						}
+					}
+					if moment == "after gc looks" {
+						bd.afterShow = decide
+					}
+					bd.onUpdate = func(row *bdStandInRow, write func() error) error { decide(row); return write() }
+					cr.convergenceStartupReconcile(t.Context())
+					row := bd.row(step.ID)
+					check(t, row.Status, row.Assignee, row.Metadata[heldStatusKey], bd.row("gcg-next").Status, made)
+				})
+			}
+		}
+	}
+	t.Run("graph store", func(t *testing.T) {
+		cr, graph := keptSuccessorCity(t, waitsForAPerson(), keptSuccessor(), step)
+		cr.convScopes[""] = cr.newConvergenceScope("", &lookedAtStore{SQLiteStore: graph, step: step.ID}, cr.cityPath, []string{vaporFormulas(t)}, true)
+		cr.convergenceStartupReconcile(t.Context())
+		b, err := graph.Get(step.ID)
+		if err != nil {
+			t.Fatalf("reading the step: %v", err)
+		}
+		wisp, err := graph.Get("gcg-next")
+		if err != nil {
+			t.Fatalf("reading the pending wisp: %v", err)
+		}
+		check(t, b.Status, b.Assignee, b.Metadata[heldStatusKey], wisp.Status, []string{"in_progress", "some-worker"})
+	})
+}
+
+// TestConvergence_HoldAndGoingOnOutlastAFailureInPassing is a bd that once fails to
+// update a step, as it does when two writes meet or when it does not answer in time.
+// In the latter case the write may have been made. The hold is there all the same,
+// and the iterate command ends it all the same.
+func TestConvergence_HoldAndGoingOnOutlastAFailureInPassing(t *testing.T) {
+	step := makeGCBeadWithMetadata("gcg-step", time.Now().UTC(), "open", "task", map[string]string{})
+	step.ParentID = "gcg-next"
+	for _, tc := range []struct {
+		name, failure string
+		written       bool
+	}{
+		{"two writes meet", "this transaction conflicts with a committed transaction", false},
+		{"no answer, not written", "i/o timeout", false},
+		{"no answer, written", "i/o timeout", true},
+	} {
+		for _, revisions := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/revisions=%t", tc.name, revisions), func(t *testing.T) {
+				bd := &bdStandIn{revisions: revisions}
+				cr := keptSuccessorOnBd(t, bd, waitsForAPerson(), keptSuccessor(), step)
+				failOnce := func(row *bdStandInRow, write func() error) error {
+					if row.ID != step.ID {
+						return write()
+					}
+					bd.onUpdate = nil
+					if tc.written {
+						if err := write(); err != nil {
+							t.Errorf("the write before the failure: %v", err)
+						}
+					}
+					return errors.New(tc.failure)
 				}
-				if err := bd.write(row, []string{"--status", "in_progress", "--assignee", "some-worker"}); err != nil {
-					t.Errorf("taking the step on: %v", err)
+				bd.onUpdate = failOnce
+				cr.convergenceStartupReconcile(t.Context())
+				if row := bd.row(step.ID); row.Status != "deferred" || row.Metadata[heldStatusKey] != "open" {
+					t.Fatalf("the step is %q with the mark %q, want it on hold", row.Status, row.Metadata[heldStatusKey])
 				}
-				return true
-			}
-			cr.convergenceStartupReconcile(t.Context())
-			if row := bd.row(step.ID); row.Status != "in_progress" || row.Assignee != "some-worker" || row.Metadata[heldStatusKey] != "" {
-				t.Errorf("the step is %q, assigned to %q, with the mark %q, want it in progress with some-worker and no mark", row.Status, row.Assignee, row.Metadata[heldStatusKey])
-			}
-			if row := bd.row("gcg-next"); row.Status != "deferred" {
-				t.Errorf("the pending wisp is %q, want it on hold", row.Status)
-			}
-		})
+				bd.onUpdate = failOnce
+				loopCommand("iterate")(t, cr)
+				if row := bd.row(step.ID); row.Status != "open" || row.Metadata[heldStatusKey] != "" {
+					t.Errorf("the step is %q with the mark %q, want it open and none", row.Status, row.Metadata[heldStatusKey])
+				}
+			})
+		}
 	}
 }
 

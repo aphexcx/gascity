@@ -362,7 +362,7 @@ func (a *convergenceStoreAdapter) wispRecipe(formulaName string, vars map[string
 const beadStatusDeferred = "deferred"
 
 func (a *convergenceStoreAdapter) HoldWisp(id string) error {
-	if err := a.updateAsStored(id, holdUpdate); err != nil {
+	if err := beads.UpdateAsStored(a.store, id, holdUpdate); err != nil {
 		return fmt.Errorf("deferring bead %q: %w", id, err)
 	}
 	// A closed bead may have open ones below it.
@@ -379,10 +379,13 @@ func (a *convergenceStoreAdapter) HoldWisp(id string) error {
 }
 
 // holdUpdate returns what puts a bead on hold, or nothing for one that is left as
-// it is. A worker can claim an open bead, and one in progress that nobody has. Any
-// other status is what somebody made of the bead, and so is a pin, which the hold
-// would take off for good. A bead that wakes on a date is left alone as well: once
-// it is deferred, it loses both the hold and the date when that comes.
+// it is. A worker can claim an open bead, and on some stores one in progress that
+// nobody has. Any other status is what somebody made of the bead, and so is a pin,
+// which the hold would take off for good. A bead that wakes on a date is left alone
+// as well: once it is deferred, it loses both the hold and the date when that comes.
+//
+// bd lets a worker claim some of those all the same: one in a custom status of the
+// category active, and an open one with a pin or a date.
 func holdUpdate(row beads.StoredRow) beads.UpdateOpts {
 	claimable := row.StoredStatus == "open" || (row.StoredStatus == "in_progress" && row.Assignee == "")
 	if !claimable || row.Pinned || row.Wakes {
@@ -403,7 +406,7 @@ func (a *convergenceStoreAdapter) ActivateWisp(id string) error {
 	// Only gc withholds and holds, so its cache knows whether it did. What has
 	// become of the bead since, only the store knows.
 	if slices.ContainsFunc(activationKeys, func(key string) bool { return b.Metadata[key] != "" }) {
-		if err := a.updateAsStored(id, activationUpdate); err != nil {
+		if err := beads.UpdateAsStored(a.store, id, activationUpdate); err != nil {
 			return fmt.Errorf("assigning deferred bead %q: %w", id, err)
 		}
 	}
@@ -451,7 +454,7 @@ func activationUpdate(row beads.StoredRow) beads.UpdateOpts {
 	if route := row.Metadata[molecule.DeferredExecutionRoutedToMetadataKey]; route != "" && row.Metadata[beadmeta.ExecutionRoutedToMetadataKey] == "" && !routedElsewhere {
 		metadata[beadmeta.ExecutionRoutedToMetadataKey] = route
 	}
-	if typ := row.Metadata[molecule.DeferredTypeMetadataKey]; typ != "" && row.Type == withheldType && typ != row.Type {
+	if typ := row.Metadata[molecule.DeferredTypeMetadataKey]; typ != "" && row.Type == withheldType {
 		update.Type = &typ
 	}
 	if held := row.Metadata[convergence.FieldHeldStatus]; held != "" {
@@ -464,29 +467,6 @@ func activationUpdate(row beads.StoredRow) beads.UpdateOpts {
 		update.Metadata = metadata
 	}
 	return update
-}
-
-// updateAsStoredTries is how often updateAsStored looks at a bead that keeps
-// changing between its look and its write.
-const updateAsStoredTries = 3
-
-// updateAsStored writes to a bead what change returns for it as the store has it,
-// if that is anything. When the bead changes before the write, change is asked again.
-func (a *convergenceStoreAdapter) updateAsStored(id string, change func(beads.StoredRow) beads.UpdateOpts) error {
-	for range updateAsStoredTries {
-		row, err := beads.ReadStoredRow(a.store, id)
-		if err != nil {
-			return err
-		}
-		update := change(row)
-		if update.Assignee == nil && update.Type == nil && update.Status == nil && len(update.Metadata) == 0 {
-			return nil
-		}
-		if written, err := beads.UpdateStoredRow(a.store, row, update); written || err != nil {
-			return err
-		}
-	}
-	return fmt.Errorf("it changed before each of %d writes", updateAsStoredTries)
 }
 
 func (a *convergenceStoreAdapter) FindByIdempotencyKey(key string) (string, bool, error) {
