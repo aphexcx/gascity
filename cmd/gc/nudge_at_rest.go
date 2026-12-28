@@ -20,12 +20,22 @@ var errNudgeSessionAtWork = errors.New("the session is at work")
 // at instead, once per poll.
 type inputRests struct {
 	mu sync.Mutex
-	// since has, by city and session, the first of the looks that found the
-	// input line at rest without one in between that did not.
+	// since has, by city and session, the first of the looks in a row that
+	// found the input line at rest. A pass without such a look ends the row.
 	since map[string]time.Time
 }
 
 var nudgeInputRests = inputRests{since: make(map[string]time.Time)}
+
+func inputRestKey(target nudgeTarget) string { return target.cityPath + "\x00" + target.sessionName }
+
+// forget ends the row of looks: a pass had nothing due for the session, or it
+// was idle by its last activity.
+func (r *inputRests) forget(target nudgeTarget) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.since, inputRestKey(target))
+}
 
 // wait takes one look at a session that is not idle by its last activity. It
 // returns nil once the input line has been at rest for the quiescence window: a
@@ -41,7 +51,7 @@ func (r *inputRests) wait(target nudgeTarget, sp runtime.Provider, quiescence ti
 	}
 	rest, err := looker.InputAtRest(target.sessionName)
 	now := nudgePollNow()
-	key := target.cityPath + "\x00" + target.sessionName
+	key := inputRestKey(target)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	switch {
@@ -89,8 +99,9 @@ func (u undeliveredNudges) recordLook(state *nudgeQueueState, now time.Time) {
 	}
 }
 
-// refusedQueuedNudge records a delivery that the session turned away. It leaves
-// the attempts alone, so it does not bring the dead letter nearer.
+// refusedQueuedNudge records a try that ended without a delivery and is no
+// failure of the nudge. It leaves the attempts alone, so it does not bring the
+// dead letter nearer.
 func refusedQueuedNudge(item queuedNudge, refusal error, now time.Time) queuedNudge {
 	item.RefusedTries++
 	item.LastRefusedAt = now.UTC()

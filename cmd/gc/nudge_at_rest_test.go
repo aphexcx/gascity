@@ -156,6 +156,66 @@ func TestPollerWaitsUntilTheInputLineHasRested(t *testing.T) {
 	}
 }
 
+// Looks count as one row only while every pass takes one. A delivery by last
+// activity ends the row, and so does a pass with nothing due: the first look
+// after it may meet the moment between two tool calls.
+func TestARowOfLooksEndsWithoutALook(t *testing.T) {
+	for name, between := range map[string]func(t *testing.T, target nudgeTarget, sp *movingScreen){
+		"a delivery by last activity": func(t *testing.T, target nudgeTarget, sp *movingScreen) {
+			quiet := time.Now().Add(-time.Minute)
+			if delivered, err := tryDeliverQueuedNudgesByPoller(target, nil, nil, sp, defaultNudgePollQuiescence, worker.LiveObservation{Running: true, LastActivity: &quiet}); !delivered || err != nil {
+				t.Fatalf("delivered = %t, %v, want the quiet session reached", delivered, err)
+			}
+		},
+		"nothing due": func(_ *testing.T, target nudgeTarget, _ *movingScreen) { nudgeInputRests.forget(target) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				sp, target, poll := pollMovingScreen(t, func() (bool, error) { return true, nil })
+				queueForMovingScreen(t, target, "a message")
+				if delivered, err := poll(); delivered || !errors.Is(err, errNudgeSessionAtWork) {
+					t.Fatalf("the first look: delivered = %t, %v", delivered, err)
+				}
+				between(t, target, sp)
+				time.Sleep(10 * time.Minute)
+				queueForMovingScreen(t, target, "a later message")
+				if delivered, err := poll(); delivered || !errors.Is(err, errNudgeSessionAtWork) {
+					t.Fatalf("one look after ten minutes: delivered = %t, %v, want a new row of looks", delivered, err)
+				}
+			})
+		})
+	}
+}
+
+// unreadableRows is a store whose rows cannot be read.
+type unreadableRows struct{ beads.Store }
+
+func (unreadableRows) Get(string) (beads.Bead, error) {
+	return beads.Bead{}, errors.New("the store is busy")
+}
+
+// A try that gc itself could not finish is on record too, else a queue whose
+// every pass fails that way looks like one that nobody has come for.
+func TestPollerRecordsATryItCouldNotFinish(t *testing.T) {
+	sp, target, _ := pollMovingScreen(t, nil)
+	item := newQueuedNudgeWithOptions("worker", "the wait is over", "wait", time.Now(), queuedNudgeOptions{SessionID: target.sessionID, Reference: &nudgeReference{Kind: "bead", ID: "gc-9"}})
+	if err := enqueueQueuedNudge(target.cityPath, item); err != nil {
+		t.Fatal(err)
+	}
+	store := unreadableRows{openNudgeBeadStore(target.cityPath).Store}
+	quiet := time.Now().Add(-time.Minute)
+	if delivered, err := tryDeliverQueuedNudgesByPoller(target, store, store, sp, defaultNudgePollQuiescence, worker.LiveObservation{Running: true, LastActivity: &quiet}); delivered || err == nil {
+		t.Fatalf("delivered = %t, %v, want the store's error", delivered, err)
+	}
+	pending, _, _, err := listQueuedNudgesForTarget(target.cityPath, target, time.Now())
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("pending = %d, %v, want 1", len(pending), err)
+	}
+	if got := pending[0]; got.RefusedTries != 1 || !strings.Contains(got.LastRefusal, "the store is busy") || got.Attempts != 0 {
+		t.Fatalf("refused %d times for %q, %d attempts, want once for the store's error and none", got.RefusedTries, got.LastRefusal, got.Attempts)
+	}
+}
+
 // gc nudge status tells three waiting queues apart: one that nobody has come
 // for, one whose session is at work, and one that is tried and refused. The
 // refusals, however many, do not bring the dead letter nearer.

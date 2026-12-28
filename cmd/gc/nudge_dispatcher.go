@@ -213,6 +213,7 @@ func dispatchAllQueuedNudges(cityPath string, cfg *config.City, store, sessStore
 			// tell "nothing queued for anyone" apart from the anomalous
 			// skip reasons below at a glance.
 			skipCounts["not-matched"]++
+			nudgeInputRests.forget(target)
 			logNudgeDispatchSkip(debugOut, "not-matched", target.agentKey(), target.sessionName, "")
 			continue
 		}

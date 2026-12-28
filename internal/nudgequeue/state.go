@@ -60,14 +60,14 @@ type Item struct {
 	ClaimedAt         time.Time  `json:"claimed_at,omitempty"`
 	LeaseUntil        time.Time  `json:"lease_until,omitempty"`
 	DeadAt            time.Time  `json:"dead_at,omitempty"`
-	// RefusedTries counts the deliveries the session turned away: a prompt's
-	// hooks ran, its input line held something else, a permission prompt stood.
-	// The dead letter does not count them.
+	// RefusedTries counts the tries that ended without a delivery and were no
+	// failure of the item. Mostly the session turned them away: a prompt's hooks
+	// ran, its input line held something else, a permission prompt stood. The
+	// dead letter does not count them.
 	RefusedTries int `json:"refused_tries,omitempty"`
 	// LastRefusedAt and LastRefusal are of the newest of them, or of a later look
-	// that found the session at work and tried nothing. A due item with neither
-	// them nor an attempt is one that nobody has come for.
-	LastRefusedAt time.Time `json:"last_refused_at,omitempty"`
+	// that found the session at work and tried nothing.
+	LastRefusedAt time.Time `json:"last_refused_at,omitzero"`
 	LastRefusal   string    `json:"last_refusal,omitempty"`
 	// PossibleRepeat marks an item whose claim ran out with no outcome
 	// recorded. Its text may have reached the session, so the next delivery

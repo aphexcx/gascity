@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/gastownhall/gascity/internal/runtime"
 )
 
 // The screens are captured from Claude Code 2.1.358 in a pane of 120 by 40
@@ -16,22 +18,21 @@ func TestInputAtRest(t *testing.T) {
 	const payload = "0123456789abcdef"
 	rule := strings.Repeat("─", 40)
 	for _, tc := range []struct {
-		name     string
-		fixture  string // testdata/claude-rest/2.1.358-<fixture>.ansi
-		pane     string
-		provider string // GC_PROVIDER, "claude" when empty
-		mark     string // the payload mark of gc's own paste
-		want     bool
+		name    string
+		fixture string // testdata/claude-rest/2.1.358-<fixture>.ansi
+		pane    string
+		mark    string // the payload mark of gc's own paste
+		want    bool
 	}{
 		{name: "nothing runs", fixture: "idle", want: true},
 		{name: "a background agent counts under the footer", fixture: "background-agent", want: true},
 		{name: "a status line refreshes", fixture: "refreshing-status-line", want: true},
 		{name: "a turn runs", fixture: "turn"},
+		{name: "a turn runs beside a background agent", fixture: "turn-and-background-agent"},
 		{name: "the turn's stop hook runs", fixture: "stop-hook"},
 		{name: "somebody writes", fixture: "background-agent-typed-draft"},
 		{name: "gc's own paste waits for its submit", fixture: "background-agent-typed-draft", mark: payload, want: true},
 		{name: "a client was attached since gc's paste", fixture: "background-agent-typed-draft", mark: "attached:" + payload},
-		{name: "another provider", fixture: "idle", provider: "codex"},
 		{
 			name: "the transcript quotes a running turn",
 			pane: strings.Join([]string{"⏺ The pane said ✶ Stewing… (2m 3s · esc to interrupt)", "", "✻ Worked for 3s", "", rule, "❯ ", rule, claudeIdleFooter}, "\n"),
@@ -49,17 +50,13 @@ func TestInputAtRest(t *testing.T) {
 				}
 				pane = string(data)
 			}
-			provider := tc.provider
-			if provider == "" {
-				provider = "claude"
-			}
 			tm := inputRestTmux(func(args []string) (string, error) {
 				command := strings.Join(args, " ")
 				switch {
 				case strings.Contains(command, "capture-pane"):
 					return pane, nil
 				case strings.Contains(command, "show-environment") && strings.Contains(command, "GC_PROVIDER"):
-					return "GC_PROVIDER=" + provider, nil
+					return "GC_PROVIDER=claude", nil
 				case strings.Contains(command, nudgeDraftPayloadOption):
 					return tc.mark, nil
 				case strings.Contains(command, "list-panes"):
@@ -76,6 +73,12 @@ func TestInputAtRest(t *testing.T) {
 			}
 		})
 	}
+	t.Run("another provider", func(t *testing.T) {
+		tm := inputRestTmux(func([]string) (string, error) { return "GC_PROVIDER=codex", nil })
+		if rest, err := tm.InputAtRest("seat"); rest || !errors.Is(err, runtime.ErrInteractionUnsupported) {
+			t.Fatalf("InputAtRest = %t, %v, want false and ErrInteractionUnsupported", rest, err)
+		}
+	})
 	t.Run("a pane that cannot be read is no pane at rest", func(t *testing.T) {
 		unread := errors.New("the server is busy")
 		tm := inputRestTmux(func(args []string) (string, error) {

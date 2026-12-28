@@ -338,11 +338,11 @@ func newNudgeStatusCmd(stdout, stderr io.Writer) *cobra.Command {
 		Short: "Show queued and dead-letter nudges for a session",
 		Long: `Show queued and dead-letter nudges for a session.
 
-A pending nudge shows its attempts, how often the session refused it, and the
-time and reason of the last refusal. Refusals do not count towards the dead
+A pending nudge shows its attempts, how many tries were refused, and the time
+and reason of the last refusal. Refused tries do not count towards the dead
 letter. A look that found the session at work changes the time and reason, not
-the count. A due nudge without attempts and without a last refusal is one that
-nothing has tried to deliver yet.
+the count. A due nudge without attempts and without a last refusal has not been
+tried yet.
 
 Defaults to $GC_ALIAS or $GC_SESSION_ID when run inside a session.`,
 		Args: cobra.MaximumNArgs(1),
@@ -1237,6 +1237,9 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 			lastObserveAt = now
 		}
 		hasDue, nextDueAt := queue.status(now)
+		if !hasDue {
+			nudgeInputRests.forget(target)
+		}
 		observeThisTick := hasDue
 		idleCadence := nudgePollIdleObserveCadence(interval, backoff.Current())
 		if !observeThisTick {
@@ -2577,10 +2580,10 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 	if err != nil || !matches {
 		return false, err
 	}
-	if !pollerSessionIdleEnough(target, sp, quiescence, obs) {
-		if err := nudgeInputRests.wait(target, sp, quiescence, obs.LastActivity); err != nil {
-			return false, err
-		}
+	if pollerSessionIdleEnough(target, sp, quiescence, obs) {
+		nudgeInputRests.forget(target)
+	} else if err := nudgeInputRests.wait(target, sp, quiescence, obs.LastActivity); err != nil {
+		return false, err
 	}
 	items, err := claimDueQueuedNudgesForTarget(target.cityPath, target, nudgePollNow())
 	if err != nil || len(items) == 0 {
@@ -2627,13 +2630,14 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 	candidates := items
 	items, blocked, err := splitQueuedNudgesForDelivery(sessionFrontDoor(deliverySessStore), deliveryMailProvider, candidates)
 	if err != nil {
-		relErr := releaseQueuedNudgeClaims(target.cityPath, queuedNudgeIDs(candidates))
+		relErr := releaseRefusedNudgeClaims(target.cityPath, queuedNudgeIDs(candidates), time.Time{}, err)
 		return false, errors.Join(bookkeepErr, err, relErr)
 	}
 	if len(blocked) > 0 {
 		if termErr := terminalizeBlockedQueuedNudges(target.cityPath, blocked); termErr != nil {
-			relErr := releaseQueuedNudgeClaims(target.cityPath, queuedNudgeIDs(candidates))
-			return false, errors.Join(bookkeepErr, fmt.Errorf("withdrawing blocked nudges: %w", termErr), relErr)
+			termErr = fmt.Errorf("withdrawing blocked nudges: %w", termErr)
+			relErr := releaseRefusedNudgeClaims(target.cityPath, queuedNudgeIDs(candidates), time.Time{}, termErr)
+			return false, errors.Join(bookkeepErr, termErr, relErr)
 		}
 	}
 	if len(items) == 0 {
@@ -2641,7 +2645,7 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 	}
 	handle, err := workerHandleForObservedNudgeTarget(target, handleSessStore, sp, obs)
 	if err != nil {
-		relErr := releaseQueuedNudgeClaims(target.cityPath, queuedNudgeIDs(items))
+		relErr := releaseRefusedNudgeClaims(target.cityPath, queuedNudgeIDs(items), time.Time{}, err)
 		return false, errors.Join(bookkeepErr, err, relErr)
 	}
 	send := func(items []queuedNudge) (worker.NudgeResult, error) {
@@ -3833,8 +3837,8 @@ func releaseQueuedNudgeClaims(cityPath string, ids []string) error {
 }
 
 // releaseRefusedNudgeClaims returns claimed nudges to pending. A non-zero
-// deliverAfter keeps them from being claimed again before then. A refusal is
-// what the session answered to their delivery; nil says that none was tried.
+// deliverAfter keeps them from being claimed again before then. A refusal is why
+// their delivery came to nothing; nil says that none was tried.
 func releaseRefusedNudgeClaims(cityPath string, ids []string, deliverAfter time.Time, refusal error) error {
 	if len(ids) == 0 {
 		return nil
