@@ -584,7 +584,7 @@ func processArgsFromProc(pid int) (string, error) {
 	if pid <= 0 {
 		return "", fmt.Errorf("invalid pid %d", pid)
 	}
-	data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
+	data, err := os.ReadFile(filepath.Join(managedDoltProcDir, strconv.Itoa(pid), "cmdline"))
 	if err != nil {
 		return "", err
 	}

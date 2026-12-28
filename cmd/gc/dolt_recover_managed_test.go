@@ -724,7 +724,8 @@ type busyRecoveryFixture struct {
 	port        int
 	now         time.Time
 	owned       func(int, managedDoltRuntimeLayout) (bool, error)
-	probes      int // query probes in the last attempt
+	probes      int  // query probes in the last attempt
+	ownProbes   bool // ask through the dolt program on PATH, as a real recovery does
 }
 
 func newBusyRecoveryFixture(t *testing.T) *busyRecoveryFixture {
@@ -815,6 +816,10 @@ func (f *busyRecoveryFixture) attempt(s recoveryScript) (string, managedDoltReco
 			return cause
 		},
 		serverOwned: func(pid int, layout managedDoltRuntimeLayout) (bool, error) { return f.owned(pid, layout) },
+	}
+	if f.ownProbes {
+		own := defaultManagedDoltRecoveryOps()
+		ops.queryProbe, ops.healthCheck = own.queryProbe, own.healthCheck
 	}
 	report, err := recoverManagedDoltProcessWithOps(f.city, "127.0.0.1", strconv.Itoa(s.port), "root", "", 30*time.Second, ops)
 	return strings.Join(calls, " "), report, err
@@ -1704,4 +1709,110 @@ func TestRecoverManagedDoltClientFaultAfterRestartKeepsTheNewServer(t *testing.T
 		t.Fatalf("calls=%q report=%+v err=%v, want the new server kept and the client's error", calls, report, err)
 	}
 	f.checkNoStreak(t)
+}
+
+// unreadableAnswer is a dolt program whose query is answered and whose list of
+// databases gc cannot parse.
+const unreadableAnswer = `
+case "$*" in
+*"SHOW DATABASES"*) printf 'Database\nhq "broken\n' ;;
+*) printf 'cnt\n1\n' ;;
+esac
+`
+
+// An answer that gc cannot read is no fault of the server that gave it. A
+// supervisor meets the same one at every health check.
+func TestRecoverManagedDoltUnreadableAnswerLeavesTheServer(t *testing.T) {
+	f := newBusyRecoveryFixture(t)
+	f.ownProbes = true
+	putWarningDoltOnPath(t, "/home/alice/closed", unreadableAnswer)
+	for range 2 {
+		calls, report, err := f.attempt(recoveryScript{})
+		if calls != "" || report.Busy || report.Restarted || err == nil ||
+			!strings.Contains(err.Error(), "not judged") || !strings.Contains(err.Error(), "parse SHOW DATABASES csv") {
+			t.Fatalf("calls=%q report=%+v err=%v, want the answering server left alone, not judged", calls, report, err)
+		}
+		f.checkNoStreak(t)
+		f.now = f.now.Add(managedDoltBusyLimit + time.Second)
+	}
+}
+
+// The new server passed its start's own check, so it stays.
+func TestRecoverManagedDoltUnreadableAnswerAfterRestartKeepsTheNewServer(t *testing.T) {
+	f := newBusyRecoveryFixture(t)
+	f.ownProbes = true
+	if err := f.listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The old server refuses the first question. The new one answers the rest.
+	putWarningDoltOnPath(t, "/home/alice/closed", `if [ ! -e "$0.asked" ]; then
+	: >"$0.asked"
+	echo 'connect: connection refused' >&2
+	exit 1
+fi
+`+unreadableAnswer)
+	calls, report, err := f.attempt(recoveryScript{})
+	if calls != "stop cleanup start" || !report.Restarted || report.Healthy || err == nil ||
+		!strings.Contains(err.Error(), "restarted but not judged") || !strings.Contains(err.Error(), "parse SHOW DATABASES csv") {
+		t.Fatalf("calls=%q report=%+v err=%v, want the new server kept, not judged", calls, report, err)
+	}
+}
+
+// fakePS stands in for ps when a process's arguments are read, on Linux too,
+// where /proc is asked first. The first n reads fail, each only after the retries
+// of one ownership inspection are over. Later ones show args. The returned
+// function counts the reads so far. Any other call reaches the real ps.
+func fakePS(t *testing.T, n int, args string) func() int {
+	t.Helper()
+	withManagedDoltProcPaths(t, t.TempDir(), managedDoltUnixSocketTable)
+	bin := t.TempDir()
+	script := fmt.Sprintf(`#!/bin/sh
+case "$*" in
+*args=*) ;;
+*) PATH=${PATH#*:}; exec ps "$@" ;;
+esac
+echo >>"$0.reads"
+if [ $(wc -l <"$0.reads") -le %d ]; then
+	sleep 0.6
+	exit 1
+fi
+echo '%s'
+`, n, args)
+	path := filepath.Join(bin, "ps")
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return func() int {
+		reads, err := os.ReadFile(path + ".reads")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Count(string(reads), "\n")
+	}
+}
+
+// The provider's record and the published one name the same server. Each look at
+// a process costs a ps and lsof, up to seconds on a loaded machine.
+func TestManagedDoltServerLivesLooksOnce(t *testing.T) {
+	city := setupRecoveryTestCity(t)
+	layout, err := resolveManagedDoltRuntimeLayoutStrict(city)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeRecoveryRuntimeState(t, city, os.Getpid(), reserveRandomTCPPort(t))
+	record, err := os.ReadFile(providerManagedDoltStatePath(city))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(managedDoltStatePath(city), record, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	looks := fakePS(t, 0, "dolt sql-server --config "+layout.ConfigFile)
+	if !managedDoltServerLives(city, layout) {
+		t.Fatal("the recorded living server was not found")
+	}
+	if got := looks(); got != 1 {
+		t.Errorf("the process was looked at %d times, want once", got)
+	}
 }

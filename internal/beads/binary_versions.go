@@ -44,7 +44,8 @@ func ProbeDoltVersion() (string, error) {
 
 // probeBinaryVersion locates name on PATH — the same resolution used when the
 // binary is driven for real work — and runs `<name> version` under a bounded
-// timeout, returning combined output.
+// timeout, returning its standard output. Beside it dolt can write warnings to
+// standard error.
 func probeBinaryVersion(name string) (string, error) {
 	path, err := exec.LookPath(name)
 	if err != nil {
@@ -54,7 +55,7 @@ func probeBinaryVersion(name string) (string, error) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, "version")
 	cacheexec.GuardCachedExecCommand(ctx, cmd)
-	out, err := cmd.CombinedOutput()
+	out, err := cmd.Output()
 	if ctx.Err() == context.DeadlineExceeded {
 		return string(out), fmt.Errorf("%s version timed out after %s", name, binaryVersionProbeTimeout)
 	}

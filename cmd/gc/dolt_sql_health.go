@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/csv"
@@ -11,6 +12,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -124,12 +126,14 @@ var managedDoltClientErrnos = []syscall.Errno{
 }
 
 // managedDoltClientFault reports whether err says that this client could not
-// ask: it cannot dial, start the dolt program or open a file. That says
-// nothing about the server.
+// ask or could not read the answer: it cannot dial, start the dolt program,
+// open a file or parse what the program wrote. That says nothing about the
+// server.
 func managedDoltClientFault(err error) bool {
 	var noProgram *exec.Error
 	var noFile *fs.PathError
-	if errors.As(err, &noProgram) || errors.As(err, &noFile) {
+	var noAnswer *csv.ParseError
+	if errors.As(err, &noProgram) || errors.As(err, &noFile) || errors.As(err, &noAnswer) {
 		return true
 	}
 	var errno syscall.Errno
@@ -165,11 +169,21 @@ func managedDoltReadOnlyState(host, port, user string) (string, error) {
 	if err == nil {
 		return "false", nil
 	}
-	msg := strings.ToLower(err.Error())
-	if strings.Contains(msg, "read only") || strings.Contains(msg, "read-only") {
+	if managedDoltSaysReadOnly(err) {
 		return "true", nil
 	}
 	return "unknown", err
+}
+
+// managedDoltClientLogLine is a line of the dolt program's own log. It speaks
+// of the client's side and can name any folder there.
+var managedDoltClientLogLine = regexp.MustCompile(`time="[^"]*" level=.*`)
+
+// managedDoltSaysReadOnly reports whether the error of a failed write holds the
+// server's word that it is read-only.
+func managedDoltSaysReadOnly(err error) bool {
+	msg := strings.ToLower(managedDoltClientLogLine.ReplaceAllString(err.Error(), ""))
+	return strings.Contains(msg, "read only") || strings.Contains(msg, "read-only")
 }
 
 // managedDoltSelectUserDatabase returns the first database from SHOW DATABASES
@@ -365,8 +379,7 @@ func managedDoltReadOnlyStateDirect(host, port, user string) (string, error) {
 	}
 	for _, query := range managedDoltReadOnlyProbeStatementsFor(userDB) {
 		if _, err := conn.ExecContext(ctx, query); err != nil {
-			msg := strings.ToLower(err.Error())
-			if strings.Contains(msg, "read only") || strings.Contains(msg, "read-only") {
+			if managedDoltSaysReadOnly(err) {
 				return "true", nil
 			}
 			return "unknown", err
@@ -481,7 +494,10 @@ func runManagedDoltSQL(host, port, user string, args ...string) (string, error) 
 
 // runManagedDoltSQLContext is the context-aware form of runManagedDoltSQL: the
 // command is bounded by both managedDoltSQLCommandTimeout and the caller's ctx,
-// so a hung server cannot outlive a canceled reconcile tick.
+// so a hung server cannot outlive a canceled reconcile tick. The answer is the
+// program's standard output alone: beside a right answer the program can write
+// warnings to standard error, for one about each folder below its working
+// directory that it may not read. An error holds the words of both.
 func runManagedDoltSQLContext(parent context.Context, host, port, user string, args ...string) (string, error) {
 	host = managedDoltConnectHost(host)
 	port = strings.TrimSpace(port)
@@ -503,18 +519,19 @@ func runManagedDoltSQLContext(parent context.Context, host, port, user string, a
 	ctx, cancel := context.WithTimeout(parent, managedDoltSQLCommandTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "dolt", append(baseArgs, args...)...)
-	out, err := cmd.CombinedOutput()
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	msg := strings.TrimSpace(stderr.String() + "\n" + stdout.String())
 	if ctx.Err() == context.DeadlineExceeded {
-		msg := strings.TrimSpace(string(out))
 		if msg != "" {
 			return "", fmt.Errorf("timed out after %s: %w: %s", managedDoltSQLCommandTimeout, ctx.Err(), msg)
 		}
 		return "", fmt.Errorf("timed out after %s: %w", managedDoltSQLCommandTimeout, ctx.Err())
 	}
 	if err == nil {
-		return string(out), nil
+		return stdout.String(), nil
 	}
-	msg := strings.TrimSpace(string(out))
 	if msg == "" {
 		return "", err
 	}
