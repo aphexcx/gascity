@@ -180,6 +180,7 @@ type nudgeTarget struct {
 	sessionID         string
 	continuationEpoch string
 	sessionName       string
+	seat              string // the name the session was configured under, "" for one made by hand
 	// resolvedSession is the session record this one call resolved, kept so
 	// the rest of the call reads it instead of the store. Only the one-shot
 	// gc session nudge sets it (resolveSessionNudgeTarget); a long-lived
@@ -297,6 +298,14 @@ func (t nudgeTarget) providerName() string {
 	return ""
 }
 
+// takesToolContext reports whether the session can have gc's tool hooks: the
+// configuration sets them for it, and its provider belongs to Claude Code's
+// family, whatever its own name is.
+func (t nudgeTarget) takesToolContext() bool {
+	provider := t.providerName()
+	return t.cfg.SessionToolContextOn(t.agent, provider) && config.BuiltinFamily(provider, t.cfg.Providers) == "claude"
+}
+
 type queuedNudgeOptions struct {
 	ID                string
 	SessionID         string
@@ -398,56 +407,22 @@ func drainToolContext(stdin io.Reader, stdout, stderr io.Writer) error {
 	default:
 		return fmt.Errorf("unsupported tool hook %q", hook.Event)
 	}
-	city := os.Getenv("GC_CITY_PATH")
 	written := false
-	err := tmux.ConsumeToolContext(city, id, func(text string, given []tmux.ToolContextMessage) error {
+	run := toolContextHook{city: os.Getenv("GC_CITY_PATH"), id: id, stderr: stderr, write: func(text string) error {
 		// Every event takes this form, Stop too: there the turn goes on, and
 		// the transcript shows the text as it does for a tool call.
-		if err := json.NewEncoder(stdout).Encode(codexHookAdditionalContext(hook.Event, text)); err != nil {
-			return err
-		}
-		written = true
-		if err := recordToolContextDeliveries(city, id, given, time.Now()); err != nil {
-			fmt.Fprintf(stderr, "gc nudge drain: %v\n", err) //nolint:errcheck // best-effort stderr
-		}
-		return nil
-	})
-	if err != nil && written {
+		err := json.NewEncoder(stdout).Encode(codexHookAdditionalContext(hook.Event, text))
+		written = written || err == nil
+		return err
+	}}
+	err := run.run(time.Now())
+	if err != nil && (written || errors.Is(err, nudgequeue.ErrLockTimeout)) {
 		// The client ignores the output of a hook that fails, and the model is to
-		// get this one.
+		// get this one. What did not get the queue's lock waits for the next hook.
 		fmt.Fprintf(stderr, "gc nudge drain: %v\n", err) //nolint:errcheck // best-effort stderr
 		return nil
 	}
 	return err
-}
-
-// toolContextRecordWait bounds the wait for the queue's lock in a tool hook. The
-// client waits for the hook, and drops its output when the hook's time runs out.
-const toolContextRecordWait = 2 * time.Second
-
-// recordToolContextDeliveries keeps the room lines that a hook gave the model,
-// so that a hold of the session can queue those again that it never answered.
-func recordToolContextDeliveries(city, id string, given []tmux.ToolContextMessage, now time.Time) error {
-	given = slices.DeleteFunc(slices.Clone(given), func(m tmux.ToolContextMessage) bool {
-		return m.Source == "" || m.Source == "mail" || m.CreatedAt.IsZero()
-	})
-	if len(given) == 0 {
-		return nil
-	}
-	// Not withNudgeQueueState: the upkeep that follows there has no such bound.
-	err := nudgequeue.WithStateWait(city, toolContextRecordWait, func(state *nudgeQueueState) error {
-		for _, m := range given {
-			state.RecordDelivery(nudgequeue.HeldDelivery{
-				SessionID: id, Source: m.Source, Key: m.Key, Message: m.Message,
-				CreatedAt: m.CreatedAt, DeliveredAt: now.UTC(), Outcome: "accepted_for_injection",
-			})
-		}
-		return nil
-	})
-	if err != nil {
-		return fmt.Errorf("the messages were given to the session, but not recorded: %w", err)
-	}
-	return nil
 }
 
 func newNudgePollCmd(stdout, stderr io.Writer) *cobra.Command {
@@ -2340,11 +2315,14 @@ func mailReminderItem(target nudgeTarget, sender, messageID string, now time.Tim
 func deliverLiveMailReminder(ctx context.Context, target nudgeTarget, sessStore beads.Store, sp runtime.Provider, item queuedNudge) (queuedNudge, bool, error) {
 	handle, err := workerHandleForNudgeTarget(target, sessStore, sp)
 	if err == nil {
-		about := runtime.ToolBoundary{Source: "mail", CreatedAt: item.CreatedAt}
-		if item.Reference != nil {
-			about.Key = item.Reference.ID
+		if target.takesToolContext() {
+			about := runtime.ToolBoundary{Source: "mail", CreatedAt: item.CreatedAt}
+			if item.Reference != nil {
+				about.Key = item.Reference.ID
+			}
+			ctx = runtime.WithToolBoundary(ctx, about)
 		}
-		result, nudgeErr := handle.Nudge(runtime.WithToolBoundary(ctx, about), worker.NudgeRequest{
+		result, nudgeErr := handle.Nudge(ctx, worker.NudgeRequest{
 			DeliveryID: item.ID,
 			Text:       item.Message,
 			Delivery:   worker.NudgeDeliveryWaitIdle,
@@ -2448,6 +2426,7 @@ type nudgeTargetFields struct {
 	transport         string
 	provider          string
 	continuationEpoch string
+	seat              string
 }
 
 // resolveNudgeTargetFromSessionInfo reads the session attributes buildNudgeTarget
@@ -2471,6 +2450,7 @@ func resolveNudgeTargetFromSessionInfo(cityPath string, cfg *config.City, i sess
 		transport:         strings.TrimSpace(i.TransportMetadata),
 		provider:          strings.TrimSpace(i.Provider),
 		continuationEpoch: strings.TrimSpace(i.ContinuationEpoch),
+		seat:              session.NamedSessionIdentityInfo(i),
 	})
 }
 
@@ -2489,6 +2469,7 @@ func buildNudgeTarget(cityPath string, cfg *config.City, f nudgeTargetFields) nu
 		sessionID:         f.sessionID,
 		continuationEpoch: f.continuationEpoch,
 		sessionName:       f.sessionName,
+		seat:              f.seat,
 	}
 	target.agent = parseNudgeAgentIdentity(identity)
 	for _, candidate := range []string{f.agentName, f.template, f.commonName} {
@@ -3216,6 +3197,8 @@ func sessionHoldsNudgeFence(info session.Info) bool {
 //     successor target is in the census → claimable (Leg B);
 //     splitQueuedNudgesForTarget re-fences onto the successor
 //   - mismatched SessionID that is still live → not claimable (sibling fence)
+//   - mismatched SessionID and an item with a Seat → not claimable, unless the
+//     target is a session of exactly that configured name
 //   - census unavailable, empty, or missing the target → fail closed
 func queuedNudgeClaimableForTarget(target nudgeTarget, item queuedNudge, liveSessions func() map[string]struct{}) bool {
 	if !target.matchesQueueAgent(item.Agent) {
@@ -3227,6 +3210,9 @@ func queuedNudgeClaimableForTarget(target nudgeTarget, item queuedNudge, liveSes
 		}
 		if item.SessionID == target.sessionID {
 			return true
+		}
+		if item.Seat != "" && item.Seat != target.seat {
+			return false
 		}
 		if liveSessions == nil {
 			return false

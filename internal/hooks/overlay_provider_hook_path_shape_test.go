@@ -81,11 +81,7 @@ func TestOverlayProviderHookCommandsAppendPathAndUseGCBinVar(t *testing.T) {
 // the PATH export. It walks every event of the embedded file, so a hook line
 // added later is held too.
 func TestClaudeTemplateHookCommandsAppendPathAndUseGCBinVar(t *testing.T) {
-	data, err := readEmbedded()
-	if err != nil {
-		t.Fatalf("readEmbedded: %v", err)
-	}
-	lines := claudeHookLines(t, data)
+	lines := claudeTemplateLines(t)
 	if len(lines) == 0 {
 		t.Fatal("the Claude template has no hook line")
 	}
@@ -106,6 +102,10 @@ func TestHookCommandsFindGC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("readEmbedded: %v", err)
 	}
+	claudeTools, err := readEmbedded("config/claude-tool-hooks.json")
+	if err != nil {
+		t.Fatalf("readEmbedded: %v", err)
+	}
 	installed := fsys.NewFake()
 	if err := Install(installed, "/city", "/work", []string{"codex"}); err != nil {
 		t.Fatalf("Install: %v", err)
@@ -121,14 +121,16 @@ func TestHookCommandsFindGC(t *testing.T) {
 		wantArgs map[string][]string
 	}{
 		{"claude", claude, "/bin/sh", map[string][]string{
+			"hooks.PreCompact[0].hooks[0]":       {"handoff", "--auto", "context cycle"},
+			"hooks.SessionStart[0].hooks[0]":     {"prime", "--hook", "--hook-format", "codex"},
+			"hooks.SessionStart[1].hooks[0]":     {"hook", "run", "--timeout", "5s", "--timeout-exit-code", "0", "--optional-pack", "--", "slack", "context-reset"},
+			"hooks.UserPromptSubmit[0].hooks[0]": nudge,
+			"hooks.UserPromptSubmit[0].hooks[1]": mail,
+		}},
+		{"claude tool hooks", claudeTools, "/bin/sh", map[string][]string{
 			"hooks.PostToolUse[0].hooks[0]":        {"nudge", "drain", "--tool-hook"},
 			"hooks.PostToolUseFailure[0].hooks[0]": {"nudge", "drain", "--tool-hook"},
-			"hooks.PreCompact[0].hooks[0]":         {"handoff", "--auto", "context cycle"},
-			"hooks.SessionStart[0].hooks[0]":       {"prime", "--hook", "--hook-format", "codex"},
-			"hooks.SessionStart[1].hooks[0]":       {"hook", "run", "--timeout", "5s", "--timeout-exit-code", "0", "--optional-pack", "--", "slack", "context-reset"},
 			"hooks.Stop[0].hooks[0]":               {"nudge", "drain", "--tool-hook"},
-			"hooks.UserPromptSubmit[0].hooks[0]":   nudge,
-			"hooks.UserPromptSubmit[0].hooks[1]":   mail,
 		}},
 		{"codex", readOverlayFile(t, "overlay/per-provider/codex/.codex/hooks.json"), "/bin/sh", map[string][]string{
 			"hooks.PreCompact[0].hooks[0]":       {"handoff", "--auto", "--hook-format", "codex", "context cycle"},
@@ -266,6 +268,21 @@ func TestHookCommandsFindGC(t *testing.T) {
 			}
 		}
 	}
+}
+
+// claudeTemplateLines returns every hook command that gc has for Claude: those of
+// the template, and the tool hooks that are installed only when asked for.
+func claudeTemplateLines(t *testing.T) []claudeHookLine {
+	t.Helper()
+	var lines []claudeHookLine
+	for _, path := range []string{"config/claude.json", "config/claude-tool-hooks.json"} {
+		data, err := readEmbedded(path)
+		if err != nil {
+			t.Fatalf("readEmbedded: %v", err)
+		}
+		lines = append(lines, claudeHookLines(t, data)...)
+	}
+	return lines
 }
 
 // hookLine is one shell command of a provider's hook file and its place in it.

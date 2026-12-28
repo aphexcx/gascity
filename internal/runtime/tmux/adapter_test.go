@@ -93,15 +93,15 @@ func TestToolContextReachesBusyTmuxSession(t *testing.T) {
 	if !hasTmux() {
 		t.Skip("tmux not installed")
 	}
-	city := t.TempDir()
+	city := toolContextCity(t)
 	cfg := DefaultConfig()
 	cfg.SocketName = testSocketName
 	p := NewProviderWithConfig(cfg)
-	start := func(name, provider, optIn string) {
+	start := func(name, optIn string) {
 		t.Helper()
 		if err := p.Start(t.Context(), name, runtime.Config{
 			Command: "printf 'esc to interrupt\\n'; sleep 300",
-			Env:     map[string]string{"GC_CITY_PATH": city, "GC_SESSION_ID": name, "GC_PROVIDER": provider, runtime.ToolContextEnv: optIn},
+			Env:     map[string]string{"GC_CITY_PATH": city, "GC_SESSION_ID": name, "GC_PROVIDER": "claude", runtime.ToolContextEnv: optIn},
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -109,7 +109,7 @@ func TestToolContextReachesBusyTmuxSession(t *testing.T) {
 	}
 	offer := func(name, text string) bool {
 		t.Helper()
-		taken, err := p.OfferAtToolBoundary(name, text, runtime.ToolBoundary{})
+		taken, err := p.OfferAtToolBoundary(name, text, runtime.ToolBoundary{}, func() error { return nil })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -117,7 +117,7 @@ func TestToolContextReachesBusyTmuxSession(t *testing.T) {
 	}
 
 	const busy = "gc-test-active-tool-context"
-	start(busy, "claude", "1")
+	start(busy, "1")
 	for _, message := range []string{"room message", "direct message"} {
 		if !offer(busy, message) {
 			t.Fatalf("%q was not left to the tool hook", message)
@@ -129,14 +129,12 @@ func TestToolContextReachesBusyTmuxSession(t *testing.T) {
 
 	// Without such a hook the ordinary delivery is due, and nothing is left
 	// behind for it.
-	start("gc-test-tool-context-off", "claude", "")
-	start("gc-test-tool-context-codex", "codex", "1")
-	for _, name := range []string{"gc-test-tool-context-off", "gc-test-tool-context-codex"} {
-		if offer(name, "no hook here") {
-			t.Fatalf("%s: left to a hook that does not exist", name)
-		}
+	const off = "gc-test-tool-context-off"
+	start(off, "")
+	if offer(off, "no hook here") {
+		t.Fatalf("%s: left to a hook that does not exist", off)
 	}
-	if waiting, err := filepath.Glob(filepath.Join(city, ".gc", "tool-context", "*")); err != nil || len(waiting) != 0 {
+	if waiting, err := filepath.Glob(filepath.Join(city, ".gc", "tool-context", "*@*")); err != nil || len(waiting) != 0 {
 		t.Fatalf("left behind %v, %v", waiting, err)
 	}
 }

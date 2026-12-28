@@ -281,6 +281,271 @@ func TestSessionHoldRefusedEmptyHeaderKeepsHold(t *testing.T) {
 	}
 }
 
+// TestHoldWaitingDuringRelease: a line that waited elsewhere goes to the place of its
+// time, also when a release has begun and has sent no line yet.
+func TestHoldWaitingDuringRelease(t *testing.T) {
+	const id = "s-1"
+	now := time.Now()
+	line := func(message string, at time.Duration) HeldDelivery {
+		return HeldDelivery{SessionID: id, Source: "chat", Key: message, Message: message, CreatedAt: now.Add(at)}
+	}
+	for _, during := range []bool{false, true} {
+		city := t.TempDir()
+		if err := SetSessionHold(city, id, "pause", now); err != nil {
+			t.Fatal(err)
+		}
+		if held, err := HoldDelivery(city, line("later", time.Second)); err != nil || !held {
+			t.Fatalf("held=%t err=%v", held, err)
+		}
+		waiting := func() {
+			if held, err := HoldWaiting(city, id, []HeldDelivery{line("earlier", 0)}, time.Second); err != nil || !held {
+				t.Fatalf("held=%t err=%v", held, err)
+			}
+		}
+		if !during {
+			waiting()
+		}
+		var sent []string
+		release := func() {
+			err := ReleaseSessionHold(city, id, now, func(turn ReplayTurn) error {
+				if turn.Header {
+					if during && len(sent) == 0 {
+						waiting()
+					}
+					return nil
+				}
+				sent = append(sent, turn.Message)
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		release()
+		release() // what came while the first one ran
+		if got, want := strings.Join(sent, " "), "earlier later"; got != want {
+			t.Errorf("during a release: %t: sent %q, want %q, each once", during, got, want)
+		}
+	}
+}
+
+// TestReleaseWithWaitingLines: a running release gives the lines that were sent before
+// it began, in their order, and leaves those that were sent after. It cuts off as many
+// lines as it sent, from the front, so from its first line on nothing is put there.
+func TestReleaseWithWaitingLines(t *testing.T) {
+	const id = "s-1"
+	now := time.Now()
+	line := func(message string, at time.Duration) HeldDelivery {
+		return HeldDelivery{SessionID: id, Source: "chat", Key: message, Message: message, CreatedAt: now.Add(at)}
+	}
+	before, after := line("before", -4*time.Minute), line("after", time.Minute)
+	refused := errors.New("refused")
+	for name, tc := range map[string]struct {
+		// moves comes with the text of the turn that is being sent: "" is the header.
+		moves func(t *testing.T, city, sent string)
+		fails string // the line that the session refuses; "header" is the header
+		sent  []string
+		left  []string
+	}{
+		"it is moved while the header is sent": {
+			moves: func(t *testing.T, city, sent string) {
+				if sent == "" {
+					wait(t, city, before)
+				}
+			},
+			sent: []string{"before", "first", "second"},
+		},
+		"it was sent between two others": {
+			moves: func(t *testing.T, city, sent string) {
+				if sent == "" {
+					wait(t, city, line("between", -150*time.Second))
+				}
+			},
+			sent: []string{"first", "between", "second"},
+		},
+		"it was sent after all others and before the release": {
+			moves: func(t *testing.T, city, sent string) {
+				if sent == "" {
+					arrive(t, city, after)
+					wait(t, city, line("last", -time.Minute))
+				}
+			},
+			sent: []string{"first", "second", "last"}, left: []string{"after"},
+		},
+		"another one comes after the release began": {
+			moves: func(t *testing.T, city, sent string) {
+				if sent == "" {
+					arrive(t, city, after)
+					wait(t, city, before)
+					wait(t, city, line("after too", 2*time.Minute))
+				}
+			},
+			sent: []string{"before", "first", "second"}, left: []string{"after", "after too"},
+		},
+		"it is moved while the first line is sent": {
+			moves: func(t *testing.T, city, sent string) {
+				if sent == "first" {
+					arrive(t, city, after)
+					wait(t, city, before)
+				}
+			},
+			sent: []string{"first", "second"}, left: []string{"after", "before"},
+		},
+		"the header is refused": {
+			moves: func(t *testing.T, city, sent string) {
+				if sent == "" {
+					wait(t, city, before)
+				}
+			},
+			fails: "header", left: []string{"before", "first", "second"},
+		},
+		"the line after it is refused": {
+			moves: func(t *testing.T, city, sent string) {
+				if sent == "" {
+					wait(t, city, before)
+				}
+			},
+			fails: "first", sent: []string{"before"}, left: []string{"first", "second"},
+		},
+		"a later line of its key replaces it": {
+			moves: func(t *testing.T, city, sent string) {
+				if sent == "" {
+					old := line("replaced", -4*time.Minute)
+					old.Key = "first"
+					wait(t, city, old)
+				}
+			},
+			sent: []string{"first", "second"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			city := t.TempDir()
+			if err := SetSessionHold(city, id, "pause", now.Add(-5*time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			arrive(t, city, line("first", -3*time.Minute))
+			arrive(t, city, line("second", -2*time.Minute))
+			var sent []string
+			err := ReleaseSessionHold(city, id, now, func(turn ReplayTurn) error {
+				if turn.Header {
+					tc.moves(t, city, "")
+					if tc.fails == "header" {
+						return refused
+					}
+					return nil
+				}
+				tc.moves(t, city, turn.Message)
+				if tc.fails == turn.Message {
+					return refused
+				}
+				sent = append(sent, turn.Message)
+				return nil
+			})
+			if (err != nil) != (tc.fails != "") {
+				t.Fatalf("release: %v", err)
+			}
+			if !slices.Equal(sent, tc.sent) {
+				t.Errorf("the release gave %q, want %q", sent, tc.sent)
+			}
+			var left []string
+			state := heldState(t, city)
+			if h := state.SessionHolds[id]; h != nil {
+				for _, d := range h.Pending {
+					left = append(left, d.Message)
+					if d.PossibleRepeat {
+						t.Errorf("%q was never sent and is marked as a possible repeat", d.Message)
+					}
+				}
+			}
+			if !slices.Equal(left, tc.left) {
+				t.Errorf("still held: %q, want %q", left, tc.left)
+			}
+			// The next release gives the rest, and nothing twice.
+			sent = nil
+			if err := ReleaseSessionHold(city, id, now.Add(time.Hour), func(turn ReplayTurn) error {
+				if !turn.Header {
+					sent = append(sent, turn.Message)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(sent, tc.left) || heldState(t, city).SessionHolds[id] != nil {
+				t.Errorf("the next release gave %q, want %q and no hold after it", sent, tc.left)
+			}
+		})
+	}
+}
+
+// TestReleaseLimitWithAWaitingLine: a release gives 49 lines at most, and its header
+// says which others it only lists. A line that joins behind the header can push
+// another over the limit. Nobody was told of that one, so it stays for the next release.
+func TestReleaseLimitWithAWaitingLine(t *testing.T) {
+	const id = "s-1"
+	now := time.Now()
+	line := func(message string, at time.Duration) HeldDelivery {
+		return HeldDelivery{SessionID: id, Source: "chat", Key: message, Message: message, CreatedAt: now.Add(at)}
+	}
+	for name, arrivals := range map[string]int{"it fits": 48, "it pushes one over": 49, "some were over before": 60} {
+		t.Run(name, func(t *testing.T) {
+			city := t.TempDir()
+			if err := SetSessionHold(city, id, "pause", now.Add(-time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+			want := []string{"waited"}
+			for i := range arrivals {
+				want = append(want, fmt.Sprint(i))
+				arrive(t, city, line(fmt.Sprint(i), time.Duration(i-arrivals)*time.Second))
+			}
+			var sent []string
+			release := func() (n int) {
+				if err := ReleaseSessionHold(city, id, now, func(turn ReplayTurn) error {
+					if !turn.Header {
+						sent = append(sent, turn.Message)
+						n++
+					} else if len(sent) == 0 {
+						wait(t, city, line("waited", -time.Hour))
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				return n
+			}
+			if n := release(); n != 49 {
+				t.Errorf("the first release gave %d lines", n)
+			}
+			if left := arrivals + 1 - 49; left > 0 {
+				if n := release(); n != left {
+					t.Errorf("the second release gave %d lines, want the %d that were left", n, left)
+				}
+			}
+			if !slices.Equal(sent, want) {
+				t.Errorf("given: %q, want each once: %q", sent, want)
+			}
+			if heldState(t, city).SessionHolds[id] != nil {
+				t.Error("still held")
+			}
+		})
+	}
+}
+
+// arrive is a line that is sent to a held session.
+func arrive(t *testing.T, city string, line HeldDelivery) {
+	t.Helper()
+	if held, err := HoldDelivery(city, line); err != nil || !held {
+		t.Fatalf("%s: held=%t err=%v", line.Message, held, err)
+	}
+}
+
+// wait is a line that waited elsewhere and is moved into the hold.
+func wait(t *testing.T, city string, line HeldDelivery) {
+	t.Helper()
+	if held, err := HoldWaiting(city, line.SessionID, []HeldDelivery{line}, time.Second); err != nil || !held {
+		t.Fatalf("%s: held=%t err=%v", line.Message, held, err)
+	}
+}
+
 func TestSessionHoldReleaseCheckpoint(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Now().UTC()

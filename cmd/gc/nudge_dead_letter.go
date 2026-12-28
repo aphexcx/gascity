@@ -429,6 +429,9 @@ func reserveBacklogNotice(state *nudgeQueueState, target nudgeTarget, now time.T
 		// A retry overwrites DeliverAfter with its next backoff deadline.
 		// Never restart the hour on each refusal.
 		since := item.CreatedAt
+		if item.QueuedAt.After(since) {
+			since = item.QueuedAt
+		}
 		if item.LastAttemptAt.IsZero() && item.DeliverAfter.After(since) {
 			since = item.DeliverAfter
 		}

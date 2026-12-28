@@ -29,14 +29,19 @@ type toolContextPane struct {
 	hooks   bool
 	idle    bool
 	lookErr error
+	asked   int // offers that reached the runtime; each reads the session's environment
 	offered int
 }
 
 func (p *toolContextPane) SnapshotIdle(string) (bool, error) { return p.idle, p.lookErr }
 
-func (p *toolContextPane) OfferAtToolBoundary(_, text string, about runtime.ToolBoundary) (bool, error) {
+func (p *toolContextPane) OfferAtToolBoundary(_, text string, about runtime.ToolBoundary, wanted func() error) (bool, error) {
+	p.asked++
 	if !p.hooks {
 		return false, nil
+	}
+	if err := wanted(); err != nil {
+		return false, err
 	}
 	p.offered++
 	return tmux.OfferToolContext(p.city, p.id, tmux.ToolContextMessage{Message: text, ToolBoundary: about}, func() (bool, error) { return p.idle, nil })
@@ -69,20 +74,45 @@ func newToolContextCity(t *testing.T) *toolContextCity {
 	}
 	pane.id = info.ID
 	pane.WaitForIdleErrors[info.SessionName] = nil
-	cfg := &config.City{Daemon: config.DaemonConfig{NudgeDispatcher: "supervisor"}}
+	worker := config.Agent{Name: "worker", Provider: "claude", Env: map[string]string{runtime.ToolContextEnv: "1"}}
+	cfg := &config.City{Daemon: config.DaemonConfig{NudgeDispatcher: "supervisor"}, Agents: []config.Agent{worker}}
+	openToolContextForTest(t, dir)
 	return &toolContextCity{
 		toolContextSweeper: &toolContextSweeper{cityPath: dir, cfg: cfg, sessions: store.Store, nudges: store, provider: pane},
 		pane:               pane, manager: manager, store: store,
 		target: nudgeTarget{
 			cityPath: dir, cfg: cfg, alias: "desk", sessionID: info.ID, sessionName: info.SessionName,
-			agent: config.Agent{Name: "worker"}, resolved: &config.ResolvedProvider{Name: "claude"},
+			agent: worker, resolved: &config.ResolvedProvider{Name: "claude"},
 		},
 	}
 }
 
+// openToolContextForTest is a controller that looks after waiting messages.
+func openToolContextForTest(t *testing.T, city string) {
+	t.Helper()
+	dir := filepath.Join(city, ".gc", "tool-context")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "open"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// useProvider gives the session another provider, and turns the setting off for
+// its agent when on is false.
+func (c *toolContextCity) useProvider(name string, spec config.ProviderSpec, on bool) {
+	c.cfg.Providers = map[string]config.ProviderSpec{name: spec}
+	c.cfg.Agents[0].Provider = name
+	if !on {
+		c.cfg.Agents[0].Env = nil
+	}
+	c.target.agent, c.target.resolved = c.cfg.Agents[0], &config.ResolvedProvider{Name: name}
+}
+
 func (c *toolContextCity) offer(t *testing.T, text string, about runtime.ToolBoundary) {
 	t.Helper()
-	if taken, err := c.pane.OfferAtToolBoundary("", text, about); err != nil || !taken {
+	if taken, err := c.pane.OfferAtToolBoundary("", text, about, func() error { return nil }); err != nil || !taken {
 		t.Fatalf("offer: %t, %v", taken, err)
 	}
 }
@@ -351,7 +381,7 @@ func TestToolHookGivesWaitingMessages(t *testing.T) {
 func TestShippedToolHookCommand(t *testing.T) {
 	dir := t.TempDir()
 	city := filepath.Join(dir, "a city")
-	if err := hooks.Install(fsys.OSFS{}, city, city, []string{"claude"}); err != nil {
+	if err := hooks.Install(fsys.OSFS{}, city, city, []string{"claude"}, hooks.ClaudeToolHooks); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(filepath.Join(city, ".gc", "settings.json"))
@@ -423,6 +453,70 @@ func TestMailReminderBetweenToolCalls(t *testing.T) {
 		_, text, _ := c.hook(t, `{"hook_event_name":"PostToolUse"}`)
 		if strings.Count(text, "[mail] You have mail from") != 2 || strings.Count(text, "</system-reminder>") != 2 || strings.Contains(text, "after this turn") {
 			t.Fatalf("hook gave %q", text)
+		}
+	})
+
+	builtin := func(name string) config.ProviderSpec {
+		base := "builtin:" + name
+		return config.ProviderSpec{Base: &base}
+	}
+	t.Run("the provider's family counts and not its name", func(t *testing.T) {
+		for name, tc := range map[string]struct {
+			family string
+			taken  bool
+		}{
+			"claude-opus": {"claude", true}, "house-model": {"claude", true}, "claude-like": {"codex", false},
+		} {
+			c := newToolContextCity(t)
+			c.useProvider(name, builtin(tc.family), true)
+			if err := sendMailNotifyWithWorker(c.target, c.store.Store, c.pane, "writer", "msg-1"); err != nil {
+				t.Fatal(err)
+			}
+			_, text, _ := c.hook(t, `{"hook_event_name":"PostToolUse"}`)
+			if taken := strings.Contains(text, "You have mail from writer"); taken != tc.taken || len(c.queue(t)) == 0 != tc.taken {
+				t.Errorf("%s of the family %s: the hook gave %q and the queue has %d", name, tc.family, text, len(c.queue(t)))
+			}
+			if waits, typed := calls(c); waits != 0 || typed != 0 {
+				t.Errorf("%s: waits=%d typed=%d for a session at work", name, waits, typed)
+			}
+		}
+	})
+
+	// The live delivery of a mail asks for the name "claude" and always has.
+	t.Run("without the setting an idle session gets what its provider's name got it before", func(t *testing.T) {
+		for name, live := range map[string]bool{"claude": true, "claude-opus": false, "house-model": false} {
+			for _, on := range []bool{false, true} {
+				c := newToolContextCity(t)
+				c.useProvider(name, builtin("claude"), on)
+				c.pane.hooks, c.pane.idle = on, true
+				if err := sendMailNotifyWithWorker(c.target, c.store.Store, c.pane, "writer", "msg-1"); err != nil {
+					t.Fatal(err)
+				}
+				if _, typed := calls(c); typed > 0 != live || len(c.queue(t)) == 0 != live {
+					t.Errorf("%s, setting %t: typed %d, queue %d; want it live: %t", name, on, typed, len(c.queue(t)), live)
+				}
+			}
+		}
+	})
+
+	t.Run("without the setting nothing more is asked than before", func(t *testing.T) {
+		c := newToolContextCity(t)
+		c.useProvider("claude", builtin("claude"), false)
+		checks, waitsBefore := 0, -1
+		ctx := runtime.WithNudgeDeliveryCheck(t.Context(), func() error {
+			if checks++; waitsBefore < 0 {
+				waitsBefore, _ = calls(c)
+			}
+			return nil
+		})
+		if _, landed, err := deliverLiveMailReminder(ctx, c.target, c.store.Store, c.pane, mailReminderItem(c.target, "writer", "msg-1", time.Now())); !landed || err != nil {
+			t.Fatalf("landed=%t err=%v", landed, err)
+		}
+		if checks != 1 || waitsBefore != 1 {
+			t.Errorf("asked %d times whether the mail is wanted, the first after %d waits; want once, after the wait", checks, waitsBefore)
+		}
+		if c.pane.asked != 0 {
+			t.Errorf("%d reads of the session's environment for a setting that is off", c.pane.asked)
 		}
 	})
 

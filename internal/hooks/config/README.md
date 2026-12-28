@@ -68,9 +68,23 @@ pre-compaction hook is installed because Antigravity does not expose one.
 A session started with `GC_TOOL_CONTEXT=1` in its environment gets every message
 at its next tool call instead of after its turn: a channel or direct line sent
 through the session API, and the reminder of a mail sent with `--notify`. Set it
-in an agent's `env`. It needs a Claude Code session, because only the Claude
-settings wire the hooks, and it takes effect when the session is next started.
-Without it nothing changes, and the hooks end in the shell without starting gc.
+in the `env` of an agent, a provider, an upstream or the workspace; gc looks for
+it in the configuration, and what a session has from elsewhere does not count,
+nor does a value that is written as a variable. It needs a Claude Code session,
+whatever name the provider has, because only the Claude settings wire the hooks
+(`claude-tool-hooks.json`), and it takes effect when the session is next started.
+
+While the configuration sets it nowhere, gc does nothing for it: the settings file
+holds none of the three hooks, and the next install takes out those of an earlier
+one; the controller does not look for waiting messages, once those that were left
+before are in the nudge queue; and no message asks a session for the setting. The
+settings file is one for the whole city, so as soon as one agent has the setting
+every Claude session that starts from then on runs a short shell after each tool
+call and each turn. Without the setting that shell does not start gc.
+
+The three hooks are gc's own only as gc writes them. One whose matcher, timeout or
+any other field somebody changed is theirs: an install leaves it as it is, and puts
+gc's own beside it while the configuration has the setting.
 
 - gc leaves the message as a file in `.gc/tool-context/`. The next `PostToolUse`,
   `PostToolUseFailure` or `Stop` hook gives it to the model. A hook in a subagent
@@ -84,8 +98,8 @@ Without it nothing changes, and the hooks end in the shell without starting gc.
   ended session, and gives it to the nudge queue. It starts no session for it.
 - A message for a session that runs a single long tool call waits for that
   call's end.
-- The hooks have a matcher of their own (`.*`), so a city's hook for the same event
-  stands beside them. An override with that same matcher replaces them.
+- The hooks have entries of their own, so a city's hook for the same event stands
+  beside them, whatever its matcher is.
 
 ## Adding a new provider hook
 

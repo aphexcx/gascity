@@ -718,7 +718,7 @@ func (s *Server) submitMessageToSession(ctx context.Context, store beads.Store, 
 		return session.SubmitOutcome{}, err
 	}
 	if intent == "" || intent == session.SubmitIntentDefault {
-		ctx = runtime.WithToolBoundary(ctx, runtime.ToolBoundary{})
+		ctx = s.withToolBoundary(ctx, store, id, runtime.ToolBoundary{})
 	}
 	result, err := handle.Message(ctx, worker.MessageRequest{
 		Text:     message,
@@ -744,7 +744,26 @@ func (s *Server) sendBackgroundMessageToSession(ctx context.Context, store beads
 	if err != nil {
 		return worker.NudgeResult{}, err
 	}
-	return handle.Nudge(runtime.WithToolBoundary(ctx, about), worker.NudgeRequest{Text: message})
+	return handle.Nudge(s.withToolBoundary(ctx, store, id, about), worker.NudgeRequest{Text: message})
+}
+
+// withToolBoundary asks for delivery between two tool calls when the
+// configuration gives the session gc's tool hooks. For every other session
+// nothing is looked up on the way that would not be without them.
+func (s *Server) withToolBoundary(ctx context.Context, store beads.Store, id string, about runtime.ToolBoundary) context.Context {
+	cfg := s.state.Config()
+	if !cfg.ToolContextOn() {
+		return ctx
+	}
+	info, err := session.NewStore(beads.SessionStore{Store: store}).Get(id)
+	if err != nil {
+		return ctx // the ordinary delivery reads the session too, and reports it
+	}
+	agent, _ := resolveSessionTemplateAgent(cfg, info.Template)
+	if !cfg.SessionToolContextOn(agent, info.Provider) {
+		return ctx
+	}
+	return runtime.WithToolBoundary(ctx, about)
 }
 
 // sendUserMessageToSession keeps POST /messages as a compatibility alias for

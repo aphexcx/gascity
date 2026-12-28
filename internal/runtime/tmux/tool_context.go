@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,6 +26,9 @@ const (
 	// toolContextUnreadable ends the name of a file that holds no message. It is
 	// kept for a person to look at, out of the way of the messages behind it.
 	toolContextUnreadable = ".unreadable"
+	// toolContextOpen is the file that stands beside the messages while the city's
+	// controller looks after them. Nobody leaves a message without it.
+	toolContextOpen = "open"
 
 	// toolContextWholeBytes is how much of a hook's text Claude Code shows the
 	// model whole. Of a longer one it shows the first 2,000 characters. It
@@ -72,6 +76,52 @@ func toolContextBlocks(text string) (string, int) {
 		return text + "\n", len(parts) - 1
 	}
 	return reminderOpenTag + "\n" + promptsafe.SanitizeForSystemReminder(text) + "\n" + reminderCloseTag + "\n", 1
+}
+
+// OpenToolContext lets senders leave messages: the caller looks from now on for
+// those that no hook takes ([StrandedToolContext]).
+func OpenToolContext(city string) error {
+	dir, err := toolContextDir(city)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(dir, toolContextOpen)
+	if _, err := os.Stat(path); err == nil {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("creating tool context directory: %w", err)
+	}
+	return os.WriteFile(path, nil, 0o600)
+}
+
+// CloseToolContext lets no sender leave a message any more, and reports whether
+// some still wait. Once it says no, none can come: a sender looks for the open
+// file after it has put its message down, and takes the message back without it.
+func CloseToolContext(city string) (waiting bool, err error) {
+	dir, err := toolContextDir(city)
+	if err != nil {
+		return false, err
+	}
+	if err := os.Remove(filepath.Join(dir, toolContextOpen)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return true, err
+	}
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err != nil || slices.ContainsFunc(entries, func(entry os.DirEntry) bool {
+		return strings.HasSuffix(entry.Name(), toolContextReady) || strings.HasSuffix(entry.Name(), toolContextClaimed)
+	}), err
+}
+
+// toolContextIsOpen reports whether [OpenToolContext] holds for dir.
+func toolContextIsOpen(dir string) (bool, error) {
+	_, err := os.Stat(filepath.Join(dir, toolContextOpen))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func toolContextDir(city string) (string, error) {
@@ -135,10 +185,14 @@ func claimToolContext(path string) (bool, error) {
 // OfferToolContext leaves one message to the running session's next tool hook.
 // It is there before the look at the session, so that a hook at the turn's end
 // cannot miss it. False means that the caller still owns the ordinary delivery:
-// the session is idle, or the message is too long to be shown whole by a hook.
+// the session is idle, the message is empty or too long to be shown whole by a hook, or
+// nobody would look after a message that no hook takes ([OpenToolContext]).
 func OfferToolContext(city, id string, msg ToolContextMessage, idle func() (bool, error)) (bool, error) {
-	if blocks, n := toolContextBlocks(msg.Message); len(toolContextHead(n))+len(blocks) > toolContextWholeBytes {
+	if blocks, n := toolContextBlocks(msg.Message); msg.Message == "" || len(toolContextHead(n))+len(blocks) > toolContextWholeBytes {
 		return false, nil
+	}
+	if msg.CreatedAt.IsZero() {
+		msg.CreatedAt = time.Now()
 	}
 	data, err := json.Marshal(msg)
 	if err != nil {
@@ -152,8 +206,8 @@ func OfferToolContext(city, id string, msg ToolContextMessage, idle func() (bool
 	if err != nil {
 		return false, err
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return false, fmt.Errorf("creating tool context directory: %w", err)
+	if open, err := toolContextIsOpen(dir); err != nil || !open {
+		return false, err
 	}
 	f, err := os.CreateTemp(dir, fmt.Sprintf("%s%019d-", prefix, time.Now().UnixNano()))
 	if err != nil {
@@ -167,12 +221,15 @@ func OfferToolContext(city, id string, msg ToolContextMessage, idle func() (bool
 	if err := os.Rename(f.Name(), path); err != nil {
 		return false, errors.Join(err, os.Remove(f.Name()))
 	}
-	ready, probeErr := idle()
-	if !ready && probeErr == nil {
-		return true, nil
+	open, probeErr := toolContextIsOpen(dir)
+	if open {
+		var ready bool
+		if ready, probeErr = idle(); !ready && probeErr == nil {
+			return true, nil
+		}
 	}
 	// Never deliver after a hook's claim, even if the session has since gone
-	// idle or the look at it failed.
+	// idle or a look failed.
 	if err := os.Remove(path); errors.Is(err, os.ErrNotExist) {
 		return true, nil
 	} else if err != nil {
@@ -181,20 +238,45 @@ func OfferToolContext(city, id string, msg ToolContextMessage, idle func() (bool
 	return false, probeErr
 }
 
+// errNoToolContextMessage is in the error for a file that was read and holds no
+// message. It never will, so nothing is lost when nobody reads it again.
+var errNoToolContextMessage = errors.New("the file holds no message")
+
 // readToolContext reads one waiting message. False means that somebody took it
-// or, with an error, that the file holds none.
+// or, with an error, that there is none to be had: errNoToolContextMessage, or a
+// read that failed and can succeed the next time.
 func readToolContext(path string) (msg ToolContextMessage, there bool, err error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return msg, false, nil
 	}
-	if err == nil {
-		err = json.Unmarshal(data, &msg)
+	if err == nil && (json.Unmarshal(data, &msg) != nil || msg.Message == "") {
+		err = errNoToolContextMessage
 	}
 	if err != nil {
 		return msg, false, fmt.Errorf("reading waiting message %s: %w", filepath.Base(path), err)
 	}
+	if msg.CreatedAt.IsZero() {
+		msg.CreatedAt = toolContextNameTime(path)
+	}
 	return msg, true, nil
+}
+
+// toolContextNameTime is when the message of a file was left there, for a file that
+// does not say when it was sent: the first release of the tool hooks wrote no time
+// for a direct message and for the line of a peer. The name has it, in nanoseconds in
+// nineteen digits behind the "@".
+//
+// A name without it says nothing about the message's age. The message then counts as
+// sent now, when it is read. That is later than it was, so it comes behind the
+// messages whose time is known, and never before one that is older.
+func toolContextNameTime(path string) time.Time {
+	_, name, _ := strings.Cut(filepath.Base(path), "@")
+	digits, _, _ := strings.Cut(name, "-")
+	if ns, err := strconv.ParseUint(digits, 10, 63); err == nil && len(digits) == 19 {
+		return time.Unix(0, int64(ns))
+	}
+	return time.Now()
 }
 
 // ConsumeToolContext is a tool hook: it hands emit the session's waiting
@@ -202,7 +284,13 @@ func readToolContext(path string) (msg ToolContextMessage, there bool, err error
 // the next hook. A message is removed only after emit returned nil, so one whose
 // hook was ended before that is given again. A file without a message is left to
 // ReturnToolContext.
-func ConsumeToolContext(city, id string, emit func(text string, given []ToolContextMessage) error) (err error) {
+func ConsumeToolContext(city, id string, emit func(text string, given []ToolContextMessage) error) error {
+	return ConsumeToolContextIf(city, id, func(ToolContextMessage) bool { return true }, emit)
+}
+
+// ConsumeToolContextIf is [ConsumeToolContext] for the messages that pick chooses.
+// The others stay where they are.
+func ConsumeToolContextIf(city, id string, pick func(ToolContextMessage) bool, emit func(text string, given []ToolContextMessage) error) (err error) {
 	paths, err := waitingToolContext(city, id)
 	if err != nil {
 		return err
@@ -223,7 +311,7 @@ func ConsumeToolContext(city, id string, emit func(text string, given []ToolCont
 	count := 0
 	for _, path := range paths {
 		msg, there, _ := readToolContext(path)
-		if !there {
+		if !there || !pick(msg) {
 			continue
 		}
 		blocks, n := toolContextBlocks(msg.Message)
@@ -304,30 +392,63 @@ func StrandedToolContext(city string, now time.Time) ([]string, error) {
 
 // ReturnToolContext takes a session's waiting messages back from its hooks,
 // oldest first. give owns a message once it returns nil; name is the same for
-// every try of one message. A file without a message is put aside and reported,
-// and holds back none of the messages behind it.
+// every try of one message. A file without a message is put aside and reported. One
+// that could not be read waits for the next try. Neither holds back the messages
+// behind it.
 func ReturnToolContext(city, id string, give func(name string, msg ToolContextMessage) error) error {
+	return returnToolContext(city, id, func(string, time.Time) bool { return true }, give)
+}
+
+// ReturnStrandedToolContext is [ReturnToolContext] for a session whose next hook may
+// still come: it takes only messages that have waited as long as
+// [StrandedToolContext] asks, and of those the ones that pick chooses.
+func ReturnStrandedToolContext(city, id string, now time.Time, pick func(name string) bool, give func(name string, msg ToolContextMessage) error) error {
+	return returnToolContext(city, id, func(name string, since time.Time) bool {
+		return now.Sub(since) >= toolContextStrandedAfter && pick(name)
+	}, give)
+}
+
+func returnToolContext(city, id string, pick func(name string, since time.Time) bool, give func(name string, msg ToolContextMessage) error) error {
 	paths, err := waitingToolContext(city, id)
 	if err != nil {
 		return err
 	}
 	var errs error
 	for _, path := range paths {
+		info, err := os.Stat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return errors.Join(errs, err)
+		}
+		name := strings.TrimSuffix(filepath.Base(path), toolContextReady)
+		if !pick(name, info.ModTime()) {
+			continue
+		}
 		if ok, err := claimToolContext(path); err != nil {
 			return errors.Join(errs, err)
 		} else if !ok {
 			continue
 		}
+		// The message waits on as long as it did, and does not count as a new one.
+		waitOn := func() error {
+			return errors.Join(os.Rename(path+toolContextClaimed, path), os.Chtimes(path, info.ModTime(), info.ModTime()))
+		}
 		msg, there, err := readToolContext(path + toolContextClaimed)
-		if err != nil {
+		if errors.Is(err, errNoToolContextMessage) {
 			errs = errors.Join(errs, err, os.Rename(path+toolContextClaimed, path+toolContextUnreadable))
+			continue
+		}
+		if err != nil {
+			errs = errors.Join(errs, err, waitOn())
 			continue
 		}
 		if !there {
 			continue
 		}
-		if err := give(strings.TrimSuffix(filepath.Base(path), toolContextReady), msg); err != nil {
-			return errors.Join(errs, err, os.Rename(path+toolContextClaimed, path))
+		if err := give(name, msg); err != nil {
+			return errors.Join(errs, err, waitOn())
 		}
 		if err := os.Remove(path + toolContextClaimed); err != nil {
 			return errors.Join(errs, err)

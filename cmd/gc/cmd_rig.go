@@ -351,15 +351,15 @@ func doRigAddWithResult(fs fsys.FS, cityPath, rigPath string, includes []string,
 			if err := ensureGitignoreEntries(fs, rigPath, rigGitignoreEntries); err != nil {
 				fmt.Fprintf(stderr, "gc rig add: writing .gitignore: %v\n", err) //nolint:errcheck // best-effort stderr
 			}
+			reloadedCfg, prov, _ := config.LoadWithIncludesOptions(fsys.OSFS{}, tomlPath, skipRevisionSnapshot)
+			emitLoadCityConfigWarnings(stderr, prov)
 			if ih := pc.Cfg.Workspace.InstallAgentHooks; len(ih) > 0 {
 				resolver := func(name string) string { return config.BuiltinFamily(name, pc.Cfg.Providers) }
-				if err := hooks.InstallWithResolver(fs, cityPath, rigPath, ih, resolver); err != nil {
+				if err := hooks.InstallWithResolver(fs, cityPath, rigPath, ih, resolver, hookInstallOptions(reloadedCfg)...); err != nil {
 					fmt.Fprintf(stderr, "gc rig add: installing agent hooks: %v\n", err) //nolint:errcheck // best-effort stderr
 				}
 			}
 
-			reloadedCfg, prov, _ := config.LoadWithIncludesOptions(fsys.OSFS{}, tomlPath, skipRevisionSnapshot)
-			emitLoadCityConfigWarnings(stderr, prov)
 			if reloadedCfg != nil {
 				layers, ok := reloadedCfg.FormulaLayers.Rigs[name]
 				if !ok || len(layers) == 0 {

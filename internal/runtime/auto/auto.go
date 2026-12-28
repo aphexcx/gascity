@@ -349,9 +349,9 @@ func (p *Provider) SnapshotIdle(name string) (bool, error) {
 
 // OfferAtToolBoundary delegates to the routed backend when it can hand a message
 // over between two tool calls.
-func (p *Provider) OfferAtToolBoundary(name, text string, about runtime.ToolBoundary) (bool, error) {
+func (p *Provider) OfferAtToolBoundary(name, text string, about runtime.ToolBoundary, wanted func() error) (bool, error) {
 	if tp, ok := p.route(name).(runtime.ToolBoundaryProvider); ok {
-		return tp.OfferAtToolBoundary(name, text, about)
+		return tp.OfferAtToolBoundary(name, text, about, wanted)
 	}
 	return false, nil
 }

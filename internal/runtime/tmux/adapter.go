@@ -656,17 +656,27 @@ func (p *Provider) NudgeNow(name string, content []runtime.ContentBlock) error {
 	return unconfirmedSubmitError(name, delivery)
 }
 
-// OfferAtToolBoundary implements [runtime.ToolBoundaryProvider] for a Claude Code
-// session that was started with gc's tool hooks.
-func (p *Provider) OfferAtToolBoundary(name, text string, about runtime.ToolBoundary) (bool, error) {
-	env, err := p.GetAllEnvironment("=" + name)
+// OfferAtToolBoundary implements [runtime.ToolBoundaryProvider] for a session that
+// was started with gc's tool hooks. Only a Claude Code session has them, and the
+// caller knows the session's provider. Each value is asked for by its name: the
+// session's whole environment has credentials in it.
+func (p *Provider) OfferAtToolBoundary(name, text string, about runtime.ToolBoundary, wanted func() error) (bool, error) {
+	target := "=" + name
+	if on, err := p.GetMeta(target, runtime.ToolContextEnv); err != nil || on != "1" {
+		return false, err
+	}
+	if err := wanted(); err != nil {
+		return false, err
+	}
+	city, err := p.GetMeta(target, "GC_CITY_PATH")
 	if err != nil {
-		return false, fmt.Errorf("reading the tool hook setting of %q: %w", name, err)
+		return false, err
 	}
-	if env[runtime.ToolContextEnv] != "1" || !p.tm.isClaudeTarget(name) {
-		return false, nil
+	id, err := p.GetMeta(target, "GC_SESSION_ID")
+	if err != nil {
+		return false, err
 	}
-	return OfferToolContext(env["GC_CITY_PATH"], env["GC_SESSION_ID"], ToolContextMessage{Message: text, ToolBoundary: about}, func() (bool, error) {
+	return OfferToolContext(city, id, ToolContextMessage{Message: text, ToolBoundary: about}, func() (bool, error) {
 		return p.SnapshotIdle(name)
 	})
 }

@@ -4890,7 +4890,10 @@ type toolHookProvider struct {
 	about []runtime.ToolBoundary
 }
 
-func (p *toolHookProvider) OfferAtToolBoundary(_, text string, about runtime.ToolBoundary) (bool, error) {
+func (p *toolHookProvider) OfferAtToolBoundary(_, text string, about runtime.ToolBoundary, wanted func() error) (bool, error) {
+	if err := wanted(); err != nil {
+		return false, err
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.taken, p.about = append(p.taken, text), append(p.about, about)
@@ -4902,6 +4905,9 @@ func (p *toolHookProvider) OfferAtToolBoundary(_, text string, about runtime.Too
 // old key is delivered again.
 func TestSessionMessagesGoBetweenToolCalls(t *testing.T) {
 	fs := newSessionFakeState(t)
+	claude := "builtin:claude"
+	fs.cfg.Providers["test-agent"] = config.ProviderSpec{Base: &claude, PathCheck: "true"}
+	fs.cfg.Agents[0].Env = map[string]string{runtime.ToolContextEnv: "1"}
 	provider := &toolHookProvider{Fake: fs.sp}
 	fs.sessionProvider = provider
 	srv := New(fs)
@@ -4933,6 +4939,36 @@ func TestSessionMessagesGoBetweenToolCalls(t *testing.T) {
 	}
 	if want := []runtime.ToolBoundary{{}, {}, room}; !slices.Equal(provider.about, want) {
 		t.Fatalf("hook was told %+v, want %+v", provider.about, want)
+	}
+}
+
+// TestSessionMessagesOfferNothingWithoutToolHooks: for a session with the setting
+// off the runtime is not asked about it, also when another agent of the city has it
+// on. The runtime would read the session's environment for each message.
+func TestSessionMessagesOfferNothingWithoutToolHooks(t *testing.T) {
+	for _, another := range []bool{false, true} {
+		fs := newSessionFakeState(t)
+		claude := "builtin:claude"
+		fs.cfg.Providers["test-agent"] = config.ProviderSpec{Base: &claude, PathCheck: "true"}
+		if another {
+			fs.cfg.Agents = append(fs.cfg.Agents, config.Agent{Name: "other", Provider: "test-agent", Env: map[string]string{runtime.ToolContextEnv: "1"}})
+		}
+		provider := &toolHookProvider{Fake: fs.sp}
+		fs.sessionProvider = provider
+		srv := New(fs)
+		id, err := srv.resolveSessionIDMaterializingNamedWithContext(t.Context(), fs.cityBeadStore, "worker")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := srv.sendUserMessageToSession(t.Context(), fs.cityBeadStore, id, "direct line"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := srv.sendBackgroundMessageToSession(t.Context(), fs.cityBeadStore, id, "room line", runtime.ToolBoundary{Source: "chat"}); err != nil {
+			t.Fatal(err)
+		}
+		if len(provider.taken) != 0 {
+			t.Errorf("another agent on: %t: the runtime was asked about %q", another, provider.taken)
+		}
 	}
 }
 

@@ -15,6 +15,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -142,22 +143,30 @@ func ValidateWithResolver(providers []string, resolve FamilyResolver) error {
 // (used for city-wide files like Claude settings). workDir is the agent's
 // working directory (used for per-project files like Gemini, OpenCode, Copilot).
 // Idempotent — existing files are not overwritten.
-func Install(fs fsys.FS, cityDir, workDir string, providers []string) error {
-	return InstallWithResolver(fs, cityDir, workDir, providers, nil)
+func Install(fs fsys.FS, cityDir, workDir string, providers []string, options ...Option) error {
+	return InstallWithResolver(fs, cityDir, workDir, providers, nil, options...)
 }
+
+// Option asks an install for something that it leaves out otherwise.
+type Option int
+
+// ClaudeToolHooks asks for the hooks that give a Claude session its messages
+// between two tool calls. An install without it takes them out again: each costs
+// every session of the city a shell after every tool call.
+const ClaudeToolHooks Option = 1
 
 // InstallWithResolver is Install with a FamilyResolver so callers that
 // hold city-provider inheritance context can route wrapped custom
 // aliases to their resolved built-in hook handler (e.g. "my-fast-claude"
 // with base = "builtin:claude" installs claude-style hooks). Passing a
 // nil resolver is equivalent to Install.
-func InstallWithResolver(fs fsys.FS, cityDir, workDir string, providers []string, resolve FamilyResolver) error {
+func InstallWithResolver(fs fsys.FS, cityDir, workDir string, providers []string, resolve FamilyResolver, options ...Option) error {
 	for _, p := range providers {
 		family := resolveFamily(resolve, p)
 		var err error
 		switch family {
 		case "claude":
-			err = installClaude(fs, cityDir)
+			err = installClaude(fs, cityDir, slices.Contains(options, ClaudeToolHooks))
 		case "codex", "gemini", "antigravity", "kiro", "opencode", "mimocode", "copilot", "cursor", "pi", "omp", "kimi":
 			err = installOverlayManaged(fs, cityDir, workDir, family)
 		case "groq", "cerebras":
@@ -467,7 +476,7 @@ func ompHookVersion(content string) int {
 //
 // The selected source is merged over embedded defaults so new default hooks
 // still land for users with custom settings.
-func installClaude(fs fsys.FS, cityDir string) error {
+func installClaude(fs fsys.FS, cityDir string, toolHooks bool) error {
 	files, err := readClaudeSettingsFiles(fs, cityDir)
 	if err != nil {
 		return err
@@ -476,14 +485,28 @@ func installClaude(fs fsys.FS, cityDir string) error {
 	if err != nil {
 		return err
 	}
+	if toolHooks {
+		if data, err = withClaudeToolHooks(data); err != nil {
+			return err
+		}
+	}
 	if normalized, err := overlay.CanonicalJSON(data); err == nil {
 		data = normalized
 	}
 
+	_, hookFileHasToolHooks, err := withoutClaudeToolHooks(files.hook.data)
+	if err != nil {
+		return err
+	}
+
 	// Next to a .claude/settings.json the hook file is no source: data holds
-	// nothing of it, and what the city wrote in it would be lost under data.
+	// nothing of it, and what the city wrote in it would be lost under data. Where it
+	// is no source otherwise, it is the runtime file's equal. The tool hooks go into
+	// both and out of both at once, or the next install would take it for the city's
+	// newer settings and write it then.
+	toolHooksChangeHookFile := hookFileHasToolHooks || (toolHooks && files.hook.exists)
 	if sourceKind == claudeSettingsSourceLegacyHook ||
-		(sourceKind != claudeSettingsSourceCityDotClaude && claudeFileNeedsUpgrade(files.hook.data)) {
+		(sourceKind != claudeSettingsSourceCityDotClaude && (claudeFileNeedsUpgrade(files.hook.data) || toolHooksChangeHookFile)) {
 		return writeClaudeSettings(fs, data, files.hook, files.runtime)
 	}
 	return writeClaudeSettings(fs, data, files.runtime)
@@ -636,6 +659,12 @@ func desiredClaudeSettings(files claudeSettingsFiles) ([]byte, claudeSettingsSou
 		// once only while the two texts are the same. gc never writes the first
 		// file, so an old line in it stays as it is in the second.
 		upgrade = func(data []byte) ([]byte, bool, error) { return upgradeClaudeFileTo(data, nil) }
+	}
+	// The merge joins entries by their matcher, so gc's tool hooks are added
+	// after it, and an earlier install's are taken out before it.
+	overrideData, _, err = withoutClaudeToolHooks(overrideData)
+	if err != nil {
+		return nil, claudeSettingsSourceNone, err
 	}
 	upgradedOverride, _, upgradeErr := upgrade(overrideData)
 	if upgradeErr != nil {

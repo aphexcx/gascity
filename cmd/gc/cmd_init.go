@@ -1634,8 +1634,8 @@ func applyBootstrapProfile(cfg *config.City, profile string) {
 // draining every named session — including ones that never woke. See
 // stg-wvpl.
 func installClaudeHooks(fs fsys.FS, cityPath string, stderr io.Writer) int {
-	materializeCityRootPackOverlays(fs, cityPath, stderr)
-	if err := hooks.Install(fs, cityPath, cityPath, []string{"claude"}); err != nil {
+	cfg := materializeCityRootPackOverlays(fs, cityPath, stderr)
+	if err := hooks.Install(fs, cityPath, cityPath, []string{"claude"}, hookInstallOptions(cfg)...); err != nil {
 		fmt.Fprintf(stderr, "gc init: installing claude hooks: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
@@ -1657,16 +1657,19 @@ func installClaudeHooks(fs fsys.FS, cityPath string, stderr io.Writer) int {
 // in some early-init paths) or an overlay copy fails, we let installClaude
 // proceed against the pre-overlay state. Pre-fix behavior is the failure
 // mode, so degrading to it is acceptable.
-func materializeCityRootPackOverlays(fs fsys.FS, cityPath string, stderr io.Writer) {
+//
+// It returns the city's configuration, nil when that cannot be loaded yet.
+func materializeCityRootPackOverlays(fs fsys.FS, cityPath string, stderr io.Writer) *config.City {
 	cfg, _, err := config.LoadWithIncludesOptions(fs, filepath.Join(cityPath, citylayout.CityConfigFile), skipRevisionSnapshot)
 	if err != nil || cfg == nil {
-		return
+		return nil
 	}
 	for _, od := range cfg.PackOverlayDirs {
 		if err := overlay.CopyDirForProviders(od, cityPath, nil, stderr); err != nil {
 			fmt.Fprintf(stderr, "gc init: materializing pack overlay %s: %v\n", od, err) //nolint:errcheck // best-effort stderr
 		}
 	}
+	return cfg
 }
 
 func shouldBootstrapScopedFileStore(cfg *config.City) bool {

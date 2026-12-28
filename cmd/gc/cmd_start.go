@@ -1299,7 +1299,7 @@ func resolvedProviderFamilyMetadata(resolved *config.ResolvedProvider) string {
 //
 // fs may be nil; in that case OSFS is used. stderr may be nil; in that
 // case projection errors are only returned, not written.
-func ensureClaudeSettingsArgs(fs fsys.FS, cityPath, providerName string, stderr io.Writer) (string, error) {
+func ensureClaudeSettingsArgs(fs fsys.FS, cityPath string, cfg *config.City, providerName string, stderr io.Writer) (string, error) {
 	if providerName != "claude" || cityPath == "" {
 		return "", nil
 	}
@@ -1309,11 +1309,21 @@ func ensureClaudeSettingsArgs(fs fsys.FS, cityPath, providerName string, stderr 
 	if stderr == nil {
 		stderr = io.Discard
 	}
-	if err := hooks.Install(fs, cityPath, cityPath, []string{"claude"}); err != nil {
+	if err := hooks.Install(fs, cityPath, cityPath, []string{"claude"}, hookInstallOptions(cfg)...); err != nil {
 		fmt.Fprintf(stderr, "claude hooks: %v\n", err) //nolint:errcheck // best-effort stderr
 		return "", fmt.Errorf("projecting Claude settings: %w", err)
 	}
 	return settingsArgs(cityPath, providerName), nil
+}
+
+// hookInstallOptions is what every install of the city's hooks asks for beside
+// the hooks that are always there. The settings file is one for the whole city, so
+// all of them have to ask for the same.
+func hookInstallOptions(cfg *config.City) []hooks.Option {
+	if cfg.ToolContextOn() {
+		return []hooks.Option{hooks.ClaudeToolHooks}
+	}
+	return nil
 }
 
 func claudeSettingsSource(cityPath string) (src, rel string) {

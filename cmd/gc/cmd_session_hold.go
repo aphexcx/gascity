@@ -114,9 +114,32 @@ func releaseSessionHold(ctx context.Context, target nudgeTarget) error {
 	if err != nil {
 		return err
 	}
+	if err := holdWaitingRoomLines(target); err != nil {
+		return err
+	}
 	return nudgequeue.ReleaseSessionHold(target.cityPath, target.sessionID, time.Now(), func(turn nudgequeue.ReplayTurn) error {
-		return sendHoldTurn(ctx, target.sessionName, waiter, handle, turn)
+		err := sendHoldTurn(ctx, target.sessionName, waiter, handle, turn)
+		if err == nil && turn.Header {
+			// A hook or the sweep that had a line in its hands at the first look can
+			// have given it back since.
+			err = holdWaitingRoomLines(target)
+		}
+		return err
 	})
+}
+
+// holdWaitingRoomLines gives the session's hold the room lines that still wait for a
+// tool hook. A release gives them in their place: they were sent before the hold.
+func holdWaitingRoomLines(target nudgeTarget) error {
+	held, err := nudgequeue.SessionHeld(target.cityPath, target.sessionID)
+	if err != nil || !held {
+		return err
+	}
+	waiting := toolContextHook{city: target.cityPath, id: target.sessionID, lockBy: time.Now().Add(nudgequeue.DefaultLockWait)}
+	if err := waiting.holdRoomLines(); err != nil && !errors.Is(err, errToolHookReleased) {
+		return fmt.Errorf("moving waiting lines into the hold: %w", err)
+	}
+	return nil
 }
 
 func sendHoldTurn(ctx context.Context, name string, waiter runtime.IdleWaitProvider, handle worker.Handle, turn nudgequeue.ReplayTurn) error {
