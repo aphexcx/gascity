@@ -186,7 +186,7 @@ func dispatchAllQueuedNudges(cityPath string, cfg *config.City, store, sessStore
 	// tick would multiply lock contention against the claim path below for
 	// no benefit (the counters only need tick-granularity, not per-item).
 	skipCounts := make(map[string]int64)
-	var undelivered []nudgeTarget
+	var undelivered []undeliveredNudges
 	for _, info := range sessionBeads.OpenInfos() {
 		target := resolveNudgeTargetFromSessionInfo(cityPath, cfg, info)
 		if target.sessionName == "" {
@@ -239,7 +239,8 @@ func dispatchAllQueuedNudges(cityPath string, cfg *config.City, store, sessStore
 			continue
 		}
 		ok, err := tryDeliverQueuedNudgesByPoller(target, store, sessStore, sp, defaultNudgePollQuiescence, obs)
-		if err != nil && firstErr == nil {
+		atWork := errors.Is(err, errNudgeSessionAtWork)
+		if err != nil && !atWork && firstErr == nil {
 			firstErr = err
 		}
 		if ok {
@@ -253,11 +254,11 @@ func dispatchAllQueuedNudges(cityPath string, cfg *config.City, store, sessStore
 		// this is the class of skip ra-oudpha finding-3 could not otherwise
 		// distinguish from "not matched" or "not running" without a trace.
 		reason := "not-delivered"
-		if err != nil {
+		if err != nil && !atWork {
 			reason = "not-delivered-error"
 		}
 		skipCounts[reason]++
-		undelivered = append(undelivered, target)
+		undelivered = append(undelivered, undeliveredNudges{target: target, cause: err})
 		detail := ""
 		if err != nil {
 			detail = err.Error()

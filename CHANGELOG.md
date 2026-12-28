@@ -82,6 +82,19 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
 
 ### Fixed
 
+- **An idle Claude session whose screen goes on changing gets its queued
+  nudges.** The poller waited for three seconds without output. A background
+  agent's row that counts its seconds, or a status line that refreshes, writes
+  every second, so the queue of such a session lay until the agent ended. The
+  poller now also looks at the input line: no turn runs, and the line is empty
+  or holds gc's own unsent paste, for those three seconds.
+
+- **`gc nudge status` says whether anybody tried.** A pending nudge shows how
+  often the session refused it, with the time and reason of the last refusal or
+  of a later look that found the session at work (`refused_tries`,
+  `last_refused_at` and `last_refusal` with `--json`). None of it brings the
+  dead letter nearer.
+
 - **`gc-mail-relay` leaves a dead connection to the relay at once.** All
   requests share one HTTP/2 connection. When it went dead without closing,
   every read and every publish ran into its limit on that same connection for

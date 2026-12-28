@@ -673,6 +673,25 @@ func TestSnapshotIdle_RoutesToBackend(t *testing.T) {
 	}
 }
 
+func (p *idleSnapshotProvider) InputAtRest(name string) (bool, error) {
+	return p.idle[name], nil
+}
+
+func TestInputAtRest_RoutesToBackend(t *testing.T) {
+	def, acp := newIdleSnapshotProvider(), newIdleSnapshotProvider()
+	p := New(def, acp)
+	p.RouteACP("acpsess")
+	def.idle["plain"], acp.idle["acpsess"] = true, true
+	for name, want := range map[string]bool{"plain": true, "acpsess": true, "plain-2": false} {
+		if rest, err := p.InputAtRest(name); err != nil || rest != want {
+			t.Errorf("InputAtRest(%s) = %t, %v, want %t", name, rest, err, want)
+		}
+	}
+	if rest, err := New(runtime.NewFake(), runtime.NewFake()).InputAtRest("plain"); rest || !errors.Is(err, runtime.ErrInteractionUnsupported) {
+		t.Errorf("InputAtRest on a route without it = %t, %v, want false and ErrInteractionUnsupported", rest, err)
+	}
+}
+
 func TestSnapshotIdle_FailsClosedWhenRouteCannotSnapshot(t *testing.T) {
 	p := New(runtime.NewFake(), runtime.NewFake())
 

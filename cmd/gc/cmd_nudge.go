@@ -123,6 +123,10 @@ func (nudgeManualDropCause) Is(target error) bool { return target == errNudgeSes
 
 var errNudgeManualDrop error = nudgeManualDropCause{}
 
+// errNudgeNothingDelivered is the refusal on record for a delivery that a
+// runtime declined without an error.
+var errNudgeNothingDelivered = errors.New("the runtime delivered nothing and gave no reason")
+
 var (
 	// Test seams for cmd_nudge_test.go. Tests that replace these package
 	// variables must stay serial; do not use t.Parallel in those tests.
@@ -333,6 +337,12 @@ func newNudgeStatusCmd(stdout, stderr io.Writer) *cobra.Command {
 		Use:   "status [session]",
 		Short: "Show queued and dead-letter nudges for a session",
 		Long: `Show queued and dead-letter nudges for a session.
+
+A pending nudge shows its attempts, how often the session refused it, and the
+time and reason of the last refusal. Refusals do not count towards the dead
+letter. A look that found the session at work changes the time and reason, not
+the count. A due nudge without attempts and without a last refusal is one that
+nothing has tried to deliver yet.
 
 Defaults to $GC_ALIAS or $GC_SESSION_ID when run inside a session.`,
 		Args: cobra.MaximumNArgs(1),
@@ -566,8 +576,8 @@ func cmdNudgeStatus(args []string, jsonOutput bool, stdout, stderr io.Writer) in
 	if len(pending) > 0 {
 		fmt.Fprintln(stdout, "") //nolint:errcheck
 		for _, item := range pending {
-			_, _ = fmt.Fprintf(stdout, "pending  %s  due=%s  source=%s  %s\n",
-				item.ID, formatDueTime(item.DeliverAfter), item.Source, item.Message)
+			_, _ = fmt.Fprintf(stdout, "pending  %s  due=%s  source=%s  %s  %s\n",
+				item.ID, formatDueTime(item.DeliverAfter), item.Source, formatNudgeTries(item), item.Message)
 		}
 	}
 	if len(inFlight) > 0 {
@@ -1348,7 +1358,8 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 		if saw, maxDur := storeTimer.EndTick(); saw {
 			backoff.RecordDuration(maxDur)
 		}
-		if pollErr != nil {
+		atWork := errors.Is(pollErr, errNudgeSessionAtWork)
+		if pollErr != nil && !atWork {
 			fmt.Fprintf(stderr, "gc nudge poll: %v\n", pollErr) //nolint:errcheck
 		}
 		if delivered {
@@ -1370,10 +1381,10 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 		// needs the same backlog check as a skip before the first claim.
 		if due, _ := queue.status(clk.Now()); due || isNudgeDraftHold(pollErr) {
 			skipReason := "not-delivered"
-			if pollErr != nil {
+			if pollErr != nil && !atWork {
 				skipReason = "not-delivered-error"
 			}
-			if recErr := recordNudgeDispatchSkips(target.cityPath, map[string]int64{skipReason: 1}, target); recErr != nil {
+			if recErr := recordNudgeDispatchSkips(target.cityPath, map[string]int64{skipReason: 1}, undeliveredNudges{target: target, cause: pollErr}); recErr != nil {
 				fmt.Fprintf(stderr, "gc nudge poll: recording dispatch skip counter: %v\n", recErr) //nolint:errcheck
 			}
 		}
@@ -2567,7 +2578,9 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 		return false, err
 	}
 	if !pollerSessionIdleEnough(target, sp, quiescence, obs) {
-		return false, nil
+		if err := nudgeInputRests.wait(target, sp, quiescence, obs.LastActivity); err != nil {
+			return false, err
+		}
 	}
 	items, err := claimDueQueuedNudgesForTarget(target.cityPath, target, nudgePollNow())
 	if err != nil || len(items) == 0 {
@@ -2665,7 +2678,7 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 	if err != nil {
 		telemetry.RecordNudge(context.Background(), target.agentKey(), err)
 		if retryAt, released := queuedNudgeReleaseAfter(err, nudgePollNow()); released {
-			if recErr := releaseQueuedNudgeClaimsUntil(target.cityPath, queuedNudgeIDs(items), retryAt); recErr != nil {
+			if recErr := releaseRefusedNudgeClaims(target.cityPath, queuedNudgeIDs(items), retryAt, err); recErr != nil {
 				return false, errors.Join(bookkeepErr, recErr)
 			}
 			return false, bookkeepErr
@@ -2693,7 +2706,7 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 		// The runtime declined without an error (e.g. the session stopped
 		// between observation and delivery). Release the claims so the next
 		// pass retries promptly instead of waiting out the in-flight lease.
-		relErr := releaseQueuedNudgeClaims(target.cityPath, queuedNudgeIDs(items))
+		relErr := releaseRefusedNudgeClaims(target.cityPath, queuedNudgeIDs(items), time.Time{}, errNudgeNothingDelivered)
 		return false, errors.Join(bookkeepErr, relErr)
 	}
 	// The record comes first. The stamp is a bead write, and a poller that is
@@ -3816,12 +3829,13 @@ func queuedNudgeReleaseAfter(err error, now time.Time) (time.Time, bool) {
 }
 
 func releaseQueuedNudgeClaims(cityPath string, ids []string) error {
-	return releaseQueuedNudgeClaimsUntil(cityPath, ids, time.Time{})
+	return releaseRefusedNudgeClaims(cityPath, ids, time.Time{}, nil)
 }
 
-// releaseQueuedNudgeClaimsUntil returns claimed nudges to pending. A non-zero
-// deliverAfter keeps them from being claimed again before then.
-func releaseQueuedNudgeClaimsUntil(cityPath string, ids []string, deliverAfter time.Time) error {
+// releaseRefusedNudgeClaims returns claimed nudges to pending. A non-zero
+// deliverAfter keeps them from being claimed again before then. A refusal is
+// what the session answered to their delivery; nil says that none was tried.
+func releaseRefusedNudgeClaims(cityPath string, ids []string, deliverAfter time.Time, refusal error) error {
 	if len(ids) == 0 {
 		return nil
 	}
@@ -3835,6 +3849,13 @@ func releaseQueuedNudgeClaimsUntil(cityPath string, ids []string, deliverAfter t
 	err := withNudgeQueueState(cityPath, func(state *nudgeQueueState) error {
 		if err := tidyNudgeQueue(cityPath, state, now, now.Add(nudgeEnqueueMaintenanceBudget), clock.Real{}); err != nil {
 			return err
+		}
+		if refusal != nil {
+			for i, item := range state.InFlight {
+				if want[item.ID] {
+					state.InFlight[i] = refusedQueuedNudge(item, refusal, now)
+				}
+			}
 		}
 		releaseNudgeClaims(state, deliverAfter, func(item queuedNudge) bool { return want[item.ID] })
 		return nil
@@ -4039,6 +4060,9 @@ func failedQueuedNudge(item queuedNudge, cause error, now time.Time) (queuedNudg
 	if held {
 		item.DraftHoldAttempts++
 	}
+	if errors.Is(cause, tmux.ErrNudgeDraftDeferred) {
+		item = refusedQueuedNudge(item, cause, now)
+	}
 	if !errors.Is(cause, tmux.ErrNudgeDraftDeferred) || held {
 		if !errors.Is(cause, runtime.ErrNudgeAwaitsTurnEnd) {
 			item.Attempts++
@@ -4096,7 +4120,7 @@ func noMaintenanceDeadline() time.Time {
 // the per-session loop finishes, so it never nests inside the loop's own
 // withNudgeQueueState-backed calls (claimDueQueuedNudgesForTarget et al) —
 // the queue lock is a per-process flock and is not reentrant.
-func recordNudgeDispatchSkips(cityPath string, counts map[string]int64, undelivered ...nudgeTarget) error {
+func recordNudgeDispatchSkips(cityPath string, counts map[string]int64, undelivered ...undeliveredNudges) error {
 	if len(counts) == 0 {
 		return nil
 	}
@@ -4110,8 +4134,9 @@ func recordNudgeDispatchSkips(cityPath string, counts map[string]int64, undelive
 		for reason, n := range counts {
 			state.DispatchSkips[reason] += n
 		}
-		for _, target := range undelivered {
-			if notice := reserveBacklogNotice(state, target, now); notice != nil {
+		for _, waiting := range undelivered {
+			waiting.recordLook(state, now)
+			if notice := reserveBacklogNotice(state, waiting.target, now); notice != nil {
 				notices = append(notices, *notice)
 			}
 		}

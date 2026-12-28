@@ -23,6 +23,7 @@ var (
 	_ runtime.DeadRuntimeSessionChecker     = (*Provider)(nil)
 	_ runtime.InteractionProvider           = (*Provider)(nil)
 	_ runtime.IdleSnapshotProvider          = (*Provider)(nil)
+	_ runtime.InputRestProvider             = (*Provider)(nil)
 	_ runtime.ToolBoundaryProvider          = (*Provider)(nil)
 	_ runtime.InterruptBoundaryWaitProvider = (*Provider)(nil)
 	_ runtime.InterruptedTurnResetProvider  = (*Provider)(nil)
@@ -148,6 +149,15 @@ func (p *Provider) WaitForIdle(ctx context.Context, name string, timeout time.Du
 func (p *Provider) SnapshotIdle(name string) (bool, error) {
 	if sp, ok := p.route(name).(runtime.IdleSnapshotProvider); ok {
 		return sp.SnapshotIdle(name)
+	}
+	return false, runtime.ErrInteractionUnsupported
+}
+
+// InputAtRest delegates to the routed backend when it can read a session's
+// input line. Like SnapshotIdle it has to be forwarded by name.
+func (p *Provider) InputAtRest(name string) (bool, error) {
+	if rp, ok := p.route(name).(runtime.InputRestProvider); ok {
+		return rp.InputAtRest(name)
 	}
 	return false, runtime.ErrInteractionUnsupported
 }
