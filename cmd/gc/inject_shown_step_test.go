@@ -1675,8 +1675,8 @@ func (s wispRefusingStore) List(query beads.ListQuery) ([]beads.Bead, error) {
 // TestSessionStartArchivesOnlyAShownHandoff: a start with hook_text absent marks
 // an automatic handoff read and closes it when the model was shown it, and
 // otherwise leaves it unread and open for a later prompt. A long ticket makes
-// room for the mail behind it. Ordinary mail stays unread and open. The handoff
-// stands whole and once where it belongs, and no part of it anywhere else.
+// room for the mail behind it. Ordinary mail stays unread and open. The handoff's
+// line stands whole and once where it belongs, and no line has its ID elsewhere.
 func TestSessionStartArchivesOnlyAShownHandoff(t *testing.T) {
 	longTask := strings.Repeat("One line of a long plain ticket.\n", 500)[:14_000]
 	longPrompt := strings.Repeat("One line of the startup prompt.\n", 500)
@@ -1702,6 +1702,7 @@ func TestSessionStartArchivesOnlyAShownHandoff(t *testing.T) {
 		{name: "behind_a_short_task", provider: "claude", task: "Short body.", wantShown: true, wantWhole: true},
 		{name: "behind_a_prompt_and_a_long_task", provider: "claude", task: longTask, prompt: longPrompt[:5_000], wantShown: true},
 		{name: "behind_a_long_prompt", provider: "claude", task: longTask, prompt: longPrompt[:12_000], wantWhole: true},
+		{name: "bodyless_behind_a_long_prompt", provider: "claude", task: longTask, prompt: longPrompt[:12_000], bodyless: true, wantWhole: true},
 		{name: "behind_a_task_of_two_byte_letters", provider: "claude", task: twoByteText, wantShown: true, wantWhole: true},
 		{name: "behind_a_prompt_of_two_byte_letters", provider: "claude", task: "Short body.", prompt: twoByteText, wantShown: true, wantWhole: true},
 		{name: "behind_a_task_of_emoji_under_the_limit", provider: "claude", task: emoji9000, wantShown: true, wantWhole: true},
