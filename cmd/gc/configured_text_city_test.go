@@ -19,11 +19,14 @@ import (
 	"github.com/gastownhall/gascity/internal/orders"
 	runtimeexec "github.com/gastownhall/gascity/internal/runtime/exec"
 	"github.com/gastownhall/gascity/internal/runtime/rppcheck"
-	"github.com/gastownhall/gascity/internal/runtime/runtimecapability"
 	"github.com/gastownhall/gascity/internal/runtime/runtimecontract"
 	"github.com/gastownhall/gascity/internal/usage"
 )
 
+// Every runner of configured text keeps the city its caller names, and refuses
+// that city's changed import, although it runs outside the city. The capability
+// suite opens a listener of its own once it is past that refusal, so its package
+// holds it: TestDirtyConfigurationCannotBecomeSkippedCapabilities.
 func TestConfiguredTextRunnersExplicitCity(t *testing.T) {
 	type runner func(city, dir, command string) error
 	runners := map[string]runner{
@@ -97,10 +100,6 @@ func TestConfiguredTextRunnersExplicitCity(t *testing.T) {
 		},
 		"runtime-contract": func(ctx context.Context, script, city string) string {
 			result, err := runtimecontract.Run(ctx, script, runtimecontract.Options{CityPath: city})
-			return fmt.Sprintf("%v %v", result, err)
-		},
-		"runtime-capability": func(ctx context.Context, script, city string) string {
-			result, err := runtimecapability.Run(ctx, script, runtimecapability.Options{CityPath: city})
 			return fmt.Sprintf("%v %v", result, err)
 		},
 	}

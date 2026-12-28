@@ -21,8 +21,9 @@ import (
 // session's PATH, and a folder a file adds to PATH stands behind it, so that
 // no other gc on the machine answers in its place.
 //
-// The text of each file is held on every machine. The run needs the file's
-// interpreter.
+// The text of each file is held on every machine, and a list of shell commands
+// is run on every machine too. A script needs its interpreter, so it is run with
+// the integration tests.
 
 // sessionGCProvider is one provider file and the gc calls it makes.
 type sessionGCProvider struct {
@@ -301,7 +302,7 @@ const (
 	resolvedRunner = "sh" + resolvedSuffix
 )
 
-// The states of the file GC_BIN names in TestOverlayProviderHooksRunTheSessionsGC.
+// The states of the file GC_BIN names in testOverlayProviderHooksRunTheSessionsGC.
 const (
 	gcBinRuns        = "runs"
 	gcBinGone        = "gone"
@@ -311,11 +312,25 @@ const (
 	gcBinUnset       = "GC_BIN is not set"
 )
 
-// TestOverlayProviderHooksRunTheSessionsGC runs each installed file with a
+// TestOverlayProviderHooksRunTheSessionsGC asks
+// testOverlayProviderHooksRunTheSessionsGC of the shell interpreter in this test
+// binary, for the files that are a list of shell commands.
+func TestOverlayProviderHooksRunTheSessionsGC(t *testing.T) {
+	shellLines := slices.DeleteFunc(slices.Clone(sessionGCProviders), func(provider sessionGCProvider) bool {
+		return provider.interpreters != nil
+	})
+	if len(shellLines) == 0 {
+		t.Fatal("no provider file is a list of shell commands")
+	}
+	testOverlayProviderHooksRunTheSessionsGC(t, runInProcess, shellLines)
+}
+
+// testOverlayProviderHooksRunTheSessionsGC runs each installed file with a
 // stand-in for gc in every place it could look: the file GC_BIN names, the
 // session's PATH, both home folders and the current folder. A stand-in only
 // writes down its place, the PATH and the GC_BIN it was given and its arguments.
-func TestOverlayProviderHooksRunTheSessionsGC(t *testing.T) {
+func testOverlayProviderHooksRunTheSessionsGC(t *testing.T, run hookRunner, providers []sessionGCProvider) {
+	t.Helper()
 	cases := []struct {
 		name   string
 		gcBin  string
@@ -332,7 +347,7 @@ func TestOverlayProviderHooksRunTheSessionsGC(t *testing.T) {
 		{name: "no gc and GC_BIN is not set", gcBin: gcBinUnset, onPath: true},
 		{name: "no gc and GC_BIN is gone", gcBin: gcBinGone, onPath: true},
 	}
-	for _, provider := range sessionGCProviders {
+	for _, provider := range providers {
 		runners := provider.interpreters
 		if runners == nil {
 			runners = []string{"sh"}
@@ -407,37 +422,33 @@ func TestOverlayProviderHooksRunTheSessionsGC(t *testing.T) {
 						wantPath = strings.TrimSuffix(env["PATH"]+":"+wantPath, ":")
 					}
 					for _, argv := range hookRuns(t, provider, workDir, program, env, leaves, runner == resolvedRunner) {
-						cmd := exec.Command(argv[0], argv[1:]...)
-						cmd.Dir = workDir
 						// Some versions of Node warn on stderr when they load TypeScript.
-						cmd.Env = []string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "NODE_NO_WARNINGS=1"}
+						runEnv := []string{"HOME=" + home, "PATH=" + os.Getenv("PATH"), "NODE_NO_WARNINGS=1"}
 						if provider.interpreters == nil {
-							cmd.Env = nil
+							runEnv = nil
 							for name, value := range env {
-								cmd.Env = append(cmd.Env, name+"="+value)
+								runEnv = append(runEnv, name+"="+value)
 							}
 						}
-						cmd.Stdin = strings.NewReader("{}")
-						out, err := cmd.CombinedOutput()
-						if strings.HasSuffix(provider.file, ".ts") && cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == noTypeScriptExit {
+						out, exitCode := run(t, hookRun{argv: argv, dir: workDir, env: runEnv, stdin: "{}"})
+						if strings.HasSuffix(provider.file, ".ts") && exitCode == noTypeScriptExit {
 							t.Skipf("this %s reads no TypeScript; the text test holds the form", interpreter)
 						}
 						if tc.want == "" {
 							// A script inside a running session reports the failure and
 							// goes on. Every other hook ends with an exit code of its own.
-							var exit *exec.ExitError
-							if errors.As(err, &exit) == loadedOnce {
-								t.Errorf("%q ended with %v", argv, err)
+							if (exitCode != 0) == loadedOnce {
+								t.Errorf("%q ended with exit %d", argv, exitCode)
 							}
-							if !strings.Contains(string(out), provider.noGC) {
+							if !strings.Contains(out, provider.noGC) {
 								t.Errorf("%q printed %q, want %q in it", argv, out, provider.noGC)
 							}
 							continue
 						}
-						if err != nil {
-							t.Errorf("%q: %v", argv, err)
+						if exitCode != 0 {
+							t.Errorf("%q ended with exit %d", argv, exitCode)
 						}
-						if len(out) > 0 {
+						if out != "" {
 							t.Errorf("%q printed:\n%s", argv, out)
 						}
 					}
@@ -472,7 +483,7 @@ func writeGCStandIn(t *testing.T, dir, record, place string) string {
 		t.Fatalf("creating %s: %v", dir, err)
 	}
 	file := filepath.Join(dir, "gc")
-	script := "#!/bin/sh\nprintf '%s|%s|%s|%s\\n' " + shellquote.Quote(place) + ` "$PATH" "${GC_BIN:-}" "$*" >> ` + shellquote.Quote(record) + "\n"
+	script := standInHead + "printf '%s|%s|%s|%s\\n' " + shellquote.Quote(place) + ` "$PATH" "${GC_BIN:-}" "$*" >> ` + shellquote.Quote(record) + "\n"
 	if err := os.WriteFile(file, []byte(script), 0o755); err != nil {
 		t.Fatalf("writing %s: %v", file, err)
 	}

@@ -1,14 +1,12 @@
 package hooks
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	iofs "io/fs"
 	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -96,12 +94,19 @@ func TestClaudeTemplateHookCommandsAppendPathAndUseGCBinVar(t *testing.T) {
 	}
 }
 
-// TestHookCommandsFindGC runs every hook line of the providers whose lines carry
+// TestHookCommandsFindGC asks testHookCommandsFindGC of the shell interpreter in
+// this test binary.
+func TestHookCommandsFindGC(t *testing.T) {
+	testHookCommandsFindGC(t, runInProcess)
+}
+
+// testHookCommandsFindGC runs every hook line of the providers whose lines carry
 // the GC_BIN guard, each with the shell its provider names, and asks which gc
 // answered, and with which arguments. Each gc is a stand-in that writes down its
 // own path and its arguments. PATH and HOME name temp folders only and nothing
 // else is in the environment, so no real gc can be reached.
-func TestHookCommandsFindGC(t *testing.T) {
+func testHookCommandsFindGC(t *testing.T, run hookRunner) {
+	t.Helper()
 	claude, err := readEmbedded()
 	if err != nil {
 		t.Fatalf("readEmbedded: %v", err)
@@ -175,7 +180,7 @@ func TestHookCommandsFindGC(t *testing.T) {
 	standIn := func(name string, mode os.FileMode) string {
 		t.Helper()
 		path := filepath.Join(folder(name), "gc")
-		script := "#!/bin/sh\nprintf '%s\\n' \"$0\" \"$@\" >> " + shellquote.Quote(calls) + "\n"
+		script := standInHead + "printf '%s\\n' \"$0\" \"$@\" >> " + shellquote.Quote(calls) + "\n"
 		if err := os.WriteFile(path, []byte(script), mode); err != nil {
 			t.Fatal(err)
 		}
@@ -232,32 +237,30 @@ func TestHookCommandsFindGC(t *testing.T) {
 					if err := os.RemoveAll(calls); err != nil {
 						t.Fatal(err)
 					}
-					var stderr bytes.Buffer
-					cmd := exec.Command(template.shell, "-c", line.Command)
-					cmd.Env = slices.Concat(tc.env, messageWaits)
-					cmd.Dir = root
-					cmd.Stderr = &stderr
-					runErr := cmd.Run()
+					out, exitCode := run(t, hookRun{
+						argv: []string{template.shell, "-c", line.Command},
+						dir:  root,
+						env:  slices.Concat(tc.env, messageWaits),
+					})
 					called, err := os.ReadFile(calls)
 					if err != nil && !errors.Is(err, os.ErrNotExist) {
 						t.Fatal(err)
 					}
 
 					if tc.want == "" {
-						var exit *exec.ExitError
-						if !errors.As(runErr, &exit) {
-							t.Errorf("the hook ended with %v, want an exit code that is not 0", runErr)
+						if exitCode == 0 {
+							t.Error("the hook ended with exit 0, want an exit code that is not 0")
 						}
-						if !strings.Contains(stderr.String(), "gc: ") {
-							t.Errorf("stderr = %q, want the shell's message about gc", stderr.String())
+						if !strings.Contains(out, "gc: ") {
+							t.Errorf("the hook printed %q, want the shell's message about gc", out)
 						}
 						if len(called) != 0 {
 							t.Errorf("a gc answered: %q", called)
 						}
 						return
 					}
-					if runErr != nil {
-						t.Errorf("the hook ended with %v, want exit 0; stderr: %s", runErr, stderr.String())
+					if exitCode != 0 {
+						t.Errorf("the hook ended with exit %d, want exit 0; it printed: %s", exitCode, out)
 					}
 					if want := strings.Join(append([]string{tc.want}, args...), "\n") + "\n"; string(called) != want {
 						t.Errorf("the gc that answered and its arguments\n got:  %q\n want: %q", called, want)

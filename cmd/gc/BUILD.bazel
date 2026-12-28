@@ -1921,7 +1921,6 @@ go_test(
         "//internal/runtime/lanectx",
         "//internal/runtime/proctable",
         "//internal/runtime/rppcheck",
-        "//internal/runtime/runtimecapability",
         "//internal/runtime/runtimecontract",
         "//internal/runtime/tmux",
         "//internal/session",
