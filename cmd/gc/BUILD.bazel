@@ -802,6 +802,7 @@ go_test(
         "bead_close_autoclose_queue_test.go",
         "bead_format_test.go",
         "bead_policy_assignment_conditional_test.go",
+        "bead_policy_retained_rows_test.go",
         "bead_policy_store_conditional_test.go",
         "bead_policy_store_conformance_test.go",
         "bead_policy_store_graph_ready_test.go",

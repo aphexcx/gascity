@@ -80,7 +80,6 @@ func runLateInlinePasteQueue(t *testing.T, tc string) {
 	cfg := tmux.DefaultConfig()
 	cfg.SocketName = guard.SocketName()
 	cfg.NudgeReadyTimeout = 10 * time.Second
-	cfg.NudgeLockTimeout = 9 * time.Second
 	cfg.NudgeOwnPasteAge = time.Second
 	cfg.NudgeUnseenPasteAge = 3 * time.Second
 	client := tmux.NewTmuxWithConfig(cfg)
@@ -201,8 +200,13 @@ func runLateInlinePasteQueue(t *testing.T, tc string) {
 	} else {
 		setControl("hide")
 	}
+	// This delivery waits its whole render budget out, a share of the lock
+	// timeout, so it alone has a short one. The polls have to see their paste
+	// in time, also on a slow machine: they keep the default.
+	short := cfg
+	short.NudgeLockTimeout = 9 * time.Second
 	began := time.Now()
-	d, err := provider.NudgeNowDelivered("worker", runtime.TextContent(lateInlinePaste))
+	d, err := tmux.NewProviderWithConfig(short).NudgeNowDelivered("worker", runtime.TextContent(lateInlinePaste))
 	t.Logf("first paste: submit=%s err=%v after %s", d.Submit, err, time.Since(began).Round(time.Millisecond))
 	if err != nil || d.Submit != runtime.NudgeSubmitUnconfirmed {
 		t.Fatalf("first paste: delivery=%+v err=%v; want an unconfirmed submit", d, err)

@@ -28,7 +28,8 @@
 # pile up. An addressee who archives the mail of a gate still open gets a new
 # one at the next interval. So does one who read it and gets no turn, as the
 # human mailbox never does: the read mail is archived and an unread one takes
-# its place.
+# its place. A gate given to another addressee is mailed to the new one, and the
+# mail in the first one's mailbox is archived then.
 #
 # Addressee resolution (first non-empty wins), identical to the creation notify
 # so a gate is always re-nudged at the same address it was first notified:
@@ -170,22 +171,44 @@ write_state() {
     mv -f "$__write_state_tmp" "$STATE_FILE"
 }
 
-# send_reminder mails ADDRESSEE about gate_id and sets send_rc. When gc held the
-# mail back because the gate's earlier one still stands, it also sets
-# standing_mail to that mail's id and standing_in to the mailbox it stands in;
-# gc then asked for no turn.
+# send_reminder mails ADDRESSEE about gate_id and sets send_rc and live_mail, the
+# id of the gate's mail in that mailbox. When gc held the mail back because the
+# gate's earlier one still stands, it also sets standing_mail to that mail's id
+# and standing_in to the mailbox it stands in; gc then asked for no turn.
 send_reminder() {
-    local verb mail_id mailbox
+    local verb sent_id mail_id mailbox
     standing_mail=""
     standing_in=""
+    live_mail=""
     send_rc=0
     if gc mail send "$ADDRESSEE" -s "$SUBJECT" -m "$BODY" --notify --dedup "$(gate_reminder_key "$gate_id")" >"$SENT_FILE" 2>/dev/null; then :; else send_rc=$?; fi
+    # "Sent message <mail> to <mailbox>" or
     # "Suppressed duplicate of <mail> to <mailbox> (...)"
-    read -r verb _ _ mail_id _ mailbox _ <"$SENT_FILE" || true
-    if [ "$send_rc" -eq 0 ] && [ "$verb" = "Suppressed" ]; then
+    read -r verb _ sent_id mail_id _ mailbox _ <"$SENT_FILE" || true
+    if [ "$verb" = "Sent" ]; then
+        live_mail="$sent_id"
+    elif [ "$send_rc" -eq 0 ] && [ "$verb" = "Suppressed" ]; then
+        live_mail="$mail_id"
         standing_mail="$mail_id"
         standing_in="$mailbox"
     fi
+}
+
+# retire_other_mail archives the gate's mail in every mailbox but the one that
+# holds live_mail, so that a gate given to another addressee keeps one live mail.
+# It fails when gc could not archive one; the gate's next due sweep tries again.
+retire_other_mail() {
+    local listed others
+    [ -n "$live_mail" ] || return 0
+    if ! listed="$(gc mail archive --all-recipients --dedup "$(gate_reminder_key "$gate_id")" --include-read --dry-run --json 2>"$SENT_FILE")"; then
+        # Such a provider sent the mail without a key, so none can be found.
+        grep -Fq "does not support --dedup" "$SENT_FILE"
+        return
+    fi
+    others="$(printf '%s' "$listed" | jq -r --arg live "$live_mail" '[.ids[]? | select(. != $live)] | join(" ")' 2>/dev/null)" || return 1
+    [ -n "$others" ] || return 0
+    # shellcheck disable=SC2086 # message ids hold no blanks
+    gc mail archive $others >/dev/null 2>&1
 }
 
 # renew_read_mail sees to it that the gate's standing mail is unread. One that
@@ -205,6 +228,8 @@ renew_read_mail() {
 
 RENUDGED=0
 FAILED=0
+RETIRED=0
+RETIRE_FAILED=0
 while IFS= read -r scope; do
     RIG_ARG1=""
     RIG_ARG2=""
@@ -297,7 +322,7 @@ Resolve with: gc bd gate resolve $gate_id"
             renew_read_mail
         elif [ -n "$standing_in" ]; then
             gc session nudge "$standing_in" "Human gate $gate_id is still open after ${age_h}h${age_m}m and awaits you: gc mail read $standing_mail" \
-                --dedupe-key "$(gate_reminder_key "$gate_id")" >/dev/null 2>&1 || { send_rc=4; renew_read_mail; }
+                --dedupe-key "$(gate_reminder_key "$gate_id")" --mail "$standing_mail" >/dev/null 2>&1 || { send_rc=4; renew_read_mail; }
         fi
         if [ "$send_rc" -eq 0 ] || [ "$send_rc" -eq 4 ]; then
             STATE="$(echo "$STATE" | jq --arg k "$gate_id" --arg now "$NOW_ISO" '.[$k] = $now')"
@@ -306,6 +331,10 @@ Resolve with: gc bd gate resolve $gate_id"
             if [ "$send_rc" -eq 4 ]; then
                 echo "renudge-stale-human-gates: mailed addressee '$ADDRESSEE' about stale human gate $gate_id, but gc could not request a turn" >&2
                 order_outcome_scope_skipped "$gate_id" "mailed $ADDRESSEE, but gc could not request a turn"
+            fi
+            if ! retire_other_mail; then
+                echo "renudge-stale-human-gates: FAILED to retire the mail about gate $gate_id in another mailbox than that of '$ADDRESSEE' (will retry at its next reminder)" >&2
+                RETIRE_FAILED=$((RETIRE_FAILED + 1))
             fi
         else
             echo "renudge-stale-human-gates: FAILED to re-notify addressee '$ADDRESSEE' of stale human gate $gate_id (will retry next sweep)" >&2
@@ -321,8 +350,6 @@ done < "$SCOPES_FILE"
 # back short archives nothing. gc mail archive keeps the mail, closed, and takes
 # it out of every mailbox the gate was addressed to.
 RETENTION_S="$(duration_to_seconds "$RETENTION")"
-RETIRED=0
-RETIRE_FAILED=0
 for note in "$GATE_REMINDER_DIR"/*; do
     [ -f "$note" ] || continue
     gate_id="${note##*/}"

@@ -12,6 +12,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -193,6 +195,78 @@ func filterDeferredAligned[T any](d workStartDeferrals, rows []beads.Bead, refs 
 		}
 	}
 	return keptRows, keptAligned
+}
+
+// refusedWorkerAwaitsRetryInfo reports whether i is a pool worker whose last
+// start launched nothing (unlaunchedStartReason) and whose own ticket d holds
+// back until a retry time. Nothing asks for such a worker before that time, and
+// the first pass after it does, so its row and its ticket stay together. d
+// decides whether the time has come, and not the clock: a wait that ends while a
+// pass runs still kept this pass's demand from asking. A parked ticket has no
+// retry time.
+func (d workStartDeferrals) refusedWorkerAwaitsRetryInfo(i sessionpkg.Info, cfg *config.City, assigned []beads.Bead, refs []string) bool {
+	switch sessionpkg.State(strings.TrimSpace(i.MetadataState)) {
+	case sessionpkg.StateCreating, sessionpkg.StateAsleep: // the heal takes an old creating row to asleep
+	default:
+		return false
+	}
+	if len(d) == 0 || i.StateReason != unlaunchedStartReason(i.Generation) || !isPoolManagedSessionInfo(i) {
+		return false
+	}
+	template := normalizedSessionTemplateInfo(i, cfg)
+	if template == "" {
+		template = i.Template
+	}
+	if agent := findAgentByTemplate(cfg, template); agent == nil || agent.Suspended {
+		return false
+	}
+	identities := sessionBeadAssigneeIdentitiesInfo(i)
+	for n, b := range assigned {
+		ref := ""
+		if n < len(refs) {
+			ref = refs[n]
+		}
+		if slices.Contains(identities, strings.TrimSpace(b.Assignee)) &&
+			strings.TrimSpace(b.Metadata[beadmeta.ParkedAtMetadataKey]) == "" &&
+			d.contains(b.ID, poolStartStoreRef(ref, true)) {
+			return true
+		}
+	}
+	return false
+}
+
+// poolPlaces counts places by pool: those that the demand build found no room
+// for though a ticket waits and the pool's caps allow a worker.
+type poolPlaces map[string]int
+
+// stillWanted is p less the places that come free without a waiting worker: rows
+// of before that are not open now, and rows in the draining state.
+func (p poolPlaces) stillWanted(cfg *config.City, before, now []sessionpkg.Info) poolPlaces {
+	if len(p) == 0 {
+		return nil
+	}
+	still := maps.Clone(p)
+	for _, i := range before {
+		if !isPoolManagedSessionInfo(i) || isFailedCreateSessionInfo(i) { // these hold no place
+			continue
+		}
+		open := slices.ContainsFunc(now, func(o sessionpkg.Info) bool { return o.ID == i.ID })
+		if !open || strings.TrimSpace(i.MetadataState) == string(sessionpkg.StateDraining) {
+			still.take(cfg, i)
+		}
+	}
+	return still
+}
+
+// take reports whether a ticket still wants a place in the pool of i, and counts
+// one place as given.
+func (p poolPlaces) take(cfg *config.City, i sessionpkg.Info) bool {
+	agent := sessionAgentConfigInfo(cfg, i)
+	if agent == nil || p[agent.QualifiedName()] <= 0 {
+		return false
+	}
+	p[agent.QualifiedName()]--
+	return true
 }
 
 // earliestRecheck folds two recheck deadlines: the earlier non-zero one.

@@ -201,6 +201,12 @@ type Bead struct {
 	// derived read-only representation is a wire-design decision, not a
 	// consequence of this tag.
 	IndefinitelyDeferred bool `json:"-"`
+	// CollapsedStatus is bd's own status of a row that reads "open" here only
+	// because Gas City has three states: blocked, hooked, pinned, or one of the
+	// ledger's custom statuses. Empty when nothing was lost. Like
+	// IndefinitelyDeferred it is on no read surface, and it stays off the event
+	// wire too.
+	CollapsedStatus string `json:"-"`
 	// Revision is the store-internal optimistic-concurrency token for
 	// ConditionalWriter. It is deliberately json:"-" so it stays off every HTTP
 	// and SSE wire path (beads.Bead is both the Huma response type and the SSE
@@ -729,6 +735,7 @@ func IsDeferred(b Bead, now time.Time) bool {
 func setBeadStatus(b *Bead, status string) {
 	b.Status = status
 	b.IndefinitelyDeferred = false
+	b.CollapsedStatus = ""
 }
 
 func isReadyBlockingDependencyType(t string) bool {

@@ -79,6 +79,50 @@ func TestBreakdownV1MarshalRoundtrip(t *testing.T) {
 	}
 }
 
+// A stored breakdown says which hook installs were selected at the start, also
+// that there were none, and a breakdown that does not say so stays without.
+func TestBreakdownV1RecordsHookInstalls(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		selected []string
+		want     string
+	}{
+		{name: "none", want: `"install_agent_hooks":[]`},
+		{name: "each once, in order", selected: []string{"pi", " codex", "", "pi"}, want: `"install_agent_hooks":["codex","pi"]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			breakdown := CoreFingerprintBreakdown(Config{ProviderName: "codex", InstallAgentHooks: tc.selected})
+			data, err := json.Marshal(breakdown)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(data), tc.want) {
+				t.Errorf("breakdown = %s, want %s in it", data, tc.want)
+			}
+			var stored BreakdownV1
+			if err := json.Unmarshal(data, &stored); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(stored.InstallAgentHooks, breakdown.InstallAgentHooks) {
+				t.Errorf("read back %#v, want %#v", stored.InstallAgentHooks, breakdown.InstallAgentHooks)
+			}
+		})
+	}
+	t.Run("not recorded", func(t *testing.T) {
+		var stored BreakdownV1
+		if err := json.Unmarshal([]byte(`{"version":"v6"}`), &stored); err != nil {
+			t.Fatal(err)
+		}
+		data, err := json.Marshal(stored)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stored.InstallAgentHooks != nil || strings.Contains(string(data), "install_agent_hooks") {
+			t.Errorf("a breakdown without the record became %s", data)
+		}
+	})
+}
+
 // TestLogDriftHandlesLegacyMapBreakdown enforces ga-s760.2 / MF-A's
 // upgrade-compat clause: when the stored breakdown JSON is a legacy
 // map[string]string (no Version field, no CopyFiles array), the

@@ -38,16 +38,18 @@ type SessionHold struct {
 
 // HeldDelivery retains the original payload and attribution after disposition.
 type HeldDelivery struct {
-	SessionID      string    `json:"session_id"`
-	Source         string    `json:"source"`
-	Key            string    `json:"key,omitempty"`
-	Message        string    `json:"message"`
-	CreatedAt      time.Time `json:"created_at"`
-	DeliveredAt    time.Time `json:"delivered_at,omitzero"`
-	RequeuedAt     time.Time `json:"requeued_at,omitzero"`
-	Outcome        string    `json:"outcome,omitempty"`
-	Reason         string    `json:"reason,omitempty"`
-	PossibleRepeat bool      `json:"possible_repeat,omitempty"`
+	SessionID string `json:"session_id"`
+	Source    string `json:"source"`
+	Key       string `json:"key,omitempty"`
+	// Reference is what the message is about, read again before a replay.
+	Reference      *Reference `json:"reference,omitempty"`
+	Message        string     `json:"message"`
+	CreatedAt      time.Time  `json:"created_at"`
+	DeliveredAt    time.Time  `json:"delivered_at,omitzero"`
+	RequeuedAt     time.Time  `json:"requeued_at,omitzero"`
+	Outcome        string     `json:"outcome,omitempty"`
+	Reason         string     `json:"reason,omitempty"`
+	PossibleRepeat bool       `json:"possible_repeat,omitempty"`
 }
 
 // SetSessionHold stops delivery, preserving an existing hold's start and queue.
@@ -163,15 +165,23 @@ type ReplayTurn struct {
 	Header  bool
 	Message string
 	ID      string
+	// Source and Reference are those of the held delivery this turn replays.
+	Source    string
+	Reference *Reference
 }
 
 // ErrReplayLanded marks an error after a full paste. The release must stop,
 // but the payload is already in the session and must not be sent again.
 var ErrReplayLanded = errors.New("replay payload was pasted")
 
+// ErrReplayWithdrawn marks a payload that was not sent because what it refers
+// to is gone. The release drops it and goes on with the next one.
+var ErrReplayWithdrawn = errors.New("what the held delivery refers to is gone")
+
 // ReleaseSessionHold replays one snapshot, including at most 49 payloads
 // after the header. send waits for the turn to finish without the queue lock
-// and wraps ErrReplayLanded if a later step fails after a full paste.
+// and wraps ErrReplayLanded if a later step fails after a full paste, or
+// ErrReplayWithdrawn if it did not send the payload because its referent is gone.
 func ReleaseSessionHold(cityPath, sessionID string, now time.Time, send func(ReplayTurn) error) error {
 	token := rand.Text()
 	var snapshot *SessionHold
@@ -195,10 +205,15 @@ func ReleaseSessionHold(cityPath, sessionID string, now time.Time, send func(Rep
 	for {
 		sendErr := send(turn)
 		n := 0
+		if !turn.Header && errors.Is(sendErr, ErrReplayWithdrawn) {
+			plan[0].Outcome, plan[0].Reason = "withdrawn", sendErr.Error()
+			sendErr = nil
+		}
 		if !turn.Header && (sendErr == nil || errors.Is(sendErr, ErrReplayLanded)) {
 			n++
 		}
-		// Only an answered turn advances past adjacent listed entries.
+		// Only an answered or withdrawn turn advances past adjacent listed
+		// entries.
 		if sendErr == nil {
 			for n < len(plan) && plan[n].Outcome == "listed" {
 				n++
@@ -210,7 +225,7 @@ func ReleaseSessionHold(cityPath, sessionID string, now time.Time, send func(Rep
 			return errors.Join(sendErr, err)
 		}
 		plan = plan[n:]
-		turn = ReplayTurn{Message: plan[0].Message, ID: rand.Text()}
+		turn = ReplayTurn{Message: plan[0].Message, ID: rand.Text(), Source: plan[0].Source, Reference: plan[0].Reference}
 		if plan[0].PossibleRepeat {
 			turn.Message = "[possible repeat: previous replay checkpoint incomplete] " + turn.Message
 		}
