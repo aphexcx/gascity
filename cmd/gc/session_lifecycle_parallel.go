@@ -3015,7 +3015,7 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 	// recordWakeFailure's ApplyPatchInfo/SetMarker writes.
 	failed := recordWakeFailure(result.prepared.candidate.info, sessFront, clk, tp.DisplayName(), pending)
 	if result.diedDuringStartup {
-		_ = countFailedResume(failed, sessFront, name, stderr)
+		_ = countFailedResume(failed, sessFront, name, clk, stderr)
 	}
 	if trace != nil {
 		trace.RecordOperation(TraceSiteLifecycleStartFailed, TraceReasonStart, result.outcome, "", tp.TemplateName, name, 0, traceRecordPayload{
