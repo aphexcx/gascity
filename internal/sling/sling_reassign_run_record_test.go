@@ -272,7 +272,7 @@ func reassignLogLines(t *testing.T, store beads.Store, id string, since time.Tim
 // and keeps the earlier ones.
 func TestReassignLogKeepsEveryClearedValue(t *testing.T) {
 	for name, open := range map[string]func(*testing.T) (beads.Store, error){
-		"memory": func(*testing.T) (beads.Store, error) { return beads.NewMemStore(), nil },
+		"memory": func(*testing.T) (beads.Store, error) { return beads.NewMemStore(), nil }, //nolint:unparam // the openers of the table share one type
 		"file": func(t *testing.T) (beads.Store, error) {
 			return beads.OpenFileStore(fsys.OSFS{}, filepath.Join(t.TempDir(), "beads.json"))
 		},
