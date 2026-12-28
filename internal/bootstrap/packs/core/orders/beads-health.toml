@@ -1,7 +1,12 @@
+# For the Dolt server that gc manages, a run checks it (30s at most), recovers it
+# when that fails (120s at most) and waits for the stores to answer again (10s).
+# A recovery goes on when the order that began it is ended, and the run is then
+# reported as failed for a store that may come back. The timeout is therefore
+# longer than all three.
 [order]
 description = "Check beads provider health and recover on failure"
 trigger = "cooldown"
 interval = "30s"
 exec = "gc beads health --quiet"
-timeout = "60s"
+timeout = "3m"
 reserved_dispatch = true

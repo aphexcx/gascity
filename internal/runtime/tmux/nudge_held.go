@@ -22,8 +22,18 @@ const (
 // a full paste that Claude never showed still stands: until that paste renders,
 // an empty composer cannot tell a late paste from a lost one. The hold is
 // bounded. Once the composer has been read empty for NudgeUnseenPasteAge with
-// no client attached, the mark is retired, the paste counts as lost, and the
-// caller delivers. A nil receipt with a nil error means no such hold applies.
+// no client attached, the paste counts as lost and the caller delivers: the
+// receipt then comes with a nil error. The mark stands until the next paste is
+// staged over it (keepUnshownPaste), because the paste can still show.
+//
+// A client that stands still (clientStandsStill) keeps the hold for as long as
+// it does: it has not read the paste yet.
+//
+// A delivery that has met input in the composer since the paste ends the wait
+// at once: a client reads its input in order, so it had read the paste by then,
+// and a composer that is empty again was cleared.
+//
+// A nil receipt with a nil error means no such hold applies.
 func (t *Tmux) holdForUnseenNudgePaste(target string, now time.Time) (*runtime.NudgeHeld, error) {
 	payload, err := t.run("show-options", "-p", "-qv", "-t", exactPaneTarget(target), nudgeDraftPayloadOption)
 	if err != nil {
@@ -41,33 +51,169 @@ func (t *Tmux) holdForUnseenNudgePaste(target string, now time.Time) (*runtime.N
 	if parts := strings.Split(shape, ":"); len(parts) != 5 || parts[0] != digest || parts[4] != "" {
 		return nil, nil
 	}
-	waiting := fmt.Errorf("%w: %w: %w: waiting for earlier paste to render", ErrNudgeDraftDeferred, runtime.ErrNudgeDraftUnmatched, runtime.ErrNudgePasteUnseen)
-	// The shape carries this paste's digest and time, so the recorded first
-	// sighting of the empty composer belongs to this paste alone.
-	held, err := t.nudgeHeldReceipt(target, shape, "own_paste", time.Time{}, now)
+	prior, err := t.run("show-options", "-p", "-qv", "-t", exactPaneTarget(target), nudgeHeldOption)
 	if err != nil {
-		return held, errors.Join(waiting, err)
+		return nil, fmt.Errorf("%w: checking what the composer showed since the paste: %w", ErrNudgeDraftDeferred, err)
 	}
-	limit := t.cfg.NudgeUnseenPasteAge
-	if limit <= 0 {
-		limit = DefaultConfig().NudgeUnseenPasteAge
+	state, input, _ := strings.Cut(strings.TrimSpace(prior), ":")
+	cleared := state == "unowned_draft" || (state == "own_paste" && !strings.HasPrefix(input, runtime.NudgePayloadDigest(shape)+":"))
+	waiting := fmt.Errorf("%w: %w: %w: waiting for earlier paste to render", ErrNudgeDraftDeferred, runtime.ErrNudgeDraftUnmatched, runtime.ErrNudgePasteUnseen)
+	held, reason := &runtime.NudgeHeld{State: "own_paste", Since: now.UTC()}, "composer showed input since the unseen paste and is empty again"
+	if !cleared {
+		// The shape carries this paste's digest and time, so the recorded first
+		// sighting of the empty composer belongs to this paste alone.
+		if held, err = t.nudgeHeldReceipt(target, shape, "own_paste", time.Time{}, now); err != nil {
+			return held, errors.Join(waiting, err)
+		}
+		limit := t.cfg.NudgeUnseenPasteAge
+		if limit <= 0 {
+			limit = DefaultConfig().NudgeUnseenPasteAge
+		}
+		if time.Duration(held.AgeMS)*time.Millisecond < limit {
+			return held, waiting
+		}
+		reason = "paste never shown, composer empty since " + held.Since.Format(time.RFC3339Nano)
 	}
-	if time.Duration(held.AgeMS)*time.Millisecond < limit {
-		return held, waiting
-	}
-	// Retire only the mark that was read, and only while no client is attached.
+	// Only for the mark that was read, and only while no client is attached.
 	out, err := t.run("if-shell", "-F", "-t", exactPaneTarget(target),
 		fmt.Sprintf("#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},%s},#{==:#{session_attached},0}}}", nudgeDraftPayloadOption, digest, nudgeDraftShapeOption, shape),
-		shellquote.Join([]string{"set-option", "-p", "-t", exactPaneTarget(target), nudgeDraftPayloadOption, ""}),
-		"display-message -p draft-ownership-changed")
+		"", "display-message -p draft-ownership-changed")
 	if err != nil {
-		return held, errors.Join(waiting, fmt.Errorf("retiring unseen paste: %w", err))
+		return held, errors.Join(waiting, fmt.Errorf("checking an overdue paste: %w", err))
 	}
 	if strings.TrimSpace(out) != "" {
 		return held, waiting
 	}
-	log.Printf("nudge: paste never shown, composer empty since %s; treating it as lost and resuming delivery target=%q", held.Since.Format(time.RFC3339Nano), target)
-	return nil, nil
+	if !cleared && t.clientStandsStill(target) {
+		return held, fmt.Errorf("%w; the client draws nothing and has not read it yet", waiting)
+	}
+	log.Printf("nudge: %s; treating it as lost and resuming delivery target=%q", reason, target)
+	return held, nil
+}
+
+// lateSubmitConfirmDelay separates the two reads of an input line that must
+// both find it empty before the line counts as a seen paste's submit. One
+// capture can land inside a redraw, and a delivery that is told its message was
+// delivered never comes back for a paste that is still there.
+const lateSubmitConfirmDelay = 250 * time.Millisecond
+
+// confirmLateSubmit settles an input line that was read empty although a paste
+// of this digest was seen in it. It reads the line a second time, under the
+// paste's mark and with no client attached. True means that the line is still
+// empty and that nobody else is known to have emptied it, so an Enter that was
+// sent took effect after its delivery stopped looking. False means that the
+// pane cannot show this: the mark changed, a client is attached, or the hook
+// that voids the mark at an attachment is not first. A line that shows input
+// again, or cannot be read, settles nothing and is an error: the caller leaves
+// the marks as they are and pastes nothing.
+//
+// look, when set, is the delivery's look for a pending permission prompt
+// (#2892), taken immediately before the second read: a prompt is drawn in place
+// of the input line. Its refusal is returned as it is.
+func (t *Tmux) confirmLateSubmit(session, target, digest string, read func(string) composerReading, look func() error) (bool, error) {
+	if len(digest) != len(runtime.NudgePayloadDigest("")) {
+		return false, nil // a voided, reset or attached mark
+	}
+	if _, err := t.nudgeDraftOwnershipHook(session, target, false); errors.Is(err, errNudgeDraftHookNotFirst) {
+		log.Printf("nudge: an empty input line cannot be read as a submit target=%q: %v", target, err)
+		return false, nil
+	} else if err != nil {
+		return false, fmt.Errorf("%w: checking seen paste ownership: %w", ErrNudgeDraftDeferred, err)
+	}
+	time.Sleep(lateSubmitConfirmDelay)
+	if look != nil {
+		if err := look(); err != nil {
+			return false, err
+		}
+	}
+	lines, err := t.captureOwnedNudgeDraftInput(target, digest, true)
+	if errors.Is(err, ErrNudgeDraftDeferred) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("%w: confirming empty composer: %w", ErrNudgeDraftDeferred, err)
+	}
+	if again := read(strings.Join(lines, "\n")); !again.observed || again.draft != "" {
+		return false, fmt.Errorf("%w: composer changed while reading a late submit", ErrNudgeDraftDeferred)
+	}
+	return true, nil
+}
+
+// recordLateNudgeSubmit writes the completed receipt of a paste that got its
+// Enter and that a delivery finds gone from the input line, before that
+// delivery clears the paste's marks. The paste's retry owner is then told that
+// its message was delivered, whichever delivery reads the line first, and also
+// when the paste's own delivery left no retry receipt (gc died inside it, the
+// write failed, or paste recovery is off). The owners of earlier pastes that
+// were in the line with it (nudgeEarlierPastesOption) are told the same. It
+// returns the owners whose receipts it wrote, or none when the marks prove no
+// late submit (see confirmLateSubmit). A mark that cannot be read is an error:
+// the caller must neither clear the marks nor paste.
+func (t *Tmux) recordLateNudgeSubmit(session, target string, read func(string) composerReading, look func() error) ([]string, error) {
+	mark := func(option, what string) (string, error) {
+		value, err := t.run("show-options", "-p", "-qv", "-t", exactPaneTarget(target), option)
+		if err != nil {
+			return "", fmt.Errorf("%w: reading earlier paste %s: %w", ErrNudgeDraftDeferred, what, err)
+		}
+		return strings.TrimSpace(value), nil
+	}
+	// An attachment empties this mark, a discard makes it a reset, and a
+	// pending or attached stage is prefixed.
+	digest, err := mark(nudgeDraftPayloadOption, "ownership")
+	if err != nil || len(digest) != len(runtime.NudgePayloadDigest("")) {
+		return nil, err
+	}
+	// Without an Enter the paste left the line some other way: nothing ran.
+	if submit, err := mark(nudgeDraftSubmitOption, "submit"); err != nil || submit != digest {
+		return nil, err
+	}
+	// The receipt is owed to a batch that has since lost members as well: its
+	// survivors ran in that submit.
+	identity, err := mark(nudgeDraftIdentityOption, "retry owner")
+	if err != nil {
+		return nil, err
+	}
+	owner, owned := strings.CutPrefix(identity, digest+":")
+	if !owned {
+		return nil, nil
+	}
+	earlier, err := t.earlierNudgePastes(context.Background(), target)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrNudgeDraftDeferred, err)
+	}
+	owners := earlierPasteOwners(earlier)
+	var receipts []string
+	if len(earlier) > 0 {
+		receipts = earlierPasteReceipts(target, earlier)
+	}
+	// Write the receipts only beside the marks that were read, with no client
+	// attached, and never over an unresolved one (unresolvedNudgePayload).
+	resolvable := "1"
+	if owner != "" {
+		receipt := recoveredNudgeOption(owner)
+		resolvable = fmt.Sprintf("#{||:#{==:#{%s},},#{==:#{%s},pending:%s}}", receipt, receipt, digest)
+		owners = append(owners, owner)
+		receipts = append(receipts, shellquote.Join([]string{"set-option", "-p", "-t", exactPaneTarget(target), receipt, digest}))
+	}
+	if len(owners) == 0 {
+		return nil, nil
+	}
+	if late, err := t.confirmLateSubmit(session, target, digest, read, look); err != nil || !late {
+		return nil, err
+	}
+	out, err := t.run("if-shell", "-F", "-t", exactPaneTarget(target),
+		fmt.Sprintf("#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},%s},#{&&:%s,#{==:#{session_attached},0}}}}}",
+			nudgeDraftPayloadOption, digest, nudgeDraftSubmitOption, digest, nudgeDraftIdentityOption, identity, resolvable),
+		strings.Join(receipts, " ; "),
+		"display-message -p draft-ownership-changed")
+	if err != nil {
+		return nil, fmt.Errorf("%w: recording late submit: %w", ErrNudgeDraftDeferred, err)
+	}
+	if strings.TrimSpace(out) != "" {
+		return nil, nil
+	}
+	log.Printf("nudge: an earlier paste has left the composer after its Enter; recording its late submit target=%q digest=%s", target, digest)
+	return owners, nil
 }
 
 // ownedPasteShape checks the recorded rendering. Until the first observation,
@@ -95,16 +241,21 @@ func ownedPasteShape(stored, shape, draft string) (time.Time, bool) {
 		if _, err := strconv.ParseUint(parts[3], 16, 64); pending || len(parts[3]) != len(stored) || err != nil {
 			return time.UnixMilli(at), false
 		}
-		if strings.Contains(draft, "[Pasted text #") {
+		if showsCollapsedPaste(draft) {
 			return time.UnixMilli(at), collapsedPasteHasLines(draft, lines)
 		}
 		return time.UnixMilli(at), lateInlineRenderingIs(draft, lines, parts[3])
 	}
-	if strings.Contains(draft, "[Pasted text #") {
-		return time.UnixMilli(at), claudeCollapsedPaste.MatchString(draft) && runtime.NudgePayloadDigest(draft) == parts[4]
+	if showsCollapsedPaste(draft) {
+		return time.UnixMilli(at), runtime.NudgePayloadDigest(draft) == parts[4]
 	}
 	return time.UnixMilli(at), normalizedNudgeDigest(draft) == parts[3]
 }
+
+// errNudgeTurnRuns accompanies a not-submitted paste that retryRetainedPaste
+// read unchanged in the input line of a pane with a running turn
+// (paneShowsRunningTurn).
+var errNudgeTurnRuns = errors.New("a turn runs and the paste is still in the input line")
 
 // retryRetainedPaste records a timestamped rendering whose departure could
 // not be verified. An empty status means no retry receipt was established.
@@ -181,9 +332,12 @@ func (t *Tmux) retryRetainedPaste(session, target, message, id, draft, prefix st
 		return runtime.NudgeSubmitUnverified, nil
 	}
 	if before.busy {
+		if before.turnRuns {
+			return runtime.NudgeSubmitNotSubmitted, errNudgeTurnRuns
+		}
 		return runtime.NudgeSubmitNotSubmitted, nil
 	}
-	if err := t.submitOwnedPaste(session, target, digest, id, look); err != nil {
+	if err := t.submitOwnedPaste(session, target, digest, id, true, look); err != nil {
 		return runtime.NudgeSubmitNotSubmitted, err
 	}
 	t.WakePaneIfDetached(session)
@@ -193,6 +347,9 @@ func (t *Tmux) retryRetainedPaste(session, target, message, id, draft, prefix st
 		return runtime.NudgeSubmitUnconfirmed, err
 	}
 	if after.drafted {
+		if before.turnRuns || after.turnRuns {
+			return runtime.NudgeSubmitNotSubmitted, errNudgeTurnRuns
+		}
 		return runtime.NudgeSubmitNotSubmitted, nil
 	}
 	if after.busy {
@@ -246,7 +403,7 @@ func (t *Tmux) observeOwnedPaste(target, digest, draft string, read func(string)
 		return paneSubmitObservation{}, fmt.Errorf("composer changed during owned paste recovery")
 	}
 	visible := strings.Split(runtime.RenderPeek(content).Output, "\n")
-	return paneSubmitObservation{busy: paneContainsBusyIndicator(visible), drafted: current.draft != ""}, nil
+	return paneSubmitObservation{busy: paneContainsBusyIndicator(visible), drafted: current.draft != "", turnRuns: paneShowsRunningTurn(visible)}, nil
 }
 
 // submitOwnedPaste sends the submit keys for an owned paste that is still in
@@ -259,8 +416,8 @@ func (t *Tmux) observeOwnedPaste(target, digest, draft string, read func(string)
 // immediately before each key (sendOwnedNudgeDraftSubmitSequence). A look that
 // finds a prompt, or cannot read the pane, returns its refusal and sends no
 // further key.
-func (t *Tmux) submitOwnedPaste(session, target, digest, id string, look func() error) error {
-	owner, known, err := t.nudgeDraftIdentity(session, target, digest)
+func (t *Tmux) submitOwnedPaste(session, target, digest, id string, claude bool, look func() error) error {
+	owner, known, err := t.nudgeDraftIdentity(session, target, digest, claude)
 	if err != nil {
 		return err
 	}
@@ -295,6 +452,18 @@ func (t *Tmux) recoverEarlierNudgePaste(session, target, draft, message, request
 	// Only a Claude pane binds a rendering it did not record; on any other
 	// pane an unrecorded shape is not this caller's to recover.
 	late := strings.HasSuffix(shape, ":")
+	var earlier []earlierPaste
+	together := false
+	if late && claude {
+		if earlier, err = t.earlierNudgePastes(context.Background(), target); err != nil {
+			return false, time.Time{}, fmt.Errorf("%w: %w", ErrNudgeDraftDeferred, err)
+		}
+		if at, all := showsOwnPastes(draft, stored, shape, earlier); all {
+			since, owned, together = at, true, true
+		}
+	}
+	// The line shows the current paste and none of the earlier ones on record.
+	alone := len(earlier) > 0 && !together
 	if !owned || (late && !claude) {
 		return false, time.Time{}, nil
 	}
@@ -309,7 +478,7 @@ func (t *Tmux) recoverEarlierNudgePaste(session, target, draft, message, request
 	if strings.TrimSpace(attached) != "0" {
 		return false, time.Time{}, fmt.Errorf("%w: %w: earlier paste is not confirmed detached", ErrNudgeDraftDeferred, runtime.ErrNudgeDraftUnowned)
 	}
-	id, known, err := t.nudgeDraftIdentity(session, target, digest)
+	id, known, err := t.nudgeDraftIdentity(session, target, digest, claude)
 	if err != nil {
 		return false, time.Time{}, fmt.Errorf("%w: %w", ErrNudgeDraftDeferred, err)
 	}
@@ -318,7 +487,11 @@ func (t *Tmux) recoverEarlierNudgePaste(session, target, draft, message, request
 	}
 	if late {
 		// The initial composer read preceded the mark reads. Confirm that
-		// rendering under the detached ownership guard before binding it.
+		// rendering under the detached ownership guard before binding it. An
+		// earlier paste shows first: give the current one time to follow it.
+		if alone {
+			time.Sleep(earlierPasteGrace)
+		}
 		lines, err := t.captureOwnedNudgeDraftInput(target, digest, true)
 		if err != nil {
 			return false, time.Time{}, fmt.Errorf("%w: observing late paste: %w", ErrNudgeDraftDeferred, err)
@@ -326,8 +499,8 @@ func (t *Tmux) recoverEarlierNudgePaste(session, target, draft, message, request
 		if current := read(strings.Join(lines, "\n")); !current.observed || current.draft != draft {
 			return false, time.Time{}, fmt.Errorf("%w: %w: late paste rendering changed", ErrNudgeDraftDeferred, runtime.ErrNudgeDraftUnmatched)
 		}
-		observed := observedNudgeShape(strings.Split(shape, ":"), draft, strings.Contains(draft, "[Pasted text #"))
-		if err := t.saveNudgeDraftShape(context.Background(), target, shape, stored, observed); err != nil {
+		observed := observedNudgeShape(strings.Split(shape, ":"), draft, showsCollapsedPaste(draft))
+		if err := t.saveNudgeDraftShape(context.Background(), target, shape, stored, observed, alone); err != nil {
 			return false, time.Time{}, fmt.Errorf("%w: recording late paste rendering: %w", ErrNudgeDraftDeferred, err)
 		}
 	}
@@ -377,7 +550,7 @@ func (t *Tmux) recoverEarlierNudgePaste(session, target, draft, message, request
 		return obs, err
 	}
 	send := func() error {
-		observeErr = t.submitOwnedPaste(session, target, digest, id, look)
+		observeErr = t.submitOwnedPaste(session, target, digest, id, claude, look)
 		return observeErr
 	}
 	outcome := recoverStagedDraft(send, func() { t.WakePaneIfDetached(session) }, observe, time.Sleep)
@@ -399,6 +572,11 @@ func (t *Tmux) recoverEarlierNudgePaste(session, target, draft, message, request
 		}
 	}
 	log.Printf("nudge: own paste held since %s submitted target=%q", since.UTC().Format(time.RFC3339Nano), target)
+	if claude {
+		if err := t.settleEarlierPastes(target); err != nil {
+			return false, since, fmt.Errorf("%w: %w", ErrNudgeDraftDeferred, err)
+		}
+	}
 	if err := t.clearNudgeDraftProvenance(target, digest); err != nil {
 		return false, since, fmt.Errorf("%w: clearing recovered paste: %w", ErrNudgeDraftDeferred, err)
 	}

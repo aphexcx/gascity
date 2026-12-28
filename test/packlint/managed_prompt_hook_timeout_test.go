@@ -22,12 +22,14 @@ import (
 	"time"
 )
 
-// managedHookWrapperWaitDelay mirrors cmd.WaitDelay in cmd/gc/cmd_hook.go: after
-// the wrapper's deadline fires it can take up to this long to SIGKILL the child
-// process group and drain its pipes before returning the fail-open exit code.
+// managedHookWrapperWaitDelay mirrors cmd.WaitDelay of the wrapped command, which is
+// set in cmd/gc/cmd_hook.go and lengthened by hookStopGrace in
+// cmd/gc/provider_op_process_unix.go: after the wrapper's deadline fires it can
+// take up to this long to ask the child to stop, to SIGKILL its process group and
+// to drain its pipes before returning the fail-open exit code.
 // A provider timeout must clear the wrapper timeout by at least this margin or
 // the provider can abandon the hook before the fail-open code is returned.
-const managedHookWrapperWaitDelay = 2 * time.Second
+const managedHookWrapperWaitDelay = 5 * time.Second
 
 // managedWrapperMarker identifies a `gc hook run` wrapper command body within a
 // shipped hook config string. It omits the gc invocation token deliberately:

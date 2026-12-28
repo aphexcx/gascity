@@ -321,9 +321,9 @@ func runPackCommandProcessWithEnv(t *testing.T, cityPath, scenario string, extra
 //
 //   - the tmux guard (cmd/gc/tmux_leak_guard_test.go: sweepStaleTmuxTestServers,
 //     writeTmuxLeakReport, and tmuxLeakGuardedTestingM.runWith's teardown report)
-//   - the dolt guard (cmd/gc/path_helpers_test.go: sweepStaleCmdGCTestDoltProcesses,
-//     reapDoltProcessesUnderRoot, sweepOrphanDoltStoreDirs, writeDoltLeakReport,
-//     and doltLeakGuardedTestingM's teardown scan)
+//   - the dolt guard (cmd/gc/path_helpers_test.go: reportStaleCmdGCTestDoltProcesses,
+//     reportDoltProcessesUnderRoots, sweepOrphanDoltStoreDirs, writeDoltLeakReport,
+//     reapRecordedDoltTestProcesses, and doltLeakGuardedTestingM's teardown scan)
 //
 // TestMain wraps m in both (newDoltLeakGuardedTestingM inside,
 // newTmuxLeakGuardedTestingM outside) and re-runs in every re-exec'd

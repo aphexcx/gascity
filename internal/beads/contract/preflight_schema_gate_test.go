@@ -113,6 +113,23 @@ func TestPreflightBDSeriesFallsBackToPinnedLibraryVersion(t *testing.T) {
 	assertCheckState(t, result, PreflightCheckBDSeries, PreflightCheckWarn)
 }
 
+// rules_go records the version of a go.mod replacement as if it were the beads
+// module's own, with no word that a replace supplied it. Such a pseudo-version
+// names a commit of the fork, not a release series: judged by its numbers, every
+// bd is a newer series and no scope opens natively.
+func TestPreflightBDSeriesFallsBackToPinnedWhenBuildInfoNamesAnUntaggedCommit(t *testing.T) {
+	checker := schemaGateChecker("bd version 1.4.0", cursorsAt(66, 26))
+	checker.BeadsLibraryVersion = "v0.59.1-0.20261219144507-4b7a02d019de"
+	checker.PinnedBeadsLibraryVersion = "v1.4.0"
+	if got := checker.CheckBDSeries(); got.State != PreflightCheckPass {
+		t.Fatalf("bd of the pinned series: %s (%s), want pass", got.State, got.Summary)
+	}
+	checker.BDVersion = func() (string, error) { return "bd version 1.5.0", nil }
+	if got := checker.CheckBDSeries(); got.State != PreflightCheckFail {
+		t.Fatalf("bd past the pinned series: %s (%s), want fail", got.State, got.Summary)
+	}
+}
+
 func TestPreflightBDSeriesNilReaderWarns(t *testing.T) {
 	checker := schemaGateChecker("", cursorsAt(66, 26))
 	checker.BDVersion = nil

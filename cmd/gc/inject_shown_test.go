@@ -590,11 +590,16 @@ func TestInjectShownContextLossResendsWholeBlock(t *testing.T) {
 	})
 }
 
-// TestInjectShownTimeoutChildHelper is invoked as a child subprocess by
-// TestInjectShownTimeoutChildKilledResendsBlock via cmdHookRun. It runs the
-// real mail check inject path (printing the block and saving the pending
-// record), writes a readiness marker, and blocks until killed by cmdHookRun's
-// timeout.
+// inheritedHookOutputEnd is the end text that gc hook run gave this process.
+// TestMain clears it with every other GC_ variable, so it is read before.
+var inheritedHookOutputEnd = os.Getenv(hookOutputEndEnv)
+
+// TestInjectShownTimeoutChildHelper is invoked as a child subprocess by the
+// TestInjectShownTimeoutChildKilled tests via cmdHookRun. It runs the real mail
+// check inject path (printing the block and saving the pending record), writes a
+// readiness marker, and blocks until killed by cmdHookRun's timeout. A real mail
+// check prints the end text after its block. This child does so only when
+// INJECT_SHOWN_TEST_KEEP_OUTPUT_END is set.
 func TestInjectShownTimeoutChildHelper(t *testing.T) {
 	marker := os.Getenv("INJECT_SHOWN_TEST_TIMEOUT_MARKER")
 	if marker == "" {
@@ -609,6 +614,9 @@ func TestInjectShownTimeoutChildHelper(t *testing.T) {
 	t.Setenv("GC_SESSION_NAME", "worker-session")
 	t.Setenv("GC_SESSION_ID", sessID)
 	t.Setenv("GC_PROVIDER", "claude")
+	if os.Getenv("INJECT_SHOWN_TEST_KEEP_OUTPUT_END") != "" {
+		t.Setenv(hookOutputEndEnv, inheritedHookOutputEnd)
+	}
 
 	store, err := openCityStoreAt(city)
 	if err != nil {
@@ -695,13 +703,10 @@ func (c *markerTimeoutContext) Err() error {
 	return c.err
 }
 
-// TestInjectShownTimeoutChildKilledResendsBlock proves that when gc hook run
-// kills a child after it printed the mail block (and recorded it pending), the
-// discarded block is never confirmed and the next run sends it again.
-func TestInjectShownTimeoutChildKilledResendsBlock(t *testing.T) {
-	f := seedInjectShownCity(t, "new", "claude")
-	m1 := f.sendMail(t, "alice", "s1", "important message")
-
+// runKilledMailCheck runs the helper child under gc hook run, which kills it
+// once it has printed its block, and returns what gc hook run printed.
+func runKilledMailCheck(t *testing.T, f *injectShownFixture) string {
+	t.Helper()
 	marker := filepath.Join(f.city, "child-printed.marker")
 	t.Setenv("INJECT_SHOWN_TEST_TIMEOUT_MARKER", marker)
 	t.Setenv("INJECT_SHOWN_TEST_CITY", f.city)
@@ -739,15 +744,26 @@ func TestInjectShownTimeoutChildKilledResendsBlock(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("cmdHookRun = %d, want fail-open 0; stderr=%s", code, hookErr.String())
 	}
-	if hookOut.Len() != 0 {
-		t.Fatalf("cmdHookRun leaked stdout on timeout: %q", hookOut.String())
-	}
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatalf("child did not finish printing before timeout kill: %v; stderr=%s", err, hookErr.String())
 	}
+	t.Setenv("INJECT_SHOWN_TEST_TIMEOUT_MARKER", "")
+	return hookOut.String()
+}
+
+// TestInjectShownTimeoutChildKilledBeforeTheEndResendsBlock proves that when gc
+// hook run kills a child whose output it cannot know to be complete, the
+// discarded block is never confirmed and the next run sends it again.
+func TestInjectShownTimeoutChildKilledBeforeTheEndResendsBlock(t *testing.T) {
+	f := seedInjectShownCity(t, "new", "claude")
+	m1 := f.sendMail(t, "alice", "s1", "important message")
+
+	out := runKilledMailCheck(t, f)
+	if want := hookTimeoutLine("-test.run=^TestInjectShownTimeoutChildHelper$", "30s"); out != want {
+		t.Fatalf("cmdHookRun stdout on timeout = %q, want only %q", out, want)
+	}
 
 	// Next run: transcript has no tag from the killed child, so the block is sent again.
-	t.Setenv("INJECT_SHOWN_TEST_TIMEOUT_MARKER", "")
 	next := f.runMailCheck(t, "", "conv-timeout", f.transcriptPath)
 	if !strings.Contains(next, "- "+m1.ID+" ") {
 		t.Fatalf("next run after timeout did not resend mail %s:\n%s", m1.ID, next)
@@ -759,6 +775,25 @@ func TestInjectShownTimeoutChildKilledResendsBlock(t *testing.T) {
 	appendTranscriptHookAttachment(t, f.transcriptPath, next)
 	if after := f.runMailCheck(t, "", "conv-timeout", f.transcriptPath); !isInjectShownCountLine(after) {
 		t.Fatalf("expected only the unread-count line once resent block confirmed, got:\n%s", after)
+	}
+}
+
+// TestInjectShownTimeoutChildKilledAfterTheEndShowsBlockOnce is the case of the
+// real mail check, which prints the end text after its block: gc hook run shows
+// the block of the killed child, and the next run does not repeat it.
+func TestInjectShownTimeoutChildKilledAfterTheEndShowsBlockOnce(t *testing.T) {
+	f := seedInjectShownCity(t, "new", "claude")
+	m1 := f.sendMail(t, "alice", "s1", "important message")
+
+	t.Setenv("INJECT_SHOWN_TEST_KEEP_OUTPUT_END", "1")
+	out := runKilledMailCheck(t, f)
+	if !strings.Contains(out, "- "+m1.ID+" ") || extractTrailingHookTag(out) == "" || strings.Contains(out, "ran out of time") {
+		t.Fatalf("cmdHookRun stdout = %q, want the whole block of mail %s and no time-out line", out, m1.ID)
+	}
+
+	appendTranscriptHookAttachment(t, f.transcriptPath, out)
+	if next := f.runMailCheck(t, "", "conv-timeout", f.transcriptPath); !isInjectShownCountLine(next) {
+		t.Fatalf("expected only the unread-count line after the shown block, got:\n%s", next)
 	}
 }
 

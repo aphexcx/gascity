@@ -33,6 +33,7 @@ const commentLedgerTimeout = 30 * time.Second
 type commentLedger struct {
 	cityPath string
 	cfg      *config.City
+	city     *ticketCity
 	env      map[string]string
 	store    *beads.BdStore
 	run      func(args ...string) ([]byte, error)
@@ -45,11 +46,11 @@ func newCommentLedger(cityPath string, cfg *config.City, target execStoreTarget,
 	if !commentNoticeConfirmEnabled(cfg) {
 		return nil
 	}
-	childEnv := hookClaimEnvMap(env, target.ScopeRoot, "")
-	childEnv["BD_JSON_ENVELOPE"] = "0"
+	env = withEnvValue(workQueryEnvForDir(env, target.ScopeRoot), "BD_JSON_ENVELOPE", "0")
 	if filepath.IsAbs(bdPath) {
-		childEnv["BD_BIN"] = bdPath
+		env = withEnvValue(env, "BD_BIN", bdPath)
 	}
+	childEnv := hookClaimEnvMap(env, target.ScopeRoot, "")
 	selectors := bdDatabaseSelectors(bdArgs)
 	runner := func(dir, name string, args ...string) ([]byte, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), commentLedgerTimeout)
@@ -59,8 +60,11 @@ func newCommentLedger(cityPath string, cfg *config.City, target execStoreTarget,
 	return &commentLedger{
 		cityPath: cityPath,
 		cfg:      cfg,
-		env:      childEnv,
-		store:    beads.NewBdStore(target.ScopeRoot, runner),
+		city: &ticketCity{cfg: cfg, otherLedger: func() (bool, error) {
+			return bdSelectorsNameAnotherLedger(cityPath, target, bdPath, selectors, env)
+		}},
+		env:   childEnv,
+		store: beads.NewBdStore(target.ScopeRoot, runner),
 		run: func(args ...string) ([]byte, error) {
 			return runner(target.ScopeRoot, "bd", args...)
 		},
@@ -399,13 +403,21 @@ func openCommentSessions(cityPath string, cfg *config.City) (cityStore beads.Sto
 // when no live session has it now. If two still answer to one name, the session
 // the claim recorded decides, else both count.
 func liveTicketHolders(front *sessionpkg.Store, ticket beads.Bead) ([]sessionpkg.Info, error) {
-	assignee := strings.TrimSpace(ticket.Assignee)
-	if assignee == "" {
+	if strings.TrimSpace(ticket.Assignee) == "" {
 		return nil, nil
 	}
 	sessions, err := front.List("", "")
 	if err != nil {
 		return nil, fmt.Errorf("listing the sessions: %w", err)
+	}
+	return ticketHoldersAmong(sessions, ticket), nil
+}
+
+// ticketHoldersAmong is liveTicketHolders over sessions already read.
+func ticketHoldersAmong(sessions []sessionpkg.Info, ticket beads.Bead) []sessionpkg.Info {
+	assignee := strings.TrimSpace(ticket.Assignee)
+	if assignee == "" {
+		return nil
 	}
 	var holders, former []sessionpkg.Info
 	for _, s := range sessions {
@@ -413,7 +425,7 @@ func liveTicketHolders(front *sessionpkg.Store, ticket beads.Bead) ([]sessionpkg
 			continue
 		}
 		if s.ID == assignee {
-			return []sessionpkg.Info{s}, nil
+			return []sessionpkg.Info{s}
 		}
 		if !slices.Contains(sessionpkg.AssigneeIdentities(s), assignee) {
 			continue
@@ -430,10 +442,10 @@ func liveTicketHolders(front *sessionpkg.Store, ticket beads.Bead) ([]sessionpkg
 	if len(holders) > 1 {
 		claimed := strings.TrimSpace(ticket.Metadata[beadmeta.SessionIDMetadataKey])
 		if i := holderIndex(holders, claimed); i >= 0 {
-			return holders[i : i+1], nil
+			return holders[i : i+1]
 		}
 	}
-	return holders, nil
+	return holders
 }
 
 // commentCaller is the session that runs this command. It opens the session
@@ -441,6 +453,7 @@ func liveTicketHolders(front *sessionpkg.Store, ticket beads.Bead) ([]sessionpkg
 type commentCaller struct {
 	cityPath string
 	cfg      *config.City
+	city     *ticketCity
 	id       string
 	front    *sessionpkg.Store
 	info     sessionpkg.Info
@@ -456,7 +469,8 @@ func (c *commentCaller) close() {
 
 // holds reports whether the caller holds the ticket. It is liveTicketHolders'
 // answer, except that a session running a command is live whatever its record
-// says.
+// says. The holder of another city's ticket is never the caller, whatever its
+// name.
 func (c *commentCaller) holds(ticket beads.Bead) (bool, error) {
 	assignee := strings.TrimSpace(ticket.Assignee)
 	if assignee == "" || assignee == c.id {
@@ -483,7 +497,15 @@ func (c *commentCaller) holds(ticket beads.Bead) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return len(holders) == 0 || holderIndex(holders, c.id) >= 0, nil
+	if len(holders) > 0 && holderIndex(holders, c.id) < 0 {
+		return false, nil
+	}
+	err = c.city.check(c.front, ticket, append(slices.Clip(holders), c.info)...)
+	var elsewhere *heldElsewhereError
+	if errors.As(err, &elsewhere) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func holderIndex(sessions []sessionpkg.Info, id string) int {

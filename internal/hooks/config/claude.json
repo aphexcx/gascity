@@ -11,7 +11,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "export PATH=\"$HOME/go/bin:$HOME/.local/bin:$PATH\" && GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart gc prime --hook --hook-format codex"
+            "command": "export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && { [ -x \"${GC_BIN:-}\" ] || unset GC_BIN; } && GC_MANAGED_SESSION_HOOK=1 GC_HOOK_EVENT_NAME=SessionStart \"${GC_BIN:-gc}\" prime --hook --hook-format codex"
           }
         ]
       },
@@ -20,7 +20,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && \"${GC_BIN:-gc}\" hook run --timeout 5s --timeout-exit-code 0 --optional-pack -- slack context-reset"
+            "command": "export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && { [ -x \"${GC_BIN:-}\" ] || unset GC_BIN; } && \"${GC_BIN:-gc}\" hook run --timeout 5s --timeout-exit-code 0 --optional-pack -- slack context-reset"
           }
         ]
       }
@@ -31,7 +31,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "export PATH=\"$HOME/go/bin:$HOME/.local/bin:$PATH\" && gc handoff --auto \"context cycle\""
+            "command": "export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && { [ -x \"${GC_BIN:-}\" ] || unset GC_BIN; } && \"${GC_BIN:-gc}\" handoff --auto \"context cycle\""
           }
         ]
       }
@@ -42,11 +42,47 @@
         "hooks": [
           {
             "type": "command",
-            "command": "export PATH=\"$HOME/go/bin:$HOME/.local/bin:$PATH\" && gc hook run --timeout 15s --timeout-exit-code 0 -- nudge drain --inject"
+            "command": "export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && { [ -x \"${GC_BIN:-}\" ] || unset GC_BIN; } && \"${GC_BIN:-gc}\" hook run --timeout 15s --timeout-exit-code 0 -- nudge drain --inject"
           },
           {
             "type": "command",
-            "command": "export PATH=\"$HOME/go/bin:$HOME/.local/bin:$PATH\" && gc hook run --timeout 15s --timeout-exit-code 0 -- mail check --inject"
+            "command": "export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && { [ -x \"${GC_BIN:-}\" ] || unset GC_BIN; } && \"${GC_BIN:-gc}\" hook run --timeout 15s --timeout-exit-code 0 -- mail check --inject"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && { [ -x \"${GC_BIN:-}\" ] || unset GC_BIN; } && if [ \"${GC_TOOL_CONTEXT:-}\" = 1 ]; then for f in \"${GC_CITY_PATH:-}/.gc/tool-context/${GC_SESSION_ID:-}@\"*.ready; do if [ -f \"$f\" ]; then exec \"${GC_BIN:-gc}\" nudge drain --tool-hook; fi; done; fi; exit 0",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && { [ -x \"${GC_BIN:-}\" ] || unset GC_BIN; } && if [ \"${GC_TOOL_CONTEXT:-}\" = 1 ]; then for f in \"${GC_CITY_PATH:-}/.gc/tool-context/${GC_SESSION_ID:-}@\"*.ready; do if [ -f \"$f\" ]; then exec \"${GC_BIN:-gc}\" nudge drain --tool-hook; fi; done; fi; exit 0",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && { [ -x \"${GC_BIN:-}\" ] || unset GC_BIN; } && if [ \"${GC_TOOL_CONTEXT:-}\" = 1 ]; then for f in \"${GC_CITY_PATH:-}/.gc/tool-context/${GC_SESSION_ID:-}@\"*.ready; do if [ -f \"$f\" ]; then exec \"${GC_BIN:-gc}\" nudge drain --tool-hook; fi; done; fi; exit 0",
+            "timeout": 15
           }
         ]
       }

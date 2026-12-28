@@ -23,6 +23,7 @@ import (
 	"github.com/gastownhall/gascity/internal/citylayout"
 	runtimepkg "github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/runtime/proctable"
+	"github.com/gastownhall/gascity/internal/testutil"
 )
 
 // testSocketName is the dedicated tmux socket used by this integration test
@@ -2644,6 +2645,116 @@ func TestNudgeSessionSkipsEscapeForCodex(t *testing.T) {
 		t.Fatalf("CapturePaneAll: %v", err)
 	}
 	assertCodexEscapeIsPartOfTheSubmitSequence(t, out)
+
+	checkCodexRunningTurnGetsNoEscape(t)
+}
+
+// checkCodexRunningTurnGetsNoEscape counts the keys a real tmux hands to a
+// codex-shaped TUI, on both delivery roads: a pane with a running turn gets
+// Enter alone, an idle one Escape and Enter. An idle one is also what a relaunch
+// leaves that kills codex in the middle of a turn.
+func checkCodexRunningTurnGetsNoEscape(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 required for the fake TUI")
+	}
+	script, err := filepath.Abs(filepath.Join("testdata", "nudge_faketui_codex.py"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		name, turn string
+		relaunch   bool
+	}{
+		{name: "idle"},
+		{name: "turn in the status row", turn: "row"},
+		{name: "turn in the title", turn: "title"},
+		{name: "relaunched during a turn", turn: "title", relaunch: true},
+	} {
+		for _, road := range []string{"NudgeSession", "NudgePane"} {
+			t.Run(tt.name+"/"+road, func(t *testing.T) {
+				const session = "codex-turn"
+				cfg := DefaultConfig()
+				cfg.SocketName = privateSocketName("ct")
+				tm := NewTmuxWithConfig(cfg)
+				t.Cleanup(func() { _ = tm.KillServer() })
+				logPath := filepath.Join(t.TempDir(), "tui.log")
+				poll := time.NewTicker(50 * time.Millisecond)
+				defer poll.Stop()
+				await := func(what string, seen func() bool) {
+					t.Helper()
+					deadline := time.After(testutil.ExecRaceTimeout)
+					for !seen() {
+						select {
+						case <-poll.C:
+						case <-deadline:
+							pane, err := tm.CapturePane(session, 40)
+							raw, _ := os.ReadFile(logPath)
+							t.Fatalf("never seen: %s\npane (%v):\n%s\nkeys:\n%s", what, err, pane, raw)
+						}
+					}
+				}
+				command := func(turn string) string {
+					return fmt.Sprintf("python3 %s %s 0 0 60 %s", shellQuote(script), shellQuote(logPath), turn)
+				}
+				// started reports whether the n-th TUI has logged its start and drawn
+				// a frame. It does the two in no fixed order.
+				started := func(n int) func() bool {
+					return func() bool {
+						raw, _ := os.ReadFile(logPath)
+						out, err := tm.CapturePane(session, 40)
+						return err == nil && strings.Contains(out, "gpt-5.5 low") && strings.Count(string(raw), "TUI-START") == n
+					}
+				}
+				if err := tm.NewSessionWithCommandAndEnv(session, os.TempDir(), command(tt.turn), map[string]string{"GC_PROVIDER": "codex"}); err != nil {
+					t.Fatalf("NewSessionWithCommandAndEnv: %v", err)
+				}
+				await("the TUI's first frame", started(1))
+				if tt.turn != "" {
+					await("the spinner in the title", func() bool {
+						spins, err := tm.paneTitleSpins(session)
+						return err == nil && spins
+					})
+				}
+				if tt.relaunch {
+					if err := tm.ClearHistory(session); err != nil {
+						t.Fatal(err)
+					}
+					if err := tm.RespawnPane(session, command("")); err != nil {
+						t.Fatalf("RespawnPane: %v", err)
+					}
+					await("the relaunched TUI's first frame", started(2))
+				}
+
+				target, nudge := session, tm.NudgeSession
+				if road == "NudgePane" {
+					nudge = tm.NudgePane
+					if target, err = tm.GetPaneID(session); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := nudge(target, "one more thing"); err != nil {
+					t.Fatalf("%s: %v", road, err)
+				}
+				var raw []byte
+				count := func(event string) int { return strings.Count(string(raw), "\t"+event+"\t") }
+				await("the submitted message", func() bool {
+					raw, _ = os.ReadFile(logPath)
+					return count("SUBMIT") > 0
+				})
+				if count("SUBMIT") != 1 {
+					t.Fatalf("submits = %d, want 1:\n%s", count("SUBMIT"), raw)
+				}
+				if tt.turn == "" || tt.relaunch {
+					// A re-send before the new turn shows may bring a second Escape.
+					if count("ESC") == 0 {
+						t.Fatalf("an idle codex got no Escape before Enter:\n%s", raw)
+					}
+				} else if count("ESC") != 0 || count("ABORTED") != 0 {
+					t.Fatalf("Escapes = %d, aborted turns = %d during a turn, want none:\n%s", count("ESC"), count("ABORTED"), raw)
+				}
+			})
+		}
+	}
 }
 
 func TestNudgeSessionSkipsEscapeForCodexWithoutProviderEnv(t *testing.T) {

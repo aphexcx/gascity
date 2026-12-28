@@ -788,7 +788,13 @@ func resolveInjectShownSessionContext(explicitCityPath, fallbackSessionKey strin
 	if !config.HookTextEnabled(cfg.AgentDefaults.HookText, os.Getenv(config.HookTextEnvVar)) {
 		return injectShownSessionContext{}, false
 	}
+	return resolveClaudeHookSession(cityPath, cfg, fallbackSessionKey)
+}
 
+// resolveClaudeHookSession describes the session this hook runs in, whatever
+// hook_text says. ok is false when its provider is not of the Claude family.
+// cfg may be nil, and the provider is then judged by its name alone.
+func resolveClaudeHookSession(cityPath string, cfg *config.City, fallbackSessionKey string) (injectShownSessionContext, bool) {
 	ctx := injectShownSessionContext{
 		cityPath:   cityPath,
 		cfg:        cfg,
@@ -803,8 +809,12 @@ func resolveInjectShownSessionContext(explicitCityPath, fallbackSessionKey strin
 		beadTemplate = strings.TrimSpace(seat.info.Template)
 	}
 
+	var providers map[string]config.ProviderSpec
+	if cfg != nil {
+		providers = cfg.Providers
+	}
 	ctx.provider = resolveInjectShownProvider(cfg, beadProvider, beadTemplate)
-	if config.BuiltinFamily(ctx.provider, cfg.Providers) != "claude" {
+	if config.BuiltinFamily(ctx.provider, providers) != "claude" {
 		return injectShownSessionContext{}, false
 	}
 	return ctx, true
@@ -841,26 +851,23 @@ func resolveInjectShownProvider(cfg *config.City, beadProvider, beadTemplate str
 	return ""
 }
 
-func defaultMailInjectMessages(messages []mail.Message) []mail.Message {
-	if len(messages) == 0 {
-		return nil
-	}
-	sorted := sortMailByPriority(messages)
-	if len(sorted) > mailInjectMaxMessages {
-		return sorted[:mailInjectMaxMessages]
-	}
-	return sorted
+// firstMailPreviews returns the messages a plain unread block previews.
+func firstMailPreviews(ordered []mail.Message) []mail.Message {
+	return ordered[:min(len(ordered), mailInjectMaxMessages)]
 }
 
 // prepareMailCheckInjection computes the stdout text, the exact previewed
 // messages to hand to archiveInjectedAutoHandoffMessages, and an optional
 // post-write callback for `gc mail check --inject`.
 func prepareMailCheckInjection(target resolvedMailTarget, hookFormat string, messages []mail.Message) (string, []mail.Message, func()) {
+	sorted := orderMailForPrompt(messages)
 	defaultReturn := func() (string, []mail.Message, func()) {
-		if len(messages) == 0 {
+		if len(sorted) == 0 {
 			return "", nil, nil
 		}
-		return formatInjectOutput(messages), defaultMailInjectMessages(messages), nil
+		// The block formatInjectOutput writes, over the order chosen above.
+		previews := firstMailPreviews(sorted)
+		return formatInjectMailBlock(len(sorted), previews, true, ""), previews, nil
 	}
 
 	// Claude Code UserPromptSubmit hooks use plain text (empty hookFormat).
@@ -890,7 +897,6 @@ func prepareMailCheckInjection(target resolvedMailTarget, hookFormat string, mes
 	contextLostCount, contextLostOK := readInjectContextLostCount(sctx.cityPath, sctx.sessionKey)
 	now := injectShownNow()
 
-	sorted := sortMailByPriority(messages)
 	unreadSet := make(map[string]bool, len(sorted))
 	unreadIDs := make([]string, 0, len(sorted))
 	for _, m := range sorted {
@@ -1010,10 +1016,7 @@ func preparePrimeUnreadMailInjection(cityPath string, hookContext primeHookConte
 	}
 
 	sorted := sortMailByPriority(messages)
-	previews := sorted
-	if len(previews) > mailInjectMaxMessages {
-		previews = previews[:mailInjectMaxMessages]
-	}
+	previews := firstMailPreviews(sorted)
 
 	tag, tagHash, ok := newInjectHookTag()
 	if !ok {

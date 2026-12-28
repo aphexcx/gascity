@@ -8,10 +8,13 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/clock"
+	"github.com/gastownhall/gascity/internal/nudgequeue"
 )
 
 const (
-	advancingNudgeStoreSetupOps = 1
+	// advancingNudgeStoreSetupOps is the new nudge's own bead and the one read of
+	// all the backlog's beads.
+	advancingNudgeStoreSetupOps = 2
 	// advancingNudgeStoreDeadItemOps is the store-op cost of repairing one dead
 	// backlog item during a maintenance sweep: FindIncludingTerminal (List) to
 	// check terminal state, then Terminalize (SetMetadataBatch + Close) to repair
@@ -164,13 +167,12 @@ func nudgeQueueBucketsByID(t *testing.T, cityPath string) map[string]string {
 	return buckets
 }
 
-// TestSlingNudgeEnqueueBudgetPreservesQueuedItems exercises all three
-// maintenance loops AND the supersede loop at once: a Dead backlog large
-// enough to guarantee the budget cuts in, plus Pending/InFlight items that
-// share the new item's supersession reference, so their "did the budget's
-// early exit correctly leave supersede candidates untouched" behavior is
-// asserted, not just inferred from pruneDeadQueuedNudges alone.
-func TestSlingNudgeEnqueueBudgetPreservesQueuedItems(t *testing.T) {
+// TestSlingNudgeEnqueueSupersedesWhateverIsDead exercises all three maintenance
+// loops and the supersede loop at once: a Dead backlog large enough to use up the
+// repair budget, plus Pending/InFlight items that share the new item's
+// supersession reference. They are superseded all the same, because the backlog
+// is repaired after the queue has been changed.
+func TestSlingNudgeEnqueueSupersedesWhateverIsDead(t *testing.T) {
 	const (
 		deadBacklog = 160
 		latency     = 40 * time.Millisecond
@@ -202,32 +204,36 @@ func TestSlingNudgeEnqueueBudgetPreservesQueuedItems(t *testing.T) {
 	}
 
 	processed := deadBacklogProcessed(deadBacklog, latency)
+	state, err := nudgequeue.LoadState(cityPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The repair begins anywhere, so it can come by the superseded nudges too.
+	// Those are fresh and stay in the queue when their records are closed.
+	for _, dead := range state.Dead {
+		if dead.ShadowSettled {
+			processed--
+		}
+	}
 	survivors := deadBacklog - processed
 	buckets := nudgeQueueBucketsByID(t, cityPath)
 	if got, want := len(buckets), survivors+4+1; got != want {
-		t.Fatalf("queued item count = %d, want %d (processed=%d survived=%d dead of %d, plus 4 preserved plus new); buckets=%v", got, want, processed, survivors, deadBacklog, buckets)
+		t.Fatalf("queued item count = %d, want %d (processed=%d survived=%d dead of %d, plus 4 superseded plus new); buckets=%v", got, want, processed, survivors, deadBacklog, buckets)
 	}
 	for i := 0; i < deadBacklog; i++ {
 		id := fmt.Sprintf("nudge-dead-preserve-%03d", i)
-		bucket, present := buckets[id]
-		if i < processed {
-			if present {
-				t.Fatalf("dead nudge %q (i=%d) still present as %q, want repaired-and-pruned; buckets=%v", id, i, bucket, buckets)
-			}
-			continue
-		}
-		if bucket != seededBuckets[id] {
+		if bucket, survived := buckets[id]; survived && bucket != seededBuckets[id] {
 			t.Fatalf("surviving dead nudge %q (i=%d) bucket = %q, want %q; buckets=%v", id, i, bucket, seededBuckets[id], buckets)
 		}
 	}
 	for i := 0; i < 2; i++ {
 		id := fmt.Sprintf("nudge-pending-preserve-%d", i)
-		if bucket := buckets[id]; bucket != "pending" {
-			t.Fatalf("%s bucket = %q, want pending because supersede budget was already exhausted", id, bucket)
+		if bucket := buckets[id]; bucket != "dead" {
+			t.Fatalf("%s bucket = %q, want dead: the new nudge supersedes it", id, bucket)
 		}
 		id = fmt.Sprintf("nudge-in-flight-preserve-%d", i)
-		if bucket := buckets[id]; bucket != "in-flight" {
-			t.Fatalf("%s bucket = %q, want in-flight because supersede budget was already exhausted", id, bucket)
+		if bucket := buckets[id]; bucket != "dead" {
+			t.Fatalf("%s bucket = %q, want dead: the new nudge supersedes it", id, bucket)
 		}
 	}
 	if bucket := buckets[item.ID]; bucket != "pending" {

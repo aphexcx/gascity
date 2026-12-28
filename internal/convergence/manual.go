@@ -8,6 +8,38 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 )
 
+// CheckApprove returns the error ApproveHandler refuses beadID with in its
+// present state, or nil if it would act. It only reads the store.
+func (h *Handler) CheckApprove(beadID string) error {
+	_, _, err := h.checkApprove(beadID)
+	return err
+}
+
+// checkApprove returns the metadata of a loop that can be approved. done
+// reports that it has been, which leaves nothing to do.
+func (h *Handler) checkApprove(beadID string) (meta map[string]string, done bool, err error) {
+	meta, err = h.Store.GetMetadata(beadID)
+	if err != nil {
+		return nil, false, fmt.Errorf("reading bead %q metadata: %w", beadID, err)
+	}
+
+	state := meta[FieldState]
+
+	// Idempotent: already terminated+approved is a no-op.
+	if state == StateTerminated && meta[FieldTerminalReason] == TerminalApproved {
+		return meta, true, nil
+	}
+
+	// Must be in waiting_manual state.
+	if state != StateWaitingManual {
+		return nil, false, fmt.Errorf(
+			"cannot approve bead %q: state is %q, expected %q",
+			beadID, state, StateWaitingManual,
+		)
+	}
+	return meta, false, nil
+}
+
 // ApproveHandler processes an operator's approval of a convergence loop
 // that is in the waiting_manual state. It terminates the loop with
 // terminal_reason=approved.
@@ -17,28 +49,17 @@ import (
 //
 // Write ordering contract: last_processed_wisp is written LAST (dedup marker).
 func (h *Handler) ApproveHandler(_ context.Context, beadID, username, _ string) (HandlerResult, error) {
-	meta, err := h.Store.GetMetadata(beadID)
+	meta, done, err := h.checkApprove(beadID)
 	if err != nil {
-		return HandlerResult{}, fmt.Errorf("reading bead %q metadata: %w", beadID, err)
+		return HandlerResult{}, err
 	}
-
-	state := meta[FieldState]
-	actor := "operator:" + username
-
-	// Idempotent: already terminated+approved is a no-op.
-	if state == StateTerminated && meta[FieldTerminalReason] == TerminalApproved {
+	if done {
 		return HandlerResult{
 			Action: ActionApproved,
 		}, nil
 	}
 
-	// Must be in waiting_manual state.
-	if state != StateWaitingManual {
-		return HandlerResult{}, fmt.Errorf(
-			"cannot approve bead %q: state is %q, expected %q",
-			beadID, state, StateWaitingManual,
-		)
-	}
+	actor := "operator:" + username
 
 	// Derive iteration count from children for event payload.
 	iterationCount, err := h.deriveIterationCount(beadID)
@@ -106,6 +127,57 @@ func (h *Handler) ApproveHandler(_ context.Context, beadID, username, _ string) 
 	}, nil
 }
 
+// CheckIterate returns the error IterateHandler refuses beadID with in its
+// present state, or nil if it would act. It only reads the store.
+func (h *Handler) CheckIterate(beadID string) error {
+	meta, iterationCount, err := h.checkIterate(beadID)
+	if err != nil {
+		return err
+	}
+	pourErr := h.Store.CheckPour(meta[FieldFormula], ExtractVars(meta), meta[FieldEvaluatePrompt])
+	if pourErr == nil {
+		return nil
+	}
+	// A wisp that is there already is taken up without its formula.
+	if _, poured, err := h.Store.FindByIdempotencyKey(IdempotencyKey(beadID, iterationCount+1)); err == nil && poured {
+		return nil
+	}
+	return fmt.Errorf("pouring next wisp for bead %q: %w", beadID, pourErr)
+}
+
+// checkIterate returns the metadata of a loop that can iterate once more, and
+// how many iterations it has had.
+func (h *Handler) checkIterate(beadID string) (meta map[string]string, iterationCount int, err error) {
+	meta, err = h.Store.GetMetadata(beadID)
+	if err != nil {
+		return nil, 0, fmt.Errorf("reading bead %q metadata: %w", beadID, err)
+	}
+
+	state := meta[FieldState]
+
+	// Must be in waiting_manual state.
+	if state != StateWaitingManual {
+		return nil, 0, fmt.Errorf(
+			"cannot iterate bead %q: state is %q, expected %q",
+			beadID, state, StateWaitingManual,
+		)
+	}
+
+	// Check iteration < max_iterations.
+	iterationCount, err = h.deriveIterationCount(beadID)
+	if err != nil {
+		return nil, 0, fmt.Errorf("deriving iteration count for bead %q: %w", beadID, err)
+	}
+	maxIterations, _ := DecodeInt(meta[FieldMaxIterations])
+	if iterationCount >= maxIterations {
+		return nil, 0, fmt.Errorf(
+			"cannot iterate bead %q: at max iterations (%d/%d)",
+			beadID, iterationCount, maxIterations,
+		)
+	}
+	return meta, iterationCount, nil
+}
+
 // IterateHandler processes an operator's request to continue iterating a
 // convergence loop that is in the waiting_manual state. It pours a new
 // wisp and transitions the loop back to active state.
@@ -114,32 +186,9 @@ func (h *Handler) ApproveHandler(_ context.Context, beadID, username, _ string) 
 // the new wisp hasn't been processed yet — it will be written when the
 // new wisp closes.
 func (h *Handler) IterateHandler(_ context.Context, beadID, username, _ string) (HandlerResult, error) {
-	meta, err := h.Store.GetMetadata(beadID)
+	meta, iterationCount, err := h.checkIterate(beadID)
 	if err != nil {
-		return HandlerResult{}, fmt.Errorf("reading bead %q metadata: %w", beadID, err)
-	}
-
-	state := meta[FieldState]
-
-	// Must be in waiting_manual state.
-	if state != StateWaitingManual {
-		return HandlerResult{}, fmt.Errorf(
-			"cannot iterate bead %q: state is %q, expected %q",
-			beadID, state, StateWaitingManual,
-		)
-	}
-
-	// Check iteration < max_iterations.
-	iterationCount, err := h.deriveIterationCount(beadID)
-	if err != nil {
-		return HandlerResult{}, fmt.Errorf("deriving iteration count for bead %q: %w", beadID, err)
-	}
-	maxIterations, _ := DecodeInt(meta[FieldMaxIterations])
-	if iterationCount >= maxIterations {
-		return HandlerResult{}, fmt.Errorf(
-			"cannot iterate bead %q: at max iterations (%d/%d)",
-			beadID, iterationCount, maxIterations,
-		)
+		return HandlerResult{}, err
 	}
 
 	actor := "operator:" + username
@@ -208,6 +257,38 @@ func (h *Handler) IterateHandler(_ context.Context, beadID, username, _ string) 
 	}, nil
 }
 
+// CheckStop returns the error StopHandler refuses beadID with in its present
+// state, or nil if it would act. It only reads the store.
+func (h *Handler) CheckStop(beadID string) error {
+	_, _, err := h.checkStop(beadID)
+	return err
+}
+
+// checkStop returns the metadata of a loop that can be stopped. done reports
+// that it has been, which leaves nothing to do.
+func (h *Handler) checkStop(beadID string) (meta map[string]string, done bool, err error) {
+	meta, err = h.Store.GetMetadata(beadID)
+	if err != nil {
+		return nil, false, fmt.Errorf("reading bead %q metadata: %w", beadID, err)
+	}
+
+	state := meta[FieldState]
+
+	// Idempotent: already terminated+stopped is a no-op.
+	if state == StateTerminated && meta[FieldTerminalReason] == TerminalStopped {
+		return meta, true, nil
+	}
+
+	// Must be active, waiting_manual, or waiting_trigger.
+	if state != StateActive && state != StateWaitingManual && state != StateWaitingTrigger {
+		return nil, false, fmt.Errorf(
+			"cannot stop bead %q: state is %q, expected %q, %q, or %q",
+			beadID, state, StateActive, StateWaitingManual, StateWaitingTrigger,
+		)
+	}
+	return meta, false, nil
+}
+
 // StopHandler processes an operator's request to stop a convergence loop.
 // The loop can be in active or waiting_manual state. It terminates the loop
 // with terminal_reason=stopped.
@@ -231,29 +312,18 @@ func (h *Handler) IterateHandler(_ context.Context, beadID, username, _ string) 
 //
 // Write ordering contract: last_processed_wisp is written LAST (dedup marker).
 func (h *Handler) StopHandler(ctx context.Context, beadID, username, _ string) (HandlerResult, error) {
-	meta, err := h.Store.GetMetadata(beadID)
+	meta, done, err := h.checkStop(beadID)
 	if err != nil {
-		return HandlerResult{}, fmt.Errorf("reading bead %q metadata: %w", beadID, err)
+		return HandlerResult{}, err
 	}
-
-	state := meta[FieldState]
-	actor := "operator:" + username
-
-	// Idempotent: already terminated+stopped is a no-op.
-	if state == StateTerminated && meta[FieldTerminalReason] == TerminalStopped {
+	if done {
 		return HandlerResult{
 			Action: ActionStopped,
 		}, nil
 	}
 
-	// Must be active, waiting_manual, or waiting_trigger.
-	if state != StateActive && state != StateWaitingManual && state != StateWaitingTrigger {
-		return HandlerResult{}, fmt.Errorf(
-			"cannot stop bead %q: state is %q, expected %q, %q, or %q",
-			beadID, state, StateActive, StateWaitingManual, StateWaitingTrigger,
-		)
-	}
-
+	state := meta[FieldState]
+	actor := "operator:" + username
 	activeWisp := meta[FieldActiveWisp]
 	lastProcessedWisp := meta[FieldLastProcessedWisp]
 	forceClosedWisp := false

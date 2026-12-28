@@ -1524,8 +1524,9 @@ Inspect routed ticket claim state and run the dispatch confirmation health check
 Use "gc dispatch status" to read the health file freshness and explain every
 open routed ticket that is not currently claimed by a live session.
 
-Use "gc dispatch tick" to refresh .gc/dispatch/never-silent-health.json when
-[dispatch] confirm = "on" is enabled in city.toml.
+Use "gc dispatch tick" to follow up notified mail and refresh
+.gc/dispatch/never-silent-health.json when [dispatch] confirm = "on" is enabled
+in city.toml.
 
 ```
 gc dispatch
@@ -1534,7 +1535,7 @@ gc dispatch
 | Subcommand | Description |
 |------------|-------------|
 | [gc dispatch status](#gc-dispatch-status) | Show dispatch check health and explain unclaimed routed tickets |
-| [gc dispatch tick](#gc-dispatch-tick) | Write the dispatch confirmation health file |
+| [gc dispatch tick](#gc-dispatch-tick) | Follow up notified mail and write the dispatch health file |
 
 ## gc dispatch status
 
@@ -1548,9 +1549,22 @@ gc dispatch status
 
 ## gc dispatch tick
 
-Run one read-only dispatch confirmation check and atomically write
-.gc/dispatch/never-silent-health.json. When [dispatch] confirm is not "on",
-tick exits 0 without writing any file.
+Run one dispatch confirmation check. It writes to the city's mail and sessions:
+
+- Notified mail whose reader has ended before acknowledging it: forwards it to
+  the live session that holds the reader's ticket now, or else returns it to its
+  sender ([session] park_alert_to when the sender has ended too), archives the
+  original, and asks for a turn of whoever gets it.
+- Notified mail a live Claude session has not acknowledged after two minutes:
+  pastes one reminder into the session's prompt while it is idle.
+- Ticket comments whose notice could not be sent before: mails the notice to the
+  session that holds the ticket.
+
+It also atomically writes .gc/dispatch/never-silent-health.json, which lists the
+routed tickets and notified mail that are queued or overdue.
+
+When [dispatch] confirm is not "on", tick exits 0, sends nothing and writes no
+file. Use "gc dispatch status" for a check that only reads.
 
 ```
 gc dispatch tick
@@ -2673,6 +2687,10 @@ For large advisory backlogs, use --to or --all-recipients with
 --subject-prefix, --subject-contains, or --from to archive a bounded matching
 slice without enumerating IDs by hand.
 
+Use --dedup &lt;key&gt; to retire what gc mail send --dedup &lt;key&gt; sent, once the
+condition it reports is over. The key alone selects it and no other mail is
+read. Add --include-read to take a copy the recipient has read as well.
+
 ```
 gc mail archive <id>... [flags]
 ```
@@ -2680,6 +2698,7 @@ gc mail archive <id>... [flags]
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `--all-recipients` | bool |  | archive matching messages across all recipients |
+| `--dedup` | string |  | archive matching unread messages sent under this dedup key (provider permitting) |
 | `--dry-run` | bool |  | list matching messages without archiving them |
 | `--empty-body` | bool |  | only archive matching messages whose body is empty |
 | `--from` | string |  | archive matching unread messages from this exact sender |
@@ -2930,7 +2949,9 @@ EOF
 Send a message to a session alias or human.
 
 Creates a message bead addressed to the recipient. The sender defaults
-to $GC_SESSION_ID, $GC_ALIAS, $GC_AGENT, or "human". Use --notify to request
+to $GC_SESSION_ID, $GC_ALIAS, $GC_AGENT, or "human". Mail that an exec order's
+script sends is from order:&lt;name&gt;, which has no mailbox to answer to; a
+mail_wake_from list names it with human. Use --notify to request
 a recipient turn after sending. In a managed city, it can request a wake for
 a non-running recipient. Unread mail alone does not request a wake.
 A recipient can use mail_wake_from to request a reminder for listed local senders.
@@ -5096,7 +5117,9 @@ A routed bead no worker will claim (blocked by another bead, open with a
 shipped gc.work_outcome, assigned to somebody the target does not serve, or
 routed to a lane whose starts keep failing) prints NOT CLAIMABLE with the
 cause and exits 4. --reassign releases the bead before routing it: it clears
-the assignee, a park, and the record an ended run left on it.
+the assignee, a park, and the record an ended run left on it. The old assignee
+and the old values of that record stay in gc.reassign_log on the bead. It
+refuses a bead in progress, which its holder has to release first.
 
 Examples:
   gc sling my-rig/worker BL-42              # route existing bead
@@ -5122,7 +5145,7 @@ gc sling [target] <bead-or-formula-or-text> [flags]
 | `--nudge` | bool |  | nudge target after routing |
 | `--on` | string |  | attach wisp from formula to bead before routing |
 | `--owned` | bool |  | mark auto-convoy as owned (skip auto-close) |
-| `--reassign` | bool |  | clear any existing human assignee before routing (for human→pool handoff) |
+| `--reassign` | bool |  | release the bead before routing: clear its assignee, a park, and an ended run's record; the old assignee and the record's old values stay in gc.reassign_log |
 | `--scope-kind` | string |  | logical workflow scope kind for formulas v2 launches |
 | `--scope-ref` | string |  | logical workflow scope ref for formulas v2 launches |
 | `--stdin` | bool |  | read bead text from stdin (first line = title, rest = description) |

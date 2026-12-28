@@ -3,6 +3,7 @@ package workspacesvc
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"time"
 
@@ -44,6 +45,12 @@ type RuntimeContext interface {
 	SessionProvider() runtime.Provider
 	BeadStore(rig string) beads.Store
 	Poke()
+	// RaiseAlarm passes the alarm on to someone who can act on it. It is called
+	// once for each time that a service is out, and again only after an error.
+	RaiseAlarm(alarm Alarm) error
+	// LogWriter is where the manager writes its log. Nil means the process's
+	// standard logger.
+	LogWriter() io.Writer
 }
 
 // Instance is one runtime service implementation.

@@ -1,10 +1,14 @@
 package beads
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
+
+	beadslib "github.com/steveyegge/beads"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 )
@@ -288,4 +292,83 @@ func ReopenedWorkRecordReset(prior Bead) map[string]string {
 		beadmeta.WorkOutcomeMetadataKey: "",
 		beadmeta.WorkCommitMetadataKey:  "",
 	}
+}
+
+// ReadBlockedVerdict returns items with the store's own verdict on their blocking
+// dependencies in IsBlocked, for the items whose row does not carry one. That is
+// bd's is_blocked: a gate the store has opened and a pinned blocker do not count,
+// a held parent does. No other mark of a bead is part of it, so it also answers for
+// one that Ready leaves out because it is shipped or deferred.
+//
+// IsBlocked stays nil where there is no verdict beside the state of the blockers
+// themselves: in file, memory and DoltLite stores, behind a wrapper that declares no
+// inner store, and for a bead that bd has pinned, whose is_blocked it never sets. It
+// only reads. On an error the items come back as they were.
+func ReadBlockedVerdict(store Store, items []Bead) ([]Bead, error) {
+	store = followConditionalWritesResolveTarget(store)
+	if cache, ok := store.(*CachingStore); ok {
+		store = followConditionalWritesResolveTarget(cache.Backing())
+	}
+	reader, ok := store.(readyProjectionEnrichmentStore)
+	if !ok {
+		return items, nil
+	}
+	judged, err := reader.enrichReadyProjectionForCache(items)
+	if err != nil {
+		return items, err
+	}
+	if lister, ok := store.(pinnedBeadLister); ok && slices.ContainsFunc(judged, func(b Bead) bool { return b.IsBlocked != nil && !*b.IsBlocked }) {
+		pinned, err := lister.pinnedBeadIDs()
+		if err != nil {
+			return items, fmt.Errorf("listing the pinned beads: %w", err)
+		}
+		for i := range judged {
+			if pinned[judged[i].ID] {
+				judged[i].IsBlocked = items[i].IsBlocked
+			}
+		}
+	}
+	return judged, nil
+}
+
+// pinnedBeadLister is a store whose beads can have bd's status pinned, which a Bead
+// shows as open.
+type pinnedBeadLister interface {
+	pinnedBeadIDs() (map[string]bool, error)
+}
+
+var (
+	_ pinnedBeadLister = (*NativeDoltStore)(nil)
+	_ pinnedBeadLister = (*BdStore)(nil)
+)
+
+const bdStatusPinned = "pinned"
+
+func (s *NativeDoltStore) pinnedBeadIDs() (map[string]bool, error) {
+	pinned := make(map[string]bool)
+	err := s.withReadRetry(context.Background(), "pinned", func(ctx context.Context, storage beadslib.Storage) error {
+		status := beadslib.Status(bdStatusPinned)
+		issues, err := storage.SearchIssues(ctx, "", beadslib.IssueFilter{Status: &status})
+		for _, issue := range issues {
+			pinned[issue.ID] = true
+		}
+		return err
+	})
+	return pinned, err
+}
+
+func (s *BdStore) pinnedBeadIDs() (map[string]bool, error) {
+	out, err := s.runBDTransientRead("list", "--json", "--all", "--include-infra", "--limit", "0", "--status="+bdStatusPinned)
+	if err != nil {
+		return nil, fmt.Errorf("bd list: %w", err)
+	}
+	issues, err := parseIssuesTolerant(extractJSON(out))
+	if err != nil {
+		return nil, fmt.Errorf("bd list: %w", err)
+	}
+	pinned := make(map[string]bool, len(issues))
+	for i := range issues {
+		pinned[issues[i].ID] = true
+	}
+	return pinned, nil
 }

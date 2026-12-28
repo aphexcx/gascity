@@ -353,7 +353,7 @@
             "type": "string"
           },
           "type": "array",
-          "description": "MailWakeFrom lists agents whose local mail requests a reminder. The\nreserved entry human includes local commands sent as human. Defaults to empty."
+          "description": "MailWakeFrom lists agents whose local mail requests a reminder. The\nreserved entry human includes local commands sent as human and mail that\nexec orders send as order:\u003cname\u003e. Defaults to empty."
         },
         "mail_wake_start": {
           "type": "boolean",
@@ -2989,7 +2989,7 @@
         },
         "park_alert_to": {
           "type": "string",
-          "description": "ParkAlertTo is the agent identity (as `gc mail send` addresses it, e.g.\n\"mayor\") that receives ONE mail each time the pool parks a routed work\nbead after max_start_failures consecutive failed starts. No default: when\nempty, or when the send fails, the bead is parked all the same and the\npark stamps gc.park_mail_failed on it plus one loud supervisor-log line.\nThe park never depends on the mail."
+          "description": "ParkAlertTo is the agent identity (as `gc mail send` addresses it, e.g.\n\"mayor\") that receives ONE mail each time the pool parks a routed work\nbead after max_start_failures consecutive failed starts. No default: when\nempty, or when the send fails, the bead is parked all the same and the\npark stamps gc.park_mail_failed on it plus one loud supervisor-log line.\nThe park never depends on the mail. The same identity receives one mail\nwhen a proxy_process service has not been ready for five minutes."
         },
         "nudge_ready_timeout": {
           "type": "string",
@@ -3023,7 +3023,7 @@
         },
         "nudge_unseen_paste_age": {
           "type": "string",
-          "description": "NudgeUnseenPasteAge bounds the hold on an empty composer after the\nterminal accepted a Claude paste that was never shown. Once the composer\nhas stayed empty that long with no client attached, the paste is treated\nas lost and delivery resumes. Defaults to \"5m\".",
+          "description": "NudgeUnseenPasteAge bounds the hold on an empty composer after the\nterminal accepted a Claude paste that was never shown. Once the composer\nhas stayed empty that long with no client attached, the paste is treated\nas lost and delivery resumes. A Claude Code that draws nothing meanwhile\nhas not read the paste yet and keeps the hold. Defaults to \"5m\".",
           "default": "5m"
         },
         "nudge_reservation_age": {
