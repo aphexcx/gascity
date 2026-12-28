@@ -396,6 +396,18 @@ func (s *Server) authorize(r *http.Request, body []byte) (string, string, reply)
 			return city, "publish", status(403)
 		}
 		return city, "publish", dbReply(s.store.publish(ctx, stmt, body, set.keys[city]))
+	case r.Method == "PUT" && route == "layouts" && r.URL.RawQuery == "":
+		rec, err := envelope.ParseLayoutRecord(body)
+		if err != nil {
+			return city, "publish-layouts", status(400)
+		}
+		if rec.Verify(city, set.keys[city]) != nil {
+			return city, "publish-layouts", status(403)
+		}
+		if !rec.Live(s.now()) {
+			return city, "publish-layouts", status(400)
+		}
+		return city, "publish-layouts", dbReply(s.store.publishLayouts(ctx, rec, body, set.keys[city]))
 	case r.Method == "GET" && route == "queue" && len(body) == 0:
 		result := s.heldRead(ctx, r.URL, city, set.keys[city])
 		// Distinguish a refused cursor from a legacy relay rejecting the
@@ -406,6 +418,8 @@ func (s *Server) authorize(r *http.Request, body []byte) (string, string, reply)
 		return city, "read", result
 	case r.Method == "GET" && strings.HasPrefix(route, "keys/") && len(body) == 0 && r.URL.RawQuery == "":
 		return city, "key", s.key(ctx, set, city, strings.TrimPrefix(route, "keys/"))
+	case r.Method == "GET" && strings.HasPrefix(route, "layouts/") && len(body) == 0 && r.URL.RawQuery == "":
+		return city, "layouts", s.layouts(ctx, set, city, strings.TrimPrefix(route, "layouts/"))
 	default:
 		return city, "unknown", status(404)
 	}
@@ -420,7 +434,7 @@ func dbReply(err error) reply {
 	switch {
 	case err == nil:
 		return status(204)
-	case errors.Is(err, errConflict), errors.Is(err, envelope.ErrStaleKey):
+	case errors.Is(err, errConflict), errors.Is(err, envelope.ErrStaleKey), errors.Is(err, envelope.ErrStaleLayouts):
 		return status(409)
 	case errors.Is(err, errRate):
 		return reply{status: 429, limit: "rate"}
@@ -470,6 +484,24 @@ func (s *Server) key(ctx context.Context, set *trust, city, peer string) reply {
 		return status(500)
 	}
 	if stmt.Verify(peer, set.keys[peer]) != nil {
+		return status(404)
+	}
+	return reply{status: 200, body: wire, contentType: "application/octet-stream"}
+}
+
+// layouts answers a peer's layout record. A record that has run out, that the
+// peer's current key did not sign or that this relay cannot read, such as one
+// a newer relay stored, is none: the peer then gets the layout every agent reads.
+func (s *Server) layouts(ctx context.Context, set *trust, city, peer string) reply {
+	if !s.pair(set, city, peer) {
+		return status(403)
+	}
+	var wire []byte
+	if err := s.store.db.QueryRowContext(ctx, "SELECT wire FROM layout_records WHERE city=?", peer).Scan(&wire); err != nil {
+		return dbReply(err)
+	}
+	rec, err := envelope.ParseLayoutRecord(wire)
+	if err != nil || rec.Verify(peer, set.keys[peer]) != nil || !rec.Live(s.now()) {
 		return status(404)
 	}
 	return reply{status: 200, body: wire, contentType: "application/octet-stream"}

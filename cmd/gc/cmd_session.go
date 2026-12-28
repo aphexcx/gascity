@@ -2583,7 +2583,7 @@ func sessionKillRuntimeAlreadyInactive(info session.Info, sp runtime.Provider) b
 
 // newSessionNudgeCmd creates the "gc session nudge <id-or-alias> <message>" command.
 func newSessionNudgeCmd(stdout, stderr io.Writer) *cobra.Command {
-	var delivery, dedupeKey, orderKey string
+	var delivery, dedupeKey, orderKey, mailID string
 	var jsonOutput bool
 	cmd := &cobra.Command{
 		Use:   "nudge <id-or-alias> <message...>",
@@ -2594,7 +2594,12 @@ The message is delivered as text content to the session's input. This is
 equivalent to typing the message into the session's terminal.
 
 Accepts a session ID or session alias. Multi-word messages are
-joined automatically.`,
+joined automatically.
+
+Use --mail <id> when the message is about something that mail reports. A nudge
+that has to wait, in the queue or behind a session hold, is dropped when the
+mail has left its mailbox in the meantime. With --dedupe-key too, it takes the
+place of an earlier one in the queue about the same mail.`,
 		Args: cobra.MinimumNArgs(2),
 		RunE: func(_ *cobra.Command, args []string) error {
 			mode, err := parseNudgeDeliveryMode(delivery)
@@ -2602,7 +2607,7 @@ joined automatically.`,
 				fmt.Fprintf(stderr, "gc session nudge: %v\n", err) //nolint:errcheck // best-effort stderr
 				return errExit
 			}
-			if cmdSessionNudgeWithKeys(args, mode, jsonOutput, stdout, stderr, dedupeKey, orderKey) != 0 {
+			if cmdSessionNudgeWithKeys(args, mode, jsonOutput, stdout, stderr, dedupeKey, orderKey, mailID) != 0 {
 				return errExit
 			}
 			return nil
@@ -2612,6 +2617,7 @@ joined automatically.`,
 	cmd.Flags().StringVar(&delivery, "delivery", string(nudgeDeliveryWaitIdle), "delivery mode: immediate, wait-idle, or queue")
 	cmd.Flags().StringVar(&dedupeKey, "dedupe-key", "", "Keep only the latest nudge with this key in a session hold replay")
 	cmd.Flags().StringVar(&orderKey, "order-key", "", "Identify a routed order for session hold replay")
+	cmd.Flags().StringVar(&mailID, "mail", "", "Drop a queued or held nudge once this mail has left its mailbox")
 	cmd.MarkFlagsMutuallyExclusive("dedupe-key", "order-key")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "JSON output")
 	return cmd
@@ -2744,15 +2750,15 @@ type sessionNudgeJSON struct {
 
 // cmdSessionNudge is the CLI entry point for "gc session nudge".
 func cmdSessionNudge(args []string, delivery nudgeDeliveryMode, jsonOutput bool, stdout, stderr io.Writer) int {
-	return cmdSessionNudgeWithKeys(args, delivery, jsonOutput, stdout, stderr, "", "")
+	return cmdSessionNudgeWithKeys(args, delivery, jsonOutput, stdout, stderr, "", "", "")
 }
 
-func cmdSessionNudgeWithKeys(args []string, delivery nudgeDeliveryMode, jsonOutput bool, stdout, stderr io.Writer, dedupeKey, orderKey string) int {
+func cmdSessionNudgeWithKeys(args []string, delivery nudgeDeliveryMode, jsonOutput bool, stdout, stderr io.Writer, dedupeKey, orderKey, mailID string) int {
 	holdSource, holdKey := "", dedupeKey
 	if orderKey != "" {
 		holdSource, holdKey = "order", orderKey
 	}
-	return runSessionNudge(args[0], strings.Join(args[1:], " "), delivery, jsonOutput, holdSource, holdKey, stdout, stderr)
+	return runSessionNudge(args[0], strings.Join(args[1:], " "), delivery, jsonOutput, holdSource, holdKey, mailID, stdout, stderr)
 }
 
 // resolveWorkDir determines the working directory for a session based on the

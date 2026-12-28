@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 )
@@ -815,6 +816,119 @@ func TestCachingStoreUpdateSkipsBackingWhenAllFieldsMatch(t *testing.T) {
 	if backing.updateCalls != 0 {
 		t.Errorf("backing.Update called %d times; want 0 (no-op update must short-circuit)",
 			backing.updateCalls)
+	}
+}
+
+// TestCachingStoreUpdateToOpenReachesBdForAHeldBead: bd's blocked, hooked and
+// custom statuses read as open in the cache. An update to open is what releases
+// such a bead, so it must not be taken for one that changes nothing.
+func TestCachingStoreUpdateToOpenReachesBdForAHeldBead(t *testing.T) {
+	t.Parallel()
+
+	for _, held := range []string{"blocked", "hooked", "triage"} {
+		t.Run(held, func(t *testing.T) {
+			t.Parallel()
+
+			ledger := &fakeBdLedger{rows: []bdLedgerRow{{id: "bd-1"}, {id: "bd-held", status: held}}}
+			cache, _ := primedBdCache(t, ledger)
+			updates := func() int {
+				n := 0
+				for _, call := range ledger.calls {
+					if slices.Contains(call, "update") {
+						n++
+					}
+				}
+				return n
+			}
+
+			open := "open"
+			if err := cache.Update("bd-1", UpdateOpts{Status: &open}); err != nil {
+				t.Fatalf("Update(bd-1, open): %v", err)
+			}
+			if got := updates(); got != 0 {
+				t.Fatalf("an update that changes nothing ran bd update %d times, want 0", got)
+			}
+
+			if err := cache.Update("bd-held", UpdateOpts{Status: &open}); err != nil {
+				t.Fatalf("Update(bd-held, open): %v", err)
+			}
+			if got := ledger.rows[1].status; got != "" {
+				t.Fatalf("bd still holds the bead as %q after an update to open that returned no error", got)
+			}
+			want := wantReadyIDs("bd-1", "bd-held")
+			if rows, ok := cache.CachedReady(); !ok || !equalIDs(sortedIDs(rows), want) {
+				t.Fatalf("CachedReady = %v, %v, want %v", sortedIDs(rows), ok, want)
+			}
+
+			if err := cache.Update("bd-held", UpdateOpts{Status: &open}); err != nil {
+				t.Fatalf("second Update(bd-held, open): %v", err)
+			}
+			if got := updates(); got != 1 {
+				t.Fatalf("bd update ran %d times, want 1: the second update changes nothing", got)
+			}
+		})
+	}
+}
+
+// TestCachingStoreUpdateToOpenKeepsWhatAnotherProcessWrote: for a bead bd holds
+// by its status, an update whose other fields equal the cached ones releases it
+// and writes nothing else. The cache can be behind bd, and those fields would go
+// over what another process has written since. The end of a deferral carries the
+// whole request, as it did before.
+func TestCachingStoreUpdateToOpenKeepsWhatAnotherProcessWrote(t *testing.T) {
+	t.Parallel()
+
+	open, nobody, someone := "open", "", "worker-2"
+	for _, tc := range []struct {
+		name         string
+		held         string
+		opts         UpdateOpts
+		wantSent     []string
+		wantAssignee string
+	}{
+		{
+			name:         "the assignee equals the cached one",
+			held:         "blocked",
+			opts:         UpdateOpts{Status: &open, Assignee: &nobody},
+			wantSent:     []string{"bd", "update", "--json", "bd-held", "--status", "open"},
+			wantAssignee: "worker-1",
+		},
+		{
+			name:         "the assignee is a change",
+			held:         "blocked",
+			opts:         UpdateOpts{Status: &open, Assignee: &someone},
+			wantSent:     []string{"bd", "update", "--json", "bd-held", "--status", "open", "--assignee", "worker-2"},
+			wantAssignee: "worker-2",
+		},
+		{
+			name:     "a deferral ends with the whole request",
+			held:     "deferred",
+			opts:     UpdateOpts{Status: &open, Assignee: &nobody},
+			wantSent: []string{"bd", "update", "--json", "bd-held", "--status", "open", "--assignee", ""},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ledger := &fakeBdLedger{rows: []bdLedgerRow{{id: "bd-held", status: tc.held}}}
+			cache, _ := primedBdCache(t, ledger)
+			ledger.rows[0].assignee = "worker-1"
+			ledger.calls = nil
+
+			if err := cache.Update("bd-held", tc.opts); err != nil {
+				t.Fatalf("Update: %v", err)
+			}
+			if len(ledger.calls) == 0 || !slices.Equal(ledger.calls[0], tc.wantSent) {
+				t.Fatalf("bd calls = %q, want the first to be %q", ledger.calls, tc.wantSent)
+			}
+			if got := ledger.rows[0]; got.status != "" || got.assignee != tc.wantAssignee {
+				t.Fatalf("bd holds status %q, assignee %q; want open and %q", got.status, got.assignee, tc.wantAssignee)
+			}
+			cached, err := cache.Get("bd-held")
+			if err != nil || cached.Assignee != tc.wantAssignee || cached.CollapsedStatus != "" {
+				t.Fatalf("cached bead = assignee %q, held as %q, %v; want %q and not held", cached.Assignee, cached.CollapsedStatus, err, tc.wantAssignee)
+			}
+		})
 	}
 }
 

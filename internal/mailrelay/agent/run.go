@@ -32,9 +32,9 @@ const (
 	askFloor = time.Second
 )
 
-// Deps are the agent's ways out of its process. Nil fields take defaults:
-// the default HTTP transport, gc run as a child process, standard error,
-// the system clock and a timer.
+// Deps are the agent's ways out of its process. Nil fields take defaults: a
+// relayLink to the relay and the default HTTP transport to the city's API, gc
+// run as a child process, standard error, the system clock and a timer.
 type Deps struct {
 	RelayTransport http.RoundTripper
 	APITransport   http.RoundTripper
@@ -42,12 +42,14 @@ type Deps struct {
 	Log            io.Writer
 	Now            func() time.Time
 	Sleep          func(ctx context.Context, d time.Duration) error
+
+	// newRelayTransport makes the transports of the relayLink that stands in
+	// for a nil RelayTransport.
+	newRelayTransport func() *http.Transport
+	events            eventLog
 }
 
 func (d Deps) withDefaults(s Settings) Deps {
-	if d.RelayTransport == nil {
-		d.RelayTransport = http.DefaultTransport
-	}
 	if d.APITransport == nil {
 		d.APITransport = http.DefaultTransport
 	}
@@ -62,6 +64,13 @@ func (d Deps) withDefaults(s Settings) Deps {
 	}
 	if d.Sleep == nil {
 		d.Sleep = sleepContext
+	}
+	d.events = eventLog{l: log.New(d.Log, "", 0), now: d.Now}
+	if d.newRelayTransport == nil {
+		d.newRelayTransport = newRelayTransport
+	}
+	if d.RelayTransport == nil {
+		d.RelayTransport = newRelayLink(d.newRelayTransport, d.events)
 	}
 	return d
 }
@@ -116,13 +125,16 @@ type receiver struct {
 	tells   *teller
 	status  *board
 	log     eventLog
+	// layoutsDue asks keepLayouts for a put of the layout record now.
+	layoutsDue chan struct{}
 }
 
 // Run publishes the city's newest key statement and then keeps one read
 // open at the relay, filing each mail through the city's own API before it
-// moves the place, and beside that telling the recipients through gc. With a
-// door it also takes gc's mail sends to peers, from before the statement is
-// published. It returns nil when ctx ends.
+// moves the place, and beside that telling the recipients through gc and
+// keeping the city's layout record at the relay. With a door it also takes
+// gc's mail sends to peers, from before the statement is published. It
+// returns nil when ctx ends.
 func Run(ctx context.Context, s Settings, d Deps) (err error) {
 	if err := s.checkRun(); err != nil {
 		return err
@@ -170,7 +182,7 @@ func Run(ctx context.Context, s Settings, d Deps) (err error) {
 	}
 	r := &receiver{
 		s: s, d: d, relay: rc, city: city, peers: peers, ring: ring, in: in,
-		status: newBoard(s.City, in.place), log: eventLog{l: log.New(d.Log, "", 0), now: d.Now},
+		status: newBoard(s.City, in.place), log: d.events,
 	}
 	r.tells = newTeller(s, d, city, r.status, r.log)
 	if err := r.tells.load(); err != nil {
@@ -214,6 +226,8 @@ func Run(ctx context.Context, s Settings, d Deps) (err error) {
 	if err := r.publish(ctx); err != nil {
 		return err
 	}
+	stopLayouts := r.keepLayouts(ctx)
+	defer stopLayouts()
 	r.loop(ctx)
 	finish()
 	r.log.printf("stop place=%d", r.in.place)
@@ -305,6 +319,7 @@ func (r *receiver) republish(ctx context.Context) bool {
 	switch {
 	case err == nil && code == http.StatusNoContent:
 		r.log.printf("published key-id=%s issued=%d", r.ring.newest.KeyID, r.ring.newest.Issued)
+		r.layoutsAgain()
 		return true
 	case ctx.Err() != nil:
 		return false

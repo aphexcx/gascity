@@ -290,7 +290,7 @@ func TestRunSessionNudgeOpensTheStoreOnceAndListsNoSessions(t *testing.T) {
 			t.Cleanup(func() { openSessionProviderStore = prevSnapshot })
 
 			var stdout, stderr bytes.Buffer
-			code := runSessionNudge(identifier, "hello from the watcher", nudgeDeliveryImmediate, false, "", "", &stdout, &stderr)
+			code := runSessionNudge(identifier, "hello from the watcher", nudgeDeliveryImmediate, false, "", "", "", &stdout, &stderr)
 			if code != 0 || !strings.Contains(stdout.String(), "Nudged mayor") {
 				t.Fatalf("runSessionNudge(%s) = %d; stdout=%q stderr=%q", identifier, code, stdout.String(), stderr.String())
 			}
