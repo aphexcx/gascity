@@ -171,6 +171,7 @@ var infoKeyCodec = []infoKeySpec{
 	{"wait_hold", func(i *Info, v string) { i.WaitHold = v }},
 	{"churn_count", func(i *Info, v string) { i.ChurnCount = v }},
 	{FailedResumesMetadataKey, func(i *Info, v string) { i.FailedResumes = v }},
+	{GivenUpConversationsMetadataKey, func(i *Info, v string) { i.GivenUpConversations = v }},
 	{"wake_mode", func(i *Info, v string) { i.WakeMode = v }},
 	{"drain_at", func(i *Info, v string) { i.DrainAt = v }},
 	{"sleep_intent", func(i *Info, v string) { i.SleepIntent = v }},

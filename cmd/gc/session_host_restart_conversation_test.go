@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
@@ -719,6 +721,13 @@ func TestConversationThatDiesAtEveryStartIsGivenUp(t *testing.T) {
 			if said := strings.Count(log, "gave up the conversation of "+c.name+" after 3 failed starts"); said != tc.said {
 				t.Errorf("gc said %d times that it gave the conversation up, want %d: %s", said, tc.said, log)
 			}
+			kept, lines := c.metadata("given_up_conversations"), 0
+			if kept != "" {
+				lines = strings.Count(kept, "\n") + 1
+			}
+			if lines != tc.said || tc.said == 1 && !regexp.MustCompile(`^20\S+Z session_key="`+hookRollConversation+`" started_config_hash="[^"]+"$`).MatchString(kept) {
+				t.Errorf("given_up_conversations = %q, want %d line with the time, the key and the hash", kept, tc.said)
+			}
 			key := c.metadata("session_key")
 			c.before = len(c.env.sp.SnapshotCalls())
 			more, starts, stops := c.passes(4)
@@ -750,6 +759,78 @@ func TestConversationSurvivesDeathsThatAGoodStartParts(t *testing.T) {
 	}
 }
 
+// metadataUpdates records each write of a row's metadata and fails it with err.
+type metadataUpdates struct {
+	beads.Store
+	err    error
+	writes []map[string]string
+}
+
+func (s *metadataUpdates) Update(id string, opts beads.UpdateOpts) error {
+	s.writes = append(s.writes, opts.Metadata)
+	if s.err != nil {
+		return s.err
+	}
+	return s.Store.Update(id, opts)
+}
+
+func (s *metadataUpdates) SetMetadataBatch(id string, patch map[string]string) error {
+	s.writes = append(s.writes, patch)
+	return s.Store.SetMetadataBatch(id, patch)
+}
+
+// The key of a conversation that is given up goes onto the session's own record in
+// the write that clears it, behind the lines that stand there. A write that fails
+// clears nothing.
+func TestGivenUpConversationStaysOnTheRecord(t *testing.T) {
+	const earlier = `2026-01-01T00:00:00Z session_key="key-1" started_config_hash="hash-1"`
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	for _, tc := range []struct {
+		name, before, want string
+		err                error
+	}{
+		{name: "the first", want: `2026-01-02T03:04:05Z session_key="key-2" started_config_hash="hash-2"`},
+		{name: "a second", before: earlier, want: earlier + "\n" + `2026-01-02T03:04:05Z session_key="key-2" started_config_hash="hash-2"`},
+		{name: "a write that fails", before: earlier, want: earlier, err: errors.New("the store is away")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &metadataUpdates{Store: beads.NewMemStore(), err: tc.err}
+			row, err := store.Create(beads.Bead{Type: sessionpkg.BeadType, Labels: []string{sessionpkg.LabelSession}, Metadata: map[string]string{
+				"session_name": "mayor", "configured_named_session": "true", "session_key": "key-2", "started_config_hash": "hash-2",
+				"failed_resumes": "key-2:2", "given_up_conversations": tc.before,
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			front := sessionFrontDoor(store)
+			info, err := front.Get(row.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var log strings.Builder
+			got := countFailedResume(info, front, "mayor", &clock.Fake{Time: now}, &log)
+			after, err := store.Get(row.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			key, hash := "", ""
+			if tc.err != nil {
+				key, hash = "key-2", "hash-2"
+			}
+			if after.Metadata["given_up_conversations"] != tc.want || got.GivenUpConversations != tc.want {
+				t.Errorf("given_up_conversations = %q on the record and %q in hand, want %q", after.Metadata["given_up_conversations"], got.GivenUpConversations, tc.want)
+			}
+			if after.Metadata["session_key"] != key || got.SessionKey != key || after.Metadata["started_config_hash"] != hash {
+				t.Errorf("session_key = %q on the record and %q in hand, started_config_hash = %q, want %q and %q: %s",
+					after.Metadata["session_key"], got.SessionKey, after.Metadata["started_config_hash"], key, hash, log.String())
+			}
+			if len(store.writes) != 1 {
+				t.Errorf("%d writes, want one that clears the key and keeps it: %v", len(store.writes), store.writes)
+			}
+		})
+	}
+}
+
 // The count belongs to one conversation, and to a configured named session.
 func TestFailedResumesCountOneConversation(t *testing.T) {
 	named := sessionpkg.Info{ID: "b1", SessionKey: "key-2", FailedResumes: "key-1:2", ConfiguredNamedSession: true}
@@ -763,7 +844,7 @@ func TestFailedResumesCountOneConversation(t *testing.T) {
 	pool := named
 	pool.ConfiguredNamedSession = false
 	var log strings.Builder
-	if got := countFailedResume(pool, sessionFrontDoor(newTestStore()), "pool-1", &log); got.SessionKey != "key-1" || log.Len() != 0 {
+	if got := countFailedResume(pool, sessionFrontDoor(newTestStore()), "pool-1", &clock.Fake{}, &log); got.SessionKey != "key-1" || log.Len() != 0 {
 		t.Errorf("the pool session's key = %q, want it kept: %s", got.SessionKey, log.String())
 	}
 }

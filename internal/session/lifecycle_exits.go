@@ -186,6 +186,10 @@ func exitAccrual(counterKey string, next, threshold int, sleepReason string, unt
 // FailedResumesMetadataKey is the session metadata key behind Info.FailedResumes.
 const FailedResumesMetadataKey = "failed_resumes"
 
+// GivenUpConversationsMetadataKey is the session metadata key behind
+// Info.GivenUpConversations. Lines are added to it and never taken away.
+const GivenUpConversationsMetadataKey = "given_up_conversations"
+
 // ConversationResetPatch clears the runtime conversation binding so the next
 // wake starts a fresh conversation. Wake failures also clear
 // started_config_hash so the next start runs as a first start instead of

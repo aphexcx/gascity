@@ -663,10 +663,10 @@ func startCameUp(info sessionpkg.Info) bool {
 // countFailedResume counts a start that brought the provider of a configured
 // named session up on its stored conversation and saw it end at once. At the
 // maxFailedResumes-th in a row it drops the conversation, although its file lies
-// on disk: the session would try it for good, through every quarantine. The
-// caller has recorded the failure with recordWakeFailure, which leaves a key only
-// where the file is.
-func countFailedResume(info sessionpkg.Info, sessFront *sessionpkg.Store, name string, stderr io.Writer) sessionpkg.Info {
+// on disk: the session would try it for good, through every quarantine. The same
+// write adds the old key to given_up_conversations. The caller has recorded the
+// failure with recordWakeFailure, which leaves a key only where the file is.
+func countFailedResume(info sessionpkg.Info, sessFront *sessionpkg.Store, name string, clk clock.Clock, stderr io.Writer) sessionpkg.Info {
 	if !isNamedSessionInfo(info) || info.SessionKey == "" {
 		return info
 	}
@@ -675,8 +675,10 @@ func countFailedResume(info sessionpkg.Info, sessFront *sessionpkg.Store, name s
 	if failed >= maxFailedResumes {
 		patch = sessionpkg.ConversationResetPatch(true)
 		patch[sessionpkg.FailedResumesMetadataKey] = ""
+		line := fmt.Sprintf("%s session_key=%q started_config_hash=%q", clk.Now().UTC().Format(time.RFC3339), info.SessionKey, info.StartedConfigHash)
+		patch[sessionpkg.GivenUpConversationsMetadataKey] = strings.TrimPrefix(info.GivenUpConversations+"\n"+line, "\n")
 	}
-	next, err := sessFront.ApplyPatchInfo(info, patch)
+	next, err := sessFront.UpdateMetadataInfo(info, patch)
 	if err != nil {
 		fmt.Fprintf(stderr, "session reconciler: counting a failed start of the conversation of %s: %v\n", name, err) //nolint:errcheck
 		return info

@@ -3371,7 +3371,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		cameUp := startCameUp(infoByID[id])
 		tick.set(id, exitInfo)
 		if exit == sessionpkg.ExitRapidCrash && cameUp {
-			tick.set(id, countFailedResume(infoByID[id], sessFront, name, stderr))
+			tick.set(id, countFailedResume(infoByID[id], sessFront, name, clk, stderr))
 		}
 		if exit == sessionpkg.ExitRapidCrash || exit == sessionpkg.ExitChurn {
 			continue

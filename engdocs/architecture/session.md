@@ -283,8 +283,10 @@ start that brought the provider up counts, when the session ends within 30
 seconds. A start that fails before its launch, for example on a full disk, says
 nothing about the conversation and uses up no try. The count stands in
 `failed_resumes` with the key it belongs to, so it outlives a quarantine and ends
-with the conversation or with a start that lives. A resume that ends within the
-first two seconds gets a new conversation in that same start.
+with the conversation or with a start that lives. The write that clears the key
+adds a line to `given_up_conversations` on the same record, with the time, the old
+key and the old `started_config_hash`. gc only adds lines there. A resume that ends
+within the first two seconds gets a new conversation in that same start.
 
 Implementation references:
 [`internal/runtime/fingerprint.go`](https://github.com/gastownhall/gascity/blob/main/internal/runtime/fingerprint.go)
