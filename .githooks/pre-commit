@@ -85,12 +85,12 @@ take_heavy_slot() {
   # shellcheck source=../scripts/lib/heavy-slot.sh disable=SC1091
   source "$repo_root/scripts/lib/heavy-slot.sh"
   # Where this Mac has no setting, or this run no ticket, that ends the script with
-  # "nothing ran".
+  # "nothing ran". (A whole run has a trap of its own, and nothing formatted here.)
   if [ -n "$formatted" ]; then
     trap 'echo "pre-commit: what had to be formatted before that is formatted and staged" >&2' EXIT
   fi
   gc_heavy_slot_find 60
-  trap - EXIT
+  if [ -n "$formatted" ]; then trap - EXIT; fi
   # shellcheck disable=SC2154 # gc_heavy_slot_find sets it.
   if [ "${#gc_heavy_slot_ask[@]}" -eq 0 ]; then
     return
