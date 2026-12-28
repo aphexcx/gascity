@@ -124,6 +124,12 @@ type Store interface {
 	// has given it since stays.
 	ActivateWisp(id string) error
 
+	// ActivateKeptWisp is ActivateWisp for a wisp that HoldWisp was called for, so that
+	// somebody had time to decide on its beads. Where they gave a field just the value
+	// that gc had left it with, the store cannot tell. So each bead keeps what is
+	// written over, in FieldBeforeActivation.
+	ActivateKeptWisp(id string) error
+
 	// HoldWisp keeps a wisp, with all that lies below it, from being offered as
 	// ready work and from being claimed, until ActivateWisp. Nothing else of it
 	// changes. What somebody has in hand is left alone, and so is a bead whose
@@ -430,7 +436,7 @@ func (h *Handler) handleWispClosed(ctx context.Context, rootBeadID, wispID, keep
 			return h.transitionToWaitingTrigger(rootBeadID, wispID, wispIteration, gateConfig, gateResult, meta)
 		}
 		// Iterate: clear verdict and use speculatively poured wisp.
-		return h.iterate(ctx, rootBeadID, wispID, wispIteration, gateConfig, gateResult, meta, now, speculativeWispID)
+		return h.iterate(ctx, rootBeadID, wispID, wispIteration, gateConfig, gateResult, meta, now, speculativeWispID, keep)
 	}
 
 	// Terminal transition - burn the speculative wisp if one was poured.
@@ -534,6 +540,7 @@ func (h *Handler) iterate(
 	meta map[string]string,
 	now time.Time,
 	speculativeWispID string,
+	keep string,
 ) (HandlerResult, error) {
 	// Clear verdict for next iteration (only if verdict belongs to this wisp).
 	if meta[FieldAgentVerdictWisp] == wispID {
@@ -570,7 +577,11 @@ func (h *Handler) iterate(
 			}
 		}
 	}
-	if err := h.Store.ActivateWisp(nextWispID); err != nil {
+	activate := h.Store.ActivateWisp
+	if nextWispID == keep {
+		activate = h.Store.ActivateKeptWisp
+	}
+	if err := activate(nextWispID); err != nil {
 		return HandlerResult{}, fmt.Errorf("activating next wisp %q: %w", nextWispID, err)
 	}
 
@@ -1039,7 +1050,9 @@ func (h *Handler) takeUpNextWisp(rootBeadID, nextKey string, meta map[string]str
 	if err != nil {
 		return "", err
 	}
+	activate := h.Store.ActivateKeptWisp // a loop that waits names only a wisp that it kept
 	if wispID == "" {
+		activate = h.Store.ActivateWisp
 		wispID, err = h.Store.PourWisp(rootBeadID, meta[FieldFormula], nextKey, ExtractVars(meta), meta[FieldEvaluatePrompt])
 		if err != nil {
 			// Check if the wisp was created despite the error.
@@ -1050,7 +1063,7 @@ func (h *Handler) takeUpNextWisp(rootBeadID, nextKey string, meta map[string]str
 			wispID = existingID
 		}
 	}
-	if err := h.Store.ActivateWisp(wispID); err != nil {
+	if err := activate(wispID); err != nil {
 		return "", fmt.Errorf("activating wisp %q: %w", wispID, err)
 	}
 	return wispID, nil

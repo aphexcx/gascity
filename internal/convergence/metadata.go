@@ -47,6 +47,11 @@ const (
 // the status that Store.ActivateWisp gives back to it. No loop has this field.
 const FieldHeldStatus = "convergence.held_status"
 
+// FieldBeforeActivation keeps, on a bead of a wisp that was on hold, what each field
+// that Store.ActivateKeptWisp wrote had before: a JSON object with bd's name of the
+// field, or the metadata key, and the value, null for a key that was not there.
+const FieldBeforeActivation = "convergence.before_activation"
+
 // VarPrefix is the metadata key prefix for template variables.
 const VarPrefix = "var."
 
