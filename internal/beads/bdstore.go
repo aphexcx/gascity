@@ -974,6 +974,7 @@ type bdIssue struct {
 	Ephemeral       bool         `json:"ephemeral,omitempty"`
 	NoHistory       bool         `json:"no_history,omitempty"`
 	DeferUntil      *time.Time   `json:"defer_until,omitempty"`
+	Pinned          bool         `json:"pinned,omitempty"`
 	IsBlocked       optionalBool `json:"is_blocked,omitempty"`
 	// Revision carries bd's optimistic-concurrency token for ConditionalWriter.
 	// Older bd versions omit it, so it decodes to 0; toBead stamps it onto the
@@ -1185,6 +1186,7 @@ func (b *bdIssue) toBead() Bead {
 		DeferUntil:           cloneTimePtr(b.DeferUntil),
 		IsBlocked:            b.IsBlocked.ptr(),
 		IndefinitelyDeferred: indefinitelyDeferred,
+		CollapsedStatus:      collapsedBdStatus(b.Status, b.Pinned),
 		Revision:             int64(b.Revision),
 	}
 }
@@ -1316,6 +1318,26 @@ func mapBdStatus(s string) string {
 // deferral remains governed by DeferUntil so it can become ready after expiry.
 func normalizedBdReadState(status string, deferUntil *time.Time) (string, bool) {
 	return mapBdStatus(status), status == "deferred" && deferUntil == nil
+}
+
+// The bd statuses besides deferred and bdStatusPinned that bd's ready leaves out
+// and mapBdStatus reads as open. pinned is also a flag of its own on a row of any
+// status.
+const (
+	bdStatusBlocked = "blocked"
+	bdStatusHooked  = "hooked"
+)
+
+// collapsedBdStatus returns the status mapBdStatus loses, or "" when it loses
+// none. deferred is not one: normalizedBdReadState and DeferUntil keep it.
+func collapsedBdStatus(status string, pinned bool) string {
+	if pinned {
+		return bdStatusPinned
+	}
+	if status == "deferred" || status == "" || mapBdStatus(status) == status {
+		return ""
+	}
+	return status
 }
 
 type optionalBool struct {
