@@ -36,9 +36,10 @@ var ErrPreStartPending = errors.New("pre_start still preparing")
 // PreStartPendingExit is EX_TEMPFAIL, the pre_start request to retry later.
 const PreStartPendingExit = 75
 
-// ErrPreStartFailed reports that a start ended in its pre_start step, before the
-// provider launched the agent. No process has touched the session's saved
-// conversation, so the next start can still resume it.
+// ErrPreStartFailed reports that a start ended in its pre_start step or while it
+// prepared the files of the launch, before the provider launched the agent. No
+// process has touched the session's saved conversation, so the next start can
+// still resume it.
 var ErrPreStartFailed = errors.New("pre_start failed before the launch")
 
 // preStartFailure adds ErrPreStartFailed to an error and keeps its text.
@@ -47,7 +48,7 @@ type preStartFailure struct{ err error }
 func (f *preStartFailure) Error() string   { return f.err.Error() }
 func (f *preStartFailure) Unwrap() []error { return []error{ErrPreStartFailed, f.err} }
 
-// PreStartFailed marks err, which ended a start in its pre_start step, as
+// PreStartFailed marks err, which ended a start before its launch, as
 // ErrPreStartFailed. The text stays as it is, and nil stays nil.
 func PreStartFailed(err error) error {
 	if err == nil {
@@ -871,7 +872,9 @@ type Config struct {
 	// overlay/per-provider/<name>/ content should be staged alongside
 	// ProviderOverlayName's. Populated from the agent's install_agent_hooks
 	// config, so an agent running Claude can still get a materialized
-	// .gemini/settings.json for parallel tooling.
+	// .gemini/settings.json for parallel tooling. On a start without the
+	// controller nil says that nobody resolved the setting, and an empty list
+	// that it selects none.
 	InstallAgentHooks []string
 
 	// PackOverlayDirs lists overlay directories from packs. Contents are

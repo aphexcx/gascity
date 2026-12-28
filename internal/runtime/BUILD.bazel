@@ -72,6 +72,7 @@ go_test(
         "session_events_contract_test.go",
         "setupcommand_test.go",
         "staging_hash_test.go",
+        "staging_only_files_test.go",
         "staging_preserve_test.go",
         "staging_skip_mergeable_test.go",
         "staging_test.go",

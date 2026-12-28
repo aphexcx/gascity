@@ -4,14 +4,19 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"time"
 
+	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/hooks"
 	"github.com/gastownhall/gascity/internal/runtime"
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
 
 // generatedHookFilesAdded recognizes only an absent-to-present probe of an
@@ -135,13 +140,45 @@ func generatedHookFilesRewritten(storedHash, storedJSON string, current runtime.
 	return hookFilesAreGenerated(rewritten, current, cityPath, providers)
 }
 
+// hookComparisonHoldLimit bounds how long a comparison of hook files that keeps
+// failing holds a sleeping session back. A passing fault is over by then, and a
+// lasting one is no reason to keep a wanted session from its wake.
+const hookComparisonHoldLimit = 2 * time.Minute
+
+// holdForHookComparison reports whether a sleeping session whose hook files could
+// not be compared waits for another pass. The time counts from the first failure
+// after the start the session is judged by and is kept on its row, so a restart of
+// the controller does not begin it anew. That first failure also puts the cause
+// among the events.
+func holdForHookComparison(info sessionpkg.Info, sessFront *sessionpkg.Store, clk clock.Clock, rec events.Recorder, displayName string, cause error, stderr io.Writer) bool {
+	key := "hook-files:" + info.StartedConfigHash
+	first := info.ConfigDriftDeferredKey != key
+	_, hold, err := boundedNamedSessionConfigDriftDeferral(info, sessFront, clk, key, "hook_files_uncompared", hookComparisonHoldLimit)
+	if err != nil {
+		fmt.Fprintf(stderr, "session reconciler: recording the failed comparison of %s's hook files: %v\n", info.SessionNameMetadata, err) //nolint:errcheck
+		return true
+	}
+	if first {
+		rec.Record(events.Event{
+			Type:      events.SessionUpdated,
+			Actor:     "gc",
+			Subject:   displayName,
+			SessionID: info.ID,
+			Message: fmt.Sprintf("its changed hook files cannot be compared with gc's own: %v; it stays asleep for up to %s, then it may wake and go on with its conversation uncompared",
+				cause, hookComparisonHoldLimit),
+		})
+	}
+	return hold
+}
+
 // hookFilesAreGenerated reports whether each file, given by its path in the work
 // folder and its content hash, holds what a controller pass writes into an empty
 // work folder. It writes them there with the pass's own staging and install, for
 // no single template says it: overlays are staged over each other, and the install
-// binds some files to the city. A file that also holds something else, such as
-// hooks of a person's own or a line the install does not bring up to date, is not
-// gc's own.
+// binds some files to the city. Of the overlays it copies these files alone, so
+// that nothing else in them can fail it. A file that also holds something else,
+// such as hooks of a person's own or a line the install does not bring up to date,
+// is not gc's own.
 func hookFilesAreGenerated(files map[string]string, cfg runtime.Config, cityPath string, providers map[string]config.ProviderSpec) (generated bool, err error) {
 	dir, err := os.MkdirTemp("", "gc-hook-files-")
 	if err != nil {
@@ -153,13 +190,12 @@ func hookFilesAreGenerated(files map[string]string, cfg runtime.Config, cityPath
 		}
 	}()
 	cfg.WorkDir, cfg.CopyFiles = dir, nil
-	if err := runtime.StageSessionWorkDirWithWarnings(cfg, io.Discard); err != nil {
+	if err := runtime.StageSessionWorkDirWithWarnings(cfg, io.Discard, runtime.WithOnlyFiles(slices.Collect(maps.Keys(files)))); err != nil {
 		return false, fmt.Errorf("staging gc's own hook files: %w", err)
 	}
 	family := func(name string) string { return config.BuiltinFamily(name, providers) }
-	// Claude's install writes into the city folder and none of these files.
 	install := slices.DeleteFunc(slices.Clone(cfg.InstallAgentHooks), func(name string) bool {
-		return name == "claude" || family(name) == "claude"
+		return !installMayWriteHookFile(hooks.ResolveFamily(family, name), files)
 	})
 	if err := hooks.InstallWithResolver(fsys.OSFS{}, cityPath, dir, install, family); err != nil {
 		return false, fmt.Errorf("installing gc's own hook files: %w", err)
@@ -170,6 +206,22 @@ func hookFilesAreGenerated(files map[string]string, cfg runtime.Config, cityPath
 		}
 	}
 	return true, nil
+}
+
+// installMayWriteHookFile reports whether the install of a provider family can
+// write one of files. Claude's writes into the city folder and none of them. For a
+// family without a row in orderedWorkDirHookProviders the answer is yes, because
+// the install maps some of these onto another one's files.
+func installMayWriteHookFile(family string, files map[string]string) bool {
+	if family == "claude" {
+		return false
+	}
+	for _, provider := range orderedWorkDirHookProviders {
+		if provider.name == family {
+			return slices.ContainsFunc(provider.relPaths, func(rel string) bool { _, ok := files[rel]; return ok })
+		}
+	}
+	return true
 }
 
 // preserveGeneratedHookSourceBaseline keeps the actual startup evidence across

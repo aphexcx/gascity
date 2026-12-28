@@ -101,17 +101,18 @@ func StageSessionWorkDir(cfg Config) error {
 
 // StageSessionWorkDirWithWarnings applies provider-aware pack overlays, the
 // agent overlay, and CopyFiles staging before a provider starts the session
-// process. Nonfatal overlay preservation warnings are written to warnings.
-func StageSessionWorkDirWithWarnings(cfg Config, warnings io.Writer) error {
+// process. Nonfatal overlay preservation warnings are written to warnings. The
+// options apply to the overlays, not to CopyFiles.
+func StageSessionWorkDirWithWarnings(cfg Config, warnings io.Writer, opts ...StageOption) error {
 	if cfg.WorkDir != "" {
 		overlayProviders := EffectiveOverlayProviderNames(cfg)
 		for _, od := range cfg.PackOverlayDirs {
-			if err := StageProviderOverlayDir(od, cfg.WorkDir, overlayProviders, warnings); err != nil {
+			if err := StageProviderOverlayDir(od, cfg.WorkDir, overlayProviders, warnings, opts...); err != nil {
 				return fmt.Errorf("pack overlay %q -> %q: %w", od, cfg.WorkDir, err)
 			}
 		}
 		if cfg.OverlayDir != "" {
-			if err := StageProviderOverlayDir(cfg.OverlayDir, cfg.WorkDir, overlayProviders, warnings); err != nil {
+			if err := StageProviderOverlayDir(cfg.OverlayDir, cfg.WorkDir, overlayProviders, warnings, opts...); err != nil {
 				return fmt.Errorf("overlay %q -> %q: %w", cfg.OverlayDir, cfg.WorkDir, err)
 			}
 		}
@@ -194,6 +195,7 @@ type PreserveFunc func(relPath string, existing []byte) bool
 type StageOption func(*stageConfig)
 
 type stageConfig struct {
+	only     map[string]bool
 	preserve PreserveFunc
 	staged   map[string]bool
 	mu       *sync.Mutex
@@ -215,6 +217,19 @@ func WithPreserve(preserve PreserveFunc) StageOption {
 		c.staged = staged
 		c.mu = mu
 	}
+}
+
+// WithOnlyFiles limits overlay staging to files, given by their flattened
+// per-provider path (e.g. ".codex/hooks.json"), and to the folders they lie in.
+// Everything else in the overlay is neither read nor written.
+func WithOnlyFiles(files []string) StageOption {
+	only := make(map[string]bool, len(files))
+	for _, file := range files {
+		for rel := filepath.Clean(file); rel != "."; rel = filepath.Dir(rel) {
+			only[rel] = true
+		}
+	}
+	return func(c *stageConfig) { c.only = only }
 }
 
 // StageProviderOverlayDirSkippingMergeable copies a provider-aware overlay
@@ -254,6 +269,12 @@ func stageProviderOverlayDir(srcDir, dstDir string, providers []string, skip fun
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
+		}
+	}
+	if cfg.only != nil {
+		base := skip
+		skip = func(relPath string, isDir bool) bool {
+			return !cfg.only[relPath] || base != nil && base(relPath, isDir)
 		}
 	}
 	if cfg.preserve != nil {

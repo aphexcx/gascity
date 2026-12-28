@@ -3785,11 +3785,22 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 							var hookErr error
 							generatedHooks, hookErr = generatedHookFilesRewritten(storedHash, infoByID[id].CoreHashBreakdown, agentCfg, cityPath, cfg.Providers)
 							if hookErr != nil {
-								// A reset cannot be undone, and a start now would meet
-								// the same fault and drop the conversation too. The
-								// next pass looks again.
-								fmt.Fprintf(stderr, "session reconciler: leaving %s asleep for this pass: comparing its hook files: %v\n", name, hookErr) //nolint:errcheck
-								continue
+								// A reset cannot be undone, so the next pass looks
+								// again. Without an answer in good time the session
+								// keeps its conversation and is free to wake.
+								if holdForHookComparison(infoByID[id], sessFront, clk, rec, tp.DisplayName(), hookErr, stderr) {
+									fmt.Fprintf(stderr, "session reconciler: leaving %s asleep for this pass: comparing its hook files: %v\n", name, hookErr) //nolint:errcheck
+									if trace != nil {
+										trace.RecordDecision(TraceSiteReconcilerConfigDrift, TraceReasonConfigDrift, TraceOutcomeDeferred, tp.TemplateName, name, traceRecordPayload{
+											"stored_hash":  storedHash,
+											"current_hash": currentHash,
+											"error":        hookErr.Error(),
+										})
+									}
+									continue
+								}
+								fmt.Fprintf(stderr, "session reconciler: taking the hook files of %s for gc's own, uncompared for %s: %v\n", name, hookComparisonHoldLimit, hookErr) //nolint:errcheck
+								generatedHooks = true
 							}
 						}
 						if runtime.IsLegacyOrMismatchedVersion(storedHash) || generatedHooks {

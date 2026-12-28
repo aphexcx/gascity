@@ -1,6 +1,7 @@
 package tmux
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -53,8 +54,16 @@ func (t *Tmux) runNewSession(args []string, env map[string]string) error {
 	}
 	// source-file needs a server to talk to and, unlike new-session, cannot
 	// create one, so start-server leads.
-	return t.runFromCommandFile(args, "start-server", ";")
+	err := t.runFromCommandFile(args, "start-server", ";")
+	if errors.Is(err, errCommandFileNotStaged) {
+		return runtime.PreStartFailed(err) // no tmux command has run
+	}
+	return err
 }
+
+// errCommandFileNotStaged reports that runFromCommandFile ran no command,
+// because it could not write the file.
+var errCommandFileNotStaged = errors.New("staging tmux command file (values that must not reach argv)")
 
 // runFromCommandFile executes one tmux command by writing it to a private
 // command file and sourcing that, so none of its arguments reach argv. lead is
@@ -71,7 +80,7 @@ func (t *Tmux) runFromCommandFile(args []string, lead ...string) error {
 
 	path, cleanup, err := stageTmuxCommandFile(tmuxCommandLine(args))
 	if err != nil {
-		return fmt.Errorf("staging tmux command file (values that must not reach argv): %w", err)
+		return fmt.Errorf("%w: %w", errCommandFileNotStaged, err)
 	}
 	defer cleanup()
 	sourceArgs := make([]string, 0, len(lead)+2)

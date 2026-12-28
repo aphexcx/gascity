@@ -86,10 +86,11 @@ func SupportedProviders() []string {
 // format without pulling the config package into hooks.
 type FamilyResolver func(name string) string
 
-// resolveFamily applies fn to name, falling back to name itself when fn
-// is nil or returns "". The identity fallback preserves Install/Validate's
-// existing contract for callers that pass raw built-in names directly.
-func resolveFamily(fn FamilyResolver, name string) string {
+// ResolveFamily returns the hook family InstallWithResolver installs for name:
+// what fn says, or name itself when fn is nil or returns "". The identity
+// fallback preserves Install/Validate's existing contract for callers that pass
+// raw built-in names directly.
+func ResolveFamily(fn FamilyResolver, name string) string {
 	if fn == nil {
 		return name
 	}
@@ -121,7 +122,7 @@ func ValidateWithResolver(providers []string, resolve FamilyResolver) error {
 	}
 	var bad []string
 	for _, p := range providers {
-		family := resolveFamily(resolve, p)
+		family := ResolveFamily(resolve, p)
 		if sup[family] {
 			continue
 		}
@@ -153,7 +154,7 @@ func Install(fs fsys.FS, cityDir, workDir string, providers []string) error {
 // nil resolver is equivalent to Install.
 func InstallWithResolver(fs fsys.FS, cityDir, workDir string, providers []string, resolve FamilyResolver) error {
 	for _, p := range providers {
-		family := resolveFamily(resolve, p)
+		family := ResolveFamily(resolve, p)
 		var err error
 		switch family {
 		case "claude":

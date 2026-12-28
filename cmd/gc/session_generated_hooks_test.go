@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +25,7 @@ import (
 	"github.com/gastownhall/gascity/internal/overlay"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/shellquote"
+	"github.com/gastownhall/gascity/internal/worker"
 )
 
 func TestReconcilerRebaselinesGeneratedHookAdditionOnce(t *testing.T) {
@@ -857,6 +859,219 @@ func TestGeneratedHookRepairKeepsHookInstallRecord(t *testing.T) {
 	}
 }
 
+// directStarts are the ways a session is started without the controller.
+var directStarts = map[string]func(context.Context, worker.Handle) error{
+	"attach": func(ctx context.Context, h worker.Handle) error { return h.Attach(ctx) },
+	"start":  func(ctx context.Context, h worker.Handle) error { return h.Start(ctx) },
+	"message": func(ctx context.Context, h worker.Handle) error {
+		_, err := h.Message(ctx, worker.MessageRequest{Text: "hello"})
+		return err
+	},
+}
+
+// direct runs one of directStarts on the session, as gc's own commands do.
+func (c *hookRollCity) direct(start func(context.Context, worker.Handle) error) {
+	c.t.Helper()
+	handle, err := workerHandleForSessionWithStaleKeyDetectionWaiter(c.path, c.env.store, c.env.sp, c.env.cfg, c.id, immediateSessionStaleKeyDetectionWaiter)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	if err := start(c.t.Context(), handle); err != nil {
+		c.t.Fatal(err)
+	}
+	if !c.env.sp.IsRunning(c.name) {
+		c.t.Fatal("the session does not run")
+	}
+}
+
+// onDemand lets the session sleep until something asks for it.
+func (c *hookRollCity) onDemand() { c.env.cfg.NamedSessions[0].Mode = "on_demand" }
+
+// A session an earlier gc started has no record of its installs. A start without
+// the controller is a start too: it leaves the record, and an install switched on
+// after it is a change like any other.
+func TestAsleepNamedSessionStartsAfreshAfterHookInstallFollowsDirectStart(t *testing.T) {
+	const rel = ".codex/hooks.json"
+	for name, start := range directStarts {
+		t.Run(name, func(t *testing.T) {
+			c := newHookRollCity(t, "codex", false, hookOverlay(t, "codex", rel, bundledHookTemplate(t, "codex", rel)), underOwnName("codex"))
+			c.onDemand()
+			c.sleep()
+			c.startedByEarlierRelease()
+			hash := c.metadata("started_config_hash")
+			if log := c.pass(); c.env.sp.IsRunning(c.name) || c.metadata("started_config_hash") != hash {
+				t.Fatalf("the idle session was touched: %s", log)
+			}
+
+			c.direct(start)
+
+			if got := hookInstallRecord(t, c.metadata("core_hash_breakdown")); got != `[]` {
+				t.Errorf("the start recorded the installs %q, want none selected", got)
+			}
+			if got := c.metadata("started_config_hash"); got != hash || c.metadata("session_key") != hookRollConversation {
+				t.Errorf("the start changed more than the record: started_config_hash %q, session_key %q", got, c.metadata("session_key"))
+			}
+			c.sleep()
+			c.installHooks("codex")
+			c.wantReset(c.pass())
+		})
+	}
+}
+
+// With the setting unchanged a later release's hook file is no reason to drop the
+// conversation that a start without the controller went on with.
+func TestAsleepNamedSessionResumesAfterReleaseFollowsDirectStart(t *testing.T) {
+	c := newHookRollCity(t, "pi", false, earlierPiRelease(t, 1), underOwnName("pi"))
+	c.sleep()
+	c.startedByEarlierRelease()
+	c.direct(directStarts["attach"])
+	c.sleep()
+	c.env.cfg.PackOverlayDirs = []string{earlierPiRelease(t, 0)}
+	log := c.wantResume(c.pass())
+	if got := strings.Count(log, "rebaselined generated hooks for "+c.name); got != 1 {
+		t.Errorf("%d repairs, want 1: %s", got, log)
+	}
+}
+
+// A start without the controller leaves the fingerprint of the controller's start
+// in place, so it leaves the installs that belong to it too: a setting switched
+// between the two is still a change. Attaching to a session that runs starts
+// nothing and records nothing.
+func TestDirectStartKeepsTheHookInstallRecordOfTheFingerprint(t *testing.T) {
+	const rel = ".codex/hooks.json"
+	overlayDir := hookOverlay(t, "codex", rel, bundledHookTemplate(t, "codex", rel))
+	t.Run("recorded", func(t *testing.T) {
+		c := newHookRollCity(t, "codex", false, overlayDir, underOwnName("codex"))
+		c.onDemand()
+		c.sleep()
+		c.installHooks("codex")
+		c.direct(directStarts["attach"])
+		if got := hookInstallRecord(t, c.metadata("core_hash_breakdown")); got != `[]` {
+			t.Errorf("the record became %q, want that of the fingerprint's start", got)
+		}
+		c.sleep()
+		c.wantReset(c.pass())
+	})
+	t.Run("running", func(t *testing.T) {
+		c := newHookRollCity(t, "codex", false, overlayDir, underOwnName("codex"))
+		c.startedByEarlierRelease()
+		c.direct(directStarts["attach"])
+		if got := hookInstallRecord(t, c.metadata("core_hash_breakdown")); got != "" {
+			t.Errorf("attaching to a running session recorded the installs %q", got)
+		}
+	})
+}
+
+// A soft reload accepts the present configuration as the baseline of a sleeping
+// session too. Nothing starts, and still the record of the installs is there
+// afterwards: an install switched on later is a change against it.
+func TestSoftReloadRecordsHookInstallsOfASleepingSession(t *testing.T) {
+	const rel = ".codex/hooks.json"
+	c := newHookRollCity(t, "codex", false, hookOverlay(t, "codex", rel, bundledHookTemplate(t, "codex", rel)), underOwnName("codex"))
+	c.onDemand()
+	c.sleep()
+	c.startedByEarlierRelease()
+	c.env.cfg.Agents[0].Env = map[string]string{"OPERATOR_SETTING": "changed"}
+
+	var stderr bytes.Buffer
+	desired := buildDesiredState("test-city", c.path, c.env.clk.Now(), c.env.cfg, c.env.sp, c.env.store, &stderr).State
+	result := acceptConfigDriftAcrossSessions(sessionFrontDoor(c.env.store), desired, nil, c.env.sp, c.env.dt, &stderr)
+
+	if result.Updated != 1 || c.env.sp.IsRunning(c.name) {
+		t.Fatalf("the soft reload updated %d sessions, running %t: %s", result.Updated, c.env.sp.IsRunning(c.name), stderr.String())
+	}
+	if got := hookInstallRecord(t, c.metadata("core_hash_breakdown")); got != `[]` {
+		t.Errorf("the soft reload recorded the installs %q, want none selected", got)
+	}
+	c.installHooks("codex")
+	c.wantReset(c.pass())
+}
+
+// Only the comparison fails, pass after pass, while the session could start well.
+// The wanted wake waits a bounded time for it and then goes on with the
+// conversation, and an operator finds the reason among the events, once.
+func TestAsleepNamedSessionWakesWhenHookFilesStayIncomparable(t *testing.T) {
+	const rel = ".kimi/hooks/gascity-session-start.py"
+	bundled := bundledHookTemplate(t, "kimi", rel)
+	c := newHookRollCity(t, "kimi", true, hookOverlay(t, "kimi", rel, earlierHookText(t, rel, bundled)))
+	rec := &capturingRecorder{}
+	c.env.rec = rec
+	c.sleep()
+	c.env.cfg.PackOverlayDirs = []string{hookOverlay(t, "kimi", rel, bundled)}
+	t.Setenv("TMPDIR", filepath.Join(c.path, "no-such-folder"))
+
+	var log string
+	since := c.env.clk.Now()
+	for c.env.clk.Now().Sub(since) < 10*time.Minute && !c.env.sp.IsRunning(c.name) {
+		log += c.pass()
+		if got := c.metadata("session_key"); got != hookRollConversation {
+			t.Fatalf("session_key = %q, want %q: %s", got, hookRollConversation, log)
+		}
+	}
+
+	if !c.env.sp.IsRunning(c.name) {
+		t.Errorf("the wanted wake was held back for %s: %s", c.env.clk.Now().Sub(since), log)
+	} else if got := c.env.sp.LastStartConfig(c.name).Command; !strings.Contains(got, " --session "+hookRollConversation) {
+		t.Errorf("the wake ran %q, want it to resume %s", got, hookRollConversation)
+	}
+	var told []string
+	for _, event := range rec.events {
+		if strings.Contains(event.Message, "no-such-folder") {
+			told = append(told, event.Message)
+			if event.SessionID != c.id {
+				t.Errorf("the event names session %q, want %q", event.SessionID, c.id)
+			}
+		}
+	}
+	if len(told) != 1 {
+		t.Errorf("the events give the reason %d times, want once: %q", len(told), told)
+	}
+}
+
+// The comparison writes the changed hook files and nothing else of the overlay:
+// another file there that cannot be copied says nothing about them.
+func TestAsleepNamedSessionComparesOnlyItsHookFiles(t *testing.T) {
+	c := newHookRollCity(t, "pi", false, earlierPiRelease(t, 1))
+	c.sleep()
+	release := earlierPiRelease(t, 0)
+	if err := os.Symlink(filepath.Join(c.path, "no-such-file"), filepath.Join(release, "per-provider", "pi", "notes.txt")); err != nil {
+		t.Fatal(err)
+	}
+	c.env.cfg.PackOverlayDirs = []string{release}
+
+	log := c.pass()
+
+	if want := string(bundledHookTemplate(t, "pi", piHookFile)); c.hookFile(piHookFile) != want {
+		t.Fatal("the pass did not write the new hook file")
+	}
+	if got := strings.Count(log, "rebaselined generated hooks for "+c.name); got != 1 || c.metadata("session_key") != hookRollConversation {
+		t.Errorf("%d repairs, session_key %q: %s", got, c.metadata("session_key"), log)
+	}
+}
+
+// A provider can have the name of another one's hook slot. The install goes by
+// what the provider is, and so does the comparison: this "claude" is a Codex.
+func TestAsleepNamedSessionKeepsConversationUnderShadowedProviderName(t *testing.T) {
+	const rel = ".codex/hooks.json"
+	bundled := bundledHookTemplate(t, "codex", rel)
+	earlier := earlierHookText(t, rel, bundled)
+	c := newHookRollCity(t, "codex", false, hookOverlay(t, "codex", rel, earlier), underOwnName("claude"), func(city *config.City) {
+		city.Agents[0].InstallAgentHooks = []string{"claude"}
+	})
+	c.sleep()
+	c.startedOn(rel, earlier)
+	c.env.cfg.PackOverlayDirs = []string{hookOverlay(t, "codex", rel, bundled)}
+
+	log := c.pass()
+
+	if c.hookFile(rel) == string(earlier) {
+		t.Fatal("the pass did not install the hook file")
+	}
+	if got := strings.Count(log, "rebaselined generated hooks for "+c.name); got != 1 || c.metadata("session_key") != hookRollConversation {
+		t.Errorf("%d repairs, session_key %q: %s", got, c.metadata("session_key"), log)
+	}
+}
+
 // A hook file gc rewrote excuses nothing else: each other difference, beside the
 // rewritten file or in the file itself, resets the sleeping session as before.
 func TestAsleepNamedSessionHookChangeDoesNotMaskOperatorDrift(t *testing.T) {
@@ -949,9 +1164,7 @@ type recordedHookTemplate struct {
 
 // recordedHookTemplates holds, for every hook file a pass writes whole or not at
 // all, the template the tree had when somebody last took the step that
-// TestHookTemplateChangeIsRecorded asks for. A file gc merges can become a mixture
-// of its earlier text and the template, so the templates of these are kept as they
-// were, numbered from the oldest, in testdata/hook_templates.
+// TestHookTemplateChangeIsRecorded asks for.
 var recordedHookTemplates = map[string]recordedHookTemplate{
 	"opencode/.opencode/plugins/gascity.js":     {7, "302ed5a1601603f6"},
 	"mimocode/.mimocode/plugin/gascity.js":      {3, "2d33c6ade013d279"},
@@ -962,10 +1175,65 @@ var recordedHookTemplates = map[string]recordedHookTemplate{
 	"kimi/.kimi/hooks/gascity-session-start.py": {0, "3cd4bf8f5dd83eb9"},
 }
 
+// recordedMergedHookTemplates holds the content of every recorded text of the hook
+// files gc merges. Such a file can become a mixture of its earlier text and the
+// template, so the templates of these are kept as they were, numbered from the
+// oldest, in testdata/hook_templates. A row only grows: its contents are what tells
+// a record that was written over or lost.
+var recordedMergedHookTemplates = map[string][]string{
+	"gemini/.gemini/settings.json":       {"67692f824581ac38"},
+	"codex/.codex/hooks.json":            {"424905696e87b2d9", "2e2806421907923b"},
+	"antigravity/.agents/hooks.json":     {"94a5e89231e6e78f", "655bca800398ad9b"},
+	"copilot/.github/hooks/gascity.json": {"4b17791dcf47396a", "31adb1dfe696507d"},
+	"cursor/.cursor/hooks.json":          {"a83579c2c5b0dcee", "0017f9ad8ed6f9cc"},
+}
+
 // hookTemplateRecord names the n-th recorded text of a merged hook file.
 func hookTemplateRecord(provider, rel string, n int) string {
 	base, ext := path.Base(rel), path.Ext(rel)
 	return filepath.Join("testdata", "hook_templates", provider, strings.TrimSuffix(base, ext)+"."+strconv.Itoa(n)+ext)
+}
+
+// mergedHookContent returns the content of a merged hook file as a row of
+// recordedMergedHookTemplates holds it, "" for a file that is not there.
+func mergedHookContent(file, rel string) string {
+	hash := runtime.HashHookSettingsContent(file, rel)
+	return hash[:min(16, len(hash))]
+}
+
+// mergedHookTemplateRecords looks for the recorded texts of a merged hook file
+// below root and compares them with contents, its row in
+// recordedMergedHookTemplates. It returns the records that can be walked from, the
+// content of the last one, and what an editor has to mend first.
+func mergedHookTemplateRecords(root, provider, rel string, contents []string) (records []string, last string, faults []string) {
+	name := provider + "/" + rel
+	read := func(n int) (record, content string) {
+		record = hookTemplateRecord(provider, rel, n)
+		return record, mergedHookContent(filepath.Join(root, record), rel)
+	}
+	for n, content := range contents {
+		last = content
+		switch record, got := read(n + 1); got {
+		case content:
+			records = append(records, record)
+		case "":
+			faults = append(faults, fmt.Sprintf("cmd/gc/%s is missing: bring this record of %s back as it was", record, name))
+		default:
+			faults = append(faults, fmt.Sprintf("cmd/gc/%s was written over: bring this record of %s back as it was, for a new text of the template is a record of its own, cmd/gc/%s", record, name, hookTemplateRecord(provider, rel, len(contents)+1)))
+		}
+	}
+	for n := len(contents) + 1; ; n++ {
+		record, got := read(n)
+		if got == "" {
+			break
+		}
+		records, last = append(records, record), got
+		faults = append(faults, fmt.Sprintf("cmd/gc/%s has no content in recordedMergedHookTemplates: add %q to the row of %q", record, got, name))
+	}
+	if last == "" {
+		faults = append(faults, fmt.Sprintf("%s is new in the fingerprint of its provider's sessions: raise runtime.FingerprintVersion, as every new input of a fingerprint asks, and add a copy of the template as cmd/gc/%s", name, hookTemplateRecord(provider, rel, 1)))
+	}
+	return records, last, faults
 }
 
 // installedHookText returns what an install that shipped text left in a work
@@ -991,41 +1259,127 @@ func sameJSON(t *testing.T, a, b []byte) bool {
 }
 
 // checkMergedHookTemplate takes a sleeping session from each recorded text of a
-// merged hook file onto the present one and asks for a record of a changed one. It
-// returns the records it read.
-func checkMergedHookTemplate(t *testing.T, provider, rel string, text []byte) (read []string) {
+// merged hook file onto the present one and asks for a record of a changed one.
+func checkMergedHookTemplate(t *testing.T, provider, rel string, text []byte) {
 	t.Helper()
 	name := provider + "/" + rel
-	var last []byte
-	for {
-		record := hookTemplateRecord(provider, rel, len(read)+1)
+	overlayDir := hookOverlay(t, provider, rel, text)
+	present := mergedHookContent(filepath.Join(overlayDir, "per-provider", provider, rel), rel)
+	contents := recordedMergedHookTemplates[name]
+	records, last, faults := mergedHookTemplateRecords("", provider, rel, contents)
+	for _, fault := range faults {
+		t.Error(fault)
+	}
+	if len(faults) == 0 && last != present {
+		t.Errorf("%s changed: add a copy of the template as cmd/gc/%s and %q to its row in recordedMergedHookTemplates, and leave the earlier ones there, for this test takes a sleeping session from each of them onto the new text", name, hookTemplateRecord(provider, rel, len(contents)+1), present)
+	}
+	for _, record := range records {
 		earlier, err := os.ReadFile(record)
-		if errors.Is(err, os.ErrNotExist) {
-			break
-		}
 		if err != nil {
 			t.Fatal(err)
 		}
-		read, last = append(read, record), earlier
-		c := newHookRollCity(t, provider, true, hookOverlay(t, provider, rel, text))
+		c := newHookRollCity(t, provider, true, overlayDir)
 		installed := installedHookText(provider, earlier, c.path)
 		if sameJSON(t, earlier, text) && !sameJSON(t, installed, []byte(c.hookFile(rel))) {
 			t.Errorf("%s: installedHookText is not what an install writes; bring it up to date, for this test takes it for the file an earlier release left behind", name)
 		}
 		c.sleep()
 		c.startedOn(rel, installed)
-		c.pass()
+		log := c.pass()
 		if c.metadata("session_key") != hookRollConversation {
 			t.Errorf("%s: a pass turns the text of cmd/gc/%s into something else than the present one, which costs a sleeping session its conversation: make internal/hooks bring it to the present one or leave it alone", name, record)
+			continue
+		}
+		current := runtime.CoreFingerprint(sessionCoreConfigForHashInfo(c.desired[c.name], c.env.sessionInfo(c.id)))
+		if got := c.metadata("started_config_hash"); got != current {
+			t.Errorf("%s: the pass over cmd/gc/%s stored the fingerprint %q, want the present file's %q", name, record, got, current)
+		}
+		wantRepairs := 1
+		if sameJSON(t, installed, []byte(c.hookFile(rel))) {
+			wantRepairs = 0
+		}
+		if got := strings.Count(log, "rebaselined generated hooks for "+c.name); got != wantRepairs {
+			t.Errorf("%s: the pass over cmd/gc/%s reported %d repairs, want %d: %s", name, record, got, wantRepairs, log)
 		}
 	}
-	next := "cmd/gc/" + hookTemplateRecord(provider, rel, len(read)+1)
-	if len(read) == 0 {
-		t.Errorf("%s is new in the fingerprint of its provider's sessions: raise runtime.FingerprintVersion, as every new input of a fingerprint asks, and add a copy of the template as %s", name, next)
-	} else if !sameJSON(t, last, text) {
-		t.Errorf("%s changed: add a copy of the template as %s and leave the earlier ones there, for this test takes a sleeping session from each of them onto the new text", name, next)
+}
+
+// Whoever loses a recorded text of a merged hook file, or writes over it, hears
+// its name and nothing else. Only a file that has no record at all is a new input
+// of the fingerprint.
+func TestMergedHookTemplateRecordsNamesWhatIsLost(t *testing.T) {
+	const provider, rel = "codex", ".codex/hooks.json"
+	contents := recordedMergedHookTemplates[provider+"/"+rel]
+	first, second, next := hookTemplateRecord(provider, rel, 1), hookTemplateRecord(provider, rel, 2), hookTemplateRecord(provider, rel, len(contents)+1)
+	for _, tc := range []struct {
+		name     string
+		plant    func(root string) error
+		contents []string
+		records  int
+		fault    string // what the one sentence says, "" for no sentence
+	}{
+		{name: "as recorded", contents: contents, records: len(contents)},
+		{
+			name: "first one missing", contents: contents, records: len(contents) - 1, fault: "cmd/gc/" + first + " is missing: bring this record",
+			plant: func(root string) error { return os.Remove(filepath.Join(root, first)) },
+		},
+		{
+			name: "last one missing", contents: contents, records: len(contents) - 1, fault: "cmd/gc/" + hookTemplateRecord(provider, rel, len(contents)) + " is missing: bring this record",
+			plant: func(root string) error {
+				return os.Remove(filepath.Join(root, hookTemplateRecord(provider, rel, len(contents))))
+			},
+		},
+		{
+			name: "first one written over", contents: contents, records: len(contents) - 1, fault: "cmd/gc/" + first + " was written over: bring this record",
+			plant: func(root string) error { return copyHookTemplateRecord(root, second, first) },
+		},
+		{
+			name: "new one without its content", contents: contents, records: len(contents) + 1, fault: "cmd/gc/" + next + " has no content in recordedMergedHookTemplates: add " + strconv.Quote(contents[0]),
+			plant: func(root string) error { return copyHookTemplateRecord(root, first, next) },
+		},
+		{
+			name: "new file", fault: "raise runtime.FingerprintVersion",
+			plant: func(root string) error { return os.RemoveAll(filepath.Join(root, "testdata")) },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join("testdata", "hook_templates", provider)
+			if err := os.CopyFS(filepath.Join(root, dir), os.DirFS(dir)); err != nil {
+				t.Fatal(err)
+			}
+			if tc.plant != nil {
+				if err := tc.plant(root); err != nil {
+					t.Fatal(err)
+				}
+			}
+			records, _, faults := mergedHookTemplateRecords(root, provider, rel, tc.contents)
+			if len(records) != tc.records {
+				t.Errorf("records = %q, want %d", records, tc.records)
+			}
+			if tc.fault == "" {
+				if len(faults) != 0 {
+					t.Errorf("faults = %q, want none", faults)
+				}
+				return
+			}
+			if len(faults) != 1 || !strings.Contains(faults[0], tc.fault) {
+				t.Fatalf("faults = %q, want one with %q", faults, tc.fault)
+			}
+			if raises := strings.Contains(faults[0], "FingerprintVersion"); raises != (tc.name == "new file") {
+				t.Errorf("the sentence speaks of the fingerprint's version: %t: %s", raises, faults[0])
+			}
+		})
 	}
-	return read
+}
+
+// copyHookTemplateRecord writes the text of one record below root into another.
+func copyHookTemplateRecord(root, from, to string) error {
+	text, err := os.ReadFile(filepath.Join(root, from))
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(root, to), text, 0o600)
 }
 
 // A changed hook template reaches the work folder of every sleeping named session
@@ -1036,6 +1390,7 @@ func checkMergedHookTemplate(t *testing.T, provider, rel string, text []byte) (r
 // asks for that, file by file.
 func TestHookTemplateChangeIsRecorded(t *testing.T) {
 	recorded := maps.Clone(recordedHookTemplates)
+	merged := maps.Clone(recordedMergedHookTemplates)
 	records, err := filepath.Glob(filepath.Join("testdata", "hook_templates", "*", "*.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -1045,8 +1400,11 @@ func TestHookTemplateChangeIsRecorded(t *testing.T) {
 			name := provider.name + "/" + rel
 			text := bundledHookTemplate(t, provider.name, rel)
 			if overlay.IsMergeablePath(rel) {
-				read := checkMergedHookTemplate(t, provider.name, rel, text)
-				records = slices.DeleteFunc(records, func(record string) bool { return slices.Contains(read, record) })
+				checkMergedHookTemplate(t, provider.name, rel, text)
+				for n := 1; n <= len(merged[name]) || slices.Contains(records, hookTemplateRecord(provider.name, rel, n)); n++ {
+					records = slices.DeleteFunc(records, func(record string) bool { return record == hookTemplateRecord(provider.name, rel, n) })
+				}
+				delete(merged, name)
 				continue
 			}
 			file := filepath.Join(hookOverlay(t, provider.name, rel, text), "per-provider", provider.name, rel)
@@ -1065,8 +1423,8 @@ func TestHookTemplateChangeIsRecorded(t *testing.T) {
 			}
 		}
 	}
-	for name := range recorded {
-		t.Errorf("%s left the fingerprint of its provider's sessions: raise runtime.FingerprintVersion, as every lost input of a fingerprint asks, and remove its record here", name)
+	for _, name := range slices.Concat(slices.Collect(maps.Keys(recorded)), slices.Collect(maps.Keys(merged))) {
+		t.Errorf("%s left the fingerprint of its provider's sessions: raise runtime.FingerprintVersion, as every lost input of a fingerprint asks, and remove its row here", name)
 	}
 	for _, record := range records {
 		t.Errorf("cmd/gc/%s is no record of a hook file: number the records of a file from 1 without a gap, or, when its file left orderedWorkDirHookProviders, raise runtime.FingerprintVersion and remove its records", record)

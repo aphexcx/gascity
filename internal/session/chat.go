@@ -686,6 +686,11 @@ func (m *Manager) ensureRunning(ctx context.Context, id string, b beads.Bead, se
 		}
 		return err
 	}
+	if started {
+		if err := m.recordHookInstalls(id, cfg); err != nil {
+			return fmt.Errorf("%w: %w", ErrStateSync, err)
+		}
+	}
 	return nil
 }
 
@@ -813,6 +818,31 @@ func (m *Manager) ensureRunningRuntimeOnly(ctx context.Context, id string, b bea
 		}
 	}
 	return started, nil
+}
+
+// recordHookInstalls records which hook installs a start without the controller
+// was made with, for a session whose stored fingerprint does not say it yet. It
+// reads the row anew: the controller may have moved the fingerprint while the
+// runtime came up. Hints that never resolved the setting record nothing.
+func (m *Manager) recordHookInstalls(id string, cfg runtime.Config) error {
+	if cfg.InstallAgentHooks == nil {
+		return nil
+	}
+	b, err := m.store.Get(id)
+	if err != nil {
+		return fmt.Errorf("reading session %q to record its hook installs: %w", id, err)
+	}
+	if b.Metadata["started_config_hash"] == "" {
+		return nil
+	}
+	breakdown, changed, err := runtime.BreakdownWithHookInstalls(b.Metadata["core_hash_breakdown"], cfg)
+	if err != nil || !changed {
+		return err
+	}
+	if err := m.store.SetMetadata(id, "core_hash_breakdown", breakdown); err != nil {
+		return fmt.Errorf("recording the hook installs of session %q: %w", id, err)
+	}
+	return nil
 }
 
 func (m *Manager) confirmLiveSessionState(id string, b *beads.Bead) error {
