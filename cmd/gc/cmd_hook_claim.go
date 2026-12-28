@@ -1331,22 +1331,31 @@ func hookCrossCityReadAtWrite(ctx context.Context, dir string, env []string, bea
 // it would still get past the filter of the work query's rows. It must not be
 // stricter than the query that served the ticket, or that ticket would be served
 // and refused for ever.
+//
+// A ticket already in progress under this session stands too: a work query may
+// leave the assignee out of its rows, and the claim of one's own ticket is no
+// write. To pass over it would hand the session a second one.
 func hookClaimStillStands(ticket beads.Bead, opts hookClaimOptions, now time.Time) bool {
-	if !strings.EqualFold(strings.TrimSpace(ticket.Status), "open") ||
-		hookCandidateBudgetDeferred(ticket, now) || !hookTicketReady(ticket, now) {
+	if !hookTicketReady(ticket, now) {
 		return false
 	}
-	if strings.TrimSpace(ticket.Assignee) == "" {
-		return hookClaimMatchesRoute(ticket, opts.RouteTargets)
+	mine := hookClaimHasIdentity(ticket.Assignee, opts.IdentityCandidates)
+	if mine && strings.EqualFold(strings.TrimSpace(ticket.Status), "in_progress") {
+		return true
 	}
-	return hookClaimHasIdentity(ticket.Assignee, opts.IdentityCandidates)
+	if !strings.EqualFold(strings.TrimSpace(ticket.Status), "open") || hookCandidateBudgetDeferred(ticket, now) {
+		return false
+	}
+	return mine || strings.TrimSpace(ticket.Assignee) == "" && hookClaimMatchesRoute(ticket, opts.RouteTargets)
 }
 
 // hookTicketReady puts one ticket through the filter every work query's rows go
-// through: closed, shipped, deferred, blocked or on hold.
+// through: closed, shipped, deferred, blocked or on hold. It asks whether the row
+// is left, not workQueryHasReadyWork, which also searches the text for bd's
+// no-work line and would find it in a ticket's title.
 func hookTicketReady(ticket beads.Bead, now time.Time) bool {
 	row, err := json.Marshal([]beads.Bead{ticket})
-	return err == nil && workQueryHasReadyWork(filterUnreadyHookCandidates(string(row), now))
+	return err == nil && filterUnreadyHookCandidates(string(row), now) != "[]"
 }
 
 // hookCrossCityRefusedBeforeServe is layer 2 for the adoption tier, which

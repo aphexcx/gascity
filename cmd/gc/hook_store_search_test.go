@@ -411,6 +411,7 @@ func TestHookClaimLooksAtTheTicketRightBeforeTheWrite(t *testing.T) {
 		{"routed to another agent", `"status":"open","metadata":{"gc.routed_to":"reviewer"}`},
 		{"no longer routed", `"status":"open"`},
 		{"blocked", `"status":"open","dependencies":[{"id":"tc-0","status":"in_progress","dependency_type":"blocks"}],` + routedHere},
+		{"blocked by a conditional edge", `"status":"open","dependencies":[{"id":"tc-0","status":"open","dependency_type":"conditional-blocks"}],` + routedHere},
 		{"deferred", `"status":"open","defer_until":"2999-01-01T00:00:00Z",` + routedHere},
 		{"closed", `"status":"closed",` + routedHere},
 		{"taken", `"status":"in_progress","assignee":"worker-2",` + routedHere},
@@ -443,13 +444,56 @@ func TestHookClaimLookLetsAServedTicketPass(t *testing.T) {
 	c.put(t, c.dir, "routed.json", routedTicket("tc-1", 1))
 	c.put(t, c.dir, "show-tc-1.json", `[{"id":"tc-1","status":"open","labels":["needs-mayor"],"dependencies":[`+
 		`{"id":"tc-2","status":"closed","dependency_type":"blocks"},{"id":"tc-3","status":"pinned","dependency_type":"blocks"},`+
-		`{"id":"tc-4","status":"open","dependency_type":"waits-for"},{"id":"tc-5","status":"open","dependency_type":"parent-child"}],`+
+		`{"id":"tc-4","status":"open","dependency_type":"waits-for"},{"id":"tc-5","status":"open","dependency_type":"parent-child"},`+
+		`{"id":"tc-6","status":"closed","dependency_type":"conditional-blocks"}],`+
 		`"metadata":{"gc.routed_to":"worker"}}]`)
 
 	run := c.hook(t, hookCommandOptions{Claim: true, JSON: true})
 
 	if got := run.claimed(t); got.BeadID != "tc-1" || got.Reason != "claimed" {
 		t.Fatalf("claim = %+v, want tc-1 claimed; stderr=%s", got, run.stderr)
+	}
+}
+
+// The look judges a ticket's fields. What its text says is no answer about it.
+func TestHookClaimLookDoesNotReadTheTicketsText(t *testing.T) {
+	for _, tc := range []struct{ name, tier, now, reason string }{
+		{"fresh", "routed.json", `"status":"open","metadata":{"gc.routed_to":"worker"}`, "claimed"},
+		{"resumed", "in-progress.json", `"status":"in_progress","assignee":"ME"`, "existing_assignment"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newSlowBDCity(t)
+			now := strings.ReplaceAll(tc.now, "ME", c.sessionID)
+			c.put(t, c.dir, tc.tier, `[{"id":"tc-1",`+now+`}]`)
+			c.put(t, c.dir, "show-tc-1.json", `[{"id":"tc-1","title":"Investigate No ready work found",`+now+`}]`)
+
+			run := c.hook(t, hookCommandOptions{Claim: true, JSON: true})
+
+			if got := run.claimed(t); got.BeadID != "tc-1" || got.Reason != tc.reason {
+				t.Fatalf("claim = %+v, want tc-1 %s; stderr=%s", got, tc.reason, run.stderr)
+			}
+		})
+	}
+}
+
+// A work_query of the city's own may leave the assignee out of its rows. The
+// look then finds the worker's own ticket in progress. It is taken up again, and
+// no second ticket is claimed beside it.
+func TestHookClaimTakesUpItsOwnTicketThatTheQueryServedAsFree(t *testing.T) {
+	c := newSlowBDCity(t)
+	c.setAgent(t, `scope = "city"`, `scope = "city"
+work_query = "bd ready --metadata-field gc.routed_to=worker --json"`)
+	c.put(t, c.dir, "routed.json", `[{"id":"tc-1","status":"in_progress","metadata":{"gc.routed_to":"worker"}},{"id":"tc-2","status":"open","metadata":{"gc.routed_to":"worker"}}]`)
+	c.put(t, c.dir, "show-tc-1.json", fmt.Sprintf(`[{"id":"tc-1","assignee":%q,"status":"in_progress","metadata":{"gc.routed_to":"worker"}}]`, c.sessionID))
+	c.put(t, c.dir, "show-tc-2.json", `[{"id":"tc-2","status":"open","metadata":{"gc.routed_to":"worker"}}]`)
+
+	run := c.hook(t, hookCommandOptions{Claim: true, JSON: true})
+
+	if got := run.claimed(t); got.BeadID != "tc-1" || got.Action != "work" {
+		t.Fatalf("claim = %+v, want the worker's own ticket tc-1; stderr=%s", got, run.stderr)
+	}
+	if n := run.count(c.dir, "update tc-2"); n != 0 {
+		t.Errorf("a second ticket was written %d times, want never", n)
 	}
 }
 
@@ -509,6 +553,7 @@ func TestHookClaimOfAnAssignedOpenTicket(t *testing.T) {
 		writes      int
 	}{
 		{name: "unchanged", want: hookClaimJSONResult{BeadID: "tc-1", Reason: "ready_assignment"}, writes: 1},
+		{name: "already in progress", show: `[{"id":"tc-1","assignee":"ME","status":"in_progress"}]`, want: hookClaimJSONResult{BeadID: "tc-1", Reason: "ready_assignment"}, writes: 1},
 		{name: "on hold", show: `[{"id":"tc-1","assignee":"ME","status":"open","labels":["hold:mayor"]}]`, want: hookClaimJSONResult{BeadID: "tc-2", Reason: "claimed"}},
 		{name: "another worker's", show: `[{"id":"tc-1","assignee":"worker-2","status":"open"}]`, want: hookClaimJSONResult{BeadID: "tc-2", Reason: "claimed"}},
 		{name: "lost at the write", taken: "tc-1\n", want: hookClaimJSONResult{BeadID: "tc-2", Reason: "claimed"}, writes: 1},
@@ -557,16 +602,22 @@ func TestHookClaimOfATicketClosedMeanwhileDrains(t *testing.T) {
 // twice: as the store of its rig and as its own work dir.
 func (c *slowBDCity) asRigWorker(t *testing.T) {
 	t.Helper()
+	c.setAgent(t, `scope = "city"`, `dir = "rig1"`)
+	t.Setenv("GC_TEMPLATE", "rig1/worker")
+	t.Setenv("GC_AGENT", "rig1/worker-1")
+}
+
+// setAgent replaces a line of the worker's entry in city.toml.
+func (c *slowBDCity) setAgent(t *testing.T, line, with string) {
+	t.Helper()
 	toml, err := os.ReadFile(filepath.Join(c.dir, "city.toml"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	body := strings.Replace(string(toml), "scope = \"city\"", "dir = \"rig1\"", 1)
+	body := strings.Replace(string(toml), line, with, 1)
 	if err := os.WriteFile(filepath.Join(c.dir, "city.toml"), []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("GC_TEMPLATE", "rig1/worker")
-	t.Setenv("GC_AGENT", "rig1/worker-1")
 }
 
 func TestHookSearchOfARigWorkerAsksItsRigStoreOnce(t *testing.T) {

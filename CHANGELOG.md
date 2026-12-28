@@ -82,6 +82,15 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
 
 ### Fixed
 
+- **`gc-mail-relay` leaves a dead connection to the relay at once.** All
+  requests share one HTTP/2 connection. When it went dead without closing,
+  every read and every publish ran into its limit on that same connection for
+  about a quarter of an hour, and no mail came or went. The program now asks a
+  silent connection with a ping after 10 seconds and closes it when no answer
+  comes within 5, and it opens a new one after any request that ran out of
+  time. The log says so: `relay-connection given-up reason=...`, then
+  `relay-connection opened`.
+
 - **`gc hook` asks a city's stores side by side.** An
   agent of the city asked its own store and then every rig's, one after the
   other, and `gc hook --claim` asked the chosen store a second time. On a city
@@ -94,15 +103,6 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   ticket is lost, only its store is asked once more, so the next ticket there is
   not left lying. And when the query of the agent's own store runs into its
   time-out, that store gets a second try before another store's ticket is taken.
-
-- **`gc-mail-relay` leaves a dead connection to the relay at once.** All
-  requests share one HTTP/2 connection. When it went dead without closing,
-  every read and every publish ran into its limit on that same connection for
-  about a quarter of an hour, and no mail came or went. The program now asks a
-  silent connection with a ping after 10 seconds and closes it when no answer
-  comes within 5, and it opens a new one after any request that ran out of
-  time. The log says so: `relay-connection given-up reason=...`, then
-  `relay-connection opened`.
 
 - **A repair of the managed Dolt server no longer ends the healthy server it has
   just started.** gc took a warning of the dolt client for a part of its answer.

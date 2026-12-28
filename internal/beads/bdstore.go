@@ -993,11 +993,13 @@ type bdIssueDep struct {
 }
 
 // holdsBack reports whether the edge alone proves that its bead is blocked, by
-// bd's own rule: a "blocks" edge onto a bead that is neither closed nor pinned.
-// The other blocking types also depend on state the edge does not carry.
+// bd's own rule: a "blocks" or a "conditional-blocks" edge onto a bead that is
+// neither closed nor pinned. A "waits-for" edge asks for the children of the bead
+// it ends at, which the edge does not carry.
 func (d bdIssueDep) holdsBack() bool {
 	status := strings.ToLower(strings.TrimSpace(d.Status))
-	return d.DependencyType == "blocks" && status != "" && status != "closed" && status != bdStatusPinned
+	return (d.DependencyType == "blocks" || d.DependencyType == "conditional-blocks") &&
+		status != "" && status != "closed" && status != bdStatusPinned
 }
 
 // PartialResultError indicates that a list-style read omitted entries because
@@ -1557,9 +1559,10 @@ func (s *BdStore) Get(id string) (Bead, error) {
 }
 
 // GetWithBlockers is Get that keeps what the same bd call says about the bead's
-// blockers: IsBlocked is true when a bead it waits for by a plain "blocks" edge is
-// still open. Nil is no answer. The call names no blocker handed down by a parent,
-// and does not say whether a conditional or a waits-for edge is satisfied.
+// blockers: IsBlocked is true when a bead it waits for by a "blocks" or a
+// "conditional-blocks" edge is still open. Nil is no answer. The call names no
+// blocker handed down by a parent, and does not say whether a waits-for edge is
+// satisfied.
 func (s *BdStore) GetWithBlockers(id string) (Bead, error) {
 	bead, deps, err := s.show(id)
 	if err == nil && bead.IsBlocked == nil && slices.ContainsFunc(deps, bdIssueDep.holdsBack) {
