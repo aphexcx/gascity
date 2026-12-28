@@ -94,6 +94,16 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   a server that lives. It also held, for every process, when no server ran. The
   process that made the repair still waits 30 seconds before its next one.
 
+- **gc's own unsent pastes no longer block a Claude session's reminders.** Two of
+  them side by side in the input box counted as a person's draft, and every later
+  reminder waited behind them until somebody cleared the box. gc now remembers
+  each paste the box has not shown and submits such a row when the turn ends,
+  each message once. While the turn runs, such a row costs its queued reminder no
+  delivery attempt. A Claude Code that draws nothing gets no second paste: it
+  has not read the first one yet. After somebody clears the box, the queue goes
+  on at once where gc had seen input in it. Text that gc cannot prove to be its
+  own stays, and holds the queue as before.
+
 - **The city's log names a message that waits for a named session which does not
   start.** A line in a chat room of a configured named session starts that
   session, or makes the next one of its name. When that start fails too, or is not
