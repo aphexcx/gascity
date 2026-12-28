@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/BurntSushi/toml"
 	"github.com/gastownhall/gascity/internal/beads"
 	beadsexec "github.com/gastownhall/gascity/internal/beads/exec"
 	"github.com/gastownhall/gascity/internal/citylayout"
@@ -556,6 +557,10 @@ type contextResolutionMode struct {
 	// pack-command closures the user later runs, so a cheaper-but-different
 	// answer would end up executing pack code against the wrong city.
 	advisory bool
+	// declared marks a resolution for a command that may write nothing: a registered
+	// city is asked only which rigs its own files declare (declaredRigs), since a load of
+	// its config can write the pack cache and the files gc generates.
+	declared bool
 }
 
 // authoritativeResolution is the mode for anything the user actually typed: it
@@ -1337,7 +1342,72 @@ func loadRegisteredCityConfig(cityPath string, mode contextResolutionMode) (*con
 	if mode.advisory {
 		return loadCityConfigAdvisory(cityPath)
 	}
+	if mode.declared {
+		return declaredRigs(cityPath)
+	}
 	return loadCityConfig(cityPath, io.Discard)
+}
+
+// declaredRigs returns a config with nothing but the names of a city's rigs: those that
+// its city.toml and the fragments it includes declare, or all that its site.toml binds
+// while one of those files cannot be read. No pack declares any.
+func declaredRigs(cityPath string) (*config.City, error) {
+	names, err := rigNamesInFiles(cityPath)
+	if err != nil {
+		if _, gone := missingRootCityTOML(err, cityPath); gone {
+			return nil, err
+		}
+		bound, err := config.LoadSiteBinding(fsys.OSFS{}, cityPath)
+		if err != nil {
+			return nil, err
+		}
+		names = nil
+		for _, rig := range bound.Rigs {
+			names = append(names, strings.TrimSpace(rig.Name))
+		}
+	}
+	declared := &config.City{}
+	for _, name := range names {
+		declared.Rigs = append(declared.Rigs, config.Rig{Name: name})
+	}
+	return declared, nil
+}
+
+func rigNamesInFiles(cityPath string) (names []string, err error) {
+	type declaration struct {
+		Include []string `toml:"include"`
+		Rigs    []struct {
+			Name string `toml:"name"`
+		} `toml:"rigs"`
+	}
+	read := func(path string) (includes []string, err error) {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		var file declaration
+		if _, err := toml.Decode(string(data), &file); err != nil {
+			return nil, fmt.Errorf("reading %s: %w", path, err)
+		}
+		for _, rig := range file.Rigs {
+			names = append(names, rig.Name)
+		}
+		return file.Include, nil
+	}
+	includes, err := read(filepath.Join(cityPath, "city.toml"))
+	if err != nil {
+		return nil, err
+	}
+	for _, include := range includes {
+		if !filepath.IsAbs(include) || strings.HasPrefix(include, "//") {
+			include = filepath.Join(cityPath, include)
+		}
+		// One from a repository is in the pack cache, and so not at that path.
+		if _, err := read(include); err != nil {
+			return nil, err
+		}
+	}
+	return names, nil
 }
 
 func registeredCityLoadError(city supervisor.CityEntry, err error) string {

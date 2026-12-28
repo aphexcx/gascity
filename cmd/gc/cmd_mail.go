@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/BurntSushi/toml"
 	"github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
@@ -3066,15 +3068,39 @@ func canonicalMailThreadID(fallback string, msgs []mail.Message) string {
 }
 
 func cmdMailCountWithJSON(args []string, jsonOut bool, stdout, stderr io.Writer) int {
-	cityPath, err := resolveCity()
+	// A command that a server answers writes no file, and a load of the config can.
+	ctx, err := resolveContextMode(contextResolutionMode{cityOnly: true, declared: true})
 	if err != nil {
 		return doMailCountFallback(args, jsonOut, stdout, stderr)
 	}
-	if cfg, err := loadCityConfig(cityPath, io.Discard); err == nil && mailConfirmEnabledForConfig(cfg) {
-		return routeMailCount(cityPath, args, nil, ownMailRouteReason, jsonOut, stdout, stderr)
+	cityPath := ctx.CityPath
+	if mailConfirmEnabledInCityFile(cityPath) {
+		// A session's own addresses come from the whole config. While that does not load,
+		// the server answers as it does with the switch off.
+		if _, err := loadCityConfig(cityPath, io.Discard); err == nil {
+			return routeMailCount(cityPath, args, nil, ownMailRouteReason, jsonOut, stdout, stderr)
+		}
 	}
 	c, reason := mailCountAPIClient(cityPath)
 	return routeMailCount(cityPath, args, c, reason, jsonOut, stdout, stderr)
+}
+
+// mailConfirmEnabledInCityFile reads [dispatch] confirm for a command that a server may
+// answer. It reads that table of city.toml and nothing else: gc takes it from no include
+// and no pack, a load of the whole config can write the pack cache, and what is wrong in
+// another table does not turn the switch off.
+func mailConfirmEnabledInCityFile(cityPath string) bool {
+	data, err := os.ReadFile(filepath.Join(cityPath, "city.toml"))
+	if err != nil {
+		return false
+	}
+	var city struct {
+		Dispatch config.DispatchConfig `toml:"dispatch"`
+	}
+	if _, err := toml.Decode(string(data), &city); err != nil {
+		return false
+	}
+	return city.Dispatch.ConfirmEnabled()
 }
 
 // mailCountAPIClient returns (client, "") when the API path is available,

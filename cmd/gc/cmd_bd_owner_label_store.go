@@ -33,9 +33,17 @@ func bdOwnerLabelDirectoryMatchesScope(ctx context.Context, run bdWatchRunFunc, 
 // which opens what a data command opens. An embedded store has no bd sql, and
 // there bd takes no database by name either.
 func bdSelectorsMatchScope(ctx context.Context, run bdWatchRunFunc, scopeRoot string, selectors []string, database bool, env []string) (bool, error) {
+	return bdStoreMatchesScope(ctx, run, run, scopeRoot, selectors, database, env)
+}
+
+// bdStoreMatchesScope is bdSelectorsMatchScope with a runner of its own for each
+// side: own runs bd as the scope's configuration has it, with env, and selected as
+// the command does whose store is compared. An environment that chooses a store can
+// then not choose it for both.
+func bdStoreMatchesScope(ctx context.Context, own, selected bdWatchRunFunc, scopeRoot string, selectors []string, database bool, env []string) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	query := func(args []string, result any) error {
+	query := func(run bdWatchRunFunc, args []string, result any) error {
 		var out, errOut bytes.Buffer
 		if code := run(ctx, args, &out, &errOut); code != 0 {
 			return &bdExitError{verb: args[0], code: code, stderr: strings.TrimSpace(errOut.String())}
@@ -48,12 +56,12 @@ func bdSelectorsMatchScope(ctx context.Context, run bdWatchRunFunc, scopeRoot st
 	type identity struct {
 		project, dataPath, backend, database string
 	}
-	probe := func(selector []string) (store identity, embedded bool, err error) {
+	probe := func(run bdWatchRunFunc, selector []string) (store identity, embedded bool, err error) {
 		var location struct {
 			Path         string `json:"path"`
 			DatabasePath string `json:"database_path"`
 		}
-		if err := query(append([]string{"where", "--json"}, selector...), &location); err != nil {
+		if err := query(run, append([]string{"where", "--json"}, selector...), &location); err != nil {
 			return identity{}, false, err
 		}
 		if database {
@@ -80,7 +88,7 @@ func bdSelectorsMatchScope(ctx context.Context, run bdWatchRunFunc, scopeRoot st
 			Database string `json:"database"`
 			Embedded bool   `json:"embedded"`
 		}
-		if err := query(append([]string{"dolt", "show", "--json"}, selector...), &config); err != nil {
+		if err := query(run, append([]string{"dolt", "show", "--json"}, selector...), &config); err != nil {
 			return identity{}, false, err
 		}
 		if strings.TrimSpace(config.Backend) == "" {
@@ -102,11 +110,11 @@ func bdSelectorsMatchScope(ctx context.Context, run bdWatchRunFunc, scopeRoot st
 	if database {
 		selectedBy = "database"
 	}
-	configured, _, err := probe(nil)
+	configured, _, err := probe(own, nil)
 	if err != nil {
 		return false, fmt.Errorf("configured store: %w", err)
 	}
-	selected, embedded, err := probe(selectors)
+	chosen, embedded, err := probe(selected, selectors)
 	if err != nil {
 		return false, fmt.Errorf("%s-selected store: %w", selectedBy, err)
 	}
@@ -123,7 +131,7 @@ func bdSelectorsMatchScope(ctx context.Context, run bdWatchRunFunc, scopeRoot st
 		if inRepo {
 			gitBeads := filepath.Join(gitRoot, ".beads")
 			if _, err := os.Stat(filepath.Join(gitBeads, "redirect")); err == nil {
-				gitStore, _, err := probe([]string{"--directory", gitRoot})
+				gitStore, _, err := probe(own, []string{"--directory", gitRoot})
 				if err != nil {
 					return false, fmt.Errorf("git-root redirect: %w", err)
 				}
@@ -151,28 +159,28 @@ func bdSelectorsMatchScope(ctx context.Context, run bdWatchRunFunc, scopeRoot st
 			if source.Database != "" {
 				configured.database = source.Database
 				// A path given with --db is opened under its own database name.
-				if sharedSource && selected.backend == "dolt" && !database {
-					selected.database = source.Database
+				if sharedSource && chosen.backend == "dolt" && !database {
+					chosen.database = source.Database
 				}
 			}
 		}
 	}
-	if database && selected.project == configured.project && selected.backend == "dolt" && !embedded {
+	if database && chosen.project == configured.project && chosen.backend == "dolt" && !embedded {
 		var rows []struct {
 			Name string `json:"name"`
 		}
-		if err := query(append([]string{"sql", "--json", "SELECT DATABASE() AS name"}, selectors...), &rows); err != nil {
+		if err := query(selected, append([]string{"sql", "--json", "SELECT DATABASE() AS name"}, selectors...), &rows); err != nil {
 			return false, fmt.Errorf("%s-selected store: %w", selectedBy, err)
 		}
 		if len(rows) != 1 || strings.TrimSpace(rows[0].Name) == "" {
 			return false, fmt.Errorf("%s-selected store: bd sql returned no database name", selectedBy)
 		}
-		selected.database = rows[0].Name
-		if strings.EqualFold(selected.database, configured.database) {
-			selected.database = configured.database // Dolt's database names have no case
+		chosen.database = rows[0].Name
+		if strings.EqualFold(chosen.database, configured.database) {
+			chosen.database = configured.database // Dolt's database names have no case
 		}
 	}
-	return configured == selected, nil
+	return configured == chosen, nil
 }
 
 // bdExitError is a bd call of gc's own that bd ended with an exit code.

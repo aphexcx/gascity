@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -37,6 +38,9 @@ type ticketCity struct {
 	// outside says why a ticket is not known to lie in a store of this city, and
 	// "" for one that does.
 	outside func(ticket beads.Bead) (why string, err error)
+	// apart reports whether the comments on a ticket are in another store than its
+	// row. outside is then asked of the store with the comments. Nil is for never.
+	apart func(ticket beads.Bead) bool
 }
 
 // byLabel returns a *heldElsewhereError for a ticket whose owner label alone
@@ -76,6 +80,8 @@ func ownedByAnotherCity(ticketID, owners string) error {
 // That says nothing of a ticket whose labels give it to this city by name and whose
 // assignee is a session here: a new assignment leaves the old claim as it was.
 // Any other ticket is this city's when it lies in a store of this city (outside).
+// Where the comments are apart from the row, nothing in the row says whose they are,
+// not even a session's ID, and outside is asked before all but the labels.
 //
 // known are the sessions of this city that answer to the assignee's name.
 func (c *ticketCity) check(front *sessionpkg.Store, ticket beads.Bead, known ...sessionpkg.Info) error {
@@ -83,6 +89,10 @@ func (c *ticketCity) check(front *sessionpkg.Store, ticket beads.Bead, known ...
 		return nil
 	}
 	if err := c.byLabel(ticket); err != nil {
+		return err
+	}
+	apart, err := c.commentsApart(ticket)
+	if err != nil {
 		return err
 	}
 	if holderIndex(known, strings.TrimSpace(ticket.Assignee)) >= 0 {
@@ -108,6 +118,15 @@ func (c *ticketCity) check(front *sessionpkg.Store, ticket beads.Bead, known ...
 			}
 		}
 	}
+	if apart {
+		return nil // outside has been asked
+	}
+	return c.lies(ticket)
+}
+
+// lies returns a *heldElsewhereError for a ticket that is not known to lie in a store
+// of this city.
+func (c *ticketCity) lies(ticket beads.Bead) error {
 	why, err := c.outside(ticket)
 	if err != nil {
 		return err
@@ -116,6 +135,15 @@ func (c *ticketCity) check(front *sessionpkg.Store, ticket beads.Bead, known ...
 		return &heldElsewhereError{ticketID: ticket.ID, why: why}
 	}
 	return nil
+}
+
+// commentsApart reports whether a ticket's comments are in another store than its
+// row, and returns lies' error for them.
+func (c *ticketCity) commentsApart(ticket beads.Bead) (bool, error) {
+	if c == nil || c.apart == nil || !c.apart(ticket) {
+		return false, nil
+	}
+	return true, c.lies(ticket)
 }
 
 // labelsGiveTo reports whether labels give a ticket to a city by its name: a
@@ -149,16 +177,18 @@ func rowOf(store beads.Store, id string) (row beads.Bead, found bool, err error)
 	return rows[i], true, nil
 }
 
-// outside is ticketCity's for a ticket this ledger answered for. A ticket a class
-// binding of the city holds is the city's, whatever the ledger has of it. One the
-// ledger has itself is where the command's flags lead, since bd asks the store it
-// opens first. For any other the store that bd's route leads to has answered.
+// outside is ticketCity's for a ticket this ledger answered for. One the ledger has
+// itself is where the command's flags lead, since bd asks the store it opens first.
+// For any other the store that bd's route leads to has answered. A ticket that a class
+// binding of the city holds is the city's, and that says nothing of the ledger's
+// ticket of that ID, which has the comments. Without one there is no comment either.
 func (l *commentLedger) outside(ticket beads.Bead) (why string, err error) {
-	here := l.bound[ticket.ID]
-	if !here {
-		if _, here, err = rowOf(l.store, ticket.ID); err != nil {
-			return "", err
-		}
+	if copied, bound := l.bound[ticket.ID]; bound && !copied {
+		return "", nil
+	}
+	_, here, err := rowOf(l.store, ticket.ID)
+	if err != nil {
+		return "", err
 	}
 	if !here {
 		if here, err = l.routes.leadHome(ticket.ID); err != nil || here {
@@ -177,15 +207,72 @@ func (l *commentLedger) outside(ticket beads.Bead) (why string, err error) {
 }
 
 // bdSelectorsNameAnotherLedger reports whether the selectors the ledger runs
-// with (bdDatabaseSelectors) name a store that bd does not find to be the one of
-// the scope gc resolved. It asks bd nothing when they name no store.
+// with (bdDatabaseSelectors), or the database that the caller's environment names,
+// lead to a store that bd does not find to be the one of the scope gc resolved. It
+// asks bd nothing when neither names a store.
 func bdSelectorsNameAnotherLedger(scope bdScope, selectors []string) (bool, error) {
 	store, database := bdSelectorsNameStore(selectors)
-	if !store {
+	inherited := hookClaimEnvValue(scope.env, bdServerDatabaseEnv) != ""
+	if !store && !inherited {
 		return false, nil
 	}
-	same, err := bdSelectorsMatchScope(context.Background(), scope.watchRunner().run, scope.target.ScopeRoot, selectors, database, scope.env)
+	own := scope.configured()
+	same, err := bdStoreMatchesScope(context.Background(), own.watchRunner().run, scope.watchRunner().run, scope.target.ScopeRoot, selectors, database || inherited, own.env)
 	return !same, err
+}
+
+// selectorsLeadAbroad reports whether the ledger that a command opened by its own flags,
+// or by the database that its environment names, is another city's. It is this city's when
+// it is the own store of any scope of the city, not only of the one gc resolved: a command
+// of the city can name one of its rigs with bd's own flags.
+func (r *ticketRoutes) selectorsLeadAbroad() (bool, error) {
+	other, err := bdSelectorsNameAnotherLedger(r.asked, r.selectors)
+	if err != nil || !other {
+		return other, err
+	}
+	store, err := r.selected()
+	if err != nil {
+		return false, err
+	}
+	others := slices.DeleteFunc(cityScopes(r.asked.cityPath, r.cfg, ""), func(s execStoreTarget) bool {
+		return samePath(s.ScopeRoot, r.asked.target.ScopeRoot)
+	})
+	owned := r.ownerOf(store, others)
+	return owned.scope == nil, owned.err
+}
+
+// selected returns the store that the command's flags and environment open.
+func (r *ticketRoutes) selected() (openedStore, error) {
+	dir, err := r.asked.beadsDir(r.selectors...)
+	if err != nil {
+		return openedStore{}, err
+	}
+	store := openedStore{dir: normalizePathForCompare(dir)}
+	if store.bdDatabase, err = r.asked.database(r.selectors...); err != nil || store.Embedded {
+		return store, err
+	}
+	settings, _, err := storeSettings(store.dir)
+	if err != nil {
+		return openedStore{}, err
+	}
+	store.Socket = cmp.Or(store.Socket, settings.Socket) // bd before 1.4 does not say so
+	if _, database := bdSelectorsNameStore(r.selectors); database {
+		// bd dolt show answers for the configured database when a flag gives only the name
+		// of one (bdSelectorsMatchScope).
+		var rows []struct {
+			Name string `json:"name"`
+		}
+		if err := r.asked.ask(&rows, r.selectors, "sql", "SELECT DATABASE() AS name"); err != nil {
+			return openedStore{}, err
+		}
+		if len(rows) != 1 || rows[0].Name == "" {
+			return openedStore{}, errors.New("bd sql returned no database name")
+		}
+		store.Database = rows[0].Name
+	}
+	store.proxied = settings.proxied()
+	store.byName = !strings.EqualFold(store.Database, cmp.Or(settings.Database, defaultBdDatabase))
+	return store, nil
 }
 
 // bdSelectorsNameStore reports whether database selectors name a store at all,

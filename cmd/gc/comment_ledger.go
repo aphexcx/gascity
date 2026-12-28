@@ -37,7 +37,7 @@ type commentLedger struct {
 	store    *beads.BdStore
 	run      func(args ...string) ([]byte, error)
 	fetched  map[string]beads.Bead // rows prefetch has read, each used once
-	bound    map[string]bool       // tickets ticket found in a class binding of the city
+	bound    map[string]bool       // tickets ticket found in a class binding of the city, and whether bd has one of that ID
 	routes   ticketRoutes          // where bd found the tickets the ledger itself does not have
 	// otherLedger reports whether the command's own flags took it to a ledger
 	// that is not known to be this city's. bd is asked once for a command.
@@ -63,11 +63,12 @@ func newCommentLedger(cityPath string, cfg *config.City, target execStoreTarget,
 		},
 		bound:  map[string]bool{},
 		routes: ticketRoutes{cfg: cfg, asked: scope, selectors: selectors},
-		otherLedger: sync.OnceValues(func() (bool, error) {
-			return bdSelectorsNameAnotherLedger(scope, selectors)
-		}),
 	}
-	ledger.city = &ticketCity{cfg: cfg, outside: ledger.outside}
+	ledger.otherLedger = sync.OnceValues(ledger.routes.selectorsLeadAbroad)
+	ledger.city = &ticketCity{cfg: cfg, outside: ledger.outside, apart: func(ticket beads.Bead) bool {
+		_, bound := ledger.bound[ticket.ID]
+		return bound
+	}}
 	return ledger
 }
 
@@ -304,11 +305,11 @@ func (l *commentLedger) ticket(ticketID string) (commentTicket, error) {
 		}
 		if resolution.Found {
 			ticket := classCommentTicket(door, resolution.Bead)
-			l.bound[ticket.ID] = true
 			left, err := l.store.Get(ticketID)
 			if err != nil && !absentFromLedger(err) {
 				return commentTicket{}, err
 			}
+			l.bound[ticket.ID] = err == nil
 			ticket.owed, ticket.setOwed = left.Metadata, l.setOn(ticketID)
 			return ticket, nil
 		}
@@ -476,8 +477,12 @@ func (c *commentCaller) close() {
 // name.
 func (c *commentCaller) holds(ticket beads.Bead) (bool, error) {
 	assignee := strings.TrimSpace(ticket.Assignee)
-	if assignee == "" || assignee == c.id {
-		return assignee != "", nil
+	if assignee == "" {
+		return false, nil
+	}
+	if assignee == c.id {
+		_, err := c.city.commentsApart(ticket)
+		return heldUnlessElsewhere(err)
 	}
 	if c.city.byLabel(ticket) != nil {
 		return false, nil
@@ -506,7 +511,12 @@ func (c *commentCaller) holds(ticket beads.Bead) (bool, error) {
 	if len(holders) > 0 && holderIndex(holders, c.id) < 0 {
 		return false, nil
 	}
-	err = c.city.check(c.front, ticket, append(slices.Clip(holders), c.info)...)
+	return heldUnlessElsewhere(c.city.check(c.front, ticket, append(slices.Clip(holders), c.info)...))
+}
+
+// heldUnlessElsewhere is holds' answer for what ticketCity says of a ticket that the
+// caller's name or ID is on.
+func heldUnlessElsewhere(err error) (bool, error) {
 	var elsewhere *heldElsewhereError
 	if errors.As(err, &elsewhere) {
 		return false, nil

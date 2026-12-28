@@ -2,7 +2,11 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
+	"io/fs"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,6 +17,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/beadmeta"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/nudgequeue"
 )
 
@@ -532,4 +537,282 @@ func TestCommentNoticeStoredUnderANameIsNotSentTwice(t *testing.T) {
 			}
 		})
 	}
+}
+
+// filesBelow returns every file below dirs with its mode, time and content.
+func filesBelow(t *testing.T, dirs ...string) map[string]string {
+	t.Helper()
+	files := map[string]string{}
+	for _, dir := range dirs {
+		if err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+			if err != nil || entry.IsDir() {
+				return err
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			content := []byte{}
+			if info.Mode().IsRegular() {
+				if content, err = os.ReadFile(path); err != nil {
+					return err
+				}
+			}
+			files[path] = fmt.Sprintf("%s %s %x", info.Mode(), info.ModTime(), sha256.Sum256(content))
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return files
+}
+
+// fromRegisteredRig gives a city a rig, puts the city in the registry of cities, and
+// leaves the shell in the rig with nothing that names the city.
+func fromRegisteredRig(t *testing.T, cityDir string, inInclude bool) {
+	t.Helper()
+	const rig = "[[rigs]]\nname = \"own\"\nprefix = \"own\"\n"
+	cityFile := filepath.Join(cityDir, "city.toml")
+	if inInclude {
+		appendToFile(t, filepath.Join(cityDir, "rigs.toml"), rig)
+		city, err := os.ReadFile(cityFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cityFile, append([]byte("include = [\"rigs.toml\"]\n\n"), city...), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		appendToFile(t, cityFile, "\n"+rig)
+	}
+	dir := t.TempDir()
+	appendToFile(t, filepath.Join(cityDir, ".gc", "site.toml"), fmt.Sprintf("[[rig]]\nname = \"own\"\npath = %q\n", dir))
+	registerCityForRigResolution(t, os.Getenv("GC_HOME"), cityDir, "near")
+	cityFlag = ""
+	for _, name := range []string{"GC_CITY", "GC_CITY_PATH", "GC_CITY_ROOT", "GC_DIR", "GC_RIG"} {
+		t.Setenv(name, "")
+	}
+	setCwd(t, dir)
+}
+
+// TestMailCountWhereTheConfigDoesNotLoad counts, while a server answers, the mail of a
+// session that gave its name to the holder of a notice. city.toml has the switch on, and
+// the config as a whole does not load: gc then knows no session's own addresses.
+func TestMailCountWhereTheConfigDoesNotLoad(t *testing.T) {
+	for name, spoil := range map[string]func(city string) string{
+		"an include is not there":          func(city string) string { return "include = [\"gone.toml\"]\n\n" + city },
+		"another table has a wrong value":  func(city string) string { return city + "\n[[github.pr_monitor]]\nname = \"m\"\n" },
+		"another table has another's type": func(city string) string { return city + "\n[daemon]\npatrol_interval = [1]\n" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := heldTicketState("t-named")
+			former := makeFakeSessionRecord("sess-former", "retired", "worker", "active", "")
+			former.Metadata["alias_history"] = "worker"
+			state.Beads["sess-former"] = former
+			env := setupCommentNoticeCity(t, true, state)
+			if code, stderr := env.bdAs(t, "sess-reviewer", "reviewer", "comments", "add", "t-named", "for the holder only"); code != 0 || stderr != "" {
+				t.Fatalf("comment exit = %d; stderr=%q", code, stderr)
+			}
+			client := inProcessMailClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"total":7,"unread":3}`))
+			}))
+			orig := mailCountAPIClient
+			mailCountAPIClient = func(string) (*api.Client, string) { return client, "" }
+			t.Cleanup(func() { mailCountAPIClient = orig })
+			t.Setenv("GC_SESSION_ID", "sess-former")
+			t.Setenv("GC_ALIAS", "retired")
+			t.Setenv("GC_AGENT", "retired")
+			count := func() (stdout, stderr string, code int) {
+				var out, errOut bytes.Buffer
+				code = run([]string{"mail", "count"}, &out, &errOut)
+				return out.String(), errOut.String(), code
+			}
+			if stdout, stderr, code := count(); code != 0 || !strings.HasPrefix(stdout, "0 total, 0 unread") {
+				t.Fatalf("gc mail count = %d, %q; want the session's own mail, none; stderr=%q", code, stdout, stderr)
+			}
+			cityFile := filepath.Join(env.cityDir, "city.toml")
+			city, err := os.ReadFile(cityFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(cityFile, []byte(spoil(string(city))), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := loadCityConfig(env.cityDir); err == nil {
+				t.Fatal("the config still loads: the test would prove nothing")
+			}
+			if stdout, stderr, code := count(); code != 0 || !strings.HasPrefix(stdout, "7 total, 3 unread") {
+				t.Errorf("gc mail count = %d, %q; want the server's numbers; stderr=%q", code, stdout, stderr)
+			}
+		})
+	}
+}
+
+// TestMailCountFromTheServerTouchesNoFile counts mail with [dispatch] confirm off and
+// a server that answers, in cities whose generated files another command would mend.
+func TestMailCountFromTheServerTouchesNoFile(t *testing.T) {
+	const served = "7 total, 3 unread for worker\n"
+	// As the program runs it: a root command made for a test loads the config by itself.
+	count := func() (stdout, stderr string, code int) {
+		var out, errOut bytes.Buffer
+		code = run([]string{"mail", "count", "worker"}, &out, &errOut)
+		return out.String(), errOut.String(), code
+	}
+	setup := func(t *testing.T) (cityDir, cache string) {
+		t.Helper()
+		t.Setenv("GC_HOME", filepath.Join(t.TempDir(), "gc-home"))
+		env := setupCommentNoticeCity(t, false, testFakeBdState{})
+		materializeBuiltinPacksForTest(t, env.cityDir)
+		client := inProcessMailClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !strings.HasSuffix(r.URL.Path, "/mail/count") {
+				t.Errorf("the server was asked for %s", r.URL.Path)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"total":7,"unread":3}`))
+		}))
+		orig := mailCountAPIClient
+		mailCountAPIClient = func(string) (*api.Client, string) { return client, "" }
+		t.Cleanup(func() { mailCountAPIClient = orig })
+		return env.cityDir, os.Getenv("GC_HOME")
+	}
+	write := func(t *testing.T, path, text string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(text), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		old := time.Now().Add(-48 * time.Hour)
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, stale := range map[string]func(t *testing.T, cityDir string){
+		"a retired pack tree that nothing refers to": func(t *testing.T, cityDir string) {
+			write(t, filepath.Join(cityDir, ".gc", "system", "packs", "core", "pack.toml"), "[pack]\nname = \"core\"\nschema = 2\n")
+		},
+		"an older generated script": func(t *testing.T, cityDir string) {
+			write(t, gcBeadsBdScriptPath(cityDir), "#!/bin/sh\nexec /an/older/target \"$@\"\n")
+		},
+		"a changed file in the pack cache": func(t *testing.T, _ string) {
+			write(t, bundledGcBeadsBdScriptForTest(t), "#!/bin/sh\necho changed\n")
+		},
+		"no pack cache yet, as after an update of gc": func(t *testing.T, _ string) {
+			if err := os.RemoveAll(filepath.Join(os.Getenv("GC_HOME"), "cache", "repos")); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"a config that cannot be parsed": func(t *testing.T, cityDir string) {
+			write(t, filepath.Join(cityDir, "city.toml"), "[workspace\nnot toml")
+		},
+		"an include that is not there": func(t *testing.T, cityDir string) {
+			city, err := os.ReadFile(filepath.Join(cityDir, "city.toml"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			list, rest := "include = [", string(city)
+			if more, ok := strings.CutPrefix(rest, list); ok {
+				list, rest = list+"\"gone.toml\", ", more
+			} else {
+				list += "\"gone.toml\"]\n\n"
+			}
+			write(t, filepath.Join(cityDir, "city.toml"), list+rest)
+		},
+	} {
+		requireUntouched := func(t *testing.T, cityDir, cache string) {
+			t.Helper()
+			stale(t, cityDir)
+			config.ResetRemoteCacheValidationCache()
+			builtinRuntimeReadyCache.Delete(normalizePathForCompare(cityDir)) // as in a new process
+			before := filesBelow(t, cityDir, cache)
+			stdout, stderr, code := count()
+			if code != 0 || stdout != served || stderr != "" {
+				t.Errorf("gc mail count = %d, %q; want the server's numbers; stderr=%q", code, stdout, stderr)
+			}
+			after := filesBelow(t, cityDir, cache)
+			var changed []string
+			for path := range after {
+				if after[path] != before[path] {
+					changed = append(changed, path+" written")
+				}
+			}
+			for path := range before {
+				if after[path] == "" {
+					changed = append(changed, path+" removed")
+				}
+			}
+			if len(changed) > 0 {
+				t.Errorf("%d files changed, the first: %s", len(changed), slices.Min(changed))
+			}
+		}
+		t.Run(name, func(t *testing.T) {
+			cityDir, cache := setup(t)
+			requireUntouched(t, cityDir, cache)
+		})
+		for declared, inInclude := range map[string]bool{"city.toml": false, "an include": true} {
+			t.Run(name+", from a registered rig that "+declared+" declares", func(t *testing.T) {
+				cityDir, cache := setup(t)
+				fromRegisteredRig(t, cityDir, inInclude)
+				requireUntouched(t, cityDir, cache)
+			})
+		}
+	}
+	const switchOn = "\n[dispatch]\nconfirm = \"on\"\n"
+	t.Run("the switch is on", func(t *testing.T) {
+		cityDir, _ := setup(t)
+		appendToFile(t, filepath.Join(cityDir, "city.toml"), switchOn)
+		if stdout, stderr, _ := count(); stdout == served {
+			t.Errorf("gc mail count = %q, the server's answer; want the store's; stderr=%q", stdout, stderr)
+		}
+	})
+	t.Run("the switch is on and the pack cache is damaged", func(t *testing.T) {
+		cityDir, cache := setup(t)
+		appendToFile(t, filepath.Join(cityDir, "city.toml"), switchOn)
+		markers, err := filepath.Glob(filepath.Join(cache, "cache", "repos", "*", ".gc-bundled-pack-cache.toml"))
+		if err != nil || len(markers) == 0 {
+			t.Fatalf("no marker of a pack cache: %v", err)
+		}
+		for _, marker := range markers {
+			write(t, marker, "content_hash = \"damaged\"\n")
+		}
+		config.ResetRemoteCacheValidationCache()
+		builtinRuntimeReadyCache.Delete(normalizePathForCompare(cityDir))
+		if stdout, stderr, _ := count(); stdout == served {
+			t.Errorf("gc mail count = %q, the server's answer; want the store's; stderr=%q", stdout, stderr)
+		}
+	})
+	t.Run("the switch is on beside a table that needs an include", func(t *testing.T) {
+		cityDir, _ := setup(t)
+		appendToFile(t, filepath.Join(cityDir, "rigs.toml"), "[[rigs]]\nname = \"own\"\nprefix = \"own\"\n")
+		city, err := os.ReadFile(filepath.Join(cityDir, "city.toml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(cityDir, "city.toml"), "include = [\"rigs.toml\"]\n\n"+string(city)+switchOn+
+			"\n[[github.pr_monitor]]\nname = \"m\"\nowner = \"o\"\nrepo = \"r\"\nbase_branches = [\"main\"]\nrig = \"own\"\nrepair_route = \"worker\"\n")
+		if cfg, err := loadCityConfig(cityDir); err != nil || !cfg.Dispatch.ConfirmEnabled() {
+			t.Fatalf("the config does not load with the switch on (%v): the test would prove nothing", err)
+		}
+		if stdout, stderr, _ := count(); stdout == served {
+			t.Errorf("gc mail count = %q, the server's answer; want the store's; stderr=%q", stdout, stderr)
+		}
+	})
+	t.Run("an include has the switch", func(t *testing.T) {
+		cityDir, _ := setup(t)
+		appendToFile(t, filepath.Join(cityDir, "confirm.toml"), switchOn)
+		city, err := os.ReadFile(filepath.Join(cityDir, "city.toml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(cityDir, "city.toml"), "include = [\"confirm.toml\"]\n\n"+string(city))
+		cfg, err := loadCityConfig(cityDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stdout, stderr, _ := count(); (stdout == served) == cfg.Dispatch.ConfirmEnabled() {
+			t.Errorf("gc mail count = %q while the switch reads on = %v for the rest of gc; stderr=%q", stdout, cfg.Dispatch.ConfirmEnabled(), stderr)
+		}
+	})
 }
