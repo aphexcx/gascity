@@ -139,6 +139,14 @@ Each tick of `controllerLoop()` (`cmd/gc/controller.go:268-320`) performs:
    others have left uncommitted. So on such a ledger no lease is renewed, and
    every worker has to run `gc bd heartbeat`, which makes no version.
 
+   The full-window handover (`runFullWindowLoop()`) runs beside the ticks too. Every
+   five minutes it asks `sessionStuck()` about each running session, with or
+   without a claim. One whose context window is full at two looks in a row gets what
+   `gc handoff` does: a handoff mail and the request for a fresh restart, which the
+   next tick carries out. It leaves a session alone that is draining, that a person
+   has open, whose background agents still run (for up to 30 minutes), or that it
+   handed over within the last hour.
+
 4. **Wisp GC** (`wg.runGC()`): If enabled (`wisp_gc_interval` and
    `wisp_ttl` both set), queries closed molecules via `bd list` and
    deletes those older than the TTL cutoff.
@@ -290,6 +298,7 @@ All controller implementation lives in `cmd/gc/`:
 | `cmd/gc/idle_tracker.go` | `idleTracker` interface, `memoryIdleTracker` |
 | `cmd/gc/claim_lease_renewal.go` | `claimLeaseLane` (renews the claim leases of live holders, off the tick) |
 | `cmd/gc/claim_lease_holder.go` | `claimLeaseHolder()`, `claimLeaseHolderLives()` (whose claim it is, and whether that session's agent is at work) |
+| `cmd/gc/full_window_handoff.go` | `fullWindowLane` (hands over sessions whose context window is full, off the tick) |
 | `cmd/gc/session_stuck.go` | `sessionStuck()` (whether a running session can still work) |
 | `cmd/gc/cmd_agent_drain.go` | `drainOps` interface, `providerDrainOps` (session metadata-backed drain signals) |
 

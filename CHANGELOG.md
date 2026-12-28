@@ -45,6 +45,15 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   bd older than 1.3.1, which would commit other people's uncommitted edits with it:
   there every worker still has to run `gc bd heartbeat`.
 
+- **The controller hands over a session whose context window is full.** Such a
+  session answers every message with "Context limit reached" and does no work.
+  Every five minutes the controller looks at the running sessions, and when it
+  finds one full twice in a row it sends the session a handoff mail and restarts
+  it with a new conversation, as `gc handoff` would; claimed work stays claimed.
+  This goes for pinned and on-demand named sessions too. A session that a person
+  has open is left to them, one with running background agents waits for them up
+  to 30 minutes, and no session is handed over twice within an hour.
+
 - Agents can set `mail_wake_from` to request reminders for local mail from
   selected senders. Set `mail_wake_start` to let those reminders start an
   eligible named session in a managed city. Both settings default to off.

@@ -253,8 +253,9 @@ func (cr *CityRuntime) startTickDeltaLanes(ctx context.Context, prov events.Prov
 	cr.tickDeltaLanes.goLoop(func() { cr.runRouteRecoveryBackstopLoop(laneCtx, route) })
 	cr.tickDeltaLanes.goLoop(func() { cr.runCompletionsSweepLoop(laneCtx, completions) })
 	cr.tickDeltaLanes.goLoop(func() { cr.runDetachedOrphanBackstopLoop(laneCtx, orphans) })
-	// No delta lane, but a loop over the same stores with the same end.
+	// No delta lanes, but loops over the same stores with the same end.
 	cr.tickDeltaLanes.goLoop(func() { cr.runClaimLeaseLoop(laneCtx) })
+	cr.tickDeltaLanes.goLoop(func() { cr.runFullWindowLoop(laneCtx) })
 }
 
 // runRouteRecoveryBackstopLoop polls the route-recovery cadence off-tick.
