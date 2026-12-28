@@ -53,12 +53,15 @@ func checkClientLookKeepsWindow(t *testing.T, tm *Tmux) {
 		}
 		return strings.TrimSpace(out)
 	}
-	if err := tm.NewSessionWithCommand(abc, t.TempDir(), "trap 'echo drawn' WINCH; while :; do sleep 0.1; done"); err != nil {
+	if err := tm.NewSessionWithCommand(abc, t.TempDir(), "trap 'stty size' WINCH; while :; do sleep 0.1; done"); err != nil {
 		t.Fatal(err)
 	}
 	setting := func() string { return run("show-options", "-w", "-qv", "-t", exactPaneTarget(abc), "window-size") }
 	height := func() string { return run("display-message", "-p", "-t", exactPaneTarget(abc), "#{window_height}") }
-	look := func(meanwhile func()) {
+	// look runs a hold up to its end, which takes the look. meanwhile acts right
+	// before the first change of the height, or between that and the second.
+	const before, between = "before the look", "in its pause"
+	look := func(when string, meanwhile func()) {
 		t.Helper()
 		run("set-option", "-p", "-t", exactPaneTarget(abc), nudgeHeldOption, "") // as before each paste
 		pane, err := tm.nudgeDraftOwnershipHook(abc, abc, true)
@@ -70,18 +73,23 @@ func checkClientLookKeepsWindow(t *testing.T, tm *Tmux) {
 			t.Fatalf("held=%+v err=%v; want the hold to begin", held, err)
 		}
 		direct, looked := tm.exec, false
-		tm.exec = &interjectingExecutor{words: []string{"resize-window"}, before: func() {
+		interject := &interjectingExecutor{words: []string{"resize-window"}}
+		interject.before = func() {
 			looked = true
-			if meanwhile != nil {
+			if when == between {
+				interject.words, interject.before = []string{"window_activity"}, meanwhile // the first command after this one
+			} else {
 				meanwhile()
 			}
-		}}
+		}
+		tm.exec = interject
 		held, err := tm.holdForUnseenNudgePaste(abc, start.Add(tm.cfg.NudgeUnseenPasteAge))
 		tm.exec = direct
-		if held == nil || err != nil || !looked {
-			t.Fatalf("held=%+v err=%v looked=%t; want the hold to end after the look", held, err, looked)
+		if held == nil || (err != nil && !errors.Is(err, runtime.ErrNudgePasteUnseen)) || !looked {
+			t.Fatalf("held=%+v err=%v looked=%t; want a look", held, err, looked)
 		}
 	}
+	undisturbed := func() {}
 	was := height()
 	for _, own := range []string{"", "largest"} {
 		if own == "" {
@@ -89,45 +97,60 @@ func checkClientLookKeepsWindow(t *testing.T, tm *Tmux) {
 		} else {
 			run("set-option", "-w", "-t", exactPaneTarget(abc), "window-size", own)
 		}
-		look(nil)
+		look(before, undisturbed)
 		if got := setting(); got != own || height() != was {
 			t.Errorf("after the look: the window's own window-size = %q, height %s; want %q (empty is inherited) and %s", got, height(), own, was)
 		}
 	}
-	look(func() { run("resize-window", "-t", exactPaneTarget(abc), "-y", "31") })
-	if got := height(); got != "31" {
-		t.Errorf("window height = %s; want the 31 that somebody set during the look", got)
-	}
-
-	// A control client sees each change of the window's layout.
-	client := exec.Command("tmux", "-L", tm.cfg.SocketName, "-C", "attach-session", "-t", "="+abc)
-	stdin, inErr := client.StdinPipe()
-	stdout, outErr := client.StdoutPipe()
-	if err := errors.Join(inErr, outErr); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if client.Process != nil {
-			_ = stdin.Close()
-			_ = client.Wait()
-		}
-	})
-	look(func() {
-		if err := client.Start(); err != nil {
+	// The program must find the other height when it comes to look: many draw
+	// nothing for a signal without a change.
+	for end := time.Now().Add(20 * time.Second); ; {
+		out, err := tm.CapturePane(abc, 20)
+		if err != nil {
 			t.Fatal(err)
 		}
-		for end := time.Now().Add(20 * time.Second); run("display-message", "-p", "-t", exactPaneTarget(abc), "#{session_attached}") != "1"; <-time.After(20 * time.Millisecond) {
-			if time.Now().After(end) {
-				t.Fatal("the client did not attach")
+		if strings.Contains(out, "23 80") {
+			break
+		} else if time.Now().After(end) {
+			t.Fatalf("the program never saw a window of 23 rows:\n%s", out)
+		}
+		look(before, undisturbed)
+	}
+	for _, when := range []string{before, between} {
+		look(when, func() { run("resize-window", "-t", exactPaneTarget(abc), "-y", "31") })
+		if got := height(); got != "31" {
+			t.Errorf("window height = %s; want the 31 that somebody set %s", got, when)
+		}
+		run("resize-window", "-t", exactPaneTarget(abc), "-y", was, ";", "set-option", "-w", "-u", "-t", exactPaneTarget(abc), "window-size")
+	}
+	for _, when := range []string{before, between} {
+		// A control client sees each change of the window's layout.
+		client := exec.Command("tmux", "-L", tm.cfg.SocketName, "-C", "attach-session", "-t", "="+abc)
+		stdin, inErr := client.StdinPipe()
+		stdout, outErr := client.StdoutPipe()
+		if err := errors.Join(inErr, outErr); err != nil {
+			t.Fatal(err)
+		}
+		look(when, func() {
+			if err := client.Start(); err != nil {
+				t.Fatal(err)
+			}
+			for end := time.Now().Add(20 * time.Second); run("display-message", "-p", "-t", exactPaneTarget(abc), "#{session_attached}") != "1"; <-time.After(20 * time.Millisecond) {
+				if time.Now().After(end) {
+					t.Fatal("the client did not attach")
+				}
+			}
+		})
+		if _, err := io.WriteString(stdin, "display-message -p the-look-is-over\n"); err != nil {
+			t.Fatal(err)
+		}
+		for lines := bufio.NewScanner(stdout); lines.Scan() && lines.Text() != "the-look-is-over"; {
+			if strings.HasPrefix(lines.Text(), "%layout-change") {
+				t.Errorf("a client attached %s, and the window changed under it: %s", when, lines.Text())
 			}
 		}
-	})
-	if _, err := io.WriteString(stdin, "display-message -p the-look-is-over\n"); err != nil {
-		t.Fatal(err)
-	}
-	for lines := bufio.NewScanner(stdout); lines.Scan() && lines.Text() != "the-look-is-over"; {
-		if strings.HasPrefix(lines.Text(), "%layout-change") {
-			t.Errorf("the window changed under an attached client: %s", lines.Text())
+		if err := errors.Join(stdin.Close(), client.Wait()); err != nil {
+			t.Fatal(err)
 		}
 	}
 }

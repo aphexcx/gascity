@@ -686,12 +686,10 @@ func TestNudgeOwnPastesLeaveTheInputLine(t *testing.T) {
 			}
 			pastes := b.pastes
 			if i > 0 {
-				b.attempt(t, next) // the hold on the empty line begins
+				_, _, held = b.deliver(t, next) // the hold on the empty line begins
 				<-time.After(b.tm.cfg.NudgeUnseenPasteAge)
 			}
-			_, _, err := b.deliver(t, next)
-			if b.pastes == pastes {
-				held = err
+			if b.attempt(t, next); b.pastes == pastes {
 				break
 			}
 			if sent = append(sent, next); len(sent) == 250 {
@@ -699,7 +697,7 @@ func TestNudgeOwnPastesLeaveTheInputLine(t *testing.T) {
 			}
 		}
 		if !errors.Is(held, runtime.ErrNudgePasteUnseen) || !strings.Contains(held.Error(), "no room") {
-			t.Fatalf("the hold after %d pastes does not say why: %v", len(sent), held)
+			t.Fatalf("the hold after %d pastes does not say from its beginning that it has no end in time: %v", len(sent), held)
 		}
 		record := maps.Clone(b.options)
 		if left := b.drain(t, time.Hour, behind); len(left) != 1 || b.pastes != len(sent) || !maps.Equal(b.options, record) {

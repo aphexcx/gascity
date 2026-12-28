@@ -119,8 +119,9 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   `session.nudge_unseen_paste_age`. While the program drew nothing they waited
   without a limit; now they wait twelve times that long at most, one hour by
   default. `gc nudge status` and the NUDGE HOLD mail say what a hold waits for and
-  when it ends. gc remembers about fifteen pastes that the box has not shown. With
-  no room for another it pastes nothing more, and says so.
+  when it ends. gc remembers seven to nineteen pastes that the box has not shown,
+  by their size on record. With no room for another it pastes nothing more, and
+  says so.
 
 - **Fewer ways to take the wrong text for gc's own unsent pastes.** A line break
   that somebody put between two of them makes the row a person's draft, and a row

@@ -86,6 +86,13 @@ func (t *Tmux) holdForUnseenNudgePaste(target string, now time.Time) (*runtime.N
 	overdue := age >= limit
 	quietEnd := held.Since.Add(runtime.NudgeQuietClientFactor * limit).Format(time.RFC3339)
 	ends := fmt.Sprintf("the hold ends at %s, or at %s if the client draws nothing until then", held.Since.Add(limit).Format(time.RFC3339), quietEnd)
+	full, err := t.earlierPastesFull(target, digest, shape)
+	if err != nil {
+		return held, errors.Join(waiting(ends), err)
+	}
+	if full {
+		return held, waiting("no room is left to keep one more unshown paste on record; the hold ends when the client shows its input, or when somebody attaches to the session")
+	}
 	if !overdue && !wasShown {
 		return held, waiting("waiting for earlier paste to render; " + ends)
 	}
@@ -98,13 +105,6 @@ func (t *Tmux) holdForUnseenNudgePaste(target string, now time.Time) (*runtime.N
 	}
 	if strings.TrimSpace(out) != "" {
 		return held, waiting("the earlier paste changed meanwhile, or a client is attached")
-	}
-	full, err := t.earlierPastesFull(target, digest, shape)
-	if err != nil {
-		return held, errors.Join(waiting(ends), err)
-	}
-	if full {
-		return held, waiting("no room is left to keep one more unshown paste on record; the hold ends when the client shows its input, or when somebody attaches to the session")
 	}
 	reason := "paste never shown, composer empty since " + held.Since.Format(time.RFC3339Nano)
 	switch look := t.lookAtClient(target); {

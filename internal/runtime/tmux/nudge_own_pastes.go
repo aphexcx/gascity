@@ -68,10 +68,10 @@ func formatEarlierPastes(pastes []earlierPaste) string {
 	return strings.Join(entries, ",")
 }
 
-// maxEarlierPastesBytes bounds the list as it is written: some fifteen pastes,
-// about as many as the input box of a window of 24 rows shows at once. The
-// commands that settle the list grow with it, and stay far below what one tmux
-// command can carry.
+// maxEarlierPastesBytes bounds the list as it is written: seven to nineteen
+// pastes, by the length of their owners' ids. The input box of a window of 24
+// rows shows about twenty at once. The commands that settle the list grow with
+// it, and stay far below what one tmux command can carry.
 const maxEarlierPastesBytes = 1024
 
 // earlierPastesFull reports whether the list has no room for the current paste,
@@ -332,8 +332,15 @@ func earlierPasteReceipts(target string, earlier []earlierPaste) []string {
 	return append(commands, shellquote.Join([]string{"set-option", "-p", "-t", exactPaneTarget(target), nudgeEarlierPastesOption, ""}))
 }
 
-// clientDrawWait is how long a client gets to draw after its window changed size.
-const clientDrawWait = 3 * time.Second
+const (
+	// clientDrawWait is how long a client gets to draw after its window changed
+	// size.
+	clientDrawWait = 3 * time.Second
+	// clientLookPause is how long the window stays one row lower, in seconds as
+	// tmux reads them. A program that finds its old height when it comes to look
+	// draws nothing: Node, for one, passes no change on then.
+	clientLookPause = "0.5"
+)
 
 // clientLook is what lookAtClient learned about the program in a pane.
 type clientLook int
@@ -349,12 +356,12 @@ const (
 )
 
 // lookAtClient makes target's window one row lower for a moment and looks whether
-// the program in the pane draws. One tmux command changes the height, changes it
-// back, and restores the setting that sizes the window, which tmux turns to
-// manual at each change: to the window's own value, or to none where that was
-// inherited. tmux passes both changes on, so that the program draws. The command
-// does nothing to a window that a client is attached to, or that has another
-// height by then. A gc that dies leaves nothing half done.
+// the program in the pane draws. One command has tmux change the height and, after
+// clientLookPause, change it back by itself, so a gc that dies leaves nothing half
+// done. With each change goes the setting that sizes the window, which tmux turns
+// to manual: back to the window's own value, or to none where that was inherited.
+// Neither change is made to a window that a client is attached to by then, or that
+// has another height than this look has read or given it.
 //
 // In a window of several panes nothing is clear: tmux counts the output of them
 // all.
@@ -383,17 +390,23 @@ func (t *Tmux) lookAtClient(target string) clientLook {
 	if sizing = strings.TrimSpace(sizing); sizing != "" {
 		restore = []string{"set-option", "-w", "-t", pane, "window-size", sizing}
 	}
-	resize := func(rows int64) string {
-		return shellquote.Join([]string{"resize-window", "-t", pane, "-y", strconv.FormatInt(rows, 10)})
+	unwatched := func(rows int64) string {
+		return fmt.Sprintf("#{&&:#{==:#{window_height},%d},#{==:#{session_attached},0}}", rows)
 	}
+	resize := func(rows int64) string {
+		return shellquote.Join([]string{"resize-window", "-t", pane, "-y", strconv.FormatInt(rows, 10)}) + " ; " + shellquote.Join(restore)
+	}
+	// tmux expands the formats of a delayed command when it takes it, before the
+	// delay. Doubled, they are read when it runs.
+	back := strings.ReplaceAll(shellquote.Join([]string{"if-shell", "-F", "-t", pane, unwatched(height - 1), resize(height)}), "#", "##")
+	lower := resize(height-1) + " ; " + shellquote.Join([]string{"run-shell", "-b", "-d", clientLookPause, "-t", pane, "-C", back})
 	// tmux tells the time of the last output to the second. Output from before
 	// the change must not count.
 	if now := time.Now(); drew >= now.Unix() {
 		time.Sleep(time.Unix(now.Unix()+1, 0).Sub(now))
 	}
 	asked := time.Now()
-	out, err := t.run("if-shell", "-F", "-t", pane, fmt.Sprintf("#{&&:#{==:#{window_height},%d},#{==:#{session_attached},0}}", height),
-		strings.Join([]string{resize(height - 1), resize(height), shellquote.Join(restore)}, " ; "), "display-message -p window-changed")
+	out, err := t.run("if-shell", "-F", "-t", pane, unwatched(height), lower, "display-message -p window-changed")
 	if err != nil {
 		log.Printf("tmux nudge: target=%q: looking whether the client draws: %v", target, err)
 	}
@@ -402,10 +415,12 @@ func (t *Tmux) lookAtClient(target string) clientLook {
 	}
 	for end := time.Now().Add(clientDrawWait); time.Now().Before(end); {
 		time.Sleep(submitProofPollInterval)
-		if _, drew, ok := window(); !ok {
+		now, drew, ok := window()
+		if !ok {
 			return clientUnclear
-		} else if drew >= asked.Unix() {
-			return clientDrew
+		}
+		if now != height-1 && drew >= asked.Unix() {
+			return clientDrew // with the change back behind it
 		}
 	}
 	return clientStill
