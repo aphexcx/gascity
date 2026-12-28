@@ -378,11 +378,13 @@ func (c *CachingStore) refreshCachedBeads(query ListQuery, startSeq uint64, item
 			}
 			continue
 		}
-		c.absorbFreshLocked(item.ID, item, now, absorbOpts{
-			depsMode:   depsFromFieldsIfCarried,
-			seqMode:    seqClearGuarded,
-			clearDirty: true,
-		})
+		c.absorbLiveReadLocked(item.ID, item, now)
+		if _, known := c.deps[item.ID]; !known {
+			if c.listedEdgeless == nil {
+				c.listedEdgeless = make(map[string]uint64)
+			}
+			c.listedEdgeless[item.ID] = c.mutationSeq
+		}
 		if query.Matches(item) {
 			refreshed = append(refreshed, cloneBead(item))
 		}
@@ -397,11 +399,7 @@ func (c *CachingStore) refreshCachedBeads(query ListQuery, startSeq uint64, item
 		if _, keep := c.recentLocalBeadConflictLocked(id, bead, now, false); keep {
 			continue
 		}
-		c.absorbFreshLocked(id, bead, now, absorbOpts{
-			depsMode:   depsFromFieldsIfCarried,
-			seqMode:    seqClearGuarded,
-			clearDirty: true,
-		})
+		c.absorbLiveReadLocked(id, bead, now)
 	}
 	for id := range removedParents {
 		if c.deletedSeq[id] > startSeq || c.beadSeq[id] > startSeq {
@@ -422,11 +420,7 @@ func (c *CachingStore) refreshCachedBeads(query ListQuery, startSeq uint64, item
 		if _, keep := c.recentLocalBeadConflictLocked(id, bead, now, false); keep {
 			continue
 		}
-		c.absorbFreshLocked(id, bead, now, absorbOpts{
-			depsMode:   depsFromFieldsIfCarried,
-			seqMode:    seqClearGuarded,
-			clearDirty: true,
-		})
+		c.absorbLiveReadLocked(id, bead, now)
 	}
 	for id := range removedLiveMissing {
 		if c.deletedSeq[id] > startSeq || c.beadSeq[id] > startSeq {
@@ -440,6 +434,18 @@ func (c *CachingStore) refreshCachedBeads(query ListQuery, startSeq uint64, item
 	c.markFreshLocked(time.Now())
 	c.updateStatsLocked()
 	return refreshed
+}
+
+// absorbLiveReadLocked installs a row a live read brought back. Caller must hold
+// c.mu in write mode.
+func (c *CachingStore) absorbLiveReadLocked(id string, bead Bead, now time.Time) {
+	previous, cached := c.beads[id]
+	c.absorbFreshLocked(id, bead, now, absorbOpts{
+		depsMode:   depsFromFieldsIfCarried,
+		seqMode:    seqClearGuarded,
+		clearDirty: true,
+	})
+	c.fenceReadRowLocked(previous, cached)
 }
 
 func (c *CachingStore) staleParentCacheIDs(parentID string, fresh []Bead) []string {
@@ -696,7 +702,11 @@ func (c *CachingStore) CachedReady() ([]Bead, bool) {
 			if c.readyProjectionUnknownLocked(b.ID) {
 				return nil, false
 			}
-			openBeads = append(openBeads, cloneBead(b))
+			row, ok := c.cachedCandidateLocked(b, now)
+			if !ok {
+				return nil, false
+			}
+			openBeads = append(openBeads, row)
 		}
 	}
 
@@ -857,7 +867,7 @@ func (c *CachingStore) DepList(id, direction string) ([]Dep, error) {
 		if direction == "down" || direction == "" {
 			if !c.depsComplete {
 				c.mu.RUnlock()
-				return c.backing.DepList(id, direction)
+				return c.depListFromBacking(id, direction)
 			}
 			if deps, ok := c.deps[id]; ok {
 				c.mu.RUnlock()
@@ -870,6 +880,7 @@ func (c *CachingStore) DepList(id, direction string) ([]Dep, error) {
 				return nil, err
 			}
 			c.mu.Lock()
+			c.noteBlockingEdgesLocked(deps)
 			c.deps[id] = cloneDeps(deps)
 			c.mu.Unlock()
 			return deps, nil
@@ -877,10 +888,22 @@ func (c *CachingStore) DepList(id, direction string) ([]Dep, error) {
 		// Reverse lookups are only partially cached; defer to the backing
 		// store so callers do not observe incomplete results.
 		c.mu.RUnlock()
-		return c.backing.DepList(id, direction)
+		return c.depListFromBacking(id, direction)
 	}
 	c.mu.RUnlock()
-	return c.backing.DepList(id, direction)
+	return c.depListFromBacking(id, direction)
+}
+
+// depListFromBacking reads the edges past the cache, which keeps none of them but
+// notes a blocker it saw. Caller must not hold c.mu.
+func (c *CachingStore) depListFromBacking(id, direction string) ([]Dep, error) {
+	deps, err := c.backing.DepList(id, direction)
+	if hasReadyBlockingEdge(deps) {
+		c.mu.Lock()
+		c.noteBlockingEdgesLocked(deps)
+		c.mu.Unlock()
+	}
+	return deps, err
 }
 
 // DepMetadata reads the edge payload straight from the backing store. The

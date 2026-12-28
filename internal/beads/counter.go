@@ -22,3 +22,14 @@ var ErrCountUnsupported = errors.New("bead count unsupported for query")
 type Counter interface {
 	Count(ctx context.Context, query ListQuery, excludeTypes ...string) (int, error)
 }
+
+// RetainedRowCounter is an optional Store capability: the number of beads the
+// whole ledger retains, read as one number. It must be the number of rows a
+// closed-inclusive List over both tiers returns; a store that cannot give exactly
+// that reports ErrCountUnsupported.
+//
+// It is narrower than Counter, which answers any query shape. It takes no
+// context: a caller with a deadline reads through a clone bound to it.
+type RetainedRowCounter interface {
+	CountRetainedRows() (int, error)
+}

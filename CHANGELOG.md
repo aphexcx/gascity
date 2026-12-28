@@ -192,6 +192,16 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   split-storage cities, where `gc bd` refuses the script's writes. Ported
   from upstream #8630. (#4937)
 
+- **`gc status` no longer ends with two notes for good on a city whose store gc
+  reads through bd.** "bead cache unavailable" stood on every such city whose
+  tickets hold no blocking dependency, and "store health: ... list timed out"
+  once some thousands of closed order records were in the store; idle agents
+  read "unknown (partial status)" beside them. The ready count now comes from
+  bd's own verdict on each ticket, without the ones bd holds back for their
+  status, and the size of the store from one count inside bd.
+  The first note still shows while a ticket waits for another by a link other
+  than `blocks`, and until the cache's next refresh after such a link is gone.
+
 ## [Unreleased]
 
 ## [1.5.2] - 2026-12-10

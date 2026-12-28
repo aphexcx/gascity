@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 // bdLedgerRow is one row of the fake bd ledger below: the issue fields the
@@ -18,6 +19,10 @@ type bdLedgerRow struct {
 	closed    bool
 	assignee  string
 	deps      []Dep
+	// status is bd's own, for a row that is neither plain open nor closed.
+	status     string
+	pinned     bool
+	deferUntil *time.Time
 	// offscope marks a row bd's ledger HOLDS but this scope's cache never
 	// receives: gc routes relocated classes (the `gcg-` graph beads) to another
 	// store, so `bd list` and `bd query` for this scope do not hand it over.
@@ -69,7 +74,7 @@ func (f *fakeBdLedger) run(_, name string, args ...string) ([]byte, error) {
 	case args[0] == "ready":
 		// bd ready filters is_blocked = 0 (sqlbuild.ReadyWhere). This is the
 		// backing's own verdict, the one the cache may never exceed.
-		return f.renderRows(func(r bdLedgerRow) bool { return !r.blocked && !r.closed })
+		return f.renderRows(func(r bdLedgerRow) bool { return !r.blocked && !r.closed && r.status == "" && !r.pinned })
 	case args[0] == "blocked":
 		return f.renderBlocked()
 	case args[0] == "show":
@@ -156,6 +161,9 @@ func (f *fakeBdLedger) renderRows(keep func(bdLedgerRow) bool) ([]byte, error) {
 			continue
 		}
 		status := "open"
+		if row.status != "" {
+			status = row.status
+		}
 		if row.closed {
 			status = "closed"
 		}
@@ -167,6 +175,12 @@ func (f *fakeBdLedger) renderRows(keep func(bdLedgerRow) bool) ([]byte, error) {
 		}
 		if row.ephemeral {
 			issue["ephemeral"] = true
+		}
+		if row.pinned {
+			issue["pinned"] = true
+		}
+		if row.deferUntil != nil {
+			issue["defer_until"] = row.deferUntil
 		}
 		if row.assignee != "" {
 			issue["assignee"] = row.assignee
@@ -768,17 +782,15 @@ func TestBdWitnessesTheProjectionOnEitherTier(t *testing.T) {
 // bead, and a cache that believed it would flatten the whole topology into
 // "everything is ready". Nothing short of a row that actually carried edges
 // proves the projection is live, so a ledger with none — or a bd that will not
-// say how many edges a row has — keeps the pre-fix behavior: correct, and
-// merely slower.
+// say how many edges a row has — never claims completeness. What the strict
+// ready read may still answer on a ledger bd counted no edges on is
+// TestEdgeFreeLedgerServesTheCompleteReadyProjection's.
 func TestBdRefusesCompletenessOnALedgerThatProvesNothing(t *testing.T) {
 	t.Run("no row carries an edge", func(t *testing.T) {
 		ledger := &fakeBdLedger{rows: []bdLedgerRow{{id: "bd-1"}, {id: "bd-2"}}}
-		cache, store := primedBdCache(t, ledger)
+		_, store := primedBdCache(t, ledger)
 		if store.listIncludesCompleteDependencies() {
 			t.Fatal("an edge-free listing is not evidence that this ledger projects edges")
-		}
-		if _, err := cache.ReadyContext(context.Background()); !errors.Is(err, ErrCacheUnavailable) {
-			t.Fatalf("ReadyContext error = %v, want ErrCacheUnavailable", err)
 		}
 	})
 
