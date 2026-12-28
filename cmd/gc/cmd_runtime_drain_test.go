@@ -58,7 +58,8 @@ type fakeDrainOps struct {
 	acked            map[string]bool
 	restartRequested map[string]bool
 	driftRestart     map[string]bool
-	err              error // injected error for all ops
+	tokens           map[string]string // instance token of the running session
+	err              error             // injected error for all ops
 	restartReadErr   error
 	setDrainCalls    []string
 	clearDrainCalls  []string
@@ -71,6 +72,7 @@ func newFakeDrainOps() *fakeDrainOps {
 		acked:            make(map[string]bool),
 		restartRequested: make(map[string]bool),
 		driftRestart:     make(map[string]bool),
+		tokens:           make(map[string]string),
 	}
 }
 
@@ -383,6 +385,15 @@ func (f *fakeDrainOps) isDrainAcked(sessionName string) (bool, error) {
 		return false, f.err
 	}
 	return f.acked[sessionName], nil
+}
+
+func (f *fakeDrainOps) instanceToken(sessionName string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return "", f.err
+	}
+	return f.tokens[sessionName], nil
 }
 
 func (f *fakeDrainOps) setRestartRequested(sessionName string) error {

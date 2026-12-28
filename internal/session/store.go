@@ -71,6 +71,29 @@ func (s *Store) CommitStartedIfCurrent(expected Info, patch MetadataPatch) (bool
 	return applied, err
 }
 
+// ApplyPatchIfIncarnation persists patch for expected.ID only while the row is
+// open and still names the incarnation expected was read with. It shares the
+// lock that a wake holds while it allocates a new incarnation, so a patch
+// decided for one incarnation never lands on the next.
+func (s *Store) ApplyPatchIfIncarnation(expected Info, patch MetadataPatch) (bool, error) {
+	applied := false
+	err := WithSessionMutationLock(expected.ID, func() error {
+		current, _, err := s.GetPersistedResponse(expected.ID)
+		if err != nil {
+			return err
+		}
+		if current.Closed || strings.TrimSpace(current.InstanceToken) != strings.TrimSpace(expected.InstanceToken) {
+			return nil
+		}
+		if err := s.ApplyPatch(expected.ID, patch); err != nil {
+			return err
+		}
+		applied = true
+		return nil
+	})
+	return applied, err
+}
+
 // WithPendingCreateRollback runs the rollback transaction only while the exact
 // observed creation is still pending. Completion and incarnation allocation use
 // the same process-local lock. fn must not acquire that lock again or call a

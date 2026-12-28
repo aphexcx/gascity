@@ -940,7 +940,12 @@ func reconcileDrainAckStopPending(
 		// Async-stop: queueDrainAckAsyncStop takes the session ID and mutates only
 		// the async tracker, so the snapshot stays coherent — a zero result (applyTo
 		// no-op) matches the unmutated session. The token fence reads the typed
-		// instance_token off the Info snapshot (mirrors verifiedStop).
+		// instance_token off the Info snapshot (mirrors verifiedStop). A stop the
+		// fence would refuse is not queued: finalizeDrainAckStopPendingSessions
+		// reports that row.
+		if _, fenced := runtimeHoldsOtherToken(sp, name, info.InstanceToken); fenced {
+			return true, drainAckFinalizeResult{}
+		}
 		queueDrainAckAsyncStop(cityPath, store, sp, cfg, info.ID, name, info.InstanceToken, tp.Hints.ProcessNames, asyncStopTracker, stderr)
 		return true, drainAckFinalizeResult{}
 	}
@@ -979,6 +984,7 @@ func finalizeDrainAckStopPendingSessions(
 	dops drainOps,
 	dt *drainTracker,
 	asyncStopTracker *asyncStartTracker,
+	alert cityAlert,
 	clk clock.Clock,
 	rec events.Recorder,
 	stderr io.Writer,
@@ -1014,6 +1020,11 @@ func finalizeDrainAckStopPendingSessions(
 			continue
 		}
 		if obs.Running || obs.Alive {
+			// No stop, reminder or escalation gets past the token fence, so none
+			// is tried. A person is told instead, once.
+			if drainStopFenced(sp, store, info, name, alert, clk, stderr) {
+				continue
+			}
 			// The stop was already queued and the runtime is still here. This is
 			// the one drain state with no exit of its own: the loop re-queues the
 			// same stop every tick, nothing in it ever tells the AGENT anything,
@@ -1972,7 +1983,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		// cannot route around its own name, so the template falls to zero seats
 		// until someone kills the pane by hand. See
 		// retirePoolSlotAtDrainDeadline for the gates.
-		if fold, retired := retirePoolSlotAtDrainDeadline(cityPath, cfg, sp, store, rigStores, info, tp.TemplateName, tp.Hints.ProcessNames, storeQueryPartial, reconcileOpts.deferSessionClosesOnBoot, clk, rec, stderr); retired {
+		if fold, retired := retirePoolSlotAtDrainDeadline(cityPath, cfg, sp, store, rigStores, info, tp.TemplateName, tp.Hints.ProcessNames, storeQueryPartial, reconcileOpts.deferSessionClosesOnBoot, reconcileOpts.workStartFailures.cityAlert(), clk, rec, stderr); retired {
 			tick.apply(id, fold)
 			tick.markClosed(id)
 			if shadowTick != nil {
@@ -2055,6 +2066,9 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				}
 				fmt.Fprintf(stderr, "session reconciler: skipping close of '%s': liveness observation failed: %v\n", name, livenessErr) //nolint:errcheck
 				continue
+			}
+			if providerAlive && !reconcileOpts.asyncTracker.startActiveSince(id, reconcileOpts.rowsReadAt) {
+				info = tick.apply(id, settleUnconfirmedWake(info, name, sp, sessFront, stderr))
 			}
 			// Run this before configured named-session preservation. A stale
 			// state=creating bead with an expired pending-create lease would
@@ -2805,6 +2819,10 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			// no Closed change — store-only close). STEP6-PREPASS-AUDIT group 2.
 			tick.apply(id, attemptRollbackPendingCreate(infoByID[id], tp.TemplateName, name, "pending_create_rollback", "live runtime belongs to another session", false))
 			continue
+		}
+		// Ahead of the drain-ack below, whose stop is fenced on the row's token.
+		if alive && !reconcileOpts.asyncTracker.startActiveSince(id, reconcileOpts.rowsReadAt) {
+			infoPostZombie = tick.apply(id, settleUnconfirmedWake(infoPostZombie, name, sp, sessFront, stderr))
 		}
 		// Desired-branch counterpart to pendingCreateSessionStillLeasedInfo: a
 		// session bead in the desired set with pending_create_claim=true but

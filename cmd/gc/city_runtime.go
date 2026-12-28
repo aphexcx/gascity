@@ -1528,6 +1528,7 @@ func (cr *CityRuntime) tick(
 			cr.dops,
 			cr.sessionDrains,
 			&cr.asyncStops,
+			cr.cityAlert(),
 			clock.Real{},
 			cr.rec,
 			cr.stderr,
@@ -4020,17 +4021,23 @@ func (cr *CityRuntime) workStartFailurePolicy(workStore beads.Store, rigStores m
 	if cr.workStartGuards == nil {
 		cr.workStartGuards = newWorkStartFailurePolicy(nil, nil, nil, nil, "")
 	}
-	alertTo := ""
-	if cr.cfg != nil {
-		alertTo = cr.cfg.Session.ParkAlertTo
-	}
-	p := newWorkStartFailurePolicy(cr.cfg, workStore, rigStores, nil, alertTo)
-	if cr.cs != nil {
-		p.mail = cr.cs.MailProvider("")
-	}
+	alert := cr.cityAlert()
+	p := newWorkStartFailurePolicy(cr.cfg, workStore, rigStores, alert.mail, alert.to)
 	p.missLogged = cr.workStartGuards.missLogged
 	p.mu = cr.workStartGuards.mu
 	return p
+}
+
+// cityAlert is the controller's mail road to [session] park_alert_to.
+func (cr *CityRuntime) cityAlert() cityAlert {
+	var alert cityAlert
+	if cr.cfg != nil {
+		alert.to = cr.cfg.Session.ParkAlertTo
+	}
+	if cr.cs != nil {
+		alert.mail = cr.cs.MailProvider("")
+	}
+	return alert
 }
 
 func (cr *CityRuntime) rigBeadStores() map[string]beads.Store {

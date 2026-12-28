@@ -174,9 +174,11 @@ func maybeRemindDrainingSession(
 	// From here something will be written, so the acknowledgement pin runs
 	// first: a reminder that clobbers a landed agent ack converts the success
 	// this pass exists to produce into the refusal that wedges the row.
-	if outcome, proceed := drainReminderAckPin(sp, store, info, name, due.token); !proceed {
+	outcome, ackWithoutToken, proceed := drainReminderAckPin(sp, store, info, name, due.token)
+	if !proceed {
 		return outcome
 	}
+	due.ackWithoutToken = ackWithoutToken
 
 	if due.exhausted {
 		return announceDrainReminderExhausted(store, info, name, due, stdout)
@@ -219,6 +221,17 @@ type drainReminderDue struct {
 	last      time.Time
 	now       time.Time
 	exhausted bool
+	// ackWithoutToken is true when an agent acknowledged this drain and its
+	// acknowledgement names no instance, so it cannot be matched to the session.
+	ackWithoutToken bool
+}
+
+// ackPhrase says in the journal what was read of the acknowledgement.
+func (d drainReminderDue) ackPhrase() string {
+	if d.ackWithoutToken {
+		return "acknowledged without an instance token"
+	}
+	return "unacked"
 }
 
 // drainReminderEligible reports whether info names a row this pass may ever
@@ -281,13 +294,16 @@ func loadDrainReminderDue(store beads.Store, info sessions.Info, clk clock.Clock
 // that no longer exists — and because a skip writes nothing, it says it in
 // total silence, which is how a chair stays wedged for hours with no reminder
 // line and no marker anywhere (ga-o6uw0).
-func drainReminderAckPin(sp runtime.Provider, store beads.Store, info sessions.Info, name, rowToken string) (drainReminderOutcome, bool) {
+//
+// ackWithoutToken reports an acknowledgement that names no instance. The
+// session is still asked to leave, but not told that it never acknowledged.
+func drainReminderAckPin(sp runtime.Provider, store beads.Store, info sessions.Info, name, rowToken string) (outcome drainReminderOutcome, ackWithoutToken, proceed bool) {
 	source, err := sp.GetMeta(name, reconcilerDrainAckSourceKey)
 	if err != nil {
-		return drainReminderHeld, false // no breadcrumb: writing one is itself a write
+		return drainReminderHeld, false, false // no breadcrumb: writing one is itself a write
 	}
 	if strings.TrimSpace(source) != drainAckSourceAgentValue {
-		return drainReminderSkipped, true
+		return drainReminderSkipped, false, true
 	}
 	binding, bindErr := classifyAgentDrainAckBinding(sp, name, rowToken)
 	if bindErr != nil {
@@ -297,15 +313,15 @@ func drainReminderAckPin(sp runtime.Provider, store beads.Store, info sessions.I
 		// source read above, this arm leaves a breadcrumb — the silent decline is
 		// what hid the wedge.
 		noteDrainReminderHold(store, info, drainReminderHoldAckUnknown)
-		return drainReminderHeld, false
+		return drainReminderHeld, false, false
 	}
 	if binding == agentAckBindingCurrent {
-		return drainReminderSkipped, false
+		return drainReminderSkipped, false, false
 	}
 	// Stale or unprovable: keep asking. This arm is informational, so the worst
 	// case is a redundant nudge to an agent that already answered, against a
 	// suppressed one costing a chair for hours.
-	return drainReminderSkipped, true
+	return drainReminderSkipped, binding == agentAckBindingUnprovable, true
 }
 
 // agentAckBinding is what an agent-sourced acknowledgement on the pane proves
@@ -361,9 +377,13 @@ func classifyAgentDrainAckBinding(sp runtime.Provider, name, rowToken string) (a
 // escalates from a drain that is still unacknowledged.
 func announceDrainReminderExhausted(store beads.Store, info sessions.Info, name string, due drainReminderDue, stdout io.Writer) drainReminderOutcome {
 	if noteDrainReminderHold(store, info, drainReminderHoldExhausted) {
+		state := "still unacknowledged"
+		if due.ackWithoutToken {
+			state = due.ackPhrase() + ", still running"
+		}
 		fmt.Fprintf(stdout, //nolint:errcheck // best-effort
-			"%s: drain reminders exhausted for %s after %s (still unacknowledged)\n",
-			drainReminderLabel, name, drainReminderSpendPhrase(due.attempts, due.failed))
+			"%s: drain reminders exhausted for %s after %s (%s)\n",
+			drainReminderLabel, name, drainReminderSpendPhrase(due.attempts, due.failed), state)
 	}
 	return drainReminderExhausted
 }
@@ -403,7 +423,7 @@ func deliverDrainReminder(sp runtime.Provider, store beads.Store, info sessions.
 	if !writeDrainReminderMarker(store, info, due.drainID, due.attempts+1, due.failed, due.now, stdout) {
 		return drainReminderSkipped
 	}
-	if err := sp.Nudge(name, runtime.TextContent(drainReminderContent(info))); err != nil {
+	if err := sp.Nudge(name, runtime.TextContent(drainReminderContent(info, due.ackWithoutToken))); err != nil {
 		// A nil return is not proof of delivery: the seam adapter answers nil when
 		// it cannot attach, so some failures are invisible here and counted as
 		// delivered. That is the best knowledge available at this boundary, and it
@@ -416,8 +436,8 @@ func deliverDrainReminder(sp runtime.Provider, store beads.Store, info sessions.
 	}
 	clearDrainReminderHold(store, info)
 	fmt.Fprintf(stdout, //nolint:errcheck // best-effort
-		"%s: drain reminder %d/%d delivered to %s (stop-pending, unacked)\n",
-		drainReminderLabel, due.attempts+1, drainReminderMaxAttempts, name)
+		"%s: drain reminder %d/%d delivered to %s (stop-pending, %s)\n",
+		drainReminderLabel, due.attempts+1, drainReminderMaxAttempts, name, due.ackPhrase())
 	return drainReminderDelivered
 }
 
@@ -447,9 +467,18 @@ func drainReminderIdentity(bead beads.Bead) string {
 // drainAckRequesterInstanceToken supplies — is a separate thing, taken from
 // pane environment on BOTH ack forms, so it is absent on exactly that degraded
 // pane. Such an ack reads agentAckBindingUnprovable and keeps being reminded,
-// which is the direction this reader is meant to fail in.
-func drainReminderContent(info sessions.Info) string {
+// which is the direction this reader is meant to fail in. Its text names what was
+// read, and asks for the exit alone: the same pane would only acknowledge the
+// same way again.
+func drainReminderContent(info sessions.Info, ackWithoutToken bool) string {
 	id := strings.TrimSpace(info.ID)
+	if ackWithoutToken {
+		return fmt.Sprintf(
+			"A drain of session %s (name %s) is pending and the session is still running. "+
+				"Its acknowledgement is recorded but names no instance (%s is empty), so it cannot be matched to this session. "+
+				"Finish nothing new and exit.",
+			id, strings.TrimSpace(info.SessionNameMetadata), drainAckRequesterInstanceTokenKey)
+	}
 	return fmt.Sprintf(
 		"A drain of session %s (name %s) is pending and unacknowledged. "+
 			"Finish nothing new. Run: gc runtime drain-ack %s — then exit.",

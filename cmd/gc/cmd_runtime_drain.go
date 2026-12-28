@@ -28,6 +28,9 @@ type drainOps interface {
 	drainStartTime(sessionName string) (time.Time, error)
 	setDrainAck(sessionName string) error
 	isDrainAcked(sessionName string) (bool, error)
+	// instanceToken reads the token the running session was launched with; ""
+	// when it carries none.
+	instanceToken(sessionName string) (string, error)
 	setRestartRequested(sessionName string) error
 	isRestartRequested(sessionName string) (bool, error)
 	clearRestartRequested(sessionName string) error
@@ -180,6 +183,14 @@ func (o *providerDrainOps) isDrainAcked(sessionName string) (bool, error) {
 		return false, fmt.Errorf("reading GC_DRAIN_ACK: %w", err)
 	}
 	return val == "1", nil
+}
+
+func (o *providerDrainOps) instanceToken(sessionName string) (string, error) {
+	val, err := o.sp.GetMeta(sessionName, "GC_INSTANCE_TOKEN")
+	if err != nil {
+		return "", fmt.Errorf("reading GC_INSTANCE_TOKEN: %w", err)
+	}
+	return strings.TrimSpace(val), nil
 }
 
 func (o *providerDrainOps) setRestartRequested(sessionName string) error {
@@ -523,7 +534,13 @@ func newRuntimeDrainAckCmd(stdout, stderr io.Writer) *cobra.Command {
 Sets GC_DRAIN_ACK metadata on the session, then pokes the controller
 socket so the reconciler stops the session immediately rather than on
 its next patrol tick. Call this after the session has finished its
-current work in response to a drain signal.`,
+current work in response to a drain signal.
+
+The controller stops a session only when the running session and its record
+hold the same instance token. When they differ, this command says so and exits
+with 1: the acknowledgement is recorded, but it cannot end the session. The
+controller reports such a session to [session] park_alert_to. A process of an
+earlier start of the session is refused, and nothing is recorded.`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
 			if cmdRuntimeDrainAck(args, jsonOutput, stdout, stderr) != 0 {
@@ -887,15 +904,102 @@ func releaseUnexecutedClaimsForSessionStore(
 // whatever this budget leaves behind is the dead-assignee lane's to collect.
 const drainAckReleaseBudget = 15 * time.Second
 
+// drainAckStanding is what an acknowledgement is worth to the controller.
+type drainAckStanding int
+
+const (
+	// drainAckCounts: the tokens agree, or one of them could not be read. The
+	// controller's fence treats the second case the same way.
+	drainAckCounts drainAckStanding = iota
+	// drainAckFenced: the running session and its row hold different tokens, so
+	// the controller refuses every stop of it.
+	drainAckFenced
+	// drainAckOfEarlierStart: the caller is a process of an earlier start. The
+	// running session is not its own, and its acknowledgement must not end it.
+	drainAckOfEarlierStart
+)
+
+// drainAckReadRow is a mutable global test seam over readDrainAckRow, matching
+// drainAckPokeController above. Tests that swap it MUST NOT call t.Parallel().
+var drainAckReadRow = readDrainAckRow
+
+// readDrainAckRow reads the id and the instance token of the row behind a
+// runtime session name. ok is false when there is no city or no such row to
+// read; an acknowledgement never fails for that.
+func readDrainAckRow(cityPath, sessionName string) (sessionID, token string, ok bool) {
+	if strings.TrimSpace(cityPath) == "" || strings.TrimSpace(sessionName) == "" {
+		return "", "", false
+	}
+	// Only a real city, for the reason given in releaseUnexecutedClaimsForSession.
+	if _, err := os.Stat(filepath.Join(cityPath, "city.toml")); err != nil {
+		return "", "", false
+	}
+	store, err := openCityStoreAt(cityPath)
+	if err != nil || store == nil {
+		return "", "", false
+	}
+	defer closeBeadStoreHandle(store) //nolint:errcheck // read-only use
+	cfg, _ := loadCityConfig(cityPath, io.Discard)
+	id, err := resolveSessionID(cliSessionStore(store, cfg, cityPath), sessionName)
+	if err != nil {
+		return "", "", false
+	}
+	info, err := cliSessionFrontDoor(store, cfg, cityPath).Get(id)
+	if err != nil {
+		return "", "", false
+	}
+	return info.ID, strings.TrimSpace(info.InstanceToken), true
+}
+
+// judgeDrainAck compares the instance tokens before the acknowledgement is
+// answered: the caller's own with the running session's, then the running
+// session's with its row's.
+func judgeDrainAck(dops drainOps, cityPath, sessionName string) (standing drainAckStanding, sessionID string) {
+	running, err := dops.instanceToken(sessionName)
+	if err != nil || running == "" {
+		return drainAckCounts, ""
+	}
+	if own := drainAckRequesterInstanceToken(sessionName); own != "" && own != drainAckInstanceTokenDigest(running) {
+		return drainAckOfEarlierStart, strings.TrimSpace(os.Getenv("GC_SESSION_ID"))
+	}
+	id, recorded, ok := drainAckReadRow(cityPath, sessionName)
+	if !ok || recorded == "" || recorded == running {
+		return drainAckCounts, id
+	}
+	return drainAckFenced, id
+}
+
+// refuseDrainAckAnswer says why an acknowledgement is not answered with
+// "acknowledged", in the format the caller asked for.
+func refuseDrainAckAnswer(code, message string, jsonOutput bool, stdout, stderr io.Writer) int {
+	message = "gc runtime drain-ack: " + message
+	if jsonOutput {
+		return writeJSONError(stdout, stderr, code, message, 1)
+	}
+	fmt.Fprintln(stderr, message) //nolint:errcheck // best-effort stderr
+	return 1
+}
+
 // doRuntimeDrainAck releases any unexecuted claim the session still holds, sets
 // the drain-ack flag, then pokes the controller so the reconciler observes the
 // drained state immediately instead of waiting for its next patrol tick.
+//
+// It answers "acknowledged" only when the acknowledgement can end the session
+// (judgeDrainAck). A fenced one is still recorded: the agent did acknowledge,
+// and the controller's report about the session says so.
 //
 // The release runs BEFORE the ack, and the order is load-bearing: the ack is what
 // tells the controller it may stop this session, so acknowledging first opens a
 // window in which the session dies still holding exactly the claim this release
 // exists to clear.
 func doRuntimeDrainAck(dops drainOps, cityPath, targetName, sn string, jsonOutput bool, stdout, stderr io.Writer) int {
+	standing, sessionID := judgeDrainAck(dops, cityPath, sn)
+	sessionID = firstNonEmpty(sessionID, sn)
+	if standing == drainAckOfEarlierStart {
+		return refuseDrainAckAnswer("drain_ack_of_earlier_start", fmt.Sprintf(
+			"not acknowledged: this process belongs to an earlier start of session %s, which has been started again since. Nothing was recorded for the running session.",
+			sessionID), jsonOutput, stdout, stderr)
+	}
 	drainAckReleaseHeldClaims(cityPath, sn, stderr)
 	if err := dops.setDrainAck(sn); err != nil {
 		fmt.Fprintf(stderr, "gc runtime drain-ack: %v\n", err) //nolint:errcheck // best-effort stderr
@@ -903,6 +1007,11 @@ func doRuntimeDrainAck(dops drainOps, cityPath, targetName, sn string, jsonOutpu
 	}
 	if err := drainAckPokeController(cityPath); err != nil {
 		fmt.Fprintf(stderr, "gc runtime drain-ack: warning: poke failed: %v\n", err) //nolint:errcheck // best-effort stderr
+	}
+	if standing == drainAckFenced {
+		return refuseDrainAckAnswer("drain_ack_cannot_count", fmt.Sprintf(
+			"session %s cannot be ended by its acknowledgement: the running session and its record hold different instance tokens, and the controller stops a session only when they agree. The acknowledgement is recorded; running this again changes nothing. The controller reports the session to [session] park_alert_to.",
+			sessionID), jsonOutput, stdout, stderr)
 	}
 	if jsonOutput {
 		if err := writeCLIJSONLine(stdout, runtimeActionJSON{
