@@ -205,7 +205,7 @@ else
 fi
 
 full_start="$(grep -n '^  full)' "$LOCAL_PARALLEL" | head -1 | cut -d: -f1)"
-full_end="$(grep -n '^  \*)' "$LOCAL_PARALLEL" | head -1 | cut -d: -f1)"
+full_end="$(grep -n '^esac' "$LOCAL_PARALLEL" | tail -1 | cut -d: -f1)"
 if [[ -n "$full_start" && -n "$full_end" ]]; then
     FULL_BLOCK="$(sed -n "${full_start},${full_end}p" "$LOCAL_PARALLEL")"
     assert_contains "wiring.full_case_calls_selftest" "$FULL_BLOCK" "add_local_concurrency_selftest_job"

@@ -21,6 +21,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/contract"
+	"github.com/gastownhall/gascity/internal/bootstrap/packs/core"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/executionevent"
@@ -1991,6 +1992,100 @@ func TestOrderTrackingSweepWatchdogClosesAllStaleTracking(t *testing.T) {
 	if gotMerge.Status != "closed" {
 		t.Fatalf("merge tracking status = %s, want closed (watchdog now sweeps all orders, not just order-tracking-sweep)", gotMerge.Status)
 	}
+}
+
+// The open record of a run keeps a second run of its order from starting. The
+// watchdog leaves it until the run must have ended, and still closes a record that
+// no run will.
+func TestOrderTrackingSweepWatchdogLeavesARunItsTimeout(t *testing.T) {
+	data, err := core.PackFS.ReadFile("orders/beads-health.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	health, err := orders.Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	health.Name = "beads-health"
+	byHand := orders.Order{Name: "by-hand", Trigger: "manual", Exec: "true"} // 5 minutes by default
+	quick := orders.Order{Name: "quick", Trigger: "cooldown", Interval: "30s", Exec: "true", Timeout: "90s"}
+	for _, tc := range []struct {
+		name       string
+		order      string
+		outcome    orders.RunOutcome
+		maxTimeout string
+		age        time.Duration
+		want       string
+	}{
+		{name: "inside its timeout", order: "beads-health", age: 140 * time.Second, want: "open"},
+		{name: "ended by its timeout, cleaning up", order: "beads-health", age: 3*time.Minute + 5*time.Second, want: "open"},
+		{name: "past its timeout and the cleanup", order: "beads-health", age: 4 * time.Minute, want: "closed"},
+		{name: "max_timeout ends the run earlier", order: "beads-health", maxTimeout: "60s", age: 2*time.Minute + time.Second, want: "closed"},
+		{name: "an order started by hand only", order: "by-hand", age: 140 * time.Second, want: "open"},
+		{name: "timeout and cleanup fit into two minutes", order: "quick", age: 2*time.Minute + time.Second, want: "closed"},
+		{name: "an order nobody knows", order: "removed", age: 2*time.Minute + time.Second, want: "closed"},
+		{name: "a run that is over, its close failed", order: "beads-health", outcome: orders.RunOutcomeExec, age: 2*time.Minute + time.Second, want: "closed"},
+		{name: "a failed trigger, which has no run", order: "beads-health", outcome: orders.RunOutcomeTriggerEnvFailed, age: 2*time.Minute + time.Second, want: "closed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := beads.NewMemStore()
+			run, err := orders.NewStore(beads.OrdersStore{Store: store}).CreateRun(tc.order, orders.RunOpts{Outcome: tc.outcome})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cr := &CityRuntime{
+				cityName:            "test-city",
+				cfg:                 &config.City{Workspace: config.Workspace{Name: "test-city"}, Orders: config.OrdersConfig{MaxTimeout: tc.maxTimeout}},
+				orderSet:            []orders.Order{health, byHand, quick},
+				standaloneCityStore: store,
+				stdout:              io.Discard,
+				stderr:              io.Discard,
+				logPrefix:           "gc test",
+			}
+			cr.runOrderTrackingSweepWatchdog(run.CreatedAt.Add(tc.age))
+			if got, err := store.Get(run.ID); err != nil || got.Status != tc.want {
+				t.Fatalf("after %s the record is %q (%v), want %s", tc.age, got.Status, err, tc.want)
+			}
+		})
+	}
+
+	t.Run("no second run beside a slow one", func(t *testing.T) {
+		store := beads.NewMemStore()
+		end := make(chan struct{})
+		od := buildOrderDispatcherFromListExec([]orders.Order{health}, store, nil, func(context.Context, string, string, []string) ([]byte, error) {
+			<-end
+			return nil, nil
+		}, nil)
+		cr := &CityRuntime{
+			cityName:            "test-city",
+			cfg:                 &config.City{Workspace: config.Workspace{Name: "test-city"}},
+			od:                  od,
+			orderSet:            []orders.Order{health},
+			standaloneCityStore: store,
+			stdout:              io.Discard,
+			stderr:              io.Discard,
+			logPrefix:           "gc test",
+		}
+		cityPath := t.TempDir()
+		od.dispatch(t.Context(), cityPath, time.Now())
+		runs := trackingBeads(t, store, "order-run:beads-health")
+		if len(runs) != 1 {
+			t.Fatalf("the first dispatch left %d records, want 1", len(runs))
+		}
+
+		later := runs[0].CreatedAt.Add(140 * time.Second)
+		cr.runOrderTrackingSweepWatchdog(later)
+		od.dispatch(t.Context(), cityPath, later)
+
+		runs = trackingBeads(t, store, "order-run:beads-health")
+		close(end)
+		if !od.drain(t.Context()) {
+			t.Fatal("the runs did not end")
+		}
+		if len(runs) != 1 || runs[0].Status != "open" {
+			t.Fatalf("records of a run of 140 seconds = %+v, want its own, open", runs)
+		}
+	})
 }
 
 func TestOrderTrackingSweepWatchdogUsesCloseBudget(t *testing.T) {

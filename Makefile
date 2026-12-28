@@ -436,8 +436,19 @@ check-range:
 lint-fix:
 	$(MAKE) lint-changed LINT_CHANGED_SCOPE=staged LINT_FLAGS="$(LINT_FLAGS) --fix"
 
+# The scope alone. GNUmakefile asks for it before the goal waits.
+.PHONY: check-lint-changed
+check-lint-changed:
+	@case "$(LINT_CHANGED_SCOPE)" in \
+		staged|tracked|worktree) ;; \
+		*) \
+			echo "unknown LINT_CHANGED_SCOPE=$(LINT_CHANGED_SCOPE); expected staged, tracked, or worktree" >&2; \
+			exit 2; \
+			;; \
+	esac
+
 ## lint-changed: run golangci-lint only for packages touched by changed Go files
-lint-changed: $(GOLANGCI_LINT)
+lint-changed: check-lint-changed $(GOLANGCI_LINT)
 	@export GOFLAGS="$(QUALITY_GATE_GOFLAGS)"; \
 	export GOMEMLIMIT="$(LINT_GOMEMLIMIT)"; \
 	files= dirs=; \
@@ -458,10 +469,6 @@ lint-changed: $(GOLANGCI_LINT)
 				git diff --cached --name-only --diff-filter=ACMRT -- '*.go'; \
 				git ls-files --others --exclude-standard -- '*.go'; \
 			)"; \
-			;; \
-		*) \
-			echo "unknown LINT_CHANGED_SCOPE=$(LINT_CHANGED_SCOPE); expected staged, tracked, or worktree" >&2; \
-			exit 2; \
 			;; \
 	esac; \
 	if [ -n "$$files" ]; then \
@@ -678,10 +685,20 @@ CORE_SHARD_TOTAL ?=
 # TMPDIR keeps its caller value so the runner can select its platform default.
 # The sibling *-parallel targets run without env -i and inherit overrides.
 GO_TEST_TIMEOUT ?=
+PARALLEL_REQUEST = CORE_SHARD_TOTAL=$(CORE_SHARD_TOTAL) LOCAL_TEST_JOBS=$(LOCAL_TEST_JOBS) CMD_GC_PROCESS_TOTAL=$(CMD_GC_PROCESS_TOTAL) GO_TEST_TIMEOUT=$(GO_TEST_TIMEOUT)
 
 ## test-fast-parallel: run the default fast suite with core packages and cmd/gc sharded locally
 test-fast-parallel:
-	$(TEST_ENV) $(ICU_CHECK_ENV) TMPDIR="$${TMPDIR-}" GC_TEST_INNER_P="$${GC_TEST_INNER_P-}" LOCAL_TEST_LOG_DIR="$${LOCAL_TEST_LOG_DIR-}" GC_PUSH_GATE_NO_CAP="$${GC_PUSH_GATE_NO_CAP-}" PUSH_GATE_MAX_CONCURRENT="$${PUSH_GATE_MAX_CONCURRENT-}" PUSH_GATE_MAX_WAIT_SECONDS="$${PUSH_GATE_MAX_WAIT_SECONDS-}" PUSH_GATE_POLL_SECONDS="$${PUSH_GATE_POLL_SECONDS-}" CORE_SHARD_TOTAL=$(CORE_SHARD_TOTAL) LOCAL_TEST_JOBS=$(LOCAL_TEST_JOBS) CMD_GC_PROCESS_TOTAL=$(CMD_GC_PROCESS_TOTAL) GO_TEST_TIMEOUT=$(GO_TEST_TIMEOUT) ./scripts/test-local-parallel fast
+	$(TEST_ENV) $(ICU_CHECK_ENV) TMPDIR="$${TMPDIR-}" GC_TEST_INNER_P="$${GC_TEST_INNER_P-}" LOCAL_TEST_LOG_DIR="$${LOCAL_TEST_LOG_DIR-}" GC_PUSH_GATE_NO_CAP="$${GC_PUSH_GATE_NO_CAP-}" PUSH_GATE_MAX_CONCURRENT="$${PUSH_GATE_MAX_CONCURRENT-}" PUSH_GATE_MAX_WAIT_SECONDS="$${PUSH_GATE_MAX_WAIT_SECONDS-}" PUSH_GATE_POLL_SECONDS="$${PUSH_GATE_POLL_SECONDS-}" $(PARALLEL_REQUEST) ./scripts/test-local-parallel fast
+
+# The request alone, the same for each of the four. GNUmakefile asks for it
+# before the goal waits.
+.PHONY: check-test-fast-parallel check-test-cmd-gc-process-parallel check-test-integration-shards-parallel check-test-local-full-parallel
+check-test-fast-parallel:
+	@$(PARALLEL_REQUEST) ./scripts/test-local-parallel --check-only fast
+check-test-cmd-gc-process-parallel: check-test-fast-parallel
+check-test-integration-shards-parallel: check-test-fast-parallel
+check-test-local-full-parallel: check-test-fast-parallel
 
 ## test-fsys-darwin-compile: cross-compile internal/fsys for macOS so
 ## unix.Stat_t field-type regressions fail in the default fast test path.

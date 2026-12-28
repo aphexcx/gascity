@@ -181,6 +181,7 @@ type DesiredStateResult struct {
 	ControlDispatcherScopeGaps []ControlDispatcherScopeGap
 	poolSlotAlerts             []poolSlotAlert
 	refusedPoolCreates         refusedPoolCreates
+	poolPlacesWanted           poolPlaces
 }
 
 // ControlDispatcherScopeGap names one scope — the city, or one rig — that owns
@@ -1394,6 +1395,7 @@ func buildDesiredStateWithSessionBeadsAt(
 		ControlDispatcherScopeGaps:         controlDispatcherScopeGaps,
 		poolSlotAlerts:                     bp.poolSlotAlerts,
 		refusedPoolCreates:                 bp.refusedPoolCreates,
+		poolPlacesWanted:                   bp.poolPlacesWanted,
 	}
 }
 
@@ -3634,6 +3636,12 @@ func realizePoolDesiredSessionsAt(
 					// debug-level: fires every tick during a red episode; not operator noise
 					fmt.Fprintf(stderr, "buildDesiredState: pool %q request: %v (provider red, fresh create blocked)\n", qualifiedName, err) //nolint:errcheck
 				case errors.Is(err, errPoolSessionNameUnavailable):
+					if !request.FloorGuarantee { // the pool's minimum is no ticket
+						if bp.poolPlacesWanted == nil {
+							bp.poolPlacesWanted = make(poolPlaces)
+						}
+						bp.poolPlacesWanted[qualifiedName]++
+					}
 					if route, ok := bp.canonicalPoolRoute(cfgAgent, request); ok {
 						for _, occupant := range freshPoolOccupancyInfos(bp) {
 							if !isFailedCreateSessionInfo(occupant) && infoIdentifiesAsCanonical(occupant, qualifiedName) {

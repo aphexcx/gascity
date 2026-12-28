@@ -387,6 +387,7 @@ type startExecutionOptions struct {
 	readyAssignedFlags        []bool
 	poolStartDeferredTriggers workStartDeferrals
 	refusedPoolCreates        refusedPoolCreates
+	poolPlacesWanted          poolPlaces // the pass counts them down
 	assignedWorkStoreRefs     []string
 	// cityPoolDemandTemplates is DesiredStateResult.cityPoolDemandTemplates for
 	// the snapshot this pass reconciles. Nil rules no pool's scaled wake.
@@ -536,6 +537,15 @@ func withPoolStartDeferrals(deferred workStartDeferrals, refs []string) startExe
 	return func(opts *startExecutionOptions) {
 		opts.poolStartDeferredTriggers = deferred
 		opts.assignedWorkStoreRefs = refs
+	}
+}
+
+// withPoolPlacesWanted carries the tickets that found no place in their pool into
+// the pass. For each of them it retires one worker that it would else keep for its
+// retry (refusedWorkerAwaitsRetryInfo).
+func withPoolPlacesWanted(wanted poolPlaces) startExecutionOption {
+	return func(opts *startExecutionOptions) {
+		opts.poolPlacesWanted = wanted
 	}
 }
 

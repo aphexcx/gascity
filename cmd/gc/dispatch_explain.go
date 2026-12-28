@@ -172,7 +172,7 @@ func explainDispatch(in dispatchExplainInput) dispatchExplanation {
 
 	// Row 1 & Rule 7: Ticket is in progress -> verify live holder ownership.
 	if b.Status == "in_progress" {
-		return explainInProgressTicket(in, base, sessions)
+		return explainInProgressTicket(in, base, sessions, now)
 	}
 
 	// Row 9: Already routed to the same target (sling re-dispatch).
@@ -219,7 +219,7 @@ func explainReadyTicket(in dispatchExplainInput, base dispatchExplanation, sessi
 	}
 
 	// Row 12: Start failed (backoff or parked).
-	if exp, ok := explainStartFailure(b, base, now); ok {
+	if exp, ok := explainStartFailure(b, base, now, "not claimed: "+b.ID); ok {
 		return exp
 	}
 
@@ -237,7 +237,7 @@ func dispatchTicketLine(in dispatchExplainInput, exp dispatchExplanation, cause 
 	return fmt.Sprintf("not claimed after %s: %s (it %s)", formatDispatchAge(exp.AgeSeconds, exp.AgeApprox), exp.BeadID, cause)
 }
 
-func explainInProgressTicket(in dispatchExplainInput, base dispatchExplanation, sessions []dispatchSession) dispatchExplanation {
+func explainInProgressTicket(in dispatchExplainInput, base dispatchExplanation, sessions []dispatchSession, now time.Time) dispatchExplanation {
 	confirmEnabled := dispatchExplainConfirmEnabled(in)
 	b := in.Bead
 	holderID := strings.TrimSpace(b.Metadata[beadmeta.SessionIDMetadataKey])
@@ -281,6 +281,15 @@ func explainInProgressTicket(in dispatchExplainInput, base dispatchExplanation, 
 				base.Line = fmt.Sprintf("claimed: %s by %s after %s", b.ID, s.ID, formatDispatchAge(base.AgeSeconds, base.AgeApprox))
 				return base
 			}
+		}
+	}
+	// A holder whose last start was refused sleeps until the controller tries again.
+	if found && claimedWorkStillHeldBy(b, holder.ID) && strings.TrimSpace(b.Metadata[beadmeta.ParkedAtMetadataKey]) == "" &&
+		strings.TrimSpace(holder.MetadataState) == string(sessionpkg.StateAsleep) && holder.StateReason == unlaunchedStartReason(holder.Generation) {
+		if exp, ok := explainStartFailure(b, base, now, fmt.Sprintf("in progress: %s under %s (asleep);", b.ID, holder.ID)); ok {
+			exp.SessionID = holder.ID
+			exp.Incarnation = strings.TrimSpace(holder.ContinuationEpoch)
+			return exp
 		}
 	}
 	holderLabel := lookupKey
@@ -416,7 +425,9 @@ func explainAlreadyRouted(in dispatchExplainInput, base dispatchExplanation, ses
 	return base
 }
 
-func explainStartFailure(b beads.Bead, base dispatchExplanation, now time.Time) (dispatchExplanation, bool) {
+// explainStartFailure explains a ticket whose session did not start; lead names the
+// ticket and what became of it.
+func explainStartFailure(b beads.Bead, base dispatchExplanation, now time.Time, lead string) (dispatchExplanation, bool) {
 	deferReason, until, deferred := workStartDeferral(b, now)
 	failures, _ := strconv.Atoi(strings.TrimSpace(b.Metadata[beadmeta.StartFailuresMetadataKey]))
 	if !deferred && failures <= 0 {
@@ -444,7 +455,7 @@ func explainStartFailure(b beads.Bead, base dispatchExplanation, now time.Time) 
 	base.Reason = dispatchReasonStartFailed
 	base.ExitCode = 3
 	base.Action = "inspect start error"
-	base.Line = fmt.Sprintf("not claimed: %s start failed %s: %s%s", b.ID, formatFailureCount(failures), msg, tail)
+	base.Line = fmt.Sprintf("%s start failed %s: %s%s", lead, formatFailureCount(failures), msg, tail)
 	return base, true
 }
 

@@ -1150,6 +1150,7 @@ func doStartStandalone(args []string, controllerMode bool, stdout, stderr io.Wri
 		stdout, stderr,
 		withReadyAssignedFlags(readyAssignedFlagsForBeads(dsResult.ReadyAssigned, awakeAssignedWorkBeads, awakeAssignedStoreRefs)),
 		withPoolStartDeferrals(dsResult.PoolStartDeferredTriggers, awakeAssignedStoreRefs),
+		withPoolPlacesWanted(dsResult.poolPlacesWanted.stillWanted(cfg, openInfos, openInfos)),
 		withCityPoolDemandTemplates(dsResult.cityPoolDemandTemplates()),
 		withAssignedWorkStores(awakeAssignedStores),
 		withWorkStartFailurePolicy(newWorkStartFailurePolicy(cfg, oneShotStore, rigStores, defaultMailProvider(cityPath), cfg.Session.ParkAlertTo)),
