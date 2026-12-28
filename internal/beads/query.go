@@ -3,6 +3,7 @@ package beads
 import (
 	"context"
 	"errors"
+	"slices"
 	"sort"
 	"time"
 )
@@ -108,6 +109,11 @@ type ListQuery struct {
 	// It is mutually exclusive with Type; call Validate to enforce that contract.
 	EmptyType bool
 	Label     string
+	// LabelsAny matches beads carrying at least one of the listed labels, so a
+	// caller that needs the rows of many labels pays one read. Same backend
+	// contract as IDs: a store that cannot push it down reads a superset, which
+	// ApplyListQuery/Matches then cut exactly.
+	LabelsAny []string
 	// ExcludeLabels rejects a row carrying any of these labels.
 	ExcludeLabels []string
 	Assignee      string
@@ -180,8 +186,8 @@ type ListQuery struct {
 	// BDListOnly answers a TierBoth read of a bd-backed store with one bd list,
 	// which reads both planes itself (listByIDs relies on the same), instead of
 	// a bd list and a bd query whose rows are then merged. It is for callers
-	// that count processes, such as the hooks a prompt waits for. Other stores
-	// ignore it.
+	// that count processes, such as the hooks a prompt waits for, and for a
+	// LabelsAny read, which bd query does not narrow. Other stores ignore it.
 	BDListOnly bool
 	// SeekAfter is an exclusive keyset boundary for cursor pagination: only
 	// rows STRICTLY AFTER the boundary in the query's sort order match. It
@@ -240,6 +246,7 @@ func (q ListQuery) HasFilter() bool {
 		q.Type != "" ||
 		q.EmptyType ||
 		q.Label != "" ||
+		len(q.LabelsAny) > 0 ||
 		q.Assignee != "" ||
 		len(q.Assignees) > 0 ||
 		q.ParentID != "" ||
@@ -288,6 +295,9 @@ func (q ListQuery) Matches(b Bead) bool {
 		return false
 	}
 	if q.Label != "" && !beadHasLabel(b, q.Label) {
+		return false
+	}
+	if len(q.LabelsAny) > 0 && !slices.ContainsFunc(q.LabelsAny, func(label string) bool { return beadHasLabel(b, label) }) {
 		return false
 	}
 	for _, label := range q.ExcludeLabels {

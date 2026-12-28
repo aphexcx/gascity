@@ -69,6 +69,7 @@ func (s *NativeDoltStore) Count(ctx context.Context, query ListQuery, excludeTyp
 //     over-conservative gate the DoltLite Counter applies.
 //   - Limit: the Counter contract is List cardinality, including List's
 //     post-sort limit cap.
+//   - LabelsAny: no caller counts by it, so its parity with List is not proven.
 //
 // TierBoth is supported alongside TierIssues: it is the one tier with no
 // narrowing anywhere — no SQL ephemeral predicate (nativeIssueFilterFromListQuery
@@ -84,6 +85,7 @@ func nativeDoltCountSupported(query ListQuery, excludeTypes []string) bool {
 	return len(excludeTypes) == 0 &&
 		(query.TierMode == TierIssues || query.TierMode == TierBoth) &&
 		query.Status != "open" &&
+		len(query.LabelsAny) == 0 &&
 		len(query.Assignees) == 0 &&
 		len(query.ParentIDs) == 0 &&
 		len(query.IDs) == 0 &&

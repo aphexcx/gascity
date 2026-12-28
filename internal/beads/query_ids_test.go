@@ -1,6 +1,9 @@
 package beads
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 // TestListQueryIDsSelectsExactlyTheNamedBeads pins the IN-list selector a lane
 // that already knows which beads it needs uses instead of one Get per bead.
@@ -82,6 +85,33 @@ func TestListQueryIDsComposesWithStatus(t *testing.T) {
 	}
 	if len(both) != 2 {
 		t.Fatalf("List(IDs, IncludeClosed) = %v, want both ids", beadIDsOf(both))
+	}
+}
+
+// TestListQueryLabelsAnyReachesEveryReadThatNarrows pins where the filter goes:
+// into the native search, and past every shortcut that would answer or cut rows
+// without it.
+func TestListQueryLabelsAnyReachesEveryReadThatNarrows(t *testing.T) {
+	q := ListQuery{LabelsAny: []string{"alpha", "beta"}}
+	if !q.HasFilter() {
+		t.Error("ListQuery{LabelsAny} reports no filter, so it would require AllowScan")
+	}
+	if got := nativeIssueFilterFromListQuery(q).LabelsAny; !slices.Equal(got, q.LabelsAny) {
+		t.Errorf("the native search gets the labels %v, want %v", got, q.LabelsAny)
+	}
+	if !bdListRequiresClientLimit(q, q, false) {
+		t.Error("bd list may cut rows before the filter has seen them")
+	}
+	if canApplyWispsServerLimit(q) {
+		t.Error("bd query may cut rows before the filter has seen them")
+	}
+	byID := ListQuery{IDs: []string{"gc-1"}, IncludeClosed: true}
+	if !isIDOnlyExactListQuery(byID) {
+		t.Fatal("the plain id lookup is not one; the check below proves nothing")
+	}
+	byID.LabelsAny = q.LabelsAny
+	if isIDOnlyExactListQuery(byID) {
+		t.Error("an id lookup with labels is served as a lookup by id alone")
 	}
 }
 

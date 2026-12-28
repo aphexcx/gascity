@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -329,6 +330,10 @@ type memoryOrderDispatcher struct {
 	gateBackoffUntil     map[string]time.Time
 	openWorkSuppression  map[string]orderOpenWorkSuppression
 
+	// keptTurns are the orders that go ahead of the rotation on the next tick,
+	// as indexes into aa: a gate time-out skipped them in their turn (endTurns).
+	keptTurns []int
+
 	dispatchCtx    context.Context
 	dispatchCancel context.CancelFunc
 
@@ -348,6 +353,10 @@ type orderDispatchTrackingIndex struct {
 	mu      sync.Mutex
 	entries map[string]map[string]orderTrackingSummary
 	errs    map[string]error
+
+	// labels are the labels an index read asks its store for: the run label of
+	// every order of the tick, and the tracking label.
+	labels []string
 
 	// stderr carries the ONE line a failed index read emits, once per store per
 	// tick. Without it a store whose index read fails would fall back to the
@@ -541,7 +550,7 @@ var orderConditionCheckConcurrency = 8
 // subprocesses and concurrent, and the fire loop is serial again because the
 // dispatch budget's rotation is order-dependent.
 type orderDispatchCandidate struct {
-	idx           int
+	turn          int // position in the tick's turnOrder
 	order         orders.Order
 	scoped        string
 	target        execStoreTarget
@@ -643,35 +652,24 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 			}
 		}()
 	}()
-	trackingIndex := newOrderDispatchTrackingIndex(m.stderr)
-	budgetSpent := 0
-
-	total := len(m.aa)
-	if total == 0 {
+	if len(m.aa) == 0 {
 		return
 	}
-	start := 0
-	if m.maxDispatchesPerTick > 0 {
-		start = m.nextDispatchStart % total
-	}
-	spendDispatchBudget := func(idx int) bool {
-		budgetSpent++
-		if m.maxDispatchesPerTick > 0 {
-			m.nextDispatchStart = (idx + 1) % total
-		}
-		return m.maxDispatchesPerTick > 0 && budgetSpent >= m.maxDispatchesPerTick
-	}
+	trackingIndex := newOrderDispatchTrackingIndex(m.stderr, m.aa)
+	turns := m.turnOrder()
 
-	// Phase 1: resolve and open-tracking-gate every order, in rotation order.
+	// Phase 1: resolve and open-tracking-gate every order, in turn order.
 	//
 	// It is separated from the fire loop below so the condition checks between
-	// them can run CONCURRENTLY. Everything here is cheap — store handles are
-	// memoized per target, and both gates are served from one index read per
-	// store — so doing it for every order costs the tick nothing and gives the
-	// parallel pass its complete work list.
-	candidates := make([]*orderDispatchCandidate, 0, total)
-	for offset := 0; offset < total; offset++ {
-		idx := (start + offset) % total
+	// them can run CONCURRENTLY. Store handles are memoized per target, and both
+	// gates are served from one index read per store, made between resolving the
+	// orders and gating them. That read is the tick's cost and no order's: the
+	// orders at the front used to wait for it in their own gates, time out and
+	// lose their turn.
+	resolved := make([]*orderDispatchCandidate, 0, len(turns))
+	var indexStores []orderIndexStore
+	indexed := make(map[string]bool)
+	for turn, idx := range turns {
 		a := m.aa[idx]
 		// Skip orders targeting suspended rigs.
 		if m.orderRigSuspended(a) {
@@ -714,14 +712,35 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 			if m.gateBackoffActive(scoped, now) {
 				continue
 			}
-			hasOpenTracking, err := gateOpenWorkContextBounded(ctx, orderGateTimeout, scoped, func(readContext context.Context) (bool, error) {
-				return trackingIndex.hasOpenTracking(orderGateStoresWithContext(readContext, storesForGate), storeKeysForGate, scoped)
-			})
+			for i, gateStore := range storesForGate {
+				key := indexStoreKey(storeKeysForGate, i)
+				if gateStore != nil && !indexed[key] {
+					indexed[key] = true
+					indexStores = append(indexStores, orderIndexStore{store: gateStore, key: key})
+				}
+			}
+		}
+		resolved = append(resolved, &orderDispatchCandidate{
+			turn: turn, order: a, scoped: scoped,
+			target: target, store: store, storeKey: storeKey,
+			gateStores: storesForGate, gateStoreKeys: storeKeysForGate,
+		})
+	}
+
+	trackingIndex.readStores(ctx, indexStores)
+
+	candidates := make([]*orderDispatchCandidate, 0, len(resolved))
+	for _, cand := range resolved {
+		a, scoped := cand.order, cand.scoped
+		if !a.NoWorkGate {
+			// readStores has the answer or the error for every store asked here, so
+			// this gate waits for nothing and needs no time limit of its own.
+			hasOpenTracking, err := trackingIndex.hasOpenTracking(orderGateStoresWithContext(ctx, cand.gateStores), cand.gateStoreKeys, scoped)
 			if err != nil {
 				if m.gateFailClosed(ctx, a, scoped, err) {
 					if isGateContentionTimeout(err) {
-						// Anchor to actual wall clock after the gate consumed its time
-						// budget (the per-order bound OR the underlying store query
+						// Anchor to actual wall clock after the index read consumed its
+						// time budget (its own bound OR the underlying store query
 						// timing out, vp-gprv); using the tick-start 'now' would set a
 						// deadline that has already passed. Backing off on the store-query
 						// timeout too keeps a non-idempotent order from re-hammering a
@@ -736,12 +755,7 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 			}
 		}
 
-		cand := &orderDispatchCandidate{
-			idx: idx, order: a, scoped: scoped,
-			target: target, store: store, storeKey: storeKey,
-			gateStores: storesForGate, gateStoreKeys: storeKeysForGate,
-		}
-		cand.triggerOpts, cand.triggerErr = orderTriggerOptionsForTarget(cityPath, m.cfg, target, a)
+		cand.triggerOpts, cand.triggerErr = orderTriggerOptionsForTarget(cityPath, m.cfg, cand.target, a)
 		// Thread the dispatch tick's context into the condition check so a
 		// shutdown, reload, or canceled tick interrupts a slow check promptly
 		// instead of waiting out its (now operator-configurable) check_timeout.
@@ -780,15 +794,65 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 	for _, cand := range unbudgeted {
 		m.fireCandidate(ctx, cand, trackingIndex, &inFlight, cityPath, now)
 	}
+	spent, lastFired, taken := 0, -1, len(turns)
 	for i, cand := range budgeted {
 		if !m.fireCandidate(ctx, cand, trackingIndex, &inFlight, cityPath, now) {
 			continue
 		}
-		if spendDispatchBudget(cand.idx) {
+		spent++
+		lastFired = cand.turn
+		if m.maxDispatchesPerTick > 0 && spent >= m.maxDispatchesPerTick {
+			taken = cand.turn + 1
 			m.logUnreachedCandidates(budgeted[i+1:])
-			return
+			break
 		}
 	}
+	m.endTurns(turns, taken, lastFired, now)
+}
+
+// turnOrder lists the orders in the order this tick takes them, as indexes
+// into aa: the kept turns first, then the rotation from its cursor.
+func (m *memoryOrderDispatcher) turnOrder() []int {
+	start := 0
+	if m.maxDispatchesPerTick > 0 {
+		start = m.nextDispatchStart
+	}
+	turns := append(make([]int, 0, len(m.aa)), m.keptTurns...)
+	for offset := range m.aa {
+		idx := (start + offset) % len(m.aa)
+		if !slices.Contains(m.keptTurns, idx) {
+			turns = append(turns, idx)
+		}
+	}
+	return turns
+}
+
+// endTurns settles where the next tick starts. taken counts the turns the tick
+// took: all of them, or those up to the one that spent the last of the budget.
+// The rotation goes on behind lastFired, the last turn that dispatched an order
+// (-1 for none). An order whose turn was taken, but which a gate time-out
+// skipped, keeps that turn: the next tick takes it first. So does a kept turn
+// the budget did not reach. The rotation itself does not wait for a skipped
+// order, because an order whose gate times out on every tick would then hold the
+// whole budget on the orders right behind it.
+//
+// The gate backoff is the record of the skip: a time-out that skips an order
+// arms it, and it ends later than now, the start of the tick.
+func (m *memoryOrderDispatcher) endTurns(turns []int, taken, lastFired int, now time.Time) {
+	if m.maxDispatchesPerTick <= 0 {
+		return
+	}
+	var kept []int
+	for turn, idx := range turns {
+		if turn < taken && m.gateBackoffActive(m.aa[idx].ScopedName(), now) ||
+			turn >= taken && turn < len(m.keptTurns) {
+			kept = append(kept, idx)
+		}
+	}
+	if lastFired >= len(m.keptTurns) {
+		m.nextDispatchStart = (turns[lastFired] + 1) % len(m.aa)
+	}
+	m.keptTurns = kept
 }
 
 // dueConditionCandidate reports whether a candidate is a condition-triggered
@@ -1160,12 +1224,52 @@ func (m *memoryOrderDispatcher) drain(ctx context.Context) bool {
 	}
 }
 
-func newOrderDispatchTrackingIndex(stderr io.Writer) *orderDispatchTrackingIndex {
+func newOrderDispatchTrackingIndex(stderr io.Writer, aa []orders.Order) *orderDispatchTrackingIndex {
+	labels := make([]string, 0, len(aa)+1)
+	labels = append(labels, labelOrderTracking)
+	for _, a := range aa {
+		labels = append(labels, orders.RunLabel(a.ScopedName()))
+	}
 	return &orderDispatchTrackingIndex{
 		entries: make(map[string]map[string]orderTrackingSummary),
 		errs:    make(map[string]error),
+		labels:  labels,
 		stderr:  stderr,
 	}
+}
+
+// orderIndexStore names a store whose order-run index the tick's gates need.
+type orderIndexStore struct {
+	store beads.Store
+	key   string
+}
+
+// readStores reads the index of every listed store, side by side, each within
+// orderIndexReadTimeout. A store that does not answer in time is recorded as
+// timed out, and every order that needs it learns so without waiting. Its read
+// goes on, and serves the orders that ask after it has answered.
+func (idx *orderDispatchTrackingIndex) readStores(ctx context.Context, reads []orderIndexStore) {
+	sem := make(chan struct{}, orderIndexReadConcurrency)
+	var wg sync.WaitGroup
+	for _, read := range reads {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			_, err := gateOpenWorkContextBounded(ctx, orderIndexReadTimeout, read.key, func(readContext context.Context) (bool, error) {
+				_, err := idx.entriesForStore(beads.WithListQueueContext(readContext, read.store), read.key)
+				return false, err
+			})
+			// entriesForStore keeps every other error itself.
+			if errors.Is(err, errGateTimeout) {
+				idx.mu.Lock()
+				idx.errs[read.key] = fmt.Errorf("order-run index of store %s not read within %s: %w", read.key, orderIndexReadTimeout, errGateTimeout)
+				idx.mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func (idx *orderDispatchTrackingIndex) hasOpenTracking(
@@ -1210,7 +1314,9 @@ func (idx *orderDispatchTrackingIndex) hasOpenTracking(
 // The live fallback survives for exactly one case: a store whose index read
 // FAILED. There the index knows nothing, and answering "no open work" from a
 // hole is the duplicate-dispatch shape single-flight exists to prevent — so that
-// store, alone, pays the old per-order read and its error still propagates.
+// store, alone, pays the old per-order read and its error still propagates. A
+// read that ran out of its time is no such failure: the store has just shown
+// that it does not answer, and every order would wait for it again.
 func (idx *orderDispatchTrackingIndex) hasOpenWork(
 	stores []beads.Store,
 	storeKeys []string,
@@ -1233,6 +1339,9 @@ func (idx *orderDispatchTrackingIndex) hasOpenWork(
 			continue
 		}
 		entries, err := idx.entriesForStore(store, indexStoreKey(storeKeys, i))
+		if errors.Is(err, errGateTimeout) {
+			return false, err
+		}
 		if err != nil {
 			// This store's index is a hole. Ask it directly rather than reading
 			// the hole as an absence of work.
@@ -1350,39 +1459,41 @@ func (idx *orderDispatchTrackingIndex) historyEntriesForStore(store beads.Store,
 
 func (idx *orderDispatchTrackingIndex) entriesForStore(store beads.Store, storeKey string) (map[string]orderTrackingSummary, error) {
 	idx.mu.Lock()
-	if err, ok := idx.errs[storeKey]; ok {
-		idx.mu.Unlock()
-		return nil, err
-	}
-	if entries, ok := idx.entries[storeKey]; ok {
-		idx.mu.Unlock()
+	entries, answered := idx.entries[storeKey]
+	readErr := idx.errs[storeKey]
+	idx.mu.Unlock()
+	// An answer wins over an error: a read that ran out of its time can still
+	// come back.
+	if answered {
 		return entries, nil
 	}
-	idx.mu.Unlock()
-	// ONE read per store per tick, for every order at once.
+	if readErr != nil {
+		return nil, readErr
+	}
+	// ONE read per store per tick, for every order at once, and only of the rows
+	// that carry an order's label: a store can hold tens of thousands of open
+	// rows, of which the orders own a handful. AllowScan covers a store that
+	// cannot filter by several labels. It reads its whole non-closed corpus and
+	// cuts it in Go, to the same rows. BDListOnly keeps a bd-backed store to its
+	// bd list, which filters by them and reads both planes; the bd query it
+	// would add reads every open ephemeral row.
 	//
-	// The label-per-order queries this replaces could not be batched — a
-	// ListQuery matches one Label, and there are as many order-run labels as
-	// there are orders — so the index reads the store's whole NON-CLOSED corpus
-	// and folds it by label. IncludeClosed stays false and no Status is set,
-	// which is exactly orders.Store.HasOpenWork's own question ("not closed"),
-	// so a wisp root that has gone in_progress is still seen as work in flight.
+	// IncludeClosed stays false and no Status is set, which is exactly
+	// orders.Store.HasOpenWork's own question ("not closed"), so a wisp root that
+	// has gone in_progress is still seen as work in flight.
 	//
-	// The cost trade is deliberate and is stated in round trips, the unit the
-	// tick's latency is actually made of: one scan beats N label queries the
-	// moment there is more than one order, and on the runtime plane the store
-	// being scanned is the local infra binding (gateStoresFor takes the work
-	// ledger off this list), where a scan is milliseconds.
-	// Unsorted: the fold is a set membership question per order, so paying the
-	// backend to order a whole open corpus would buy nothing. The tier is
-	// TierBoth, which is what orders.Store.HasOpenWork has always asked — and
-	// wider than OpenRuns' zero-value TierIssues, so a wisp-tier tracking bead
-	// that used to be invisible to the first gate now suppresses it. Wider is the
-	// safe direction for single-flight: it can only ever suppress a dispatch that
-	// already had work in flight.
+	// Unsorted: the fold is a set membership question per order, so an order of
+	// the rows would buy nothing. The tier is TierBoth, which is what
+	// orders.Store.HasOpenWork has always asked — and wider than OpenRuns'
+	// zero-value TierIssues, so a wisp-tier tracking bead that used to be
+	// invisible to the first gate now suppresses it. Wider is the safe direction
+	// for single-flight: it can only ever suppress a dispatch that already had
+	// work in flight.
 	items, err := beads.HandlesFor(store).Live.List(beads.ListQuery{
-		AllowScan: true,
-		TierMode:  beads.TierBoth,
+		LabelsAny:  idx.labels,
+		AllowScan:  true,
+		TierMode:   beads.TierBoth,
+		BDListOnly: true,
 	})
 	if err != nil {
 		wrapped := fmt.Errorf("listing order-run beads: %w", err)
@@ -1391,15 +1502,31 @@ func (idx *orderDispatchTrackingIndex) entriesForStore(store beads.Store, storeK
 		if errors.Is(err, context.Canceled) {
 			return nil, wrapped
 		}
+		// The first error stands. A read that ran out of its time and fails later
+		// has still run out of its time.
 		idx.mu.Lock()
 		_, seen := idx.errs[storeKey]
-		idx.errs[storeKey] = wrapped
+		if !seen {
+			idx.errs[storeKey] = wrapped
+		}
 		idx.mu.Unlock()
 		if !seen {
 			logDispatchError(idx.stderr, "gc: order dispatch: order-run index for store %s unavailable, falling back to one live gate read per order: %v", storeKey, wrapped)
 		}
 		return nil, wrapped
 	}
+	entries = foldOrderRunBeads(items)
+	// A sibling gate goroutine may have populated this key while we listed;
+	// both computed the same result from the same store, so last writer wins.
+	idx.mu.Lock()
+	idx.entries[storeKey] = entries
+	idx.mu.Unlock()
+	return entries, nil
+}
+
+// foldOrderRunBeads sorts non-closed order-run evidence by the scoped order
+// each row's run label names. Rows without a run label say nothing.
+func foldOrderRunBeads(items []beads.Bead) map[string]orderTrackingSummary {
 	entries := make(map[string]orderTrackingSummary)
 	for _, b := range items {
 		if b.Status == "closed" {
@@ -1424,12 +1551,7 @@ func (idx *orderDispatchTrackingIndex) entriesForStore(store beads.Store, storeK
 			entries[scoped] = summary
 		}
 	}
-	// A sibling gate goroutine may have populated this key while we listed;
-	// both computed the same result from the same store, so last writer wins.
-	idx.mu.Lock()
-	idx.entries[storeKey] = entries
-	idx.mu.Unlock()
-	return entries, nil
+	return entries
 }
 
 func indexStoreKey(storeKeys []string, index int) string {
@@ -2843,6 +2965,17 @@ func isOrderWispDescendantDepType(depType string) bool {
 // the rest of the sweep proceeds. Package-level var so it is tunable and
 // overridable in tests.
 var orderGateTimeout = 8 * time.Second
+
+// orderIndexReadTimeout bounds the read of one store's order-run index. It is
+// longer than orderGateTimeout because the tick pays it once for all the orders
+// of the store, where a gate's time is paid by each order again. Past it, every
+// order of the tick that needs the store is treated as timed out at the gate.
+var orderIndexReadTimeout = 20 * time.Second
+
+// orderIndexReadConcurrency bounds how many stores are read for their index at
+// once, so that one slow store costs the tick its own time and not the sum of
+// all, while a city of many rigs does not list them all in one burst.
+const orderIndexReadConcurrency = 8
 
 // orderGateBackoffDuration is the suppression window set after a gate timeout,
 // anchored to the actual wall clock at the moment the timeout fires (not the

@@ -3066,7 +3066,7 @@ func isIDOnlyExactListQuery(query ListQuery) bool {
 		return false
 	}
 	if query.Status != "" || query.Type != "" || query.EmptyType || query.Label != "" ||
-		len(query.ExcludeLabels) > 0 || query.Assignee != "" || len(query.Assignees) > 0 ||
+		len(query.LabelsAny) > 0 || len(query.ExcludeLabels) > 0 || query.Assignee != "" || len(query.Assignees) > 0 ||
 		query.ParentID != "" || len(query.ParentIDs) > 0 || len(query.Metadata) > 0 ||
 		!query.CreatedBefore.IsZero() || !query.UpdatedBefore.IsZero() || query.SeekAfter != nil {
 		return false
@@ -3191,6 +3191,13 @@ func (s *BdStore) listViaBDList(query ListQuery) ([]Bead, error) {
 	if serverQuery.Label != "" {
 		args = append(args, "--label="+serverQuery.Label)
 	}
+	// bd splits the flag's value at commas. A label it could read as something
+	// else leaves the whole filter to applyListQuery.
+	if len(serverQuery.LabelsAny) > 0 && !slices.ContainsFunc(serverQuery.LabelsAny, func(label string) bool {
+		return label == "" || !isBareBdQueryValue(label)
+	}) {
+		args = append(args, "--label-any="+strings.Join(serverQuery.LabelsAny, ","))
+	}
 	if serverQuery.Assignee != "" {
 		args = append(args, "--assignee="+serverQuery.Assignee)
 	}
@@ -3224,7 +3231,7 @@ func (s *BdStore) listViaBDList(query ListQuery) ([]Bead, error) {
 			args = append(args, "--metadata-field", k+"="+serverQuery.Metadata[k])
 		}
 	}
-	if query.SkipLabels && serverQuery.Label == "" && s.listSkipLabelsEnabled {
+	if query.SkipLabels && serverQuery.Label == "" && len(serverQuery.LabelsAny) == 0 && s.listSkipLabelsEnabled {
 		args = append(args, "--skip-labels")
 	}
 
@@ -3266,7 +3273,7 @@ func bdListRequiresClientLimit(query, serverQuery ListQuery, clientFilteredAssig
 	if query.TierMode == TierWisps {
 		return true
 	}
-	if serverQuery.Sort == SortCreatedAsc || serverQuery.Sort == SortCreatedDescIDAsc || len(serverQuery.ExcludeLabels) > 0 || clientFilteredAssignees {
+	if serverQuery.Sort == SortCreatedAsc || serverQuery.Sort == SortCreatedDescIDAsc || len(serverQuery.LabelsAny) > 0 || len(serverQuery.ExcludeLabels) > 0 || clientFilteredAssignees {
 		return true
 	}
 	if len(serverQuery.Metadata) > 0 || serverQuery.EmptyType || !serverQuery.CreatedBefore.IsZero() || !serverQuery.UpdatedBefore.IsZero() {
@@ -3476,7 +3483,7 @@ func canApplyWispsServerLimit(query ListQuery) bool {
 	// (identical tie-break to the in-memory sort), not via a bd query flag, so
 	// a bd-side limit would cut rows before that filter runs — same class as
 	// CreatedBefore.
-	return len(query.ExcludeLabels) == 0 && (query.Sort == SortDefault || query.Sort == SortCreatedDesc) &&
+	return len(query.LabelsAny) == 0 && len(query.ExcludeLabels) == 0 && (query.Sort == SortDefault || query.Sort == SortCreatedDesc) &&
 		query.CreatedBefore.IsZero() &&
 		query.UpdatedBefore.IsZero() &&
 		len(query.Metadata) == 0 &&

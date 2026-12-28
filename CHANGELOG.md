@@ -82,6 +82,15 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
 
 ### Fixed
 
+- **A large store no longer costs orders their turn.** Before gc fires an order
+  it looks for an open run of it. For that it listed every open bead of the
+  store, and the orders at the front of the rotation waited for the list, each
+  up to 8 seconds, and were skipped. gc now asks the store only for the beads
+  that carry an order's label, once per store and tick, before it takes the
+  first order and with a limit of its own of 20 seconds. An order that a
+  time-out still skips keeps its turn and goes first once its pause of 24
+  seconds is over. It used to wait for a whole rotation.
+
 - **`gc-mail-relay` leaves a dead connection to the relay at once.** All
   requests share one HTTP/2 connection. When it went dead without closing,
   every read and every publish ran into its limit on that same connection for

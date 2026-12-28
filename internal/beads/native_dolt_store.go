@@ -3038,6 +3038,7 @@ func nativeIssueFilterFromListQuery(query ListQuery) beadslib.IssueFilter {
 		MetadataFields:      query.Metadata,
 		CreatedBefore:       zeroTimePtr(query.CreatedBefore),
 		IncludeDependencies: !query.SkipDependencies || query.ParentID != "" || len(query.ParentIDs) > 0,
+		LabelsAny:           query.LabelsAny,
 		ExcludeLabels:       query.ExcludeLabels,
 	}
 	if query.Sort == SortCreatedDescIDAsc && query.SeekAfter != nil {

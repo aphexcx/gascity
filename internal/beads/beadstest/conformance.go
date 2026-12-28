@@ -5,6 +5,7 @@ package beadstest
 
 import (
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -503,6 +504,59 @@ func RunStoreTestsWithOptions(t *testing.T, newStore func() beads.Store, opts Op
 		}
 		if got[0].ID != match.ID {
 			t.Fatalf("List(query) returned %q, want %q", got[0].ID, match.ID)
+		}
+	})
+
+	t.Run("ListLabelsAnyMatchesOneOfSeveralLabels", func(t *testing.T) {
+		s := newStore()
+		var want []string
+		for _, row := range []struct {
+			labels    []string
+			ephemeral bool
+			closed    bool
+			matches   bool
+		}{
+			{labels: []string{"other"}},
+			{labels: []string{"alphabet"}, ephemeral: true},
+			{},
+			{labels: []string{"alpha"}, closed: true},
+			{labels: []string{"alpha"}, matches: true},
+			{labels: []string{"beta", "other"}, ephemeral: true, matches: true},
+			{labels: []string{"alpha", "beta"}, matches: true},
+		} {
+			b, err := s.Create(beads.Bead{Title: "labeled", Labels: row.labels, Ephemeral: row.ephemeral})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if row.closed {
+				if err := s.Close(b.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if row.matches {
+				want = append(want, b.ID)
+			}
+		}
+		list := func(limit int) []string {
+			got, err := s.List(beads.ListQuery{
+				LabelsAny: []string{"alpha", "beta", "absent"}, TierMode: beads.TierBoth, Sort: beads.SortCreatedAsc, Limit: limit,
+			})
+			if err != nil {
+				t.Fatalf("List(LabelsAny, limit %d) error = %v", limit, err)
+			}
+			ids := make([]string, 0, len(got))
+			for _, b := range got {
+				ids = append(ids, b.ID)
+			}
+			return ids
+		}
+		all := list(0)
+		if got := slices.Sorted(slices.Values(all)); !slices.Equal(got, slices.Sorted(slices.Values(want))) {
+			t.Fatalf("List(LabelsAny) = %v, want %v", got, want)
+		}
+		// A limit cuts the matching rows, not the rows they stand among.
+		if got := list(2); !slices.Equal(got, all[:2]) {
+			t.Fatalf("List(LabelsAny, limit 2) = %v, want %v", got, all[:2])
 		}
 	})
 

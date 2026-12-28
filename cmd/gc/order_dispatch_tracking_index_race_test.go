@@ -32,7 +32,7 @@ import (
 // map. Under `-race` the unsynchronized access is reported deterministically;
 // making orderDispatchTrackingIndex guard its maps with a mutex fixes it.
 func TestOrderDispatchTrackingIndexConcurrentGatesAreRaceFree(t *testing.T) {
-	idx := newOrderDispatchTrackingIndex(io.Discard)
+	idx := newOrderDispatchTrackingIndex(io.Discard, nil)
 	stores := []beads.Store{beads.NewMemStore()}
 
 	const (

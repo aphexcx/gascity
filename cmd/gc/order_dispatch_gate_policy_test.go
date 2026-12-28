@@ -26,9 +26,18 @@ func countAndDelayGateQuery(mu *sync.Mutex, counter *int, delay time.Duration) {
 	time.Sleep(delay)
 }
 
+// shortenGateLimits lets a slow store run out the gate's two limits, the index
+// read's and one order's own, in a moment.
+func shortenGateLimits(t *testing.T) {
+	t.Helper()
+	gate, index := orderGateTimeout, orderIndexReadTimeout
+	orderGateTimeout, orderIndexReadTimeout = 20*time.Millisecond, 20*time.Millisecond
+	t.Cleanup(func() { orderGateTimeout, orderIndexReadTimeout = gate, index })
+}
+
 // isOrderGateIndexQuery reports whether q is the per-tick gate INDEX read: one
-// unlabeled non-closed scan per gate store, folded by order-run label, that
-// replaced the per-order label lists (ga-l7jdg).
+// non-closed read per gate store of the rows that carry an order's label, folded
+// by order-run label, that replaced the per-order label lists (ga-l7jdg).
 //
 // Every #2893 fixture in this file recognizes it as a gate query alongside the
 // two label shapes it replaced. Recognizing only the old spellings would leave
@@ -76,9 +85,7 @@ func (s *gateTimeoutStore) List(query beads.ListQuery) ([]beads.Bead, error) {
 // must still be skipped (fail closed). Before the fix BOTH orders were skipped
 // on gate timeout, starving the feeders fleet-wide.
 func TestOrderDispatchIdempotentFailsOpenOnGateTimeout(t *testing.T) {
-	prev := orderGateTimeout
-	orderGateTimeout = 20 * time.Millisecond
-	defer func() { orderGateTimeout = prev }()
+	shortenGateLimits(t)
 
 	store := &gateTimeoutStore{Store: beads.NewMemStore(), delay: 300 * time.Millisecond}
 	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
@@ -112,8 +119,8 @@ func TestOrderDispatchIdempotentFailsOpenOnGateTimeout(t *testing.T) {
 // to fail, because they are each other's fallback:
 //
 //   - the per-tick batched order-run index (orderDispatchTrackingIndex's
-//     entriesForStore), a LABEL-LESS AllowScan read of the store's whole
-//     non-closed corpus, folded by label for every order at once; and
+//     entriesForStore), one LabelsAny read of the store's non-closed order rows,
+//     folded by label for every order at once; and
 //   - hasOpenWorkStrict, the per-order "order-run:<scoped>" label query the
 //     index falls back to when its scan errors, so an index hole is not read as
 //     an absence of work.
@@ -129,8 +136,8 @@ type gateErrorStore struct {
 	err error
 }
 
-// isGateIndexScan reports whether the query is the batched, label-less order-run
-// index scan the tracking index issues once per store per tick.
+// isGateIndexScan reports whether the query is the batched order-run index read
+// the tracking index issues once per store per tick.
 func isGateIndexScan(query beads.ListQuery) bool {
 	return query.AllowScan && query.Label == ""
 }
@@ -318,9 +325,7 @@ func (s *openWorkGateCallCountStore) gateCallCount() int {
 // neither gate is reached on subsequent ticks — instead of hammering Dolt with
 // a new 8-second gate query every tick.
 func TestOrderDispatchGateTimeoutBackoffPreventsRethrash(t *testing.T) {
-	prev := orderGateTimeout
-	orderGateTimeout = 20 * time.Millisecond
-	defer func() { orderGateTimeout = prev }()
+	shortenGateLimits(t)
 
 	store := &openWorkGateCallCountStore{Store: beads.NewMemStore(), delay: 300 * time.Millisecond}
 	now := time.Date(2026, 6, 4, 12, 0, 0, 0, time.UTC)
@@ -436,9 +441,7 @@ func (s *trackingGateTimeoutStore) List(query beads.ListQuery) ([]beads.Bead, er
 // was unprotected because orderTriggerUsesLastRun returned false for event
 // triggers (#3688, event-trigger gap).
 func TestOrderDispatchEventTriggeredBackoffOnTrackingGateTimeout(t *testing.T) {
-	prev := orderGateTimeout
-	orderGateTimeout = 20 * time.Millisecond
-	defer func() { orderGateTimeout = prev }()
+	shortenGateLimits(t)
 
 	store := &trackingGateTimeoutStore{Store: beads.NewMemStore(), delay: 50 * time.Millisecond}
 	now := time.Date(2026, 6, 27, 17, 0, 0, 0, time.UTC)
@@ -490,9 +493,7 @@ func TestOrderDispatchEventTriggeredBackoffOnTrackingGateTimeout(t *testing.T) {
 // times out for a non-idempotent order, gateBackoffUntil is set and suppresses
 // re-entry into that gate on subsequent ticks (#3688, first-gate site).
 func TestOrderDispatchNonIdempotentBackoffOnOpenTrackingTimeout(t *testing.T) {
-	prev := orderGateTimeout
-	orderGateTimeout = 20 * time.Millisecond
-	defer func() { orderGateTimeout = prev }()
+	shortenGateLimits(t)
 
 	store := &trackingGateTimeoutStore{Store: beads.NewMemStore(), delay: 50 * time.Millisecond}
 	now := time.Date(2026, 6, 27, 17, 0, 0, 0, time.UTC)
@@ -577,9 +578,7 @@ func (s *bothGatesCallCountStore) gateCalls() int {
 // and a plain (gate-protected) order under the same slow store is still
 // skipped (fail-closed) as before.
 func TestOrderDispatchNoWorkGateSkipsGatesUnderStoreDelay(t *testing.T) {
-	prev := orderGateTimeout
-	orderGateTimeout = 20 * time.Millisecond
-	defer func() { orderGateTimeout = prev }()
+	shortenGateLimits(t)
 
 	store := &bothGatesCallCountStore{Store: beads.NewMemStore(), delay: 300 * time.Millisecond}
 	now := time.Date(2026, 7, 5, 12, 0, 0, 0, time.UTC)

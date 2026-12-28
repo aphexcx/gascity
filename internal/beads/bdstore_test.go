@@ -5242,6 +5242,57 @@ func TestBdStoreListAssigneesMultipleFallsBackToClientFilter(t *testing.T) {
 	}
 }
 
+func TestBdStoreListLabelsAny(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		labels   []string
+		wantFlag string
+	}{
+		{name: "bd list filters", labels: []string{"order-tracking", "order-run:a"}, wantFlag: "--label-any=order-tracking,order-run:a"},
+		{name: "a label bd would split is cut in Go", labels: []string{"order-tracking", "order-run:a", "x,y"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []string
+			runner := func(_, name string, args ...string) ([]byte, error) {
+				full := name + " " + strings.Join(args, " ")
+				calls = append(calls, full)
+				if strings.HasPrefix(full, "bd query ") {
+					return []byte(`[
+						{"id":"bd-mail","title":"mail","status":"open","issue_type":"message","created_at":"2026-05-04T00:00:00Z","ephemeral":true},
+						{"id":"bd-run","title":"run","status":"in_progress","issue_type":"task","created_at":"2026-05-02T00:00:00Z","ephemeral":true,"labels":["order-run:a","order-tracking"]}
+					]`), nil
+				}
+				return []byte(`[
+					{"id":"bd-other","title":"other","status":"open","issue_type":"task","created_at":"2026-05-03T00:00:00Z","labels":["other"]},
+					{"id":"bd-root","title":"root","status":"open","issue_type":"molecule","created_at":"2026-05-01T00:00:00Z","labels":["order-run:a"]}
+				]`), nil
+			}
+			s := beads.NewBdStore("/city", runner)
+			got, err := s.List(beads.ListQuery{
+				LabelsAny: tc.labels, TierMode: beads.TierBoth, Sort: beads.SortCreatedDesc, Limit: 2, SkipLabels: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 2 || got[0].ID != "bd-run" || got[1].ID != "bd-root" {
+				t.Fatalf("got %+v, want bd-run and bd-root", got)
+			}
+			list := firstCommandWithPrefix(calls, "bd list ")
+			if gotFlag := strings.Contains(list, "--label-any"); gotFlag != (tc.wantFlag != "") || !strings.Contains(list, tc.wantFlag) {
+				t.Errorf("bd list command = %q, want label flag %q", list, tc.wantFlag)
+			}
+			if strings.Contains(list, "--skip-labels") {
+				t.Errorf("bd list command = %q leaves out the labels the filter needs", list)
+			}
+			for _, call := range calls {
+				if !strings.Contains(call, "--limit 0") {
+					t.Errorf("command = %q cuts rows before the filter has seen them", call)
+				}
+			}
+		})
+	}
+}
+
 func TestBdStoreListWispsAssigneesSingleUsesAssigneeClause(t *testing.T) {
 	var calls []string
 	runner := func(_, name string, args ...string) ([]byte, error) {
