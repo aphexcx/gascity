@@ -130,8 +130,19 @@ func (h *Handler) ApproveHandler(_ context.Context, beadID, username, _ string) 
 // CheckIterate returns the error IterateHandler refuses beadID with in its
 // present state, or nil if it would act. It only reads the store.
 func (h *Handler) CheckIterate(beadID string) error {
-	_, _, err := h.checkIterate(beadID)
-	return err
+	meta, iterationCount, err := h.checkIterate(beadID)
+	if err != nil {
+		return err
+	}
+	pourErr := h.Store.CheckPour(meta[FieldFormula], ExtractVars(meta), meta[FieldEvaluatePrompt])
+	if pourErr == nil {
+		return nil
+	}
+	// A wisp that is there already is taken up without its formula.
+	if _, poured, err := h.Store.FindByIdempotencyKey(IdempotencyKey(beadID, iterationCount+1)); err == nil && poured {
+		return nil
+	}
+	return fmt.Errorf("pouring next wisp for bead %q: %w", beadID, pourErr)
 }
 
 // checkIterate returns the metadata of a loop that can iterate once more, and

@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Run a command in one of this Mac's heavy slots, or as it is where there are
+# none. scripts/lib/heavy-slot.sh says which, and how the tool is set.
+set -euo pipefail
+
+if [[ $# -lt 3 || "$2" != -- ]]; then
+  echo 'usage: scripts/with-heavy-slot MINUTES -- CMD [ARG ...]' >&2
+  echo 'Example: scripts/with-heavy-slot 30 -- go vet ./...' >&2
+  exit 2
+fi
+minutes="$1"
+shift 2
+
+# shellcheck source=lib/heavy-slot.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/heavy-slot.sh"
+gc_heavy_slot_enter "$minutes" "$@"
+exec "$@"

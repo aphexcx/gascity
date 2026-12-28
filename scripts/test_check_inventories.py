@@ -165,10 +165,11 @@ class HookInventoryTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.repo = Path(__file__).resolve().parent.parent
         self.env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-        self.env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null")
+        self.env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL="/dev/null", GC_HEAVY_SLOT="none")
         self.command(["git", "init", "-q", "--template="])
         self.write(".githooks/lib/beads-chain.sh", "#!/bin/sh\nexit 0\n", executable=True)
         self.write("scripts/push-ownership-guard.sh", "assert_bead_still_claimed() { return 0; }\n")
+        self.write("scripts/lib/heavy-slot.sh", (self.repo / "scripts/lib/heavy-slot.sh").read_text())
         self.write("bin/make", '#!/bin/sh\nprintf "%s\\n" "$*" >> make.calls\ncase "$*" in *check-inventories*) exit 42;; esac\n', executable=True)
         self.env["PATH"] = str(self.root / "bin") + os.pathsep + self.env["PATH"]
 

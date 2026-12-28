@@ -527,6 +527,7 @@ func (f integrationShardFixture) runShardWithEnv(t *testing.T, shard string, ext
 		"PATH=" + f.binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
 		"HOME=" + f.homeDir,
 		"GC_TEST_NO_SLICE=1",
+		"GC_HEAVY_SLOT=none",
 		"SYS_USR_CGO_FALLBACK=0",
 		"GO_TEST_TIMEOUT=17s",
 	}, extraEnv...)

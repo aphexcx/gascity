@@ -138,13 +138,17 @@ func claimedWorkStillHeldBy(work beads.Bead, sessionID string) bool {
 // beads.WorkStore) do not promote the Handles capability, so they are peeled
 // first; without that the read would silently fall back to the cache.
 func liveBeadRead(store beads.Store, id string) (beads.Bead, error) {
+	return liveBeadReader(store).Get(id)
+}
+
+func liveBeadReader(store beads.Store) beads.LiveReader {
 	switch v := store.(type) {
 	case beads.SessionStore:
 		store = v.Store
 	case beads.WorkStore:
 		store = v.Store
 	}
-	return beads.HandlesFor(store).Live.Get(id)
+	return beads.HandlesFor(store).Live
 }
 
 // liveClaimVeto runs the ownership check for a demand-class drain decider and
