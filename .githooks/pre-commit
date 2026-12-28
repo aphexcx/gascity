@@ -241,7 +241,7 @@ folder_files() {
 }
 
 # A lane works on while its commit waits. What it saved, staged or committed in
-# the meantime is not what it asked to commit.
+# the meantime is not what it asked to commit. Reads what find_changes found.
 refuse_changes_since() {
   local head index folder settings now now_head now_index now_folder now_settings changed
   read -r head index folder settings generates <<<"$1"
@@ -265,7 +265,7 @@ refuse_changes_since() {
 # only when the generators have run. Call it ahead of that build.
 refuse_changed_settings() {
   if [ -n "$changed_settings" ]; then
-    echo "pre-commit: refused before the dashboard was built, which this commit needs because it changes internal/api/openapi.json. While it waited for its heavy slot, these changed: $(paste -sd ' ' - <<<"$changed_settings"). What was formatted and generated until now is staged. Commit again" >&2
+    echo "pre-commit: refused before the dashboard was built, which this commit needs because it changes internal/api/openapi.json. While it waited for its heavy slot, these changed: $(paste -sd ' ' - <<<"$changed_settings"). What was formatted and generated until now is in the folder. Commit again" >&2
     exit 1
   fi
 }
