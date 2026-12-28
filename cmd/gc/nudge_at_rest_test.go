@@ -14,6 +14,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/nudgequeue"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/runtime/tmux"
 	"github.com/gastownhall/gascity/internal/session"
@@ -21,23 +22,31 @@ import (
 )
 
 // movingScreen is a session whose screen changes every second, so its last
-// activity never grows old. rest is what a look at its input line finds.
+// activity never grows old. look is one look at its input line.
 type movingScreen struct {
 	*runtime.Fake
-	rest func() (bool, error)
+	look  func() (runtime.InputState, error)
+	quiet bool // the screen has not changed for a minute
 }
 
-func (p *movingScreen) InputAtRest(string) (bool, error) { return p.rest() }
+func (p *movingScreen) InputState(string) (runtime.InputState, error) { return p.look() }
 
-func (p *movingScreen) GetLastActivity(string) (time.Time, error) { return time.Now(), nil }
+func atRest() (runtime.InputState, error) { return runtime.InputAtRest, nil }
+
+func (p *movingScreen) GetLastActivity(string) (time.Time, error) {
+	if p.quiet {
+		return time.Now().Add(-time.Minute), nil
+	}
+	return time.Now(), nil
+}
 
 // pollMovingScreen starts such a session in a new city and returns one poll of
 // its queue, as the poller and the supervisor's dispatcher make it.
-func pollMovingScreen(t *testing.T, rest func() (bool, error)) (sp *movingScreen, target nudgeTarget, poll func() (bool, error)) {
+func pollMovingScreen(t *testing.T, look func() (runtime.InputState, error)) (sp *movingScreen, target nudgeTarget, poll func() (bool, error)) {
 	t.Helper()
 	t.Setenv("GC_BEADS", "file")
 	dir := t.TempDir()
-	sp = &movingScreen{Fake: runtime.NewFake(), rest: rest}
+	sp = &movingScreen{Fake: runtime.NewFake(), look: look}
 	if err := sp.Start(t.Context(), "worker-session", runtime.Config{}); err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +87,7 @@ func nudgeTexts(sp *movingScreen) string {
 // two behind it arrive within a minute, and until then the queue says why not.
 func TestPollerReachesSessionAtRestBehindAMovingScreen(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		sp, target, poll := pollMovingScreen(t, func() (bool, error) { return true, nil })
+		sp, target, poll := pollMovingScreen(t, atRest)
 		queueForMovingScreen(t, target, "the first")
 		pollFor := func(limit time.Duration, until func() bool) time.Duration {
 			start := time.Now()
@@ -99,14 +108,22 @@ func TestPollerReachesSessionAtRestBehindAMovingScreen(t *testing.T) {
 			t.Fatalf("while the hooks run: %d pending, %d dead, %v, want all three waiting", len(pending), len(dead), err)
 		}
 
-		sp.NudgeErrors = nil
-		took := pollFor(10*time.Minute, func() bool { return strings.Contains(nudgeTexts(sp), "the third") })
+		// The provider keeps a call that it refuses too, so only the calls from
+		// here on, where it refuses none, are deliveries.
+		sp.NudgeErrors, sp.Calls = nil, nil
+		took := pollFor(10*time.Minute, func() bool {
+			pending, inFlight, dead, err := listQueuedNudgesForTarget(target.cityPath, target, time.Now())
+			if err != nil || len(dead) != 0 {
+				t.Fatalf("the queue: %d dead, %v", len(dead), err)
+			}
+			return len(pending)+len(inFlight) == 0
+		})
 		if took > time.Minute {
-			t.Fatalf("the idle session had its nudges after %s, want within a minute", took)
+			t.Fatalf("the queue of the idle session was empty after %s, want within a minute", took)
 		}
-		for _, want := range []string{"the first", "the second"} {
-			if !strings.Contains(nudgeTexts(sp), want) {
-				t.Errorf("%q did not arrive", want)
+		for _, want := range []string{"the first", "the second", "the third"} {
+			if n := strings.Count(nudgeTexts(sp), want); n != 1 {
+				t.Errorf("%q was delivered %d times, want once", want, n)
 			}
 		}
 	})
@@ -128,18 +145,22 @@ func TestPollerWaitsUntilTheInputLineHasRested(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				look := byte('w')
-				_, target, poll := pollMovingScreen(t, func() (bool, error) {
-					if look == 'e' {
-						return true, errors.New("the server is busy")
+				_, target, poll := pollMovingScreen(t, func() (runtime.InputState, error) {
+					switch look {
+					case 'e':
+						return runtime.InputAtRest, errors.New("the server is busy")
+					case 'r':
+						return runtime.InputAtRest, nil
 					}
-					return look == 'r', nil
+					return runtime.InputTurnRuns, nil
 				})
 				queueForMovingScreen(t, target, "a message")
 				got := 0
 				for i := range len(tc.looks) {
 					look = tc.looks[i]
 					delivered, err := poll()
-					if err != nil && !errors.Is(err, errNudgeSessionAtWork) {
+					var refusal nudgequeue.Refusal
+					if err != nil && !errors.As(err, &refusal) {
 						t.Fatal(err)
 					}
 					if delivered {
@@ -194,7 +215,7 @@ func TestARowOfLooksEndsWithoutALook(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				sp, target, poll := pollMovingScreen(t, func() (bool, error) { return true, nil })
+				sp, target, poll := pollMovingScreen(t, atRest)
 				queueForMovingScreen(t, target, "a message")
 				if delivered, err := poll(); delivered || !errors.Is(err, errNudgeSessionAtWork) {
 					t.Fatalf("the first look: delivered = %t, %v", delivered, err)
@@ -227,15 +248,15 @@ func TestPollerRecordsATryItCouldNotFinish(t *testing.T) {
 	}
 	store := unreadableRows{openNudgeBeadStore(target.cityPath).Store}
 	quiet := time.Now().Add(-time.Minute)
-	if delivered, err := tryDeliverQueuedNudgesByPoller(target, store, store, sp, defaultNudgePollQuiescence, worker.LiveObservation{Running: true, LastActivity: &quiet}); delivered || err == nil {
+	if delivered, err := tryDeliverQueuedNudgesByPoller(target, store, store, sp, defaultNudgePollQuiescence, worker.LiveObservation{Running: true, LastActivity: &quiet}); delivered || err == nil || !strings.Contains(err.Error(), "the store is busy") {
 		t.Fatalf("delivered = %t, %v, want the store's error", delivered, err)
 	}
 	pending, _, _, err := listQueuedNudgesForTarget(target.cityPath, target, time.Now())
 	if err != nil || len(pending) != 1 {
 		t.Fatalf("pending = %d, %v, want 1", len(pending), err)
 	}
-	if got := pending[0]; got.RefusedTries != 1 || !strings.Contains(got.LastRefusal, "the store is busy") || got.Attempts != 0 {
-		t.Fatalf("refused %d times for %q, %d attempts, want once for the store's error and none", got.RefusedTries, got.LastRefusal, got.Attempts)
+	if got := pending[0]; got.RefusedTries != 1 || got.LastRefusal != nudgequeue.RefusedUnfinished || got.Attempts != 0 {
+		t.Fatalf("refused %d times for %q, %d attempts, want once for %q and none", got.RefusedTries, got.LastRefusal, got.Attempts, nudgequeue.RefusedUnfinished)
 	}
 }
 
@@ -294,12 +315,12 @@ func TestNudgeStatusSaysWhetherAnybodyTried(t *testing.T) {
 		t.Errorf("a queue nobody came for: %+v, %q", got, line)
 	}
 
-	atWork := fmt.Errorf("%w: its screen changed 0s ago", errNudgeSessionAtWork)
+	atWork := fmt.Errorf("%w: %w", errNudgeSessionAtWork, nudgequeue.RefusedTurn)
 	if err := recordNudgeDispatchSkips(dir, map[string]int64{"not-delivered": 1}, undeliveredNudges{target: target, cause: atWork}); err != nil {
 		t.Fatal(err)
 	}
 	got, line = status()
-	if got.RefusedTries != 0 || got.LastRefusedAt.Before(now.Add(-time.Second)) || got.LastRefusal != atWork.Error() || !strings.Contains(line, "refused=0  last=") || !strings.Contains(line, "at work") {
+	if got.RefusedTries != 0 || got.LastRefusedAt.Before(now.Add(-time.Second)) || got.LastRefusal != nudgequeue.RefusedTurn || !strings.Contains(line, "refused=0  last=") || !strings.Contains(line, `reason="a turn runs"`) {
 		t.Errorf("a queue whose session is at work: %+v, %q", got, line)
 	}
 
@@ -313,13 +334,13 @@ func TestNudgeStatusSaysWhetherAnybodyTried(t *testing.T) {
 		}
 	}
 	got, line = status()
-	if got.RefusedTries != refusals || !got.LastRefusedAt.Equal(last) || got.LastRefusal != cause.Error() {
-		t.Errorf("a refused queue: %d tries, last at %s for %q, want %d, %s, %q", got.RefusedTries, got.LastRefusedAt, got.LastRefusal, refusals, last, cause)
+	if got.RefusedTries != refusals || !got.LastRefusedAt.Equal(last) || got.LastRefusal != nudgequeue.RefusedPromptHooks {
+		t.Errorf("a refused queue: %d tries, last at %s for %q, want %d, %s, %q", got.RefusedTries, got.LastRefusedAt, got.LastRefusal, refusals, last, nudgequeue.RefusedPromptHooks)
 	}
 	if got.Attempts != 0 || !got.DeadAt.IsZero() || !got.FirstAttemptAt.Equal(now) {
 		t.Errorf("after %d refusals: %d attempts, dead at %s, first try at %s, want none, never, %s", refusals, got.Attempts, got.DeadAt, got.FirstAttemptAt, now)
 	}
-	if want := fmt.Sprintf("refused=%d  last=%s", refusals, last.UTC().Format(time.RFC3339)); !strings.Contains(line, want) || !strings.Contains(line, "UserPromptSubmit") {
+	if want := fmt.Sprintf("refused=%d  last=%s", refusals, last.UTC().Format(time.RFC3339)); !strings.Contains(line, want) || !strings.Contains(line, `reason="a prompt's hooks run"`) {
 		t.Errorf("text status %q, want %q and the reason", line, want)
 	}
 }
@@ -327,34 +348,79 @@ func TestNudgeStatusSaysWhetherAnybodyTried(t *testing.T) {
 // The other roads by which a claimed nudge goes back unsent are on the record
 // too: a permission prompt, a session that went away, and a runtime that gives
 // no reason.
-func TestPollerRecordsAReleasedClaim(t *testing.T) {
-	for name, cause := range map[string]error{
-		"a permission prompt": fmt.Errorf("%w: Bash", runtime.ErrPendingInteraction),
-		"a session gone":      fmt.Errorf("%w: worker-session", runtime.ErrSessionNotFound),
+//
+// The refusal at a permission prompt quotes the command that Claude Code asks
+// about, and every user of the machine can read the queue file. So the poller and
+// the dispatcher keep one fixed word for each kind of refusal, and neither the
+// record nor the trace has anything that stood on the screen.
+func TestARefusalOnRecordIsAFixedWord(t *testing.T) {
+	const marker = "marker-4711"
+	for name, tc := range map[string]struct {
+		cause error
+		want  nudgequeue.Refusal
+	}{
+		"a permission prompt": {
+			cause: fmt.Errorf("%w: session %q is waiting on a permission prompt (Bash: deploy --token %s, request tmux-1); answer it with respond (approve or deny) before sending text", runtime.ErrPendingInteraction, "worker-session", marker),
+			want:  "a permission prompt waits for an answer",
+		},
+		"a dialog":       {cause: fmt.Errorf("%w: %w: %s", runtime.ErrPendingInteraction, runtime.ErrDialogUnanswered, marker), want: "a dialog waits for an answer"},
+		"a session gone": {cause: fmt.Errorf("%w: %s", runtime.ErrSessionNotFound, marker), want: "the session is gone"},
 	} {
-		t.Run(name, func(t *testing.T) {
-			sp, target, _ := pollMovingScreen(t, nil)
-			queueForMovingScreen(t, target, "a message")
-			sp.NudgeErrors = map[string]error{target.sessionName: cause}
-			quiet := time.Now().Add(-time.Minute)
-			if delivered, err := tryDeliverQueuedNudgesByPoller(target, nil, nil, sp, defaultNudgePollQuiescence, worker.LiveObservation{Running: true, LastActivity: &quiet}); delivered || err != nil {
-				t.Fatalf("delivered = %t, %v, want the claim released", delivered, err)
+		check := func(t *testing.T, sp *movingScreen, target nudgeTarget, trace string) {
+			t.Helper()
+			if !strings.Contains(nudgeTexts(sp), "a message") {
+				t.Fatal("no delivery was tried")
 			}
 			pending, _, _, err := listQueuedNudgesForTarget(target.cityPath, target, time.Now())
 			if err != nil || len(pending) != 1 {
 				t.Fatalf("pending = %d, %v, want 1", len(pending), err)
 			}
-			if got := pending[0]; got.RefusedTries != 1 || got.LastRefusedAt.IsZero() || !strings.Contains(got.LastRefusal, cause.Error()) || got.Attempts != 0 {
-				t.Fatalf("refused %d times, last %s for %q, %d attempts, want once for %q and none", got.RefusedTries, got.LastRefusedAt, got.LastRefusal, got.Attempts, cause)
+			if got := pending[0]; got.RefusedTries != 1 || got.LastRefusedAt.IsZero() || got.LastRefusal != tc.want || got.Attempts != 0 {
+				t.Errorf("refused %d times, last %s for %q, %d attempts, want once for %q and none", got.RefusedTries, got.LastRefusedAt, got.LastRefusal, got.Attempts, tc.want)
 			}
+			file, err := os.ReadFile(nudgequeue.StatePath(target.cityPath))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for where, text := range map[string]string{"the queue file": string(file), "the status line": formatNudgeTries(pending[0]), "the trace": trace} {
+				if strings.Contains(text, marker) {
+					t.Errorf("%s has what stood on the screen: %s", where, text)
+				}
+			}
+		}
+		t.Run(name+", the poller", func(t *testing.T) {
+			sp, target, _ := pollMovingScreen(t, nil)
+			queueForMovingScreen(t, target, "a message")
+			sp.NudgeErrors = map[string]error{target.sessionName: tc.cause}
+			quiet := time.Now().Add(-time.Minute)
+			if delivered, err := tryDeliverQueuedNudgesByPoller(target, nil, nil, sp, defaultNudgePollQuiescence, worker.LiveObservation{Running: true, LastActivity: &quiet}); delivered || err != nil {
+				t.Fatalf("delivered = %t, %v, want the claim released", delivered, err)
+			}
+			check(t, sp, target, "")
+		})
+		t.Run(name+", the dispatcher", func(t *testing.T) {
+			sp, target, dispatch := dispatchMovingScreen(t, nil)
+			queueForMovingScreen(t, target, "a message")
+			sp.NudgeErrors = map[string]error{target.sessionName: tc.cause}
+			sp.quiet = true
+			trace, err := dispatch()
+			if err != nil {
+				t.Fatalf("the dispatcher reports %v, want the claim released", err)
+			}
+			if !strings.Contains(trace, "not-delivered") {
+				t.Errorf("the trace %q does not name the pass", trace)
+			}
+			check(t, sp, target, trace)
 		})
 	}
 }
 
-// A session at work is an ordinary state, so neither loop reports it as an
-// error. The look is on the record of the nudges that wait for that session.
-func TestDispatcherRecordsASessionAtWork(t *testing.T) {
+// dispatchMovingScreen starts such a session in a new city whose supervisor
+// delivers the queue. dispatch makes one pass and returns its trace.
+func dispatchMovingScreen(t *testing.T, look func() (runtime.InputState, error)) (sp *movingScreen, target nudgeTarget, dispatch func() (string, error)) {
+	t.Helper()
 	t.Setenv("GC_BEADS", "file")
+	t.Setenv("GC_DEBUG", "1") // the trace is written only with it
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "city.toml"), []byte("[workspace]\nname = \"test\"\n\n[beads]\nprovider = \"file\"\n\n[daemon]\nnudge_dispatcher = \"supervisor\"\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -367,30 +433,71 @@ func TestDispatcherRecordsASessionAtWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sp := &movingScreen{Fake: runtime.NewFake(), rest: func() (bool, error) { return false, nil }}
+	sp = &movingScreen{Fake: runtime.NewFake(), look: look}
 	if err := sp.Start(t.Context(), "worker-session", runtime.Config{}); err != nil {
 		t.Fatal(err)
-	}
-	for _, sessionID := range []string{created.ID, "gc-another"} {
-		if err := enqueueQueuedNudge(dir, newQueuedNudgeWithOptions("worker", "for "+sessionID, "session", time.Now().Add(-time.Minute), queuedNudgeOptions{SessionID: sessionID})); err != nil {
-			t.Fatal(err)
-		}
 	}
 	sessions, err := loadSessionBeadSnapshot(store)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cfg := &config.City{Agents: []config.Agent{{Name: "worker"}}, Daemon: config.DaemonConfig{NudgeDispatcher: "supervisor"}}
-	if delivered, err := dispatchAllQueuedNudges(dir, cfg, store, store, sp, sessions, nil); delivered != 0 || err != nil {
-		t.Fatalf("dispatchAllQueuedNudges = %d, %v, want none and no error", delivered, err)
-	}
-	pending, _, _, err := listQueuedNudges(dir, "worker", time.Now())
-	if err != nil || len(pending) != 2 {
-		t.Fatalf("pending = %d, %v, want 2", len(pending), err)
-	}
-	for _, item := range pending {
-		if looked := item.LastRefusal != ""; looked != (item.SessionID == created.ID) {
-			t.Errorf("the nudge for %s says %q", item.SessionID, item.LastRefusal)
+	return sp, nudgeTarget{cityPath: dir, agent: config.Agent{Name: "worker"}, sessionName: "worker-session", sessionID: created.ID}, func() (string, error) {
+		t.Helper()
+		var trace bytes.Buffer
+		delivered, err := dispatchAllQueuedNudges(dir, cfg, store, store, sp, sessions, &trace)
+		if delivered != 0 {
+			t.Fatalf("%d sessions had a delivery, want none", delivered)
 		}
+		return trace.String(), err
+	}
+}
+
+// A session at work is an ordinary state, so neither loop reports it as an
+// error, and a look that failed is one. Either way the look is on the record of
+// the nudges that wait for that session, by one fixed word for what it found.
+func TestDispatcherRecordsALook(t *testing.T) {
+	unread := errors.New("the server is busy")
+	for want, tc := range map[nudgequeue.Refusal]struct {
+		state runtime.InputState
+		err   error
+	}{
+		"a permission prompt waits for an answer": {state: runtime.InputPermissionPrompt},
+		"a turn runs":                               {state: runtime.InputTurnRuns},
+		"a turn's stop hooks run":                   {state: runtime.InputStopHooksRun},
+		"the input line is not free":                {state: runtime.InputHoldsText},
+		"no input line is on the screen":            {state: runtime.InputNotShown},
+		"the input line has only just come to rest": {state: runtime.InputAtRest},
+		"the session is active":                     {err: runtime.ErrInteractionUnsupported},
+		"the look at the screen failed":             {err: unread},
+	} {
+		t.Run(string(want), func(t *testing.T) {
+			_, target, dispatch := dispatchMovingScreen(t, func() (runtime.InputState, error) { return tc.state, tc.err })
+			for _, sessionID := range []string{target.sessionID, "gc-another"} {
+				if err := enqueueQueuedNudge(target.cityPath, newQueuedNudgeWithOptions("worker", "for "+sessionID, "session", time.Now().Add(-time.Minute), queuedNudgeOptions{SessionID: sessionID})); err != nil {
+					t.Fatal(err)
+				}
+			}
+			trace, err := dispatch()
+			if errors.Is(err, unread) != errors.Is(tc.err, unread) || err != nil && !errors.Is(err, unread) {
+				t.Errorf("the dispatcher reports %v", err)
+			}
+			if !strings.Contains(trace, string(want)) {
+				t.Errorf("the trace %q does not say %q", trace, want)
+			}
+			pending, _, _, err := listQueuedNudges(target.cityPath, "worker", time.Now())
+			if err != nil || len(pending) != 2 {
+				t.Fatalf("pending = %d, %v, want 2", len(pending), err)
+			}
+			for _, item := range pending {
+				wantItem := want
+				if item.SessionID != target.sessionID {
+					wantItem = ""
+				}
+				if item.LastRefusal != wantItem || item.RefusedTries != 0 {
+					t.Errorf("the nudge for %s says %q after %d tries, want %q and none", item.SessionID, item.LastRefusal, item.RefusedTries, wantItem)
+				}
+			}
+		})
 	}
 }

@@ -497,10 +497,10 @@ func (p *Provider) SnapshotIdle(name string) (bool, error) {
 	return p.tm.SnapshotIdle(name)
 }
 
-// InputAtRest reports, in one look, whether the named session waits at its input
+// InputState reports, in one look, whether the named session waits at its input
 // line. It implements [runtime.InputRestProvider].
-func (p *Provider) InputAtRest(name string) (bool, error) {
-	return p.tm.InputAtRest(name)
+func (p *Provider) InputState(name string) (runtime.InputState, error) {
+	return p.tm.InputState(name)
 }
 
 // ClearInput empties a Claude Code session's input box, waiting up to

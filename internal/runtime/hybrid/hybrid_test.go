@@ -450,21 +450,24 @@ func TestSnapshotIdle_RoutesToBackend(t *testing.T) {
 	}
 }
 
-func (p *idleSnapshotProvider) InputAtRest(name string) (bool, error) {
-	return p.idle[name], nil
+func (p *idleSnapshotProvider) InputState(name string) (runtime.InputState, error) {
+	if p.idle[name] {
+		return runtime.InputAtRest, nil
+	}
+	return runtime.InputTurnRuns, nil
 }
 
-func TestInputAtRest_RoutesToBackend(t *testing.T) {
+func TestInputState_RoutesToBackend(t *testing.T) {
 	local, remote := newIdleSnapshotProvider(), newIdleSnapshotProvider()
 	p := New(local, remote, isRemote)
 	local.idle["local-agent"], remote.idle["remote-agent-1"] = true, true
-	for name, want := range map[string]bool{"local-agent": true, "remote-agent-1": true, "local-agent-2": false} {
-		if rest, err := p.InputAtRest(name); err != nil || rest != want {
-			t.Errorf("InputAtRest(%s) = %t, %v, want %t", name, rest, err, want)
+	for name, want := range map[string]runtime.InputState{"local-agent": runtime.InputAtRest, "remote-agent-1": runtime.InputAtRest, "local-agent-2": runtime.InputTurnRuns} {
+		if state, err := p.InputState(name); err != nil || state != want {
+			t.Errorf("InputState(%s) = %d, %v, want %d", name, state, err, want)
 		}
 	}
-	if rest, err := New(runtime.NewFake(), runtime.NewFake(), isRemote).InputAtRest("local-agent"); rest || !errors.Is(err, runtime.ErrInteractionUnsupported) {
-		t.Errorf("InputAtRest on a route without it = %t, %v, want false and ErrInteractionUnsupported", rest, err)
+	if state, err := New(runtime.NewFake(), runtime.NewFake(), isRemote).InputState("local-agent"); state != runtime.InputNotShown || !errors.Is(err, runtime.ErrInteractionUnsupported) {
+		t.Errorf("InputState on a route without it = %d, %v, want InputNotShown and ErrInteractionUnsupported", state, err)
 	}
 }
 

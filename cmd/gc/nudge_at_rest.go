@@ -7,13 +7,26 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/nudgequeue"
 	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/runtime/tmux"
 )
 
 // errNudgeSessionAtWork is the poller's answer for a session that is not at
 // rest: nothing was claimed and nothing was typed. It is an ordinary state of a
-// running session, so the loops put it on record and do not report it.
+// running session, so the loops put it on record and do not report it. A
+// [nudgequeue.Refusal] beside it says what the session does.
 var errNudgeSessionAtWork = errors.New("the session is at work")
+
+// inputRefusals has the word on record for each state of an input line that is
+// not at rest.
+var inputRefusals = map[runtime.InputState]nudgequeue.Refusal{
+	runtime.InputNotShown:         nudgequeue.RefusedNoInput,
+	runtime.InputTurnRuns:         nudgequeue.RefusedTurn,
+	runtime.InputStopHooksRun:     nudgequeue.RefusedStopHooks,
+	runtime.InputPermissionPrompt: nudgequeue.RefusedPermissionPrompt,
+	runtime.InputHoldsText:        nudgequeue.RefusedInput,
+}
 
 // inputRests measures how long sessions have been at rest whose screen goes on
 // changing: a background agent's row counts its seconds, or a status line
@@ -48,38 +61,38 @@ func (r *inputRests) forgetCity(cityPath string) {
 // wait takes one look at a session that is not idle by its last activity. It
 // returns nil once the input line has been at rest for the quiescence window: a
 // running turn can look like one at rest for a moment, between two tool calls.
+// Every other answer carries a [nudgequeue.Refusal]. A look that failed is no
+// session at work, so the loops report it.
 func (r *inputRests) wait(target nudgeTarget, sp runtime.Provider, quiescence time.Duration, lastActivity *time.Time) error {
-	if lastActivity == nil || lastActivity.IsZero() {
-		return fmt.Errorf("%w: it did not turn idle", errNudgeSessionAtWork)
-	}
-	active := fmt.Sprintf("it was active %s ago", max(nudgePollNow().Sub(*lastActivity), 0).Round(time.Second))
+	atWork := func(why nudgequeue.Refusal) error { return fmt.Errorf("%w: %w", errNudgeSessionAtWork, why) }
 	looker, ok := sp.(runtime.InputRestProvider)
-	if !ok || target.sessionName == "" {
-		return fmt.Errorf("%w: %s", errNudgeSessionAtWork, active)
+	if !ok || target.sessionName == "" || lastActivity == nil || lastActivity.IsZero() {
+		return atWork(nudgequeue.RefusedActive)
 	}
-	rest, err := looker.InputAtRest(target.sessionName)
+	state, err := looker.InputState(target.sessionName)
+	rest := err == nil && state == runtime.InputAtRest
 	now := nudgePollNow()
 	key := inputRestKey{target.cityPath, target.sessionName}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if err != nil || !rest {
+	if !rest {
 		delete(r.since, key)
 	}
 	switch {
 	case errors.Is(err, runtime.ErrInteractionUnsupported):
-		return fmt.Errorf("%w: %s", errNudgeSessionAtWork, active)
+		return atWork(nudgequeue.RefusedActive)
 	case err != nil:
-		return fmt.Errorf("%w: %s, and its input line could not be read: %w", errNudgeSessionAtWork, active, err)
+		return fmt.Errorf("%w: %w", nudgequeue.RefusedLookFailed, err)
 	case !rest:
-		return fmt.Errorf("%w: %s, and its input line is not at rest", errNudgeSessionAtWork, active)
+		return atWork(inputRefusals[state])
 	}
 	since, seen := r.since[key]
 	if !seen {
 		since = now
 		r.since[key] = now
 	}
-	if rested := now.Sub(since); rested < quiescence {
-		return fmt.Errorf("%w: %s, and its input line has been at rest for %s of %s", errNudgeSessionAtWork, active, rested.Round(time.Second), quiescence)
+	if now.Sub(since) < quiescence {
+		return atWork(nudgequeue.RefusedRestTooShort)
 	}
 	delete(r.since, key)
 	return nil
@@ -92,11 +105,13 @@ type undeliveredNudges struct {
 	cause  error
 }
 
-// recordLook puts a look that found the session at work on the record of the
-// nudges that wait for it, so that the queue shows that somebody came. Nothing
-// was tried, so nothing is counted. A try records itself (refusedQueuedNudge).
+// recordLook puts a look that did not find the session at rest on the record of
+// the nudges that wait for it, so that the queue shows that somebody came.
+// Nothing was tried, so nothing is counted. Only a look's answer carries a
+// refusal. A try records itself (refusedQueuedNudge).
 func (u undeliveredNudges) recordLook(state *nudgeQueueState, now time.Time) {
-	if !errors.Is(u.cause, errNudgeSessionAtWork) {
+	var refusal nudgequeue.Refusal
+	if !errors.As(u.cause, &refusal) {
 		return
 	}
 	for i, item := range state.Pending {
@@ -104,17 +119,39 @@ func (u undeliveredNudges) recordLook(state *nudgeQueueState, now time.Time) {
 			continue
 		}
 		state.Pending[i].LastRefusedAt = now.UTC()
-		state.Pending[i].LastRefusal = u.cause.Error()
+		state.Pending[i].LastRefusal = refusal
+	}
+}
+
+// nudgeRefusalOf returns the word on record for a try's error. The error itself
+// can quote the screen.
+func nudgeRefusalOf(cause error) nudgequeue.Refusal {
+	var refusal nudgequeue.Refusal
+	switch {
+	case errors.As(cause, &refusal):
+		return refusal
+	case errors.Is(cause, runtime.ErrDialogUnanswered):
+		return nudgequeue.RefusedDialog
+	case errors.Is(cause, runtime.ErrPendingInteraction):
+		return nudgequeue.RefusedPermissionPrompt
+	case errors.Is(cause, runtime.ErrSessionNotFound):
+		return nudgequeue.RefusedSessionGone
+	case errors.Is(cause, tmux.ErrNudgePromptHookPhase):
+		return nudgequeue.RefusedPromptHooks
+	case errors.Is(cause, tmux.ErrNudgeDraftDeferred):
+		return nudgequeue.RefusedInput
+	default:
+		return nudgequeue.RefusedUnfinished
 	}
 }
 
 // refusedQueuedNudge records a try that ended without a delivery and is no
 // failure of the nudge. It leaves the attempts alone, so it does not bring the
 // dead letter nearer.
-func refusedQueuedNudge(item queuedNudge, refusal error, now time.Time) queuedNudge {
+func refusedQueuedNudge(item queuedNudge, cause error, now time.Time) queuedNudge {
 	item.RefusedTries++
 	item.LastRefusedAt = now.UTC()
-	item.LastRefusal = refusal.Error()
+	item.LastRefusal = nudgeRefusalOf(cause)
 	return item
 }
 

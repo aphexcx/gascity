@@ -92,8 +92,9 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
 - **`gc nudge status` says whether anybody tried.** A pending nudge shows how
   often the session refused it, with the time and reason of the last refusal or
   of a later look that found the session at work (`refused_tries`,
-  `last_refused_at` and `last_refusal` with `--json`). None of it brings the
-  dead letter nearer.
+  `last_refused_at` and `last_refusal` with `--json`). The reason is one of a few
+  fixed phrases and holds nothing from the session's screen. None of it brings
+  the dead letter nearer.
 
 - **A named session keeps its conversation over an update that changed its
   configuration.** When a city came back with other skills or another model, a

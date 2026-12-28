@@ -31,6 +31,32 @@ type Reference struct {
 	ID   string `json:"id"`
 }
 
+// Refusal is the fixed word on record for what kept a nudge from its session.
+// Every user of the machine can read the queue file, and a runtime's error may
+// quote the screen, such as the command that a permission prompt asks about. So
+// an error's text never goes on record as a refusal, only one of these words.
+type Refusal string
+
+// The words of a [Refusal].
+const (
+	RefusedPermissionPrompt Refusal = "a permission prompt waits for an answer"
+	RefusedDialog           Refusal = "a dialog waits for an answer"
+	RefusedPromptHooks      Refusal = "a prompt's hooks run"
+	RefusedTurn             Refusal = "a turn runs"
+	RefusedStopHooks        Refusal = "a turn's stop hooks run"
+	RefusedInput            Refusal = "the input line is not free"
+	RefusedNoInput          Refusal = "no input line is on the screen"
+	RefusedRestTooShort     Refusal = "the input line has only just come to rest"
+	RefusedActive           Refusal = "the session is active"
+	RefusedLookFailed       Refusal = "the look at the screen failed"
+	RefusedSessionGone      Refusal = "the session is gone"
+	RefusedNoReason         Refusal = "the runtime gave no reason"
+	RefusedUnfinished       Refusal = "gc could not finish the try"
+)
+
+// Error makes a refusal a cause that a caller can wrap and find again.
+func (r Refusal) Error() string { return string(r) }
+
 // Item is a persisted deferred nudge.
 type Item struct {
 	ID                string     `json:"id"`
@@ -68,7 +94,7 @@ type Item struct {
 	// LastRefusedAt and LastRefusal are of the newest of them, or of a later look
 	// that found the session at work and tried nothing.
 	LastRefusedAt time.Time `json:"last_refused_at,omitzero"`
-	LastRefusal   string    `json:"last_refusal,omitempty"`
+	LastRefusal   Refusal   `json:"last_refusal,omitempty"`
 	// PossibleRepeat marks an item whose claim ran out with no outcome
 	// recorded. Its text may have reached the session, so the next delivery
 	// says that it may be a repeat.

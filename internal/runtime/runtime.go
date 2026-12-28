@@ -353,9 +353,28 @@ type IdleSnapshotProvider interface {
 	SnapshotIdle(name string) (idle bool, err error)
 }
 
+// InputState is what one look found at a session's input line.
+type InputState int
+
+const (
+	// InputNotShown means that no input line is on the screen.
+	InputNotShown InputState = iota
+	// InputAtRest means that no turn runs, and that the line is empty or holds a
+	// paste of gc's own that still waits for its submit.
+	InputAtRest
+	// InputTurnRuns means that a turn runs.
+	InputTurnRuns
+	// InputStopHooksRun means that the answer is there and the turn's stop hooks
+	// run.
+	InputStopHooksRun
+	// InputPermissionPrompt means that a permission prompt waits for an answer.
+	InputPermissionPrompt
+	// InputHoldsText means that the line holds text that is no paste of gc's own.
+	InputHoldsText
+)
+
 // InputRestProvider is an optional extension for runtimes that can report, in
-// one look, whether a session waits at its input line: no turn runs, and the
-// line is empty or holds a paste of gc's own that still waits for its submit.
+// one look, whether a session waits at its input line, and if not, what it does.
 //
 // The queue's poller asks it about a session whose last activity never grows
 // old. A client at rest goes on drawing while a background agent's row counts
@@ -364,10 +383,9 @@ type IdleSnapshotProvider interface {
 //
 // It is stricter than [IdleSnapshotProvider], for a caller that is about to
 // type: a line that somebody has begun to write is not at rest. A non-nil err
-// means the look could not be taken, and the caller must not take the session
-// for one at rest.
+// means the look could not be taken, and the state is then [InputNotShown].
 type InputRestProvider interface {
-	InputAtRest(name string) (rest bool, err error)
+	InputState(name string) (InputState, error)
 }
 
 // ExecProvider is an optional extension for runtimes that expose the RPP

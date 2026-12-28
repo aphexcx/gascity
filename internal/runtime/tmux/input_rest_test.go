@@ -22,24 +22,29 @@ func TestInputAtRest(t *testing.T) {
 		fixture string // testdata/claude-rest/2.1.358-<fixture>.ansi
 		pane    string
 		mark    string // the payload mark of gc's own paste
-		want    bool
+		want    runtime.InputState
 	}{
-		{name: "nothing runs", fixture: "idle", want: true},
-		{name: "a background agent counts under the footer", fixture: "background-agent", want: true},
-		{name: "a status line refreshes", fixture: "refreshing-status-line", want: true},
-		{name: "a turn runs", fixture: "turn"},
-		{name: "a turn runs beside a background agent", fixture: "turn-and-background-agent"},
-		{name: "the turn's stop hook runs", fixture: "stop-hook"},
-		{name: "somebody writes", fixture: "background-agent-typed-draft"},
-		{name: "gc's own paste waits for its submit", fixture: "background-agent-typed-draft", mark: payload, want: true},
-		{name: "a client was attached since gc's paste", fixture: "background-agent-typed-draft", mark: "attached:" + payload},
+		{name: "nothing runs", fixture: "idle", want: runtime.InputAtRest},
+		{name: "a background agent counts under the footer", fixture: "background-agent", want: runtime.InputAtRest},
+		{name: "a status line refreshes", fixture: "refreshing-status-line", want: runtime.InputAtRest},
+		{name: "a turn runs", fixture: "turn", want: runtime.InputTurnRuns},
+		{name: "a turn runs beside a background agent", fixture: "turn-and-background-agent", want: runtime.InputTurnRuns},
+		{name: "the turn's stop hook runs", fixture: "stop-hook", want: runtime.InputStopHooksRun},
+		{name: "two stop hooks run", fixture: "two-stop-hooks", want: runtime.InputStopHooksRun},
+		{name: "an agent, a shell and a monitor run for more than a minute", fixture: "three-background-tasks", want: runtime.InputAtRest},
+		{name: "the survey stands over a boxed line", pane: feedbackSurveySessionFixture, want: runtime.InputAtRest},
+		{name: "the memory survey stands over a boxed line", pane: feedbackSurveyMemoryFixture, want: runtime.InputAtRest},
+		{name: "somebody writes in a boxed line", pane: strings.Replace(feedbackSurveySessionFixture, "│ ❯             ", "│ ❯ half a thought", 1), want: runtime.InputHoldsText},
+		{name: "somebody writes", fixture: "background-agent-typed-draft", want: runtime.InputHoldsText},
+		{name: "gc's own paste waits for its submit", fixture: "background-agent-typed-draft", mark: payload, want: runtime.InputAtRest},
+		{name: "a client was attached since gc's paste", fixture: "background-agent-typed-draft", mark: "attached:" + payload, want: runtime.InputHoldsText},
 		{
 			name: "the transcript quotes a running turn",
 			pane: strings.Join([]string{"⏺ The pane said ✶ Stewing… (2m 3s · esc to interrupt)", "", "✻ Worked for 3s", "", rule, "❯ ", rule, claudeIdleFooter}, "\n"),
-			want: true,
+			want: runtime.InputAtRest,
 		},
-		{name: "no input line on screen", pane: "❯ an earlier prompt\n⏺ Done."},
-		{name: "a permission prompt", pane: strings.Join([]string{rule, "Bash command", "", "  rm -f notes.txt", "", "Do you want to proceed?", "❯ 1. Yes", "  2. No", "", "Esc to cancel · Tab to amend"}, "\n")},
+		{name: "no input line on screen", pane: "❯ an earlier prompt\n⏺ Done.", want: runtime.InputNotShown},
+		{name: "a permission prompt", pane: strings.Join([]string{rule, "Bash command", "", "  rm -f notes.txt", "", "Do you want to proceed?", "❯ 1. Yes", "  2. No", "", "Esc to cancel · Tab to amend"}, "\n"), want: runtime.InputPermissionPrompt},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pane := tc.pane
@@ -64,19 +69,19 @@ func TestInputAtRest(t *testing.T) {
 				}
 				return "", nil
 			})
-			got, err := tm.InputAtRest("seat")
+			got, err := tm.InputState("seat")
 			if err != nil {
-				t.Fatalf("InputAtRest: %v", err)
+				t.Fatalf("InputState: %v", err)
 			}
 			if got != tc.want {
-				t.Fatalf("InputAtRest = %t, want %t", got, tc.want)
+				t.Fatalf("InputState = %d, want %d", got, tc.want)
 			}
 		})
 	}
 	t.Run("another provider", func(t *testing.T) {
 		tm := inputRestTmux(func([]string) (string, error) { return "GC_PROVIDER=codex", nil })
-		if rest, err := tm.InputAtRest("seat"); rest || !errors.Is(err, runtime.ErrInteractionUnsupported) {
-			t.Fatalf("InputAtRest = %t, %v, want false and ErrInteractionUnsupported", rest, err)
+		if state, err := tm.InputState("seat"); state != runtime.InputNotShown || !errors.Is(err, runtime.ErrInteractionUnsupported) {
+			t.Fatalf("InputState = %d, %v, want InputNotShown and ErrInteractionUnsupported", state, err)
 		}
 	})
 	t.Run("a pane that cannot be read is no pane at rest", func(t *testing.T) {
@@ -87,8 +92,8 @@ func TestInputAtRest(t *testing.T) {
 			}
 			return "GC_PROVIDER=claude", nil
 		})
-		if rest, err := tm.InputAtRest("seat"); rest || !errors.Is(err, unread) {
-			t.Fatalf("InputAtRest = %t, %v, want false and the read's error", rest, err)
+		if state, err := tm.InputState("seat"); state != runtime.InputNotShown || !errors.Is(err, unread) {
+			t.Fatalf("InputState = %d, %v, want InputNotShown and the read's error", state, err)
 		}
 	})
 }

@@ -153,13 +153,13 @@ func (p *Provider) SnapshotIdle(name string) (bool, error) {
 	return false, runtime.ErrInteractionUnsupported
 }
 
-// InputAtRest delegates to the routed backend when it can read a session's
+// InputState delegates to the routed backend when it can read a session's
 // input line. Like SnapshotIdle it has to be forwarded by name.
-func (p *Provider) InputAtRest(name string) (bool, error) {
+func (p *Provider) InputState(name string) (runtime.InputState, error) {
 	if rp, ok := p.route(name).(runtime.InputRestProvider); ok {
-		return rp.InputAtRest(name)
+		return rp.InputState(name)
 	}
-	return false, runtime.ErrInteractionUnsupported
+	return runtime.InputNotShown, runtime.ErrInteractionUnsupported
 }
 
 // OfferAtToolBoundary delegates to the routed backend when it can hand a message

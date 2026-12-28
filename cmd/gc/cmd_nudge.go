@@ -123,10 +123,6 @@ func (nudgeManualDropCause) Is(target error) bool { return target == errNudgeSes
 
 var errNudgeManualDrop error = nudgeManualDropCause{}
 
-// errNudgeNothingDelivered is the refusal on record for a delivery that a
-// runtime declined without an error.
-var errNudgeNothingDelivered = errors.New("the runtime delivered nothing and gave no reason")
-
 var (
 	// Test seams for cmd_nudge_test.go. Tests that replace these package
 	// variables must stay serial; do not use t.Parallel in those tests.
@@ -342,7 +338,7 @@ A pending nudge shows its attempts, how many tries were refused, and the time
 and reason of the last refusal. Refused tries do not count towards the dead
 letter. A look that found the session at work changes the time and reason, not
 the count. A due nudge without attempts and without a last refusal has not been
-tried yet.
+tried from the queue, or its text is pasted already and waits in the input line.
 
 Defaults to $GC_ALIAS or $GC_SESSION_ID when run inside a session.`,
 		Args: cobra.MaximumNArgs(1),
@@ -2710,7 +2706,7 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 		// The runtime declined without an error (e.g. the session stopped
 		// between observation and delivery). Release the claims so the next
 		// pass retries promptly instead of waiting out the in-flight lease.
-		relErr := releaseRefusedNudgeClaims(target.cityPath, queuedNudgeIDs(items), time.Time{}, errNudgeNothingDelivered)
+		relErr := releaseRefusedNudgeClaims(target.cityPath, queuedNudgeIDs(items), time.Time{}, nudgequeue.RefusedNoReason)
 		return false, errors.Join(bookkeepErr, relErr)
 	}
 	// The record comes first. The stamp is a bead write, and a poller that is
