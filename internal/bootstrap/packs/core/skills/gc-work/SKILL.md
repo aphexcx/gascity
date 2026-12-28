@@ -21,10 +21,18 @@ Use `gc rig list` to see rig names, paths, and prefixes.
 
 Every `gc bd` command works from the first store that matches: the rig given
 with `--rig`, the city (HQ) store with `--city`, the store that holds a bead ID
-given as an argument (`--parent <id>` counts), the rig that `-C <dir>` is in, the
-rig named by `GC_RIG` when it is set, the rig the current directory is in, the
-city store. bd's own selectors, `-C` among them, can still open another store.
-The `gc-rigs` skill lists them and says when a directory is in a rig.
+given as an argument (`--parent <id>` and `--assignee <id>` count, and the city's
+bead is found first), the rig that `-C <dir>` is in, the rig named by `GC_RIG`
+when it is set, the rig the current directory is in, the city store. bd's own
+selectors, `-C` among them, can still open another store. The `gc-rigs` skill
+lists them and says when a directory is in a rig.
+
+A session's ID is a bead of the city, so `--assignee <session-id>` sends a command
+to the city store, where a rig's bead is not found and a list is empty. Pin such a
+command with `--rig <rig-name>`. The one exception: a city can keep a class of
+beads, such as sessions or messages, in a store of its own (a `[storage]`
+binding). That store answers a command on the ID of such a bead and refuses it
+with `--rig`.
 
 The controller sets `GC_RIG` for the rig agents it starts, so their bare
 `gc bd create` lands in their own rig, whatever the current directory is. A

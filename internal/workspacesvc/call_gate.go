@@ -165,6 +165,7 @@ type closeTarget struct {
 // the instance.
 type ending struct {
 	target closeTarget
+	log    *log.Logger
 	// background is closed when the ending goes on after serviceDrainTimeout.
 	background chan struct{}
 	// done is closed when the instance is closed. err is set before that.
@@ -178,7 +179,7 @@ type ending struct {
 // finish. The caller holds opMu.
 func (m *Manager) startEnding(target closeTarget) *ending {
 	target.calls.close()
-	end := &ending{target: target, background: make(chan struct{}), done: make(chan struct{})}
+	end := &ending{target: target, log: m.log, background: make(chan struct{}), done: make(chan struct{})}
 	m.endings.Go(func() { end.run(m.stopWait.Done()) })
 	return end
 }
@@ -190,11 +191,11 @@ func (end *ending) run(stop <-chan struct{}) {
 	calls := end.target.calls
 	end.waitForCalls(stop)
 	if n := calls.cutOff(); n > 0 {
-		log.Printf("workspacesvc: service %s: canceled %d call(s) still running %s after its ending began", end.target.name, n, time.Since(began).Round(time.Millisecond))
+		end.log.Printf("workspacesvc: service %s: canceled %d call(s) still running %s after its ending began", end.target.name, n, time.Since(began).Round(time.Millisecond))
 	}
 	end.err = end.target.inst.Close()
 	if end.err != nil && isClosed(end.background) {
-		log.Printf("workspacesvc: close ended service %s: %v", end.target.name, end.err)
+		end.log.Printf("workspacesvc: close ended service %s: %v", end.target.name, end.err)
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"sync"
 	"time"
 )
@@ -23,6 +24,20 @@ type Status struct {
 	Degraded string     `json:"degraded,omitempty"`
 	LastAsk  *AskRecord `json:"last_ask,omitempty"`
 	Faults   []Fault    `json:"faults"`
+	// PeerLayouts is what the agent's last look at the relay, at most 15
+	// minutes ago, found of each pinned peer's layout record.
+	PeerLayouts []PeerLayouts `json:"peer_layouts,omitempty"`
+}
+
+// PeerLayouts is one pinned peer's layout record as last seen, or why the
+// peer has no live one.
+type PeerLayouts struct {
+	Peer        string    `json:"peer"`
+	Live        bool      `json:"live"`
+	Reason      string    `json:"reason,omitempty"`
+	Expires     time.Time `json:"expires,omitzero"`
+	MaxEnvelope uint32    `json:"max_envelope,omitempty"`
+	Layouts     []string  `json:"layouts,omitempty"`
 }
 
 // AskRecord is the last relay read and how it ended.
@@ -70,6 +85,12 @@ func (b *board) snapshot() Status {
 		s.Degraded += "mail set aside awaiting filing"
 	}
 	s.Faults = append([]Fault{}, b.s.Faults...)
+	s.PeerLayouts = slices.Clone(b.s.PeerLayouts)
+	for i, p := range s.PeerLayouts {
+		if p.Live && !time.Now().Before(p.Expires) {
+			s.PeerLayouts[i].Live, s.PeerLayouts[i].Reason = false, "the layout record has run out since the last look"
+		}
+	}
 	if b.s.LastAsk != nil {
 		last := *b.s.LastAsk
 		s.LastAsk = &last

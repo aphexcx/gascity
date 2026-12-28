@@ -53,6 +53,10 @@ type store struct {
 
 // Labels survive acknowledgement, allowing a sender to retry a lost response.
 // Queue counters survive both acknowledgement and expiry.
+// A put of a city's key statement ends its layout record: an agent puts the
+// statement at every start, and the one that starts may be older than the one
+// that put the record. Triggers do it, so a relay too old to know the table,
+// with this store open after a rollback, does it too.
 const schema = `
 CREATE TABLE IF NOT EXISTS generation(singleton INTEGER PRIMARY KEY CHECK(singleton=1), value TEXT NOT NULL);
 INSERT OR IGNORE INTO generation VALUES(1, lower(hex(randomblob(16))));
@@ -75,6 +79,13 @@ CREATE TRIGGER IF NOT EXISTS release_share AFTER DELETE ON envelopes BEGIN
  DELETE FROM queue_senders WHERE city=OLD.city AND number=OLD.number;
 END;
 CREATE TABLE IF NOT EXISTS statements(city TEXT PRIMARY KEY, wire BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS layout_records(city TEXT PRIMARY KEY, wire BLOB NOT NULL);
+CREATE TRIGGER IF NOT EXISTS first_statement_ends_layouts AFTER INSERT ON statements BEGIN
+ DELETE FROM layout_records WHERE city=NEW.city;
+END;
+CREATE TRIGGER IF NOT EXISTS statement_ends_layouts AFTER UPDATE ON statements BEGIN
+ DELETE FROM layout_records WHERE city=NEW.city;
+END;
 CREATE TABLE IF NOT EXISTS grants(id TEXT PRIMARY KEY, expires INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS grants_expiry ON grants(expires);
 CREATE TABLE IF NOT EXISTS rates(city TEXT PRIMARY KEY, minute INTEGER NOT NULL, posts INTEGER NOT NULL);
@@ -326,6 +337,26 @@ func (s *store) publish(ctx context.Context, next envelope.KeyStatement, wire []
 			return err
 		}
 		_, err = tx.ExecContext(ctx, "INSERT INTO statements VALUES(?,?) ON CONFLICT(city) DO UPDATE SET wire=excluded.wire", next.City, wire)
+		return err
+	})
+}
+
+// publishLayouts stores a city's layout record, already verified under signer
+// and live. Records move forward only, as key statements do; a stored one that
+// signer did not sign or that cannot be read holds nothing back.
+func (s *store) publishLayouts(ctx context.Context, next envelope.LayoutRecord, wire []byte, signer ed25519.PublicKey) error {
+	return s.transaction(ctx, func(tx *sql.Tx) error {
+		var prev []byte
+		err := tx.QueryRowContext(ctx, "SELECT wire FROM layout_records WHERE city=?", next.City).Scan(&prev)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if old, err := envelope.ParseLayoutRecord(prev); err == nil && old.Verify(next.City, signer) == nil {
+			if err := old.CheckSuccessor(next); err != nil {
+				return err
+			}
+		}
+		_, err = tx.ExecContext(ctx, "INSERT INTO layout_records VALUES(?,?) ON CONFLICT(city) DO UPDATE SET wire=excluded.wire", next.City, wire)
 		return err
 	})
 }

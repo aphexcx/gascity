@@ -2,7 +2,8 @@
 # _bounded.sh — wall-clock bounded execution for the dolt pack's scripts.
 #
 # Sourced by runtime.sh and by scripts that do not need the managed-Dolt
-# runtime (mol-dog-backup.sh drives bd verbs only). POSIX sh.
+# runtime (mol-dog-backup.sh drives bd verbs, and sources runtime.sh only for
+# the renewal of a backup). POSIX sh.
 
 # Resolve a bounded-execution helper. Prefer gtimeout (coreutils on
 # macOS), fall back to timeout (coreutils on Linux), then to running

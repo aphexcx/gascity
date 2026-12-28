@@ -74,6 +74,7 @@ func slingClaimabilityStore(cfg *config.City) beads.Store {
 		{IssueID: "wk-parent", DependsOnID: "wk-gate", Type: "blocks"},
 		{IssueID: "wk-held", DependsOnID: "wk-holder", Type: "blocks"},
 	})
+	store.HonorExplicitIDs = true // a session added by its ID is found by it
 	return wrapStoreWithBeadPolicies(bdReadyAnswerStore{MemStore: store, leftOut: map[string]bool{"wk-child": true}}, cfg)
 }
 
@@ -579,6 +580,8 @@ func (f *slingBdLedger) run(_, _ string, args ...string) ([]byte, error) {
 		return json.Marshal(edges)
 	case args[0] == "ready":
 		return f.rowsFor(f.order)
+	case args[0] == "query": // the wisps table, empty here
+		return []byte("[]"), nil
 	case args[0] == "update":
 		if len(positional) == 0 {
 			return nil, errors.New("fake bd: update without an id")

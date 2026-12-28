@@ -389,6 +389,7 @@ func pickSlingLaneGroup(in slingGroupPickInput) slingGroupPickResult {
 		load        int
 	}
 
+	sessions := dispatchSessionsIn(in.SessionStore, in.Sessions)
 	var (
 		picked      string
 		busyEntries []string
@@ -397,7 +398,7 @@ func pickSlingLaneGroup(in slingGroupPickInput) slingGroupPickResult {
 	)
 	for _, member := range orderedMembers {
 		agent := memberAgents[member]
-		heldID, hasInProgress, waitingID, load := laneGroupMemberWork(explainIn, in.Cfg, in.Sessions, in.WorkBeads, member, beadID)
+		heldID, hasInProgress, waitingID, load := laneGroupMemberWork(explainIn, in.Cfg, sessions, in.WorkBeads, member, beadID)
 		st := memberState{lane: member, load: load}
 		switch {
 		case hasInProgress:
@@ -413,7 +414,7 @@ func pickSlingLaneGroup(in slingGroupPickInput) slingGroupPickResult {
 			st.unavailable = true
 			busyEntries = append(busyEntries, fmt.Sprintf("%s is suspended", member))
 		default:
-			if unavailDesc, unavail := laneGroupMemberUnavailable(explainIn, in.Sessions, member, beadID, now); unavail {
+			if unavailDesc, unavail := laneGroupMemberUnavailable(explainIn, sessions, member, beadID, now); unavail {
 				st.busy = true
 				st.unavailable = true
 				busyEntries = append(busyEntries, unavailDesc)
@@ -470,7 +471,7 @@ func pickSlingLaneGroup(in slingGroupPickInput) slingGroupPickResult {
 func laneGroupMemberWork(
 	explainIn dispatchExplainInput,
 	cfg *config.City,
-	sessions []sessionpkg.Info,
+	sessions []dispatchSession,
 	workBeads []beads.Bead,
 	member, currentBeadID string,
 ) (inProgressID string, hasInProgress bool, waitingID string, load int) {
@@ -520,13 +521,13 @@ func normalizeLaneGroupRoute(cfg *config.City, routed string) string {
 
 func laneGroupMemberUnavailable(
 	explainIn dispatchExplainInput,
-	sessions []sessionpkg.Info,
+	sessions []dispatchSession,
 	member, currentBeadID string,
 	now time.Time,
 ) (string, bool) {
 	matched := matchingTargetSessions(sessions, member)
 	for _, s := range matched {
-		if dispatchSessionIsLive(s) {
+		if dispatchSessionIsLive(s.Info) {
 			return "", false
 		}
 	}
@@ -536,7 +537,7 @@ func laneGroupMemberUnavailable(
 		}
 	}
 	for _, s := range matched {
-		if dispatchSessionIsHeld(s, now, true) {
+		if dispatchSessionIsHeld(s.Info, now, true) {
 			return fmt.Sprintf("%s is held", member), true
 		}
 	}

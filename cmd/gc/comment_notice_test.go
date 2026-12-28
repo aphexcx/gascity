@@ -33,6 +33,8 @@ type testFakeBdRecord struct {
 	UpdatedAt   string            `json:"updated_at"`
 	Assignee    string            `json:"assignee,omitempty"`
 	From        string            `json:"from,omitempty"`
+	Parent      string            `json:"parent,omitempty"`
+	Ephemeral   bool              `json:"ephemeral,omitempty"`
 	Description string            `json:"description,omitempty"`
 	Labels      []string          `json:"labels,omitempty"`
 	Metadata    map[string]string `json:"metadata,omitempty"`
@@ -262,11 +264,27 @@ def save(st):
         json.dump(st, f, indent=2)
     os.replace(tmp, state_path)
 
+def refuse(message):
+    sys.stderr.write(f"Error: {message}\n")
+    sys.exit(1)
+
+# emit prints what where, dolt show and sql answer. Only they know bd's JSON
+# envelope here: gc cannot read a store through it, so a city that runs with it
+# is one that reads its own records in process.
+def emit(answer):
+    if os.environ.get("BD_JSON_ENVELOPE") == "1":
+        answer = {"data": answer, "schema_version": 1}
+    elif isinstance(answer, dict):
+        answer = {**answer, "schema_version": 1}
+    print(json.dumps(answer))
+
 raw_args = sys.argv[1:]
 args = []
 json_out = False
 actor_flag = ""
 readonly = False
+chosen = {}
+use_global = False
 i = 0
 while i < len(raw_args):
     a = raw_args[i]
@@ -277,21 +295,16 @@ while i < len(raw_args):
         i += 1
     elif a.startswith("--actor="):
         actor_flag = a.split("=", 1)[1]
-    elif a in ("-C", "--directory", "--db") and i + 1 < len(raw_args):
+    elif a in ("-C", "--directory", "--db", "--database", "--dolt-auto-commit") and i + 1 < len(raw_args):
         i += 1
-        if a == "--db":
-            state_path = raw_args[i]
-        else:
-            state_path = os.path.join(raw_args[i], ".beads", "bd-state.json")
-    elif a in ("--database", "--dolt-auto-commit") and i + 1 < len(raw_args):
-        i += 1
-    elif a.startswith("--db="):
-        state_path = a.split("=", 1)[1]
+        chosen["--directory" if a == "-C" else a] = raw_args[i]
+    elif a.startswith(("--directory=", "--db=", "--database=", "--dolt-auto-commit=")):
+        chosen[a.split("=", 1)[0]] = a.split("=", 1)[1]
     elif a == "--readonly":
         readonly = True
-    elif a.startswith(("--directory=", "--database=", "--dolt-auto-commit=")):
-        pass
-    elif a in ("--sandbox", "--no-color", "--quiet", "-q", "--verbose", "-v", "--global", "--ignore-schema-skew"):
+    elif a.split("=", 1)[0] == "--global":
+        use_global = a != "--global=false"
+    elif a.split("=", 1)[0] in ("--sandbox", "--no-color", "--quiet", "-q", "--verbose", "-v", "--ignore-schema-skew"):
         pass
     else:
         args.append(a)
@@ -302,6 +315,53 @@ if not args:
 
 cmd = {"done": "close"}.get(args[0], args[0])
 fail_if("everything")
+
+# The ledger the flags choose, as bd 1.4.0 chooses it on an embedded store, on a
+# proxied one, and on a server several projects share. A path to a database wins
+# over a directory. A --db value that is no path names a database.
+store_mode = os.environ.get("BD_TEST_STORE", "embedded")
+where_dir = beads_dir
+if chosen.get("--directory"):
+    where_dir = os.path.join(chosen["--directory"], ".beads")
+    state_path = os.path.join(where_dir, "bd-state.json")
+database = chosen.get("--database", "")
+db = chosen.get("--db", "")
+if db and "/" not in db and not os.path.exists(db):
+    database = db
+elif db:
+    state_path = os.path.join(db, "bd-state.json") if os.path.isdir(db) else db
+    where_dir = os.path.dirname(state_path)
+
+# where and dolt show open no store: they follow a path, and answer for the
+# configured database when a flag gives only the name of one.
+if cmd == "where":
+    fail_if("where")
+    emit({"path": where_dir, "database_path": os.path.join(where_dir, "embeddeddolt" if store_mode == "embedded" else "dolt")})
+    sys.exit(0)
+
+if args[:2] == ["dolt", "show"]:
+    emit({"backend": "dolt", "database": "beads", "embedded": store_mode == "embedded"})
+    sys.exit(0)
+
+# Every other command opens the database that was named, where its mode has one.
+if use_global:
+    if store_mode != "shared":
+        refuse("--global requires shared-server mode")
+    database = "beads_global"
+elif database and store_mode != "proxied":
+    refuse("--database (or a --db value naming a database) is only supported in proxied-server mode")
+if database.lower() not in ("", "beads"):
+    state_path = os.path.join(os.path.dirname(state_path), f"bd-state-{database}.json")
+
+if cmd == "sql":
+    fail_if("sql")
+    if store_mode == "embedded":
+        refuse("'bd sql' is not yet supported in embedded mode")
+    if args[1:] != ["SELECT DATABASE() AS name"]:
+        refuse(f"the stand-in knows no such query: {args[1:]}")
+    emit([{"name": database or "beads"}])
+    sys.exit(0)
+
 st = load()
 writes = cmd in ("close", "update", "create", "comment") or args[:2] == ["comments", "add"]
 if readonly and writes:
@@ -375,6 +435,8 @@ if cmd == "list":
             if k == "mail.dedup_key" or k.endswith("dedup_key"):
                 fail_if("mail-lookup")
         elif a in ("--limit", "--parent", "--created-before") and j + 1 < len(args):
+            if a == "--parent":
+                fail_if("list-steps")
             j += 1
         j += 1
     if "gc:session" in raw_args or "--type=session" in raw_args or want_type == "session" or want_label == "gc:session":
@@ -537,7 +599,7 @@ if cmd == "update":
     sys.exit(0)
 
 if cmd in ("duplicate", "supersede"):
-    args = ["close", args[1]]
+    args = [cmd, args[1]]
     cmd = "close"
 
 if cmd == "close":
@@ -565,6 +627,22 @@ if cmd == "close":
     for bid in ids:
         if bid in st["beads"]:
             st["beads"][bid]["status"] = "closed"
+    if args[0] in ("close", "done"):
+        # Both bd routes close the root of a molecule in the same transaction as
+        # its last step (issueops.CloseRequest.AutoCloseMolecule).
+        def steps_closed(pid):
+            return all(r["status"] == "closed" and steps_closed(k) for k, r in st["beads"].items() if r.get("parent") == pid)
+        for bid in ids:
+            top, seen = st["beads"].get(bid), []
+            while top and top.get("parent") in st["beads"] and top["id"] not in seen:
+                seen.append(top["id"])
+                top = st["beads"][top["parent"]]
+            if top is None or top["id"] in seen or top["status"] == "closed":
+                continue
+            epic, template = top["issue_type"] == "epic", "template" in (top.get("labels") or [])
+            by_itself = top["issue_type"] == "molecule" or (epic and template) or (top.get("ephemeral") and (epic or template))
+            if by_itself and steps_closed(top["id"]):
+                top["status"] = "closed"
     save(st)
     if json_out:
         print(json.dumps([st["beads"][bid] for bid in ids if bid in st["beads"]]))
@@ -664,8 +742,8 @@ func TestCommentNoticeOnClaimedTicket(t *testing.T) {
 			t.Fatalf("notice mail count after 1st comment = %d, want 1; msgs=%+v", len(msgs), msgs)
 		}
 		m1 := msgs[0]
-		if m1.Assignee != "worker" {
-			t.Errorf("notice To = %q, want worker", m1.Assignee)
+		if m1.Assignee != "sess-worker" || m1.Metadata["mail.to_display"] != "worker" {
+			t.Errorf("notice To = %q shown as %q, want sess-worker shown as worker", m1.Assignee, m1.Metadata["mail.to_display"])
 		}
 		if m1.From != "reviewer" {
 			t.Errorf("notice From = %q, want reviewer", m1.From)
@@ -690,8 +768,8 @@ func TestCommentNoticeOnClaimedTicket(t *testing.T) {
 		if len(evts) != 1 || evts[0].Subject != "t-1" {
 			t.Errorf("bead.commented events = %+v, want 1 for t-1", evts)
 		}
-		if sentEvts := env.eventsOfType(t, events.MailSent); len(sentEvts) != 1 {
-			t.Errorf("mail.sent events = %+v, want 1", sentEvts)
+		if sentEvts := env.eventsOfType(t, events.MailSent); len(sentEvts) != 1 || sentEvts[0].Message != "worker" || !strings.Contains(string(sentEvts[0].Payload), `"to":"worker"`) {
+			t.Errorf("mail.sent events = %+v, want 1, to worker by name", sentEvts)
 		}
 
 		// Second comment produces a second notice (2 of 2).

@@ -2186,16 +2186,22 @@ func cmdOrderSweepNudgeMail(nudgeTTL, mailTTL time.Duration, mailTTLExplicit, dr
 	nudges := cliNudgesStore(store, nil, cityPath)
 	mail := cliMailStore(store, nil, cityPath)
 	if dryRun {
-		return cmdOrderSweepNudgeMailDryRun(nudges, mail, statePtr, now, nudgeTTL, mailTTL, quiet, stdout, stderr)
+		delivered := countOwedNudgeShadows(nudgeState.DeliveredShadows, now, nudgeMailSweepCloseBudget)
+		return cmdOrderSweepNudgeMailDryRun(delivered, nudges, mail, statePtr, now, nudgeTTL, mailTTL, quiet, stdout, stderr)
 	}
-	if err := closeOwedNudgeShadows(cityPath, nudgeFrontDoor(nudges), nudgeState.DeliveredShadows, now); err != nil {
+	delivered, err := closeOwedNudgeShadows(cityPath, nudgeFrontDoor(nudges), nudgeState.DeliveredShadows, now, nudgeMailSweepCloseBudget)
+	if err != nil {
 		fmt.Fprintf(stderr, "gc order sweep-nudge-mail: %v\n", err) //nolint:errcheck // best-effort stderr
 	}
-	return cmdOrderSweepNudgeMailRun(nudges, mail, statePtr, now, nudgeTTL, mailTTL, quiet, stdout, stderr)
+	return cmdOrderSweepNudgeMailRun(delivered, nudges, mail, statePtr, now, nudgeTTL, mailTTL, quiet, stdout, stderr)
 }
 
-func cmdOrderSweepNudgeMailDryRun(nudges beads.NudgesStore, mail beads.MailStore, nudgeState *nudgequeue.State, now time.Time, nudgeTTL, mailTTL time.Duration, quiet bool, stdout, stderr io.Writer) int {
-	counts, err := countStaleNudgeMail(nudges, mail, nudgeState, now, nudgeTTL, mailTTL, nudgeMailSweepCloseBudget)
+// cmdOrderSweepNudgeMailDryRun reports what a sweep would close, the beads of
+// delivered nudges included.
+func cmdOrderSweepNudgeMailDryRun(delivered int, nudges beads.NudgesStore, mail beads.MailStore, nudgeState *nudgequeue.State, now time.Time, nudgeTTL, mailTTL time.Duration, quiet bool, stdout, stderr io.Writer) int {
+	counts, err := afterDeliveredNudges(delivered, nudgeMailSweepCloseBudget, func(limit int) (nudgeMailSweepResult, error) {
+		return countStaleNudgeMail(nudges, mail, nudgeState, now, nudgeTTL, mailTTL, limit)
+	})
 	if err != nil {
 		fmt.Fprintf(stderr, "gc order sweep-nudge-mail: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
@@ -2212,8 +2218,12 @@ func cmdOrderSweepNudgeMailDryRun(nudges beads.NudgesStore, mail beads.MailStore
 	return 0
 }
 
-func cmdOrderSweepNudgeMailRun(nudges beads.NudgesStore, mail beads.MailStore, nudgeState *nudgequeue.State, now time.Time, nudgeTTL, mailTTL time.Duration, quiet bool, stdout, stderr io.Writer) int {
-	result, sweepErr := sweepStaleNudgeMail(nudges, mail, nudgeState, now, nudgeTTL, mailTTL, nudgeMailSweepCloseBudget)
+// cmdOrderSweepNudgeMailRun closes the stale beads that fit into the budget
+// beside the beads of delivered nudges, which are closed already.
+func cmdOrderSweepNudgeMailRun(delivered int, nudges beads.NudgesStore, mail beads.MailStore, nudgeState *nudgequeue.State, now time.Time, nudgeTTL, mailTTL time.Duration, quiet bool, stdout, stderr io.Writer) int {
+	result, sweepErr := afterDeliveredNudges(delivered, nudgeMailSweepCloseBudget, func(limit int) (nudgeMailSweepResult, error) {
+		return sweepStaleNudgeMail(nudges, mail, nudgeState, now, nudgeTTL, mailTTL, limit)
+	})
 
 	if sweepErr != nil {
 		// Per-bead errors are joined via errors.Join (Unwrap() []error): print each

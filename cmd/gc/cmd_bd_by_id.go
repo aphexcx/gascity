@@ -737,6 +737,8 @@ type bdByIDClassDoor struct {
 	// handle the write then lands in. Split those two derivations and a read
 	// could prove residence in one copy while the write goes to another.
 	CityPath string
+	// Config is the city config the command has loaded, nil when it loaded none.
+	Config *config.City
 }
 
 // bindingName names the binding in operator-facing text.
@@ -1101,6 +1103,7 @@ func maybeRouteBdByIDWithConfig(cityPath string, cfg *config.City, rigName strin
 	if !routed {
 		return 0, false
 	}
+	door.Config = cfg
 	if !served {
 		return refuseUnservedClassTarget(door, bdArgs, classIDs, subjectIDs, stderr)
 	}

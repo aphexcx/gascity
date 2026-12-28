@@ -172,19 +172,19 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 			// before any stderr is read, so it keeps its chain; nothing else in
 			// this message was ever matchable.
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return fmt.Errorf("ssh start %q: pre_start: %w", name, err)
+				return runtime.PreStartFailed(fmt.Errorf("ssh start %q: pre_start: %w", name, err))
 			}
-			return fmt.Errorf("ssh start %q: pre_start %q: %s", name,
-				runtime.RedactSecrets(cmd, secrets), runtime.RedactSecrets(err.Error(), secrets))
+			return runtime.PreStartFailed(fmt.Errorf("ssh start %q: pre_start %q: %s", name,
+				runtime.RedactSecrets(cmd, secrets), runtime.RedactSecrets(err.Error(), secrets)))
 		}
 		if code != 0 {
 			detail := runtime.RedactSecrets(strings.TrimSpace(string(out)), secrets)
 			failure := fmt.Errorf("ssh start %q: pre_start %q exited %d: %s",
 				name, runtime.RedactSecrets(cmd, secrets), code, detail)
 			if code == runtime.PreStartPendingExit && ctx.Err() == nil {
-				return fmt.Errorf("%w: %w", runtime.ErrPreStartPending, failure)
+				failure = fmt.Errorf("%w: %w", runtime.ErrPreStartPending, failure)
 			}
-			return failure
+			return runtime.PreStartFailed(failure)
 		}
 	}
 

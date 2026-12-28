@@ -10,23 +10,28 @@ import (
 
 const recoverScript = "commands/recover/run.sh"
 
-// writeFakeDoltForRecover writes a stub `dolt` binary that always succeeds
-// with empty output, so the recover script's read-only write probe reports
-// "writable" and the script exits 0 without invoking gc-beads-bd.
-func writeFakeDoltForRecover(t *testing.T) string {
+// writeFakeDoltForRecover writes a stub `dolt` binary that runs body.
+func writeFakeDoltForRecover(t *testing.T, body string) string {
 	t.Helper()
 	binDir := t.TempDir()
-	body := "#!/bin/sh\nexit 0\n"
-	if err := os.WriteFile(filepath.Join(binDir, "dolt"), []byte(body), 0o755); err != nil {
+	if err := os.WriteFile(filepath.Join(binDir, "dolt"), []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
 		t.Fatalf("write fake dolt: %v", err)
 	}
 	return binDir
 }
 
+// runRecoverWithHost runs the script against a dolt that always succeeds with
+// empty output, so the read-only write probe reports "writable" and the script
+// exits 0 without invoking gc-beads-bd.
 func runRecoverWithHost(t *testing.T, host string) ([]byte, error) {
 	t.Helper()
+	return runRecoverWithDolt(t, host, "exit 0")
+}
+
+func runRecoverWithDolt(t *testing.T, host, dolt string) ([]byte, error) {
+	t.Helper()
 	root := repoRoot(t)
-	binDir := writeFakeDoltForRecover(t)
+	binDir := writeFakeDoltForRecover(t, dolt)
 	cityPath := t.TempDir()
 
 	cmd := exec.Command("sh", filepath.Join(root, recoverScript))
@@ -79,5 +84,32 @@ func TestRecoverRejectsRemoteHostWithDiagnostic(t *testing.T) {
 	}
 	if !strings.Contains(string(out), "not supported for remote dolt servers") {
 		t.Fatalf("recover did not explain remote-host refusal:\n%s", out)
+	}
+}
+
+// The dolt client warns about each folder below the caller's working directory
+// that it may not read. A folder's name says nothing about the server, which
+// gets a restart when it is read-only.
+func TestRecoverReadOnlyCheckIgnoresTheClientsWarnings(t *testing.T) {
+	const warn = `echo 'time="2026-01-02T03:04:05Z" level=warning msg="failed to load database configuration at /home/alice/read-only with error: permission denied"' >&2
+`
+	for _, tc := range []struct {
+		name, dolt   string
+		wantReadOnly bool
+	}{
+		{"write works", warn + "exit 0", false},
+		// A healthy server's answer to the probe, which selects no database.
+		{"write fails", warn + "echo 'Error 1105 (HY000): no database selected' >&2; exit 1", false},
+		{"read-only", warn + "echo 'Error 1105 (HY000): database hq is read only' >&2; exit 1", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := runRecoverWithDolt(t, "", tc.dolt)
+			if got := strings.Contains(string(out), "is in read-only state. Attempting recovery"); got != tc.wantReadOnly {
+				t.Fatalf("read-only = %t, want %t (err %v):\n%s", got, tc.wantReadOnly, err, out)
+			}
+			if !tc.wantReadOnly && err != nil {
+				t.Fatalf("gc dolt recover of a writable server: %v\n%s", err, out)
+			}
+		})
 	}
 }
