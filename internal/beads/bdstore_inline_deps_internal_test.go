@@ -113,6 +113,14 @@ func (f *fakeBdLedger) applyUpdate(args []string) ([]byte, error) {
 			if err := f.mutate(id, func(r *bdLedgerRow) { r.assignee = args[i+1] }); err != nil {
 				return nil, err
 			}
+		case "--status":
+			status := args[i+1]
+			if status == "open" {
+				status = ""
+			}
+			if err := f.mutate(id, func(r *bdLedgerRow) { r.status = status }); err != nil {
+				return nil, err
+			}
 		default:
 			return nil, fmt.Errorf("bd update: unsupported flag %s", args[i])
 		}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 )
@@ -815,6 +816,57 @@ func TestCachingStoreUpdateSkipsBackingWhenAllFieldsMatch(t *testing.T) {
 	if backing.updateCalls != 0 {
 		t.Errorf("backing.Update called %d times; want 0 (no-op update must short-circuit)",
 			backing.updateCalls)
+	}
+}
+
+// TestCachingStoreUpdateToOpenReachesBdForAHeldBead: bd's blocked, hooked and
+// custom statuses read as open in the cache. An update to open is what releases
+// such a bead, so it must not be taken for one that changes nothing.
+func TestCachingStoreUpdateToOpenReachesBdForAHeldBead(t *testing.T) {
+	t.Parallel()
+
+	for _, held := range []string{"blocked", "hooked", "triage"} {
+		t.Run(held, func(t *testing.T) {
+			t.Parallel()
+
+			ledger := &fakeBdLedger{rows: []bdLedgerRow{{id: "bd-1"}, {id: "bd-held", status: held}}}
+			cache, _ := primedBdCache(t, ledger)
+			updates := func() int {
+				n := 0
+				for _, call := range ledger.calls {
+					if slices.Contains(call, "update") {
+						n++
+					}
+				}
+				return n
+			}
+
+			open := "open"
+			if err := cache.Update("bd-1", UpdateOpts{Status: &open}); err != nil {
+				t.Fatalf("Update(bd-1, open): %v", err)
+			}
+			if got := updates(); got != 0 {
+				t.Fatalf("an update that changes nothing ran bd update %d times, want 0", got)
+			}
+
+			if err := cache.Update("bd-held", UpdateOpts{Status: &open}); err != nil {
+				t.Fatalf("Update(bd-held, open): %v", err)
+			}
+			if got := ledger.rows[1].status; got != "" {
+				t.Fatalf("bd still holds the bead as %q after an update to open that returned no error", got)
+			}
+			want := wantReadyIDs("bd-1", "bd-held")
+			if rows, ok := cache.CachedReady(); !ok || !equalIDs(sortedIDs(rows), want) {
+				t.Fatalf("CachedReady = %v, %v, want %v", sortedIDs(rows), ok, want)
+			}
+
+			if err := cache.Update("bd-held", UpdateOpts{Status: &open}); err != nil {
+				t.Fatalf("second Update(bd-held, open): %v", err)
+			}
+			if got := updates(); got != 1 {
+				t.Fatalf("bd update ran %d times, want 1: the second update changes nothing", got)
+			}
+		})
 	}
 }
 

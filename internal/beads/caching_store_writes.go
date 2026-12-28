@@ -827,10 +827,11 @@ func (c *CachingStore) updateMatchesCached(id string, opts UpdateOpts) bool {
 		if b.Status != *opts.Status {
 			return false
 		}
-		// bd's indefinite "deferred" status normalizes to open. An explicit
-		// open update is nevertheless the operation that removes the deferral,
-		// so it must reach the backing store.
-		if *opts.Status == "open" && b.IndefinitelyDeferred {
+		// bd's indefinite "deferred" status normalizes to open, and so do
+		// blocked, hooked and a ledger's own statuses. An explicit open update
+		// is nevertheless the operation that releases such a bead, so it must
+		// reach the backing store.
+		if *opts.Status == "open" && (b.IndefinitelyDeferred || b.CollapsedStatus != "") {
 			return false
 		}
 	}
