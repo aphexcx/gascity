@@ -233,6 +233,11 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   The first note still shows while a ticket waits for another by a link other
   than `blocks`, and until the cache's next refresh after such a link is gone.
 
+- **A blocked ticket set to open through the API becomes open.** On a city whose
+  store gc reads through bd, a bead update with nothing but `status: open`
+  answered "updated" for a ticket that bd held as blocked or hooked, and never
+  reached bd: gc's cache shows such a ticket as open already.
+
 ## [Unreleased]
 
 ## [1.5.2] - 2026-12-10
