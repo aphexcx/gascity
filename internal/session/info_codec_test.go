@@ -123,6 +123,7 @@ func infoFromPersistedBeadFrozen(b beads.Bead) Info {
 		HeldUntil:                      b.Metadata["held_until"],
 		WaitHold:                       b.Metadata["wait_hold"],
 		ChurnCount:                     b.Metadata["churn_count"],
+		FailedResumes:                  b.Metadata["failed_resumes"],
 		WakeMode:                       b.Metadata["wake_mode"],
 		DrainAt:                        b.Metadata["drain_at"],
 		SleepIntent:                    b.Metadata["sleep_intent"],

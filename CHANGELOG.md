@@ -82,7 +82,8 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   resumes the one it had, once, under the new configuration. It still gets a new
   conversation where the old one cannot be taken up again, for example after a
   change of the provider family or when its file is gone, and the log says which
-  case it was.
+  case it was. A named session whose conversation ends right after three starts in
+  a row gets a new one too. It was tried again without end before.
 
 - **`[mail] You have mail from …` reminders no longer echo after the mail
   is read.** A `gc mail send --notify` reminder was keyed on the send event
