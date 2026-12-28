@@ -73,8 +73,15 @@ func (c *CachingStore) Update(id string, opts UpdateOpts) error {
 	// hook, and the post-update Get refresh — same payoff as the
 	// SetMetadata short-circuit at metadataAlreadyMatchesCached.
 	// See gastownhall/gascity#1978 Phase 1.
-	if c.updateMatchesCached(id, opts) {
+	matches, held := c.updateMatchesCached(id, opts)
+	if matches && !held {
 		return nil
+	}
+	if matches {
+		// Only the release of a bead that bd holds is left to write. The other
+		// fields equal the cached ones, and the cache can be behind bd: sending
+		// them would go over what another process has written since.
+		opts = UpdateOpts{Status: opts.Status}
 	}
 	if opts.Status != nil {
 		defer c.reserveStatus(id)()
@@ -788,13 +795,18 @@ func (c *CachingStore) refreshTxTouchedBeads(ids []string, closed map[string]str
 	c.notifyChanges(notifications)
 }
 
-// updateMatchesCached returns true when every non-nil field in opts already
-// reflects the cached bead's state AND the cache is primed. Returns false on
-// cache miss, uninitialized cache, or any field mismatch — in which case the
-// caller falls through to the backing write. Companion to
+// updateMatchesCached returns matches=true when every non-nil field in opts
+// already reflects the cached bead's state AND the cache is primed. Returns
+// false on cache miss, uninitialized cache, or any field mismatch — in which
+// case the caller falls through to the backing write. Companion to
 // metadataAlreadyMatchesCached but covers the full UpdateOpts surface
 // (Title, Status, Type, Priority, Description, ParentID, Assignee, Metadata,
 // Labels, RemoveLabels). See gastownhall/gascity#1978 Phase 1.
+//
+// held=true beside it says that the status is a write all the same: bd's
+// indefinite "deferred" status normalizes to open, and so do blocked, hooked and
+// a ledger's own statuses. An explicit open update is the operation that
+// releases such a bead, so it must reach the backing store.
 //
 // The short-circuit path skips the deduplication that
 // applyUpdateOptsToBead performs on the non-short-circuit pass. Cached
@@ -804,63 +816,54 @@ func (c *CachingStore) refreshTxTouchedBeads(ids []string, closed map[string]str
 // path injects duplicate labels into the cache, this short-circuit
 // would skip the dedup-fixup — file an issue rather than relaxing the
 // invariant here.
-func (c *CachingStore) updateMatchesCached(id string, opts UpdateOpts) bool {
+func (c *CachingStore) updateMatchesCached(id string, opts UpdateOpts) (matches, held bool) {
 	if id == "" {
-		return false
+		return false, false
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if c.state != cacheLive && c.state != cachePartial {
-		return false
+		return false, false
 	}
 	if _, dirty := c.dirty[id]; dirty {
-		return false
+		return false, false
 	}
 	b, ok := c.beads[id]
 	if !ok {
-		return false
+		return false, false
 	}
 	if opts.Title != nil && b.Title != *opts.Title {
-		return false
+		return false, false
 	}
-	if opts.Status != nil {
-		if b.Status != *opts.Status {
-			return false
-		}
-		// bd's indefinite "deferred" status normalizes to open, and so do
-		// blocked, hooked and a ledger's own statuses. An explicit open update
-		// is nevertheless the operation that releases such a bead, so it must
-		// reach the backing store.
-		if *opts.Status == "open" && (b.IndefinitelyDeferred || b.CollapsedStatus != "") {
-			return false
-		}
+	if opts.Status != nil && b.Status != *opts.Status {
+		return false, false
 	}
 	if opts.Type != nil && b.Type != *opts.Type {
-		return false
+		return false, false
 	}
 	if opts.Priority != nil {
 		if b.Priority == nil || *b.Priority != *opts.Priority {
-			return false
+			return false, false
 		}
 	}
 	if opts.Description != nil && b.Description != *opts.Description {
-		return false
+		return false, false
 	}
 	if opts.ParentID != nil && b.ParentID != *opts.ParentID {
-		return false
+		return false, false
 	}
 	if opts.Assignee != nil && b.Assignee != *opts.Assignee {
-		return false
+		return false, false
 	}
 	for k, v := range opts.Metadata {
 		if b.Metadata == nil {
 			if v != "" {
-				return false
+				return false, false
 			}
 			continue
 		}
 		if b.Metadata[k] != v {
-			return false
+			return false, false
 		}
 	}
 	if len(opts.Labels) > 0 || len(opts.RemoveLabels) > 0 {
@@ -875,16 +878,17 @@ func (c *CachingStore) updateMatchesCached(id string, opts UpdateOpts) bool {
 		}
 		for _, l := range opts.Labels {
 			if _, present := existing[l]; !present {
-				return false
+				return false, false
 			}
 		}
 		for _, l := range opts.RemoveLabels {
 			if _, present := existing[l]; present {
-				return false
+				return false, false
 			}
 		}
 	}
-	return true
+	held = opts.Status != nil && *opts.Status == "open" && (b.IndefinitelyDeferred || b.CollapsedStatus != "")
+	return true, held
 }
 
 // closeAlreadyMatchesCached returns true when the cached bead status is

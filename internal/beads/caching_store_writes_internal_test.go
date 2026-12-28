@@ -870,6 +870,58 @@ func TestCachingStoreUpdateToOpenReachesBdForAHeldBead(t *testing.T) {
 	}
 }
 
+// TestCachingStoreUpdateToOpenKeepsWhatAnotherProcessWrote: for a bead bd holds,
+// an update whose other fields equal the cached ones releases it and writes
+// nothing else. The cache can be behind bd, and those fields would go over what
+// another process has written since.
+func TestCachingStoreUpdateToOpenKeepsWhatAnotherProcessWrote(t *testing.T) {
+	t.Parallel()
+
+	open, nobody, someone := "open", "", "worker-2"
+	for _, tc := range []struct {
+		name         string
+		opts         UpdateOpts
+		wantSent     []string
+		wantAssignee string
+	}{
+		{
+			name:         "the assignee equals the cached one",
+			opts:         UpdateOpts{Status: &open, Assignee: &nobody},
+			wantSent:     []string{"bd", "update", "--json", "bd-held", "--status", "open"},
+			wantAssignee: "worker-1",
+		},
+		{
+			name:         "the assignee is a change",
+			opts:         UpdateOpts{Status: &open, Assignee: &someone},
+			wantSent:     []string{"bd", "update", "--json", "bd-held", "--status", "open", "--assignee", "worker-2"},
+			wantAssignee: "worker-2",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ledger := &fakeBdLedger{rows: []bdLedgerRow{{id: "bd-held", status: "blocked"}}}
+			cache, _ := primedBdCache(t, ledger)
+			ledger.rows[0].assignee = "worker-1"
+			ledger.calls = nil
+
+			if err := cache.Update("bd-held", tc.opts); err != nil {
+				t.Fatalf("Update: %v", err)
+			}
+			if len(ledger.calls) == 0 || !slices.Equal(ledger.calls[0], tc.wantSent) {
+				t.Fatalf("bd calls = %q, want the first to be %q", ledger.calls, tc.wantSent)
+			}
+			if got := ledger.rows[0]; got.status != "" || got.assignee != tc.wantAssignee {
+				t.Fatalf("bd holds status %q, assignee %q; want open and %q", got.status, got.assignee, tc.wantAssignee)
+			}
+			cached, err := cache.Get("bd-held")
+			if err != nil || cached.Assignee != tc.wantAssignee || cached.CollapsedStatus != "" {
+				t.Fatalf("cached bead = assignee %q, held as %q, %v; want %q and not held", cached.Assignee, cached.CollapsedStatus, err, tc.wantAssignee)
+			}
+		})
+	}
+}
+
 // TestCachingStoreUpdateFallsThroughOnValueMismatch verifies that a real
 // field change still propagates to the backing store.
 func TestCachingStoreUpdateFallsThroughOnValueMismatch(t *testing.T) {
