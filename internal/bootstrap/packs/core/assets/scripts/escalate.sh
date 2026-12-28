@@ -23,7 +23,10 @@
 # gc asks for no turn when it holds a mail back, and the wake of the mail that
 # stands may have failed. So a run that is held back asks an agent for its turn,
 # once for a change and once for each reminder interval, as often as it would
-# have mailed.
+# have mailed. Not every held-back run asks: past the interval nothing is mailed
+# that would start it again, so each run is due, and an order that runs every
+# few minutes would take a turn from the agent every few minutes. A turn gc could
+# not ask for does not count, and the next run asks again.
 #
 # Incident state lives in GC_ESCALATE_INCIDENT_DIR (default
 # <city>/.gc/incidents) and is best-effort: when it cannot be read or written,
@@ -263,9 +266,12 @@ record_incident() {
 
 # ask_for_turn asks for the turn of the agent whose unread mail STANDING held
 # this one back. A turn gc could ask for counts for this fingerprint until the
-# reminder interval has passed; the next run asks for one it could not.
+# reminder interval has passed; the next run asks for one it could not. The text
+# names what the unread mail reports, which is not this run's subject once the
+# incident has changed. gc drops a nudge that still waits once that mail has left
+# the mailbox.
 ask_for_turn() {
-    local mailbox asked
+    local mailbox asked text
     mailbox=$(printf '%s\n' "$SEND_OUTPUT" | sed -n 's/^Suppressed duplicate of [^ ]* to \([^ ]*\) .*/\1/p')
     [ "$mailbox" != "human" ] || return 0
     asked="${LAST_TURN##* }"
@@ -275,7 +281,14 @@ ask_for_turn() {
         && [ $((NOW_EPOCH - asked)) -lt "$REMINDER_SECONDS" ]; then
         return 0
     fi
-    if ! bounded_gc session nudge "$mailbox" "$SUBJECT is unread: gc mail read $STANDING" --dedupe-key "$INCIDENT_KEY" >/dev/null 2>&1; then
+    if [ -n "$UNCHANGED" ]; then
+        text="$SUBJECT is unread: gc mail read $STANDING"
+    elif [ -n "$LAST_FINGERPRINT" ]; then
+        text="An earlier mail about this incident is unread: gc mail read $STANDING. The incident has changed since then, now: $SUBJECT"
+    else
+        text="An earlier mail about this incident is unread: gc mail read $STANDING. The incident may have changed since then, now: $SUBJECT"
+    fi
+    if ! bounded_gc session nudge "$mailbox" "$text" --dedupe-key "$INCIDENT_KEY" --mail "$STANDING" >/dev/null 2>&1; then
         echo "escalate: gc could not request the turn of $mailbox for mail $STANDING; the next run asks again" >&2
         return 0
     fi

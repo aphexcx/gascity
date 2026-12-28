@@ -3,7 +3,9 @@
 #
 # A gate has at most one live mail in its addressee's mailbox, whichever of the
 # two orders sent it: both send under gate_reminder_key, and gc mail send
-# --dedup holds a second mail back until the first is archived.
+# --dedup holds a second mail back until the first is archived. That holds for
+# one mailbox, so renudge-stale-human-gates archives the mail in the mailbox of
+# an earlier addressee.
 #
 # renudge-stale-human-gates retires that mail once the gate is closed. To know
 # which gates were mailed about, each order leaves a file named after the gate,

@@ -131,10 +131,13 @@ exit 0
 `
 
 // TestEscalateAsksForTheTurnOfAnUnreadAlarm pins that a wake that failed is
-// asked for again. The alarm's mail is stored once and stays unread; each run
-// that is due and held back for it asks for the agent's turn, once for a
-// reminder interval and once for each change, until gc could ask. The human
-// mailbox has no turn to ask for.
+// asked for again. The alarm's mail is stored once and stays unread; the runs
+// held back for it ask for the agent's turn, once for a reminder interval and
+// once for each change, until gc could ask. Once the interval has passed every
+// run is due, because nothing is mailed that would start it again, and the
+// second one within an interval (91000 after 90000) asks for no turn: the
+// interval sets the pace, not how often the order runs. The human mailbox has no
+// turn to ask for.
 func TestEscalateAsksForTheTurnOfAnUnreadAlarm(t *testing.T) {
 	type run struct {
 		now, fingerprint string
@@ -191,9 +194,51 @@ func TestEscalateAsksForTheTurnOfAnUnreadAlarm(t *testing.T) {
 				if turns := strings.Count(string(logged), "gc session nudge "+tc.recipient+" "); turns != r.turns || strings.Count(string(logged), "gc session nudge ") != r.turns {
 					t.Errorf("run %d at %s asked for %d turns, want %d:\n%s%s", i+1, r.now, turns, r.turns, logged, out)
 				}
+				if named := strings.Count(string(logged), " --dedupe-key dolt-backup:hq --mail hq-1\n"); named != r.turns {
+					t.Errorf("run %d at %s gave gc the unread mail with %d of %d nudges:\n%s", i+1, r.now, named, r.turns, logged)
+				}
 			}
 			if stored != 1 {
 				t.Errorf("mails stored = %d, want 1", stored)
+			}
+		})
+	}
+}
+
+// TestEscalateNudgeNamesTheMailThatIsUnread pins the words that ask for the turn
+// of an unread alarm. The mail they point to reports the incident as it was, so
+// a change since then is not said to be in it, and an incident whose record is
+// gone may have changed.
+func TestEscalateNudgeNamesTheMailThatIsUnread(t *testing.T) {
+	const (
+		subject = "Dolt backup failed [MEDIUM]"
+		earlier = "An earlier mail about this incident is unread: gc mail read hq-1. The incident "
+	)
+	for _, tc := range []struct {
+		name, fingerprint string
+		forgotten         bool
+		want              string
+	}{
+		{"unchanged", "hq:timeout", false, subject + " is unread: gc mail read hq-1"},
+		{"changed", "hq:auth", false, earlier + "has changed since then, now: " + subject},
+		{"no record of the mail", "hq:timeout", true, earlier + "may have changed since then, now: " + subject},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			binDir, logPath := fakeGCBin(t, wakeGC)
+			incidentDir := t.TempDir()
+			if out, err := runIncidentEscalate(t, binDir, incidentDir, "1000", "hq:timeout", "first", "GC_ESCALATION_RECIPIENT=manager"); err != nil {
+				t.Fatalf("first alarm: %v\n%s", err, out)
+			}
+			if tc.forgotten {
+				incidentDir = t.TempDir()
+			}
+			out, _ := runIncidentEscalate(t, binDir, incidentDir, "90000", tc.fingerprint, "now", "GC_ESCALATION_RECIPIENT=manager")
+			logged, err := os.ReadFile(logPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := "gc session nudge manager " + tc.want + " --dedupe-key "; !strings.Contains(string(logged), want) {
+				t.Fatalf("gc calls:\n%s\nwant %q\n%s", logged, want, out)
 			}
 		})
 	}
