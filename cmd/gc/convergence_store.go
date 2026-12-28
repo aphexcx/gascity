@@ -247,6 +247,16 @@ func (a *convergenceStoreAdapter) Children(parentID string) ([]convergence.BeadI
 	return a.listInfo(beads.ListQuery{ParentID: parentID, IncludeClosed: true, Sort: beads.SortCreatedAsc})
 }
 
+func (a *convergenceStoreAdapter) ChildrenInAnyTier(parentID string) ([]convergence.BeadInfo, error) {
+	return a.listInfo(childrenInAnyTier(parentID))
+}
+
+// childrenInAnyTier asks for all that lies directly below a bead, closed ones and
+// ephemeral ones too. The Children of some stores knows no tiers.
+func childrenInAnyTier(parentID string) beads.ListQuery {
+	return beads.ListQuery{ParentID: parentID, IncludeClosed: true, Sort: beads.SortCreatedAsc, TierMode: beads.TierBoth}
+}
+
 func (a *convergenceStoreAdapter) ChildrenToDelete(parentID string) ([]convergence.BeadInfo, error) {
 	return a.listInfo(beads.ListQuery{ParentID: parentID, Sort: beads.SortCreatedAsc})
 }
@@ -365,7 +375,8 @@ func (a *convergenceStoreAdapter) HoldWisp(id string) error {
 			return fmt.Errorf("deferring bead %q: %w", id, err)
 		}
 	}
-	children, err := a.wispChildren(id)
+	// A closed bead may have open ones below it.
+	children, err := a.store.List(childrenInAnyTier(id))
 	if err != nil {
 		return fmt.Errorf("listing children to hold %q: %w", id, err)
 	}
@@ -375,12 +386,6 @@ func (a *convergenceStoreAdapter) HoldWisp(id string) error {
 		}
 	}
 	return nil
-}
-
-// wispChildren returns all that lies directly below a bead of a wisp: closed ones
-// too, which may have open ones below them, and those of either tier.
-func (a *convergenceStoreAdapter) wispChildren(id string) ([]beads.Bead, error) {
-	return a.store.Children(id, beads.IncludeClosed, beads.WithBothTiers)
 }
 
 func (a *convergenceStoreAdapter) ActivateWisp(id string) error {
@@ -421,7 +426,7 @@ func (a *convergenceStoreAdapter) activateDeferredAssignees(id string) error {
 		}
 	}
 
-	children, err := a.wispChildren(id)
+	children, err := a.store.List(childrenInAnyTier(id))
 	if err != nil {
 		return fmt.Errorf("listing children for activation %q: %w", id, err)
 	}

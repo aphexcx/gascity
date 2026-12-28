@@ -429,12 +429,11 @@ func (r *Reconciler) reconcileActive(ctx context.Context, beadID string, meta ma
 
 	// active_wisp is empty — derive iteration from children and pour or
 	// adopt the next wisp.
-	children, err := r.Handler.Store.Children(beadID)
+	closedIter, err := r.Handler.deriveIterationCount(beadID)
 	if err != nil {
 		return ActionNoAction, fmt.Errorf("listing children: %w", err)
 	}
 
-	closedIter := childStats(children, beadID).ClosedCount
 	nextIter := closedIter + 1
 	nextKey := IdempotencyKey(beadID, nextIter)
 

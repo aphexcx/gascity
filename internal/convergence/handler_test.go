@@ -178,6 +178,10 @@ func (s *fakeStore) Children(parentID string) ([]BeadInfo, error) {
 	return result, nil
 }
 
+func (s *fakeStore) ChildrenInAnyTier(parentID string) ([]BeadInfo, error) {
+	return s.Children(parentID)
+}
+
 func (s *fakeStore) ChildrenToDelete(parentID string) ([]BeadInfo, error) {
 	children, err := s.Children(parentID)
 	return slices.DeleteFunc(children, func(c BeadInfo) bool { return c.Status == "closed" }), err

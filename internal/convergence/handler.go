@@ -95,6 +95,11 @@ type Store interface {
 	// closed wisp is an iteration the loop has had.
 	Children(parentID string) ([]BeadInfo, error)
 
+	// ChildrenInAnyTier returns what Children returns, and the ephemeral child
+	// beads too, which the listings of some stores leave out. The iterations of a
+	// loop are counted from it.
+	ChildrenInAnyTier(parentID string) ([]BeadInfo, error)
+
 	// ChildrenToDelete returns the child beads that go with parentID when it is
 	// deleted: those the store lists by default. That leaves out closed ones, and
 	// on a bd store also pinned ones and those in a custom status of the category
@@ -879,9 +884,10 @@ func (h *Handler) persistGateOutcome(rootBeadID, wispID string, result GateResul
 }
 
 // deriveIterationCount counts closed child wisps with convergence idempotency
-// key prefix.
+// key prefix, ephemeral ones too: a loop can go on with a wisp that only its name
+// leads to.
 func (h *Handler) deriveIterationCount(rootBeadID string) (int, error) {
-	children, err := h.Store.Children(rootBeadID)
+	children, err := h.Store.ChildrenInAnyTier(rootBeadID)
 	if err != nil {
 		return 0, err
 	}

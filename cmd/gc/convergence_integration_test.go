@@ -1683,6 +1683,72 @@ func TestConvergence_WaitingLoopGoesOnWithTheKeptSuccessor(t *testing.T) {
 	}
 }
 
+// TestConvergence_LoopGoesOnPastTheKeptSuccessor is such a loop once the kept wisp
+// is done. The loop waits again and goes on once more, with or without a restart
+// of the city between. That is the third iteration, not the second one again, and
+// gc judges it when it is done.
+func TestConvergence_LoopGoesOnPastTheKeptSuccessor(t *testing.T) {
+	failing := filepath.Join(t.TempDir(), "gate.sh")
+	if err := os.WriteFile(failing, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatalf("writing the gate condition: %v", err)
+	}
+	byHand := waitsForAPerson()
+	byHand[convergence.FieldGateMode] = convergence.GateModeManual
+	byTrigger := waitsForATrigger(t)
+	byTrigger[convergence.FieldGateCondition] = failing
+	for _, tc := range []struct {
+		name  string
+		state map[string]string
+		waits string
+		goOn  func(*testing.T, *CityRuntime)
+	}{
+		{"iterate", byHand, convergence.StateWaitingManual, loopCommand("iterate")},
+		{"trigger", byTrigger, convergence.StateWaitingTrigger, loopTick},
+	} {
+		for _, restart := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/restart=%t", tc.name, restart), func(t *testing.T) {
+				cr, graph := keptSuccessorCity(t, tc.state, keptSuccessor())
+				loop := func() map[string]string {
+					b, err := graph.Get("gcg-loop")
+					if err != nil {
+						t.Fatalf("reading the loop: %v", err)
+					}
+					return b.Metadata
+				}
+				finish := func(id string) {
+					if err := graph.Close(id); err != nil {
+						t.Fatalf("closing %s: %v", id, err)
+					}
+					cr.convergenceTick(t.Context())
+					if got := loop()[convergence.FieldLastProcessedWisp]; got != id {
+						t.Errorf("the loop's last processed wisp is %q, want %q, which is done", got, id)
+					}
+				}
+				cr.convergenceStartupReconcile(t.Context())
+				tc.goOn(t, cr)
+				finish("gcg-next")
+				if got := loop()[convergence.FieldState]; got != tc.waits {
+					t.Fatalf("after the second iteration the loop is %q, want %q", got, tc.waits)
+				}
+				if restart {
+					cr.convergenceStartupReconcile(t.Context())
+				}
+
+				tc.goOn(t, cr)
+				third := loop()[convergence.FieldActiveWisp]
+				wisp, err := graph.Get(third)
+				if err != nil {
+					t.Fatalf("reading the active wisp: %v", err)
+				}
+				if got, want := wisp.Metadata["idempotency_key"], convergence.IdempotencyKey("gcg-loop", 3); got != want {
+					t.Errorf("the loop went on with the wisp %q, want %q", got, want)
+				}
+				finish(third)
+			})
+		}
+	}
+}
+
 // TestConvergence_KeptSuccessorIsOnHold is a pending wisp that a recovery keeps,
 // with rows below it. While the loop waits, and once it has ended, a worker finds
 // none of the open ones. When the loop goes on with the wisp, each row has the
