@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -232,6 +233,40 @@ func (d workStartDeferrals) refusedWorkerAwaitsRetryInfo(i sessionpkg.Info, cfg 
 		}
 	}
 	return false
+}
+
+// poolPlaces counts places by pool: those that the demand build found no room
+// for though a ticket waits and the pool's caps allow a worker.
+type poolPlaces map[string]int
+
+// stillWanted is p less the places that come free without a waiting worker: rows
+// of before that are not open now, and rows in the draining state.
+func (p poolPlaces) stillWanted(cfg *config.City, before, now []sessionpkg.Info) poolPlaces {
+	if len(p) == 0 {
+		return nil
+	}
+	still := maps.Clone(p)
+	for _, i := range before {
+		if !isPoolManagedSessionInfo(i) || isFailedCreateSessionInfo(i) { // these hold no place
+			continue
+		}
+		open := slices.ContainsFunc(now, func(o sessionpkg.Info) bool { return o.ID == i.ID })
+		if !open || strings.TrimSpace(i.MetadataState) == string(sessionpkg.StateDraining) {
+			still.take(cfg, i)
+		}
+	}
+	return still
+}
+
+// take reports whether a ticket still wants a place in the pool of i, and counts
+// one place as given.
+func (p poolPlaces) take(cfg *config.City, i sessionpkg.Info) bool {
+	agent := sessionAgentConfigInfo(cfg, i)
+	if agent == nil || p[agent.QualifiedName()] <= 0 {
+		return false
+	}
+	p[agent.QualifiedName()]--
+	return true
 }
 
 // earliestRecheck folds two recheck deadlines: the earlier non-zero one.
