@@ -1675,7 +1675,8 @@ func (s wispRefusingStore) List(query beads.ListQuery) ([]beads.Bead, error) {
 // TestSessionStartArchivesOnlyAShownHandoff: a start with hook_text absent marks
 // an automatic handoff read and closes it when the model was shown it, and
 // otherwise leaves it unread and open for a later prompt. A long ticket makes
-// room for the mail behind it. Ordinary mail stays unread and open.
+// room for the mail behind it. Ordinary mail stays unread and open. The handoff
+// stands whole and once where it belongs, and no part of it anywhere else.
 func TestSessionStartArchivesOnlyAShownHandoff(t *testing.T) {
 	longTask := strings.Repeat("One line of a long plain ticket.\n", 500)[:14_000]
 	longPrompt := strings.Repeat("One line of the startup prompt.\n", 500)
@@ -1691,11 +1692,13 @@ func TestSessionStartArchivesOnlyAShownHandoff(t *testing.T) {
 		provider  string
 		task      string
 		prompt    string // startup prompt in the hook's own output; empty when delivered before
+		bodyless  bool   // the handoff is a subject alone, as the PreCompact hook sends it
 		unlimited bool   // gc knows no display limit for the provider
 		wantShown bool
 		wantWhole bool // the ticket's text is in the output, not only its pointer
 	}{
 		{name: "behind_a_long_task", provider: "claude", task: longTask, wantShown: true},
+		{name: "bodyless_behind_a_long_task", provider: "claude", task: longTask, bodyless: true, wantShown: true},
 		{name: "behind_a_short_task", provider: "claude", task: "Short body.", wantShown: true, wantWhole: true},
 		{name: "behind_a_prompt_and_a_long_task", provider: "claude", task: longTask, prompt: longPrompt[:5_000], wantShown: true},
 		{name: "behind_a_long_prompt", provider: "claude", task: longTask, prompt: longPrompt[:12_000], wantWhole: true},
@@ -1717,7 +1720,11 @@ func TestSessionStartArchivesOnlyAShownHandoff(t *testing.T) {
 			refuseWispTypeForTest(t)
 
 			task := mustCreateInProgressStore(t, f.store, beads.Bead{Title: "The held ticket", Description: tc.task, Type: "task", Assignee: "worker"})
-			handoff := f.createAutoHandoff(t)
+			body, shownAs := "Go on with step 2, the tests.", "from worker [HANDOFF: context cycle]: Go on with step 2, the tests."
+			if tc.bodyless {
+				body, shownAs = "", bodylessHandoffShownAs
+			}
+			handoff := f.createAutoHandoff(t, body)
 			ordinary := f.sendMail(t, "alice", "lunch", "at noon")
 			state := func(id string) string {
 				t.Helper()
@@ -1730,8 +1737,10 @@ func TestSessionStartArchivesOnlyAShownHandoff(t *testing.T) {
 				}
 				return "unread and " + b.Status
 			}
-			handoffLine := "- " + handoff.ID + " from worker [HANDOFF: context cycle]: Go on with step 2, the tests."
-			hasHandoff := func(text string) bool { return slices.Contains(strings.Split(text, "\n"), handoffLine) }
+			hasHandoff := func(where, text string) bool {
+				t.Helper()
+				return hasMailLineForTest(t, where, text, handoff.ID, shownAs)
+			}
 			ordinaryLine := "- " + ordinary.ID + " "
 
 			preview := previewSessionStartForTest(t)
@@ -1744,8 +1753,8 @@ func TestSessionStartArchivesOnlyAShownHandoff(t *testing.T) {
 			if _, got, _ := strings.Cut(preview, "<system-reminder>"); got != wantContext {
 				t.Errorf("the preview differs from the start's output:\n%.300s\nstart:\n%.300s", got, wantContext)
 			}
-			if !hasHandoff(out) || !strings.Contains(out, ordinaryLine) {
-				t.Fatalf("SessionStart output lacks the line %q or the ordinary mail:\n%.600s", handoffLine, out)
+			if !hasHandoff("the start's output", out) || !strings.Contains(out, ordinaryLine) {
+				t.Fatalf("SessionStart output lacks the handoff %s %q or the ordinary mail:\n%.600s", handoff.ID, shownAs, out)
 			}
 			if whole := strings.Contains(out, strings.TrimSpace(tc.task)); whole != tc.wantWhole {
 				t.Errorf("the ticket's whole text is in the output = %v, want %v", whole, tc.wantWhole)
@@ -1757,7 +1766,7 @@ func TestSessionStartArchivesOnlyAShownHandoff(t *testing.T) {
 			if tc.wantShown && !strings.Contains(visible, task.ID) {
 				t.Errorf("the model is not told which ticket it holds:\n%.600s", visible)
 			}
-			shown := hasHandoff(visible)
+			shown := hasHandoff("what the model sees of the start", visible)
 			if shown != tc.wantShown {
 				t.Errorf("handoff shown = %v, want %v (output %d bytes)", shown, tc.wantShown, len(out))
 			}
@@ -1773,7 +1782,7 @@ func TestSessionStartArchivesOnlyAShownHandoff(t *testing.T) {
 			}
 
 			prompt := f.runMailCheck(t, "", "conv-start", f.transcriptPath)
-			if got := hasHandoff(prompt); got == shown {
+			if got := hasHandoff("the first prompt", prompt); got == shown {
 				t.Errorf("the first prompt has the handoff = %v although the start showed it = %v:\n%s", got, shown, prompt)
 			}
 			if got := state(handoff.ID); got != "read and closed" {
@@ -1793,11 +1802,11 @@ func TestSessionStartWithAnUnreadableConfig(t *testing.T) {
 	t.Setenv(managedSessionHookEnv, "1")
 	t.Setenv(startupPromptDeliveredEnv, "1")
 	task := mustCreateInProgressStore(t, f.store, beads.Bead{Title: "The held ticket", Description: strings.Repeat("One line.\n", 1_500), Type: "task", Assignee: "worker"})
-	handoff := f.createAutoHandoff(t)
+	handoff := f.createAutoHandoff(t, "")
 	writeCatalogFile(t, f.city, "city.toml", "[workspace\n")
 	out := sessionStartContextForTest(t)
 	visible := shownHookCharactersForTest(out)
-	if !strings.Contains(visible, formatWispStepPointer(&task)) || !strings.Contains(visible, "- "+handoff.ID+" ") {
+	if !strings.Contains(visible, formatWispStepPointer(&task)) || !hasMailLineForTest(t, "what the model sees of the start", visible, handoff.ID, bodylessHandoffShownAs) {
 		t.Errorf("want the ticket's pointer and the handoff in view (output %d bytes):\n%.600s", len(out), out)
 	}
 	if b, err := f.store.Get(handoff.ID); err != nil || b.Status != "closed" {
@@ -1814,8 +1823,8 @@ func TestSessionStartWithHookTextNewCountsBytes(t *testing.T) {
 	t.Setenv(startupPromptDeliveredEnv, "1")
 	text := strings.TrimSpace(strings.Repeat("Строка\n", 6_000/7))
 	mustCreateInProgressStore(t, f.store, beads.Bead{Title: "The held ticket", Description: text, Type: "task", Assignee: "worker"})
-	handoff := f.createAutoHandoff(t)
-	if out := sessionStartContextForTest(t); !strings.Contains(out, text) || !strings.Contains(out, "- "+handoff.ID+" ") {
+	handoff := f.createAutoHandoff(t, "")
+	if out := sessionStartContextForTest(t); !strings.Contains(out, text) || !hasMailLineForTest(t, "the start's output", out, handoff.ID, bodylessHandoffShownAs) {
 		t.Errorf("want the ticket's whole text and the handoff (output %d bytes):\n%.600s", len(out), out)
 	}
 	if b, err := f.store.Get(handoff.ID); err != nil || b.Status != "open" {
@@ -1847,12 +1856,17 @@ func TestSessionStartCutsALongTaskOnlyForMail(t *testing.T) {
 	}
 }
 
-// createAutoHandoff leaves the worker the mail that gc handoff --auto writes.
-func (f *injectShownFixture) createAutoHandoff(t *testing.T) beads.Bead {
+// bodylessHandoffShownAs follows the ID in the line that shows a handoff of
+// createAutoHandoff without a body.
+const bodylessHandoffShownAs = "from worker: HANDOFF: context cycle"
+
+// createAutoHandoff leaves the worker the mail that gc handoff --auto writes. The
+// PreCompact hook gives that command a subject alone, so its mail has no body.
+func (f *injectShownFixture) createAutoHandoff(t *testing.T, body string) beads.Bead {
 	t.Helper()
 	handoff, err := f.store.Create(beads.Bead{
 		Title:       "HANDOFF: context cycle",
-		Description: "Go on with step 2, the tests.",
+		Description: body,
 		Type:        "message",
 		Assignee:    "worker",
 		From:        "worker",
@@ -1862,6 +1876,26 @@ func (f *injectShownFixture) createAutoHandoff(t *testing.T) beads.Bead {
 		t.Fatalf("create auto handoff: %v", err)
 	}
 	return handoff
+}
+
+// hasMailLineForTest reports whether text has the line that shows the mail id as
+// shownAs. It fails the test when that line is there twice, and when any other
+// line has the ID as that one does, for a mail is shown whole and once or not at
+// all.
+func hasMailLineForTest(t *testing.T, where, text, id, shownAs string) bool {
+	t.Helper()
+	start := "- " + id
+	line := start + " " + shownAs
+	var got []string
+	for l := range strings.SplitSeq(text, "\n") {
+		if strings.Contains(l, start) {
+			got = append(got, l)
+		}
+	}
+	if len(got) > 0 && !slices.Equal(got, []string{line}) {
+		t.Errorf("%s has these lines of mail %s, want %q once or no part of it:\n%s", where, id, line, strings.Join(got, "\n"))
+	}
+	return slices.Contains(got, line)
 }
 
 // shownHookCharactersForTest is shownHookTextForTest counted in characters as
