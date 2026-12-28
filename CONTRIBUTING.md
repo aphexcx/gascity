@@ -15,8 +15,11 @@ contributors. Before making changes, read:
 2. Clone your fork.
 3. Install prerequisites from
    [docs/getting-started/installation.md](docs/getting-started/installation.md).
-4. Set up tooling and hooks: `make setup`. On a Mac, also say that it has no
-   queue for heavy runs: `git config --global gascity.heavySlotTool none`
+4. Set up tooling and hooks: `make setup`. On a Mac, look whether it has said
+   where its queue for heavy runs is: `git config --get gascity.heavySlotTool`.
+   A value that this prints stays as it is: every clone of your account uses it.
+   Only when it prints nothing, and this Mac has no such queue, say so once:
+   `git config --global gascity.heavySlotTool none`
    ([TESTING.md](TESTING.md), "Heavy slots").
 5. Build and run the fast quality gates: `make build && make check`
 

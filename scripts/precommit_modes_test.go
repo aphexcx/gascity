@@ -18,7 +18,17 @@ type hookModeFixture struct {
 	base           string
 }
 
-const hookModeSpec = "internal/api/openapi.json"
+const (
+	hookModeSpec        = "internal/api/openapi.json"
+	hookModeWebSettings = "internal/api/dashboardspa/web/frontend/.env" // Ignored, as in the repository.
+)
+
+// hookModeDocuments are tracked files that no generator reads, one below each
+// folder that also has what a generator reads.
+var hookModeDocuments = []string{
+	"scripts/coordstore-soak/README.md", "cmd/gc/README.md", "examples/bd/README.md", "internal/supervisor/README.md",
+	"internal/api/dashboardspa/web/README.md", "pkg/eventexport/README.md", "schemas/README.md", "docs/reference/schema/index.md",
+}
 
 func newHookModeFixture(t *testing.T) *hookModeFixture {
 	t.Helper()
@@ -93,6 +103,15 @@ case "$name $*" in *"${PLANT_AT:-no such call}"*) eval "$PLANT_DO" ;; esac
 	}
 	f.write(t, "internal/api/genclient/client_gen.go", "package genclient\n")
 	f.write(t, "internal/supervisor/config.go", "package supervisor\n")
+	// What the generators' programs are built from: the hook asks Go for it.
+	f.write(t, "cmd/gc/main.go", "package main\n\nimport _ \"example.com/fixture/internal/supervisor\"\n\nfunc main() {}\n")
+	f.write(t, "internal/supervisor/units.go", "package supervisor\n\nimport \"embed\"\n\n//go:embed *.tmpl\nvar units embed.FS\n")
+	f.write(t, "internal/supervisor/unit.tmpl", "baseline\n")
+	for _, path := range hookModeDocuments {
+		f.write(t, path, "baseline\n")
+	}
+	f.write(t, ".gitignore", ".env\n*.local.tmpl\n")
+	f.write(t, hookModeWebSettings, "VITE_GC_SUPERVISOR_URL=before\n")
 	f.write(t, "alpha/alpha.go", "package alpha\n")
 	f.write(t, "alpha/spawn_darwin.go", "package alpha\n\nfunc spawn() {}\n")
 	f.git(t, "init", "-q", "-b", "main")
@@ -245,6 +264,32 @@ func TestLightCommitFormatsAndNamesTheWholeRun(t *testing.T) {
 		if !strings.Contains(last, want) {
 			t.Errorf("last line %q does not name %q", last, want)
 		}
+	}
+}
+
+// The formatter can take a staged change back to what HEAD has. What is left of
+// the commit then needs none of the checks that the change asked for.
+func TestLightCommitJudgesTheFormattedChange(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct{ system, file string }{
+		"a file for a Mac, on Linux": {"Linux", "alpha/spawn_darwin.go"},
+		"a file for a Mac, on a Mac": {"Darwin", "alpha/spawn_darwin.go"},
+		"a schema's source":          {"Darwin", "internal/supervisor/config.go"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newHookModeFixture(t)
+			f.write(t, "README.md", "changed\n")
+			f.write(t, tc.file, f.git(t, "show", "HEAD:"+tc.file)+"\n\n\n")
+			out, err := f.commit(t, "GC_PRECOMMIT=light", "UNAME="+tc.system, "PLANT_AT=fmt-staged-go", "PLANT_DO=git show HEAD:"+tc.file+" > "+tc.file)
+			if err != nil {
+				t.Fatalf("light commit refused: %v\n%s", err, out)
+			}
+			f.requireCalls(t, callBeads, callFormat)
+			if got := f.git(t, "diff", "--name-only", f.base, "HEAD"); got != "README.md" {
+				t.Errorf("the commit holds %q, want README.md", got)
+			}
+		})
 	}
 }
 
