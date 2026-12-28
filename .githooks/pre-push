@@ -79,12 +79,14 @@ cd "$repo_root"
 # checks with read-only lint and full coverage of each selected package.
 unset MAKEFLAGS GNUMAKEFLAGS MFLAGS MAKEOVERRIDES MAKEFILES
 export LINT_FLAGS=--allow-serial-runners RUN=.
-# Only pushes with Go changes need a slot. Make the wrapper the hook process
-# so cancellation reaches the entire group, including the active Make recipe.
+# Only pushes with Go changes need a slot: one of this Mac's heavy slots, or
+# the push gate's where there are none. with-heavy-slot turns the push gate off
+# when it holds one. Make the wrappers the hook process so cancellation reaches
+# the entire group, including the active Make recipe.
 runner=(python3)
 for base in "${bases[@]}"; do
   if ! git diff --quiet --no-renames "$base" "$head" -- '*.go'; then
-    runner=(scripts/with-push-gate-slot -- python3)
+    runner=(scripts/with-heavy-slot 60 -- scripts/with-push-gate-slot -- python3)
     break
   fi
 done

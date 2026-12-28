@@ -17,6 +17,7 @@ import (
 type probeRuntime struct {
 	runtime.Provider
 	running map[string]bool
+	exited  map[string]bool // the agent has ended and the shell of its pane lives on
 	names   []string
 	listErr error
 	dead    map[string]bool
@@ -33,7 +34,13 @@ func (p *probeRuntime) IsRunning(name string) bool {
 	return p.running[name]
 }
 
-func (p *probeRuntime) ProcessAlive(name string, _ []string) bool { return p.running[name] }
+func (p *probeRuntime) ProcessAlive(name string, _ []string) bool {
+	return p.running[name] && !p.exited[name]
+}
+
+func (p *probeRuntime) ObserveLiveness(name string, names []string) runtime.Liveness {
+	return runtime.Liveness{Running: p.IsRunning(name), Alive: p.ProcessAlive(name, names)}
+}
 
 func (p *probeRuntime) ListRunning(string) ([]string, error) { return p.names, p.listErr }
 
@@ -53,7 +60,8 @@ func TestDispatchRuntimeProbeBelievesOnlyARuntimeThatAnswers(t *testing.T) {
 	}{
 		"it runs":                          {&probeRuntime{running: map[string]bool{"lane": true}}, true, true},
 		"it is not in the list":            {&probeRuntime{names: []string{"lane-2"}}, false, true},
-		"no server is running":             {&probeRuntime{listErr: absent}, false, true},
+		"no server can be reached":         {&probeRuntime{listErr: absent}, false, false},
+		"its agent has ended":              {&probeRuntime{running: map[string]bool{"lane": true}, exited: map[string]bool{"lane": true}}, false, true},
 		"the list fails":                   {&probeRuntime{listErr: errors.New("timed out")}, false, false},
 		"part of the list is missing":      {&probeRuntime{names: []string{"lane-2"}, listErr: &runtime.PartialListError{Err: errors.New("one backend failed")}}, false, false},
 		"it is listed and not called dead": {&probeRuntime{names: []string{"lane"}}, false, false},
@@ -140,6 +148,24 @@ func TestDispatchStatusTakesTheWordOfARunningSession(t *testing.T) {
 		var out strings.Builder
 		if code := runDispatchStatus(opts, &out, &out); code != 0 || strings.Contains(out.String(), "gc-1") {
 			t.Errorf("state %s: gc dispatch status = %d, %q; want nothing about a ticket a running session holds", state, code, out.String())
+		}
+	}
+}
+
+// The pane of an agent that has ended can live on as a shell.
+func TestDispatchStatusSeesThatAHoldersAgentHasEnded(t *testing.T) {
+	sp := &probeRuntime{running: map[string]bool{"sess-a": true}, exited: map[string]bool{"sess-a": true}}
+	for state, want := range map[string]string{
+		"active":   "holder_gone: gc-1 in progress under sess-a (not live: ",
+		"creating": "holder_starting: gc-1 in progress under sess-a (still starting) after 600 s",
+	} {
+		opts := truthOptions(t, truthConfig(truthLane("worker-a")), truthStore(
+			truthClaimed("gc-1", "rig/worker-a", "sess-a"),
+			makeDispatchSessionBead("sess-a", "rig/worker-a", state, map[string]string{"current_claim_bead_id": "gc-1"}),
+		))
+		opts.SessionRunning = newDispatchRuntimeProbe(probeOf(sp), time.Minute).running
+		if got := truthStatus(t, opts); len(got) != 1 || !strings.HasPrefix(got[0], want) {
+			t.Errorf("state %s: status lines = %q, want one %q", state, got, want)
 		}
 	}
 }
