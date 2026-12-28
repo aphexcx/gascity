@@ -1402,6 +1402,69 @@ func (w *stoppedWorker) stop(t *testing.T, id, session string) {
 	}
 }
 
+// TestDispatchStatusNamesTheRetryOfARefusedWorker: the worker sleeps through the
+// rest of the fourth wait and is started again after it. gc dispatch status names
+// that retry for its ticket, and neither it nor the health file sends anybody to
+// take the ticket away from the worker.
+func TestDispatchStatusNamesTheRetryOfARefusedWorker(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newStoppedWorker(t, "")
+		w.set(t, w.ticket, map[string]string{dispatchAtMetadataKey: time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)}) // long overdue
+		until := w.refuse(t)
+		w.tick(t, 65*time.Second)
+		w.wantKept(t, "65 seconds into the wait")
+		if row, _ := w.look(t); row.Metadata["state"] != "asleep" {
+			t.Fatalf("the worker is %q, want it asleep", row.Metadata["state"])
+		}
+		status := func(now time.Time) (string, dispatchHealthItem) {
+			opts := truthOptions(t, w.cr.cfg, w.store)
+			opts.Now = now
+			health, _, err := buildDispatchHealth(opts)
+			if err != nil || len(health.Items) != 1 {
+				t.Fatalf("health items = %+v, %v, want the ticket's", health.Items, err)
+			}
+			return strings.Join(truthStatus(t, opts), "\n"), health.Items[0]
+		}
+
+		started := fmt.Sprintf("in progress: %s under %s (asleep); start failed 4 times: ", w.ticket, w.id)
+		for _, tc := range []struct {
+			when, want string
+			now        time.Time
+		}{
+			{"in the wait", "; next try " + until.UTC().Format(time.RFC3339), time.Now()},
+			{"after the wait, before the pass that starts it", "changed definition with /hooks", until.Add(5 * time.Second)},
+		} {
+			lines, item := status(tc.now)
+			if !strings.HasPrefix(lines, started) || !strings.HasSuffix(lines, tc.want) {
+				t.Fatalf("%s gc dispatch status says %q, want %q ... %q", tc.when, lines, started, tc.want)
+			}
+			if item.Reason != string(dispatchReasonStartFailed) || item.Action != "inspect start error" || item.SessionID != w.id {
+				t.Fatalf("%s the health item is %+v, want the failed start of %s and no advice to reassign", tc.when, item, w.id)
+			}
+		}
+
+		// A sling of the ticket to its own pool waits for that start.
+		_, ticket := w.look(t)
+		due := dispatchExplanation{Reason: dispatchReasonStartFailed}
+		if deadline := until.Add(time.Minute); shouldReturnImmediatelyAfterRoute(due, ticket, deadline) {
+			t.Fatal("in the wait: the sling gives up before the worker's next start")
+		}
+		if !shouldReturnImmediatelyAfterRoute(due, ticket, until.Add(-time.Second)) {
+			t.Fatal("in the wait: the sling waits for a start that comes after its own bound")
+		}
+		<-time.After(time.Until(until) + time.Second)
+		if shouldReturnImmediatelyAfterRoute(due, ticket, time.Now().Add(time.Minute)) {
+			t.Fatal("after the wait: the sling gives up when the worker's next start is due")
+		}
+
+		// A worker that no start waits for is gone, as ever.
+		w.set(t, w.id, map[string]string{"state_reason": ""})
+		if lines, item := status(time.Now()); !strings.HasPrefix(lines, "holder_gone: "+w.ticket) || item.Action != "reopen or reassign" {
+			t.Fatalf("without the refusal's mark: status %q, health item %+v, want holder_gone", lines, item)
+		}
+	})
+}
+
 // TestRefusedFirstStartAfterAResetIsTriedAgain: a reset leaves a new id that no
 // conversation has yet. That is nothing to keep, so a refused start is the
 // failed start it always was, and the reset wakes the session once more.
