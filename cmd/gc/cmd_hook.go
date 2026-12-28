@@ -550,7 +550,7 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 			// the fence is off (federation.MayClaim).
 			FederationIdentity: strings.TrimSpace(cfg.Federation.Identity),
 		}
-		return claimHookWork(cityPath, workQuery, workDir, queryEnv, stores, legs, claimOpts, search.ask, emitQueryFailure, stdout, stderr)
+		return claimHookWork(cityPath, workQuery, workDir, queryEnv, stores, legs, claimOpts, search, emitQueryFailure, stdout, stderr)
 	}
 	// The discovery door is fenced too: a draining seat must not be handed its
 	// preassigned continuation sibling by the packs' post-close `gc hook`.
@@ -712,7 +712,7 @@ func hookClaimSessionEligibility(info session.Info, instanceToken string) (hookC
 }
 
 // claimHookWork claims routed work for gc hook --claim from the federated store
-// set, binding the real claim ops. run is the invocation's hookStoreSearch. See
+// set, binding the real claim ops and the invocation's search. See
 // claimHookWorkWithRunner for the federation and lost-claim-race semantics.
 //
 // The claim ops carry the CLASS axis (claim_class_route.go): every store in the
@@ -720,7 +720,7 @@ func hookClaimSessionEligibility(info session.Info, instanceToken string) (hookC
 // one, so the binding is reached through the ops rather than through a leg. On a
 // city that relocates nothing the route is nil and the ops value is the one this
 // function has always passed.
-func claimHookWork(cityPath, workQuery, workDir string, queryEnv []string, stores, legs []hookStore, claimOpts hookClaimOptions, run hookStoreRunner, emitFailure func(command string, err error), stdout, stderr io.Writer) int {
+func claimHookWork(cityPath, workQuery, workDir string, queryEnv []string, stores, legs []hookStore, claimOpts hookClaimOptions, search *hookStoreSearch, emitFailure func(command string, err error), stdout, stderr io.Writer) int {
 	// The city relocates a class and its front door could not be projected.
 	// Claiming through the work store anyway would write ownership into a
 	// ledger that does not hold the bead, which is the wrong-answer lane this
@@ -737,23 +737,25 @@ func claimHookWork(cityPath, workQuery, workDir string, queryEnv []string, store
 	// read to the primary: the query runs on stores, but the cross-city adoption
 	// re-check must be able to reach every leg that can hold a bead.
 	ops.WorkLegs = legs
-	return claimHookWorkWithRunner(workQuery, workDir, queryEnv, stores, claimOpts, ops, run, emitFailure, stdout, stderr)
+	ops.Search = search
+	return claimHookWorkWithRunner(workQuery, workDir, queryEnv, stores, claimOpts, ops, search.ask, emitFailure, stdout, stderr)
 }
 
 // claimHookWorkWithRunner is claimHookWork with the work-query runner and claim
 // ops injected for tests. It selects the best-ranked store reporting ready work
 // (see bestStoreWithWork) and attempts the claim against that store's captured
-// rows, against that store's dir/env. The store is not asked a second time: the
-// claim's write is a compare-and-set on the ticket's assignee and status, so it
-// refuses a row that was taken or closed since the store answered. It does not
-// look at a route, a hold label or a blocker set in that time.
+// rows, against that store's dir/env. The store is not searched a second time for
+// that. The one ticket is looked at right before the write instead
+// (installCrossCityWriteFence), because the row can be as old as the other
+// stores' queries.
 //
 // When every claimable row of a selected store is lost to another claimant
 // before the mutation, the single-store claim drains without work. That would
-// strand routed work waiting in a LATER federated store behind the lost race, so
-// this loop drops the exhausted store and reselects across the remaining stores.
-// In production run is a hookStoreSearch, which answers the reselection from the
-// first search. It writes the shared drain exactly once, after every store
+// strand the store's next ticket, which the answer need not have held, and routed
+// work waiting in a LATER federated store. So this loop first has that one store
+// asked once more, then drops it and reselects across the remaining stores. In
+// production run is ops.Search, which answers the reselection from the first
+// search. It writes the shared drain exactly once, after every store
 // has been exhausted; the drain reason is claims_errored when any exhausted
 // store's eligible claims errored rather than merely lost the race, else no_work.
 // A claim the store failed (claimUnresolved) ends in exit 1 and no drain instead.
@@ -831,6 +833,9 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 		claimUnresolved = claimUnresolved || res.claimUnresolved
 		workspaceBound = workspaceBound || res.workspaceBound
 		rootErrored = rootErrored || res.rootErrored
+		if res.claimLost && ops.Search.askAgain(selected) {
+			continue
+		}
 		// This store reported ready work but the claim acquired nothing — every
 		// claimable row was lost to another claimant, none matched this session, or
 		// every claimable row's claim mutation errored and was skipped. Drop it and

@@ -408,6 +408,45 @@ func TestBdStoreGet(t *testing.T) {
 	}
 }
 
+// Only an edge that proves by itself that the bead waits counts as a blocker, and
+// Get goes on saying nothing about it.
+func TestBdStoreGetWithBlockers(t *testing.T) {
+	for _, tc := range []struct {
+		name, edges string
+		want        bool
+	}{
+		{name: "no edge", edges: ``},
+		{name: "open blocker", edges: `{"id":"bd-2","status":"open","dependency_type":"blocks"}`, want: true},
+		{name: "blocker in progress behind a closed one", edges: `{"id":"bd-2","status":"closed","dependency_type":"blocks"},{"id":"bd-3","status":"in_progress","dependency_type":"blocks"}`, want: true},
+		{name: "closed blocker", edges: `{"id":"bd-2","status":"closed","dependency_type":"blocks"}`},
+		{name: "pinned blocker", edges: `{"id":"bd-2","status":"pinned","dependency_type":"blocks"}`},
+		{name: "open target of a waits-for edge", edges: `{"id":"bd-2","status":"open","dependency_type":"waits-for"}`},
+		{name: "open parent", edges: `{"id":"bd-2","status":"open","dependency_type":"parent-child"}`},
+		{name: "blocker without a status", edges: `{"id":"bd-2","dependency_type":"blocks"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			s := beads.NewBdStore("/city", func(_, _ string, _ ...string) ([]byte, error) {
+				calls++
+				return []byte(`[{"id":"bd-1","status":"open","dependencies":[` + tc.edges + `]}]`), nil
+			})
+			b, err := s.GetWithBlockers("bd-1")
+			if err != nil || calls != 1 {
+				t.Fatalf("GetWithBlockers = %v after %d bd calls, want one call and no error", err, calls)
+			}
+			if got := b.IsBlocked != nil && *b.IsBlocked; got != tc.want {
+				t.Errorf("blocked = %v, want %v", got, tc.want)
+			}
+			if !tc.want && b.IsBlocked != nil {
+				t.Errorf("IsBlocked = false, want nil: the call cannot prove that nothing blocks the bead")
+			}
+			if b, err := s.Get("bd-1"); err != nil || b.IsBlocked != nil {
+				t.Errorf("Get = %v, %v, want no word on blockers", b.IsBlocked, err)
+			}
+		})
+	}
+}
+
 func TestBdStoreGetFallsBackToEphemeralForWisps(t *testing.T) {
 	// bd show does not query the wisps table, so Get for a wisp ID returns
 	// ErrNotFound from bd show. Get must fall back to bd query with

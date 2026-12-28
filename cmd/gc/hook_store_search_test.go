@@ -36,32 +36,52 @@ type slowBDCity struct {
 	logs      string
 	runs      atomic.Int64
 	sessionID string
+	// failing holds, by store dir, how many of the next searches fail.
+	failing map[string]*atomic.Int64
 }
 
 // slowBDScript answers for the store at GC_STORE_ROOT out of the files in its
-// stand-in folder: in-progress.json for the resume tier, routed.json for the
-// routed tier, and taken and closed for the tickets another worker holds, or that
-// nobody holds any more, by the time of the claim.
+// stand-in folder, which hold one ticket each:
+//
+//   - in-progress.json: the resume tier
+//   - ready.json: the tier of open tickets already assigned to the worker
+//   - routed.json: the routed tier
+//   - in-progress-again.json, ready-again.json, routed-again.json: the same tiers
+//     from the second read on
+//   - taken, closed: the tickets another worker takes or closes right before the
+//     claim's write
+//   - show-ID.json: what became of a ticket after its store answered
+//   - show-fails: the store does not answer for one ticket
+//
+// A show prints the ticket as its tier has it, and after a claim as the claim
+// left it.
 const slowBDScript = `#!/bin/sh
 printf '%s %s\n' "$GC_STORE_ROOT" "$*" >> "$GC_TEST_BD_LOG"
+here="$GC_STORE_ROOT/stand-in"
+after() { printf '"status":"%s","assignee":"%s"' "$2" "$3" > "$here/after-$1"; }
+tier() {
+  if [ -e "$here/$1-was-read" ] && [ -e "$here/$1-again.json" ]; then cat "$here/$1-again.json"; exit 0; fi
+  touch "$here/$1-was-read"
+  cat "$here/$1.json" 2>/dev/null || printf '[]'
+}
 case "$*" in
   "update "*" --claim --json")
-    if grep -qx "$2" "$GC_STORE_ROOT/stand-in/taken" 2>/dev/null; then
-      echo "issue already claimed by worker-2" >&2; exit 1
+    if grep -qsx "$2" "$here/taken"; then
+      after "$2" in_progress worker-2; echo "issue already claimed by worker-2" >&2; exit 1
     fi
-    if grep -qx "$2" "$GC_STORE_ROOT/stand-in/closed" 2>/dev/null; then
-      echo "issue not claimable: status closed" >&2; exit 1
+    if grep -qsx "$2" "$here/closed"; then
+      after "$2" closed ""; echo "issue not claimable: status closed" >&2; exit 1
     fi
+    after "$2" in_progress "$BEADS_ACTOR"
     printf '[{"id":"%s","status":"in_progress","assignee":"%s","metadata":{"gc.routed_to":"worker"}}]' "$2" "$BEADS_ACTOR" ;;
   "show --json "*)
-    owner="$BEADS_ACTOR"; status=in_progress
-    if grep -qx "$3" "$GC_STORE_ROOT/stand-in/taken" 2>/dev/null; then owner=worker-2; fi
-    if grep -qx "$3" "$GC_STORE_ROOT/stand-in/closed" 2>/dev/null; then owner=; status=closed; fi
-    printf '[{"id":"%s","status":"%s","assignee":"%s","metadata":{"gc.routed_to":"worker"}}]' "$3" "$status" "$owner" ;;
-  *"--status in_progress --assignee=$GC_SESSION_ID "*)
-    cat "$GC_STORE_ROOT/stand-in/in-progress.json" 2>/dev/null || printf '[]' ;;
-  *"--metadata-field gc.routed_to=worker"* | *"--metadata-field gc.routed_to=rig1/worker"*)
-    cat "$GC_STORE_ROOT/stand-in/routed.json" 2>/dev/null || printf '[]' ;;
+    if [ -e "$here/show-fails" ]; then echo "the store is broken" >&2; exit 1; fi
+    row=$(cat "$here/show-$3.json" 2>/dev/null || grep -hs "\"$3\"" "$here"/routed*.json "$here"/ready*.json "$here"/in-progress*.json | head -n 1)
+    if [ -e "$here/after-$3" ]; then row=$(printf '%s' "$row" | sed "s/\"status\":\"open\"/$(cat "$here/after-$3")/"); fi
+    printf '%s' "$row" ;;
+  *"--status in_progress --assignee=$GC_SESSION_ID "*) tier in-progress ;;
+  "ready "*"--assignee=$GC_SESSION_ID "*) tier ready ;;
+  *"--metadata-field gc.routed_to=worker"* | *"--metadata-field gc.routed_to=rig1/worker"*) tier routed ;;
   *) printf '[]' ;;
 esac
 `
@@ -71,7 +91,7 @@ func newSlowBDCity(t *testing.T) *slowBDCity {
 	clearGCEnv(t)
 	clearInheritedCityRoutingEnv(t)
 	disableManagedDoltRecoveryForTest(t)
-	c := &slowBDCity{dir: t.TempDir(), logs: t.TempDir()}
+	c := &slowBDCity{dir: t.TempDir(), logs: t.TempDir(), failing: map[string]*atomic.Int64{}}
 	toml := `[workspace]
 name = "test-city"
 
@@ -140,6 +160,9 @@ max_active_sessions = 3
 		env = append(removeEnvKey(append([]string(nil), env...), "GC_TEST_BD_LOG"), "GC_TEST_BD_LOG="+log)
 		out, err := query(city, command, dir, env)
 		<-time.After(time.Duration(len(readBDLog(t, log))) * slowBDProgram)
+		if left := c.failing[dir]; left != nil && left.Add(-1) >= 0 {
+			return "", errTestStoreTimeout
+		}
 		return out, err
 	}
 	hookClaimCommandRunnerWithEnvContext = func(ctx context.Context, env map[string]string) beads.CommandRunner {
@@ -179,6 +202,12 @@ func (c *slowBDCity) put(t *testing.T, store, file, body string) {
 	if err := os.WriteFile(filepath.Join(store, "stand-in", file), []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// failNext makes the next searches of store fail.
+func (c *slowBDCity) failNext(store string, searches int64) {
+	c.failing[store] = &atomic.Int64{}
+	c.failing[store].Store(searches)
 }
 
 // slowBDRun is one gc hook call on the slow city.
@@ -253,9 +282,9 @@ func TestHookClaimAcrossEightStoresTakesSeconds(t *testing.T) {
 		t.Errorf("the claim took %s, want under 25s", run.took)
 	}
 	// Nine in each of the seven stores without work, seven in the last rig, and
-	// four for the claim itself.
-	if len(run.programs) > 74 {
-		t.Errorf("the claim started %d bd programs, want at most 74", len(run.programs))
+	// five for the claim itself.
+	if len(run.programs) > 75 {
+		t.Errorf("the claim started %d bd programs, want at most 75", len(run.programs))
 	}
 }
 
@@ -311,25 +340,198 @@ func TestHookClaimResumeStartsNothingInTheRigStores(t *testing.T) {
 }
 
 // The best ticket went to another worker after its store answered. The claim's
-// write refuses it, and the next store comes from the answers already there.
-func TestHookClaimLostAtTheWriteTakesTheNextStoreWithoutAsking(t *testing.T) {
+// write refuses it, and only that one store is asked again. Then the choice is
+// made anew, with the answers the other stores have already given.
+func TestHookClaimLostAtTheWriteAsksThatOneStoreAgain(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// again is what the store of the lost ticket answers the second time.
+		again, taken, want string
+	}{
+		{name: "nothing is left there", again: "[]", taken: "rb-1\n", want: "rf-1"},
+		{name: "its next ticket is the most urgent", again: routedTicket("rb-2", 1), taken: "rb-1\n", want: "rb-2"},
+		{name: "its next ticket is less urgent than another store's", again: routedTicket("rb-2", 3), taken: "rb-1\n", want: "rf-1"},
+		{name: "its next ticket is lost too", again: routedTicket("rb-2", 1), taken: "rb-1\nrb-2\n", want: "rf-1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newSlowBDCity(t)
+			c.put(t, c.rigs[1], "routed.json", routedTicket("rb-1", 0))
+			c.put(t, c.rigs[1], "routed-again.json", tc.again)
+			c.put(t, c.rigs[1], "taken", tc.taken)
+			c.put(t, c.rigs[5], "routed.json", routedTicket("rf-1", 2))
+
+			run := c.hook(t, hookCommandOptions{Claim: true, JSON: true})
+
+			if got := run.claimed(t); got.BeadID != tc.want || got.Reason != "claimed" {
+				t.Fatalf("claim = %+v, want %s claimed; stderr=%s", got, tc.want, run.stderr)
+			}
+			if n := run.count(c.rigs[1], "update rb-1 --claim"); n != 1 {
+				t.Fatalf("the taken ticket was tried %d times, want once: this test must lose it at the write", n)
+			}
+			for _, store := range append([]string{c.dir}, c.rigs...) {
+				want := 1
+				if store == c.rigs[1] {
+					want = 2
+				}
+				if n := run.count(store, routedRead); n != want {
+					t.Errorf("%s was searched %d times, want %d", store, n, want)
+				}
+			}
+		})
+	}
+}
+
+// Two workers of one pool start together and both see the same first ticket,
+// because a query can answer with a single one. The loser takes the second.
+func TestHookClaimLoserTakesTheNextTicketOfItsOwnStore(t *testing.T) {
 	c := newSlowBDCity(t)
-	c.put(t, c.rigs[1], "routed.json", routedTicket("rb-1", 0))
-	c.put(t, c.rigs[1], "taken", "rb-1\n")
-	c.put(t, c.rigs[5], "routed.json", routedTicket("rf-1", 2))
+	c.put(t, c.dir, "routed.json", routedTicket("tc-1", 1))
+	c.put(t, c.dir, "routed-again.json", routedTicket("tc-2", 1))
+	c.put(t, c.dir, "taken", "tc-1\n")
+
+	run := c.hook(t, hookCommandOptions{Claim: true, JSON: true, DrainAck: true})
+
+	if got := run.claimed(t); got.BeadID != "tc-2" || got.Reason != "claimed" {
+		t.Fatalf("claim = %+v, want tc-2 claimed; stderr=%s", got, run.stderr)
+	}
+	for _, rig := range c.rigs {
+		if n := run.count(rig, routedRead); n != 1 {
+			t.Errorf("%s was searched %d times, want once: only the loser's store is asked again", rig, n)
+		}
+	}
+}
+
+// A ticket can change between its store's answer and the claim, which may be a
+// whole search later. The claim looks at it once more and writes nothing on a
+// ticket that is no longer this worker's to take.
+func TestHookClaimLooksAtTheTicketRightBeforeTheWrite(t *testing.T) {
+	const routedHere = `"metadata":{"gc.routed_to":"worker"}`
+	for _, tc := range []struct{ name, now string }{
+		{"on hold", `"status":"open","labels":["hold:external"],` + routedHere},
+		{"routed to another agent", `"status":"open","metadata":{"gc.routed_to":"reviewer"}`},
+		{"no longer routed", `"status":"open"`},
+		{"blocked", `"status":"open","dependencies":[{"id":"tc-0","status":"in_progress","dependency_type":"blocks"}],` + routedHere},
+		{"deferred", `"status":"open","defer_until":"2999-01-01T00:00:00Z",` + routedHere},
+		{"closed", `"status":"closed",` + routedHere},
+		{"taken", `"status":"in_progress","assignee":"worker-2",` + routedHere},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newSlowBDCity(t)
+			c.put(t, c.dir, "routed.json", routedTicket("tc-1", 1))
+			c.put(t, c.dir, "routed-again.json", "[]")
+			c.put(t, c.dir, "show-tc-1.json", `[{"id":"tc-1",`+tc.now+`}]`)
+
+			run := c.hook(t, hookCommandOptions{Claim: true, JSON: true})
+
+			if got := run.claimed(t); got.Action != "drain" || got.Reason != "no_work" {
+				t.Fatalf("claim = %+v, want a no_work drain; stderr=%s", got, run.stderr)
+			}
+			if n := run.count(c.dir, "update tc-1"); n != 0 {
+				t.Errorf("the ticket was written %d times, want never:\n%s", n, strings.Join(run.programs, "\n"))
+			}
+			if n := run.count(c.dir, "show --json tc-1"); n != 1 {
+				t.Errorf("the ticket was looked at %d times, want once", n)
+			}
+		})
+	}
+}
+
+// A blocker that does not hold the ticket back must not stop its claim: the look
+// is never stricter than the query that served the ticket.
+func TestHookClaimLookLetsAServedTicketPass(t *testing.T) {
+	c := newSlowBDCity(t)
+	c.put(t, c.dir, "routed.json", routedTicket("tc-1", 1))
+	c.put(t, c.dir, "show-tc-1.json", `[{"id":"tc-1","status":"open","labels":["needs-mayor"],"dependencies":[`+
+		`{"id":"tc-2","status":"closed","dependency_type":"blocks"},{"id":"tc-3","status":"pinned","dependency_type":"blocks"},`+
+		`{"id":"tc-4","status":"open","dependency_type":"waits-for"},{"id":"tc-5","status":"open","dependency_type":"parent-child"}],`+
+		`"metadata":{"gc.routed_to":"worker"}}]`)
 
 	run := c.hook(t, hookCommandOptions{Claim: true, JSON: true})
 
-	if got := run.claimed(t); got.BeadID != "rf-1" || got.Reason != "claimed" {
-		t.Fatalf("claim = %+v, want rf-1 claimed; stderr=%s", got, run.stderr)
+	if got := run.claimed(t); got.BeadID != "tc-1" || got.Reason != "claimed" {
+		t.Fatalf("claim = %+v, want tc-1 claimed; stderr=%s", got, run.stderr)
 	}
-	if n := run.count(c.rigs[1], "update rb-1 --claim"); n != 1 {
-		t.Fatalf("the taken ticket was tried %d times, want once: this test must lose it at the write", n)
+}
+
+// When the store does not say what became of the ticket, nothing is written and
+// the worker is not told that there is no work.
+func TestHookClaimWithoutALookWritesNothingAndDoesNotDrain(t *testing.T) {
+	c := newSlowBDCity(t)
+	c.put(t, c.dir, "routed.json", routedTicket("tc-1", 1))
+	c.put(t, c.dir, "show-fails", "")
+
+	run := c.hook(t, hookCommandOptions{Claim: true, JSON: true, DrainAck: true})
+
+	if run.code != 1 || run.stdout != "" {
+		t.Fatalf("gc hook = %d %q, want exit 1 and no result; stderr=%s", run.code, run.stdout, run.stderr)
 	}
-	for _, store := range append([]string{c.dir}, c.rigs...) {
-		if n := run.count(store, routedRead); n != 1 {
-			t.Errorf("%s was searched %d times, want once", store, n)
-		}
+	if n := run.count(c.dir, "update tc-1"); n != 0 {
+		t.Errorf("the ticket was written %d times, want never", n)
+	}
+}
+
+// A worker's own ticket in a rig store changed while the other stores answered.
+// It is not served again, and that store's next ticket is.
+func TestHookClaimDoesNotResumeATicketThatChangedMeanwhile(t *testing.T) {
+	for _, tc := range []struct{ name, now string }{
+		{"on hold", `"status":"in_progress","assignee":"ME","labels":["hold:mayor"]`},
+		{"blocked by a ticket", `"status":"in_progress","assignee":"ME","dependencies":[{"id":"rc-0","status":"open","dependency_type":"blocks"}]`},
+		{"status blocked", `"status":"blocked","assignee":"ME"`},
+		{"status deferred", `"status":"deferred","assignee":"ME"`},
+		{"given back", `"status":"open","assignee":"ME"`},
+		{"closed", `"status":"closed","assignee":"ME"`},
+		{"another worker's", `"status":"in_progress","assignee":"worker-2"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newSlowBDCity(t)
+			c.put(t, c.rigs[2], "in-progress.json", fmt.Sprintf(`[{"id":"rc-1","status":"in_progress","assignee":%q}]`, c.sessionID))
+			c.put(t, c.rigs[2], "in-progress-again.json", "[]")
+			c.put(t, c.rigs[2], "show-rc-1.json", `[{"id":"rc-1",`+strings.ReplaceAll(tc.now, "ME", c.sessionID)+`}]`)
+			c.put(t, c.rigs[2], "routed.json", routedTicket("rc-2", 1))
+
+			run := c.hook(t, hookCommandOptions{Claim: true, JSON: true})
+
+			if got := run.claimed(t); got.BeadID != "rc-2" || got.Reason != "claimed" {
+				t.Fatalf("claim = %+v, want rc-2 claimed; stderr=%s", got, run.stderr)
+			}
+		})
+	}
+}
+
+// An open ticket that is already assigned to the worker goes the same way as a
+// fresh one: a look before the write, and its store once more when it is lost.
+func TestHookClaimOfAnAssignedOpenTicket(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// show is what became of the ticket, empty when nothing did.
+		show, taken string
+		want        hookClaimJSONResult
+		writes      int
+	}{
+		{name: "unchanged", want: hookClaimJSONResult{BeadID: "tc-1", Reason: "ready_assignment"}, writes: 1},
+		{name: "on hold", show: `[{"id":"tc-1","assignee":"ME","status":"open","labels":["hold:mayor"]}]`, want: hookClaimJSONResult{BeadID: "tc-2", Reason: "claimed"}},
+		{name: "another worker's", show: `[{"id":"tc-1","assignee":"worker-2","status":"open"}]`, want: hookClaimJSONResult{BeadID: "tc-2", Reason: "claimed"}},
+		{name: "lost at the write", taken: "tc-1\n", want: hookClaimJSONResult{BeadID: "tc-2", Reason: "claimed"}, writes: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newSlowBDCity(t)
+			c.put(t, c.dir, "ready.json", fmt.Sprintf(`[{"id":"tc-1","assignee":%q,"status":"open"}]`, c.sessionID))
+			c.put(t, c.dir, "ready-again.json", "[]")
+			c.put(t, c.dir, "routed.json", routedTicket("tc-2", 1))
+			c.put(t, c.dir, "taken", tc.taken)
+			if tc.show != "" {
+				c.put(t, c.dir, "show-tc-1.json", strings.ReplaceAll(tc.show, "ME", c.sessionID))
+			}
+
+			run := c.hook(t, hookCommandOptions{Claim: true, JSON: true})
+
+			if got := run.claimed(t); got.BeadID != tc.want.BeadID || got.Reason != tc.want.Reason {
+				t.Fatalf("claim = %+v, want %s %s; stderr=%s", got, tc.want.BeadID, tc.want.Reason, run.stderr)
+			}
+			if n := run.count(c.dir, "update tc-1 --claim"); n != tc.writes {
+				t.Errorf("tc-1 was written %d times, want %d", n, tc.writes)
+			}
+		})
 	}
 }
 
@@ -338,6 +540,7 @@ func TestHookClaimLostAtTheWriteTakesTheNextStoreWithoutAsking(t *testing.T) {
 func TestHookClaimOfATicketClosedMeanwhileDrains(t *testing.T) {
 	c := newSlowBDCity(t)
 	c.put(t, c.rigs[1], "routed.json", routedTicket("rb-1", 0))
+	c.put(t, c.rigs[1], "routed-again.json", "[]")
 	c.put(t, c.rigs[1], "closed", "rb-1\n")
 
 	run := c.hook(t, hookCommandOptions{Claim: true, JSON: true})
@@ -385,7 +588,8 @@ func TestHookSearchOfARigWorkerAsksItsRigStoreOnce(t *testing.T) {
 func TestHookClaimOfARigWorkerTriesALostTicketOnce(t *testing.T) {
 	c := newSlowBDCity(t)
 	c.asRigWorker(t)
-	c.put(t, c.rigs[0], "routed.json", strings.ReplaceAll(routedTicket("ra-1", 1), "worker", "rig1/worker"))
+	c.put(t, c.rigs[0], "routed.json", rigTicket("ra-1", 1))
+	c.put(t, c.rigs[0], "routed-again.json", "[]")
 	c.put(t, c.rigs[0], "taken", "ra-1\n")
 
 	run := c.hook(t, hookCommandOptions{Claim: true, JSON: true})
@@ -395,6 +599,52 @@ func TestHookClaimOfARigWorkerTriesALostTicketOnce(t *testing.T) {
 	}
 	if n := run.count(c.rigs[0], "update ra-1 --claim"); n != 1 {
 		t.Errorf("the taken ticket was tried %d times, want once:\n%s", n, strings.Join(run.programs, "\n"))
+	}
+}
+
+// rigTicket is a ticket routed to rig1's worker.
+func rigTicket(id string, priority int) string {
+	return strings.ReplaceAll(routedTicket(id, priority), "worker", "rig1/worker")
+}
+
+// The worker's own store fails once, as a time-out under load does. Its own
+// ticket waits there, so no other store's ticket may be taken before the own
+// store was asked again.
+func TestHookAsksItsOwnFailedStoreAgainBeforeAnotherStoresTicket(t *testing.T) {
+	for _, claim := range []bool{true, false} {
+		t.Run(fmt.Sprintf("claim=%v", claim), func(t *testing.T) {
+			c := newSlowBDCity(t)
+			c.asRigWorker(t)
+			c.put(t, c.rigs[0], "in-progress.json", fmt.Sprintf(`[{"id":"ra-1","status":"in_progress","assignee":%q,"metadata":{"gc.routed_to":"rig1/worker"}}]`, c.sessionID))
+			c.put(t, c.dir, "routed.json", rigTicket("tc-1", 0))
+			c.failNext(c.rigs[0], 1)
+
+			run := c.hook(t, hookCommandOptions{Claim: claim, JSON: claim})
+
+			if !strings.Contains(run.stdout, "ra-1") || strings.Contains(run.stdout, "tc-1") {
+				t.Fatalf("gc hook = %d %q, want the own ticket ra-1; stderr=%s", run.code, run.stdout, run.stderr)
+			}
+			if n := run.count(c.dir, ""); n != 0 {
+				t.Errorf("the city store was asked %d times, want never: the own store answered at the second try", n)
+			}
+		})
+	}
+}
+
+// One retry, then another store's ticket is taken as before.
+func TestHookTakesAnotherStoresTicketWhenItsOwnStoreFailsTwice(t *testing.T) {
+	c := newSlowBDCity(t)
+	c.asRigWorker(t)
+	c.put(t, c.dir, "routed.json", rigTicket("tc-1", 0))
+	c.failNext(c.rigs[0], 2)
+
+	run := c.hook(t, hookCommandOptions{Claim: true, JSON: true})
+
+	if got := run.claimed(t); got.BeadID != "tc-1" || got.Reason != "claimed" {
+		t.Fatalf("claim = %+v, want tc-1 claimed; stderr=%s", got, run.stderr)
+	}
+	if n := run.count(c.rigs[0], "gc.routed_to=rig1/worker"); n != 2 {
+		t.Errorf("the own store was asked %d times, want twice", n)
 	}
 }
 
@@ -422,14 +672,25 @@ func (s *scriptedStores) run(_, dir string, _ []string) (string, error) {
 	return answer.out, answer.err
 }
 
+// withoutHookRetryPause takes the pause before a failed store is asked again out
+// of a test that runs on the real clock.
+func withoutHookRetryPause(t *testing.T) {
+	t.Helper()
+	pause := hookClaimQueryRetryInterval
+	hookClaimQueryRetryInterval = 0
+	t.Cleanup(func() { hookClaimQueryRetryInterval = pause })
+}
+
 func TestHookStoreSearchKeepsAnswersAndAsksAFailedStoreAgain(t *testing.T) {
+	withoutHookRetryPause(t)
 	stores := []hookStore{{dir: "own"}, {dir: "riga"}, {dir: "rigb"}}
-	failsOnce := func(then string) []hookRunnerAnswer {
-		return []hookRunnerAnswer{{err: errTestStoreTimeout}, {out: then}}
-	}
+	fails := hookRunnerAnswer{err: errTestStoreTimeout}
+	empty := hookRunnerAnswer{out: "[]"}
 	for _, tc := range []struct {
 		name    string
 		answers map[string][]hookRunnerAnswer
+		// firstFails: the first walk ends with the own store's error.
+		firstFails bool
 		// walks holds, after each walk, how often every store has been asked.
 		walks []map[string]int
 	}{
@@ -439,13 +700,19 @@ func TestHookStoreSearchKeepsAnswersAndAsksAFailedStoreAgain(t *testing.T) {
 		},
 		{
 			name:    "a rig store failed",
-			answers: map[string][]hookRunnerAnswer{"rigb": failsOnce("[]")},
+			answers: map[string][]hookRunnerAnswer{"rigb": {fails, empty}},
 			walks:   []map[string]int{{"own": 1, "riga": 1, "rigb": 1}, {"own": 1, "riga": 1, "rigb": 2}, {"own": 1, "riga": 1, "rigb": 2}},
 		},
 		{
-			name:    "the own store failed, so the retry is a new search",
-			answers: map[string][]hookRunnerAnswer{"own": failsOnce("[]")},
-			walks:   []map[string]int{{"own": 1, "riga": 1, "rigb": 1}, {"own": 2, "riga": 2, "rigb": 2}, {"own": 2, "riga": 2, "rigb": 2}},
+			name:    "the own store failed once and got its second try at once",
+			answers: map[string][]hookRunnerAnswer{"own": {fails, empty}},
+			walks:   []map[string]int{{"own": 2, "riga": 1, "rigb": 1}, {"own": 2, "riga": 1, "rigb": 1}},
+		},
+		{
+			name:       "the own store failed twice, so the next walk is a new search",
+			answers:    map[string][]hookRunnerAnswer{"own": {fails, fails, fails, empty}},
+			firstFails: true,
+			walks:      []map[string]int{{"own": 2, "riga": 1, "rigb": 1}, {"own": 3, "riga": 2, "rigb": 2}, {"own": 4, "riga": 3, "rigb": 3}},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -453,14 +720,27 @@ func TestHookStoreSearchKeepsAnswersAndAsksAFailedStoreAgain(t *testing.T) {
 			search := newHookStoreSearch("q", stores, s.run)
 			for i, want := range tc.walks {
 				_, _, err := bestStoreWithWork("q", stores, stores[0], search.ask)
-				if ownFailed := i == 0 && len(tc.answers["own"]) > 0; ownFailed != errors.Is(err, errTestStoreTimeout) {
-					t.Fatalf("walk %d = %v, want the own store's error: %v", i+1, err, ownFailed)
+				if i == 0 && tc.firstFails != errors.Is(err, errTestStoreTimeout) {
+					t.Fatalf("walk %d = %v, want the own store's error: %v", i+1, err, tc.firstFails)
 				}
 				if !reflect.DeepEqual(s.asked, want) {
 					t.Fatalf("after walk %d the stores were asked %v, want %v", i+1, s.asked, want)
 				}
 			}
 		})
+	}
+}
+
+// With one store there is no other store's ticket to take, so its failure goes
+// straight to the caller, whose own retry waits before it asks again.
+func TestHookStoreSearchOfOneStoreHandsOutItsFailure(t *testing.T) {
+	s := &scriptedStores{answers: map[string][]hookRunnerAnswer{"own": {{err: errTestStoreTimeout}}}}
+	search := newHookStoreSearch("q", []hookStore{{dir: "own"}}, s.run)
+	if _, err := search.ask("q", "own", nil); !errors.Is(err, errTestStoreTimeout) {
+		t.Fatalf("ask = %v, want the store's error", err)
+	}
+	if s.asked["own"] != 1 {
+		t.Fatalf("the store was asked %d times, want once", s.asked["own"])
 	}
 }
 
@@ -517,6 +797,7 @@ func TestHookStoreSearchKeepsItsLimit(t *testing.T) {
 // rotation of a tie, first hit on unreadable output, and which error is passed
 // on.
 func TestHookStoreSearchChoosesAsTheOneByOneWalkDoes(t *testing.T) {
+	withoutHookRetryPause(t)
 	rng := rand.New(rand.NewSource(20261228))
 	pick := func(i int) hookRunnerAnswer {
 		id := fmt.Sprintf("s%d-1", i)
