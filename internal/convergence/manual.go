@@ -327,6 +327,7 @@ func (h *Handler) StopHandler(ctx context.Context, beadID, username, _ string) (
 	activeWisp := meta[FieldActiveWisp]
 	lastProcessedWisp := meta[FieldLastProcessedWisp]
 	forceClosedWisp := false
+	recovered := false
 
 	// Step 2: Drain completed iteration — if the active wisp is already closed,
 	// process it through HandleWispClosed before stopping. This prevents
@@ -346,12 +347,13 @@ func (h *Handler) StopHandler(ctx context.Context, beadID, username, _ string) (
 			} else {
 				activeWisp = recoveredWisp.ID
 				wispInfo = recoveredWisp
+				recovered = true
 			}
 		}
 
 		if activeWisp != "" && wispInfo.Status == "closed" {
 			// Drain: process the completed wisp through the normal handler.
-			_, drainErr := h.HandleWispClosed(ctx, beadID, activeWisp)
+			_, drainErr := h.handleWispClosed(ctx, beadID, activeWisp, recovered)
 			if drainErr != nil {
 				return HandlerResult{}, fmt.Errorf("draining completed wisp %q: %w", activeWisp, drainErr)
 			}

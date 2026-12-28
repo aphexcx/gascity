@@ -3017,6 +3017,9 @@ func (s *BdStore) List(query ListQuery) ([]Bead, error) {
 // listByTier runs the query against bd. It is the body List wraps, so the
 // empty-result notice has exactly one place to sit across all three tier modes.
 func (s *BdStore) listByTier(query ListQuery) ([]Bead, error) {
+	if query.StrictReadOnly && !s.supportsStrictReadOnly() {
+		return nil, fmt.Errorf("bd list: %w", ErrStrictReadOnlyUnsupported)
+	}
 	if isIDOnlyExactListQuery(query) {
 		return s.listByIDs(query)
 	}
@@ -3108,9 +3111,9 @@ func (s *BdStore) listByIDs(query ListQuery) ([]Bead, error) {
 		if n == 0 {
 			return nil, fmt.Errorf("bd list --id: %d-byte ID exceeds argument limit", len(ids[0]))
 		}
-		out, err := s.runBDTransientRead("list", "--json", "--all",
+		out, err := s.runBDTransientRead(bdListArgs(query, "list", "--json", "--all",
 			"--include-infra", "--include-gates", "--include-templates",
-			"--limit", "0", "--id", strings.Join(ids[:n], ","))
+			"--limit", "0", "--id", strings.Join(ids[:n], ","))...)
 		if err != nil {
 			// The rows the earlier programs brought back come with the error.
 			return applyListQuery(firstBeadPerID(result), query), fmt.Errorf("bd list --id: %w", err)
@@ -3157,6 +3160,14 @@ func firstBeadPerID(rows []Bead) []Bead {
 		kept = append(kept, b)
 	}
 	return kept
+}
+
+// bdListArgs returns the arguments bd list runs with for query.
+func bdListArgs(query ListQuery, args ...string) []string {
+	if query.StrictReadOnly {
+		return append([]string{"--readonly"}, args...)
+	}
+	return args
 }
 
 func (s *BdStore) listViaBDList(query ListQuery) ([]Bead, error) {
@@ -3206,7 +3217,7 @@ func (s *BdStore) listViaBDList(query ListQuery) ([]Bead, error) {
 		args = append(args, "--skip-labels")
 	}
 
-	out, err := s.runBDTransientRead(args...)
+	out, err := s.runBDTransientRead(bdListArgs(query, args...)...)
 	if err != nil {
 		return nil, fmt.Errorf("bd list: %w", err)
 	}

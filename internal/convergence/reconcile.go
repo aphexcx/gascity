@@ -379,7 +379,10 @@ func (r *Reconciler) reconcileActive(ctx context.Context, beadID string, meta ma
 			}
 		}
 		if activeWispID != "" {
-			if recoveredActiveWisp {
+			// A closed one is written once its replay is through: until then the
+			// loop says that its active wisp is gone, and a replay that was cut
+			// short is again the replay of a recovered wisp.
+			if recoveredActiveWisp && wispInfo.Status != "closed" {
 				if err := r.Handler.Store.SetMetadata(beadID, FieldActiveWisp, activeWispID); err != nil {
 					return ActionRepairedState, fmt.Errorf("setting recovered active wisp %q: %w", activeWispID, err)
 				}
@@ -403,8 +406,16 @@ func (r *Reconciler) reconcileActive(ctx context.Context, beadID string, meta ma
 				}
 
 				// Closed but not processed — replay the wisp_closed event.
-				if _, err := r.Handler.HandleWispClosed(ctx, beadID, activeWispID); err != nil {
+				result, err := r.Handler.handleWispClosed(ctx, beadID, activeWispID, recoveredActiveWisp)
+				if err != nil {
 					return ActionRepairedState, fmt.Errorf("replaying wisp_closed for %q: %w", activeWispID, err)
+				}
+				// A loop that ends keeps the active wisp it had; any other
+				// outcome has written its own.
+				if recoveredActiveWisp && (result.Action == ActionApproved || result.Action == ActionNoConvergence) {
+					if err := r.Handler.Store.SetMetadata(beadID, FieldActiveWisp, activeWispID); err != nil {
+						return ActionRepairedState, fmt.Errorf("setting recovered active wisp %q: %w", activeWispID, err)
+					}
 				}
 				return ActionRepairedState, nil
 

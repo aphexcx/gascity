@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -1216,7 +1217,8 @@ func TestConvergence_BurntWispKeepsItsClosedSteps(t *testing.T) {
 type bdStandIn struct {
 	mu       sync.Mutex
 	rows     []bdStandInRow
-	listings []string // the arguments of each listing, in order
+	calls    []string // the arguments of each command, in order
+	listings []string // those of each listing, without --readonly
 	deleted  []string // the ids deleted, in order
 }
 
@@ -1237,6 +1239,7 @@ func (bd *bdStandIn) add(b beads.Bead) {
 func (bd *bdStandIn) run(_, _ string, args ...string) ([]byte, error) {
 	bd.mu.Lock()
 	defer bd.mu.Unlock()
+	bd.calls = append(bd.calls, strings.Join(args, " "))
 	args = slices.DeleteFunc(slices.Clone(args), func(arg string) bool { return arg == "--readonly" })
 	verb, id := args[0], args[len(args)-1]
 	at := slices.IndexFunc(bd.rows, func(r bdStandInRow) bool { return r.ID == id })
@@ -1301,11 +1304,13 @@ func (bd *bdStandIn) list(args []string) []bdStandInRow {
 // pinned step stays, as does one in a custom status that bd leaves out, with all
 // that lies below them. gc cannot tell either from an open step once it has read
 // it, so the deletion rests on listings without --all. The count of the loop's
-// iterations asks for the closed ones too.
+// iterations takes in the closed ones: the loop's stored number shows it, where
+// the listing does not, because the read of the durations asks for them too.
 func TestConvergence_BurntWispKeepsWhatBdLeavesOut(t *testing.T) {
 	ownConditionHome(t)
 	loop, wisp := dueConvergenceLoop(t, "gc-loop", "3", convergence.GateModeCondition)
 	loop.Metadata[convergence.FieldPendingNextWisp] = "gc-next"
+	loop.Metadata[convergence.FieldIteration] = "0"
 	bd := &bdStandIn{}
 	bd.add(loop)
 	bd.add(wisp)
@@ -1345,13 +1350,9 @@ func TestConvergence_BurntWispKeepsWhatBdLeavesOut(t *testing.T) {
 		t.Errorf("the ended loop deleted %v, want %v", bd.deleted, want)
 	}
 	var below []string
-	counted := false
 	for _, listing := range bd.listings {
-		switch {
-		case strings.Contains(listing, "gc-next"):
+		if strings.Contains(listing, "gc-next") {
 			below = append(below, listing)
-		case strings.HasPrefix(listing, "list ") && strings.HasSuffix(listing, " --parent "+loop.ID):
-			counted = counted || strings.Contains(listing, " --all ")
 		}
 	}
 	var want []string
@@ -1362,8 +1363,139 @@ func TestConvergence_BurntWispKeepsWhatBdLeavesOut(t *testing.T) {
 	if !slices.Equal(below, want) {
 		t.Errorf("the deletion rests on the listings\n     %s\nwant %s", strings.Join(below, "\n     "), strings.Join(want, "\n     "))
 	}
-	if !counted {
-		t.Errorf("no listing of the loop's iterations asked for the closed ones; all listings:\n%s", strings.Join(bd.listings, "\n"))
+	if ended := bd.rows[slices.IndexFunc(bd.rows, func(r bdStandInRow) bool { return r.ID == loop.ID })]; ended.Metadata[convergence.FieldIteration] != "1" {
+		t.Errorf("the ended loop counts %q iterations, want 1: its closed wisp; all listings:\n%s", ended.Metadata[convergence.FieldIteration], strings.Join(bd.listings, "\n"))
+	}
+}
+
+// failOnceStore fails the first write of one metadata field.
+type failOnceStore struct {
+	beads.Store
+	field  string
+	failed bool
+}
+
+func (s *failOnceStore) SetMetadata(id, key, value string) error {
+	if key == s.field && !s.failed {
+		s.failed = true
+		return errors.New("injected write failure")
+	}
+	return s.Store.SetMetadata(id, key, value)
+}
+
+// TestConvergence_RecoveryKeepsThePendingSuccessor is a loop whose active wisp is
+// gone, in a graph store of its own. No mark says which iteration was processed
+// last, so gc goes by the highest closed wisp it finds. A wisp of the iteration
+// after that one is pending: the listings of such a store leave it out, because
+// it is ephemeral, and the loop names it. Where the loop ends, or waits for a
+// person, that wisp stays as it was. Where the loop goes on, it is its next wisp.
+// It is deleted as ever where the loop's active wisp is there.
+func TestConvergence_RecoveryKeepsThePendingSuccessor(t *testing.T) {
+	const (
+		gone, next = "gcg-gone", "gcg-next"
+		byStop     = "approved, by a stop command" // which repairs no active wisp
+	)
+	reconcile := func(t *testing.T, cr *CityRuntime) { cr.convergenceStartupReconcile(t.Context()) }
+	outcome := func(outcome string, more ...string) map[string]string {
+		state := map[string]string{convergence.FieldActiveWisp: gone, convergence.FieldGateOutcome: outcome}
+		for i := 0; i < len(more); i += 2 {
+			state[more[i]] = more[i+1]
+		}
+		return state
+	}
+	for _, tc := range []struct {
+		name      string
+		state     map[string]string // of the loop, beside what they all have
+		failWrite string            // the first write of this field fails
+		act       func(t *testing.T, cr *CityRuntime)
+		want      string // the loop's status, state and the reason it ended for
+		wantNext  string // what became of the pending wisp
+	}{
+		{"approved", outcome(convergence.GatePass), "", reconcile, "closed terminated approved", "kept"},
+		{"approved, in a tick", outcome(convergence.GatePass), "", func(t *testing.T, cr *CityRuntime) {
+			if err := hqScope(t, cr).adapter.populateIndex(); err != nil {
+				t.Fatalf("populateIndex: %v", err)
+			}
+			cr.convergenceTick(t.Context())
+		}, "closed terminated approved", "kept"},
+		{byStop, outcome(convergence.GatePass), "", func(t *testing.T, cr *CityRuntime) {
+			if reply := sendAndReceive(t, cr, convergenceRequest{Command: "stop", BeadID: "gcg-loop", User: "someone"}); reply.Error != "" {
+				t.Errorf("the stop command answered %q", reply.Error)
+			}
+		}, "closed terminated approved", "kept"},
+		{"approved, in the second try", outcome(convergence.GatePass), convergence.FieldTerminalReason, func(t *testing.T, cr *CityRuntime) {
+			reconcile(t, cr)
+			reconcile(t, cr)
+		}, "closed terminated approved", "kept"},
+		{"no iteration left", outcome(convergence.GateFail, convergence.FieldMaxIterations, "1"), "", reconcile, "closed terminated no_convergence", "kept"},
+		{
+			"waits for a person", outcome(convergence.GateTimeout, convergence.FieldGateTimeoutAction, convergence.TimeoutActionManual),
+			"", reconcile, "in_progress waiting_manual", "kept",
+		},
+		{"goes on", outcome(convergence.GateFail), "", reconcile, "in_progress active", "active"},
+		{
+			"approved, active wisp there", outcome(convergence.GatePass, convergence.FieldActiveWisp, "gcg-loop-wisp"),
+			"", reconcile, "closed terminated approved", "deleted",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			graph := openSessionPurgeSQLiteStore(t)
+			loop, wisp := dueConvergenceLoop(t, "gcg-loop", "3", convergence.GateModeCondition)
+			loop.Status = "in_progress"
+			loop.Metadata[convergence.FieldGateOutcomeWisp] = wisp.ID
+			loop.Metadata[convergence.FieldPendingNextWisp] = next
+			maps.Copy(loop.Metadata, tc.state)
+			pending := makeGCBeadWithMetadata(next, time.Now(), "open", "task", map[string]string{
+				"idempotency_key": convergence.IdempotencyKey(loop.ID, 2),
+			})
+			pending.ParentID, pending.Ephemeral, pending.Description = loop.ID, true, "a note that somebody left"
+			for _, b := range []beads.Bead{loop, wisp, pending} {
+				if _, err := graph.Create(b); err != nil {
+					t.Fatalf("creating %s: %v", b.ID, err)
+				}
+			}
+			before, err := graph.Get(next)
+			if err != nil {
+				t.Fatalf("reading the pending wisp: %v", err)
+			}
+			cr, _ := setupConvergenceRuntime(t)
+			cr.convScopes[""] = cr.newConvergenceScope("", &failOnceStore{Store: graph, field: tc.failWrite}, cr.cityPath, []string{sharedTestFormulaDir}, true)
+
+			tc.act(t, cr)
+
+			ended, err := graph.Get(loop.ID)
+			if err != nil {
+				t.Fatalf("reading the loop: %v", err)
+			}
+			meta := ended.Metadata
+			if got := strings.TrimSpace(ended.Status + " " + meta[convergence.FieldState] + " " + meta[convergence.FieldTerminalReason]); got != tc.want {
+				t.Errorf("the loop is %q, want %q", got, tc.want)
+			}
+			if meta[convergence.FieldLastProcessedWisp] != wisp.ID {
+				t.Errorf("the loop's last processed wisp is %q, want %q", meta[convergence.FieldLastProcessedWisp], wisp.ID)
+			}
+			if active := meta[convergence.FieldActiveWisp]; active == gone && tc.name != byStop {
+				t.Errorf("the loop's active wisp is still the one that is gone")
+			}
+			after, err := graph.Get(next)
+			switch tc.wantNext {
+			case "kept":
+				if err != nil || !reflect.DeepEqual(after, before) {
+					t.Errorf("the pending wisp is now %+v (%v), want it left as it was: %+v", after, err, before)
+				}
+			case "active":
+				if err != nil || after.Status != "open" || meta[convergence.FieldActiveWisp] != next {
+					t.Errorf("the pending wisp is now %+v (%v) and the active one %q, want it open and active", after, err, meta[convergence.FieldActiveWisp])
+				}
+			case "deleted":
+				if !errors.Is(err, beads.ErrNotFound) {
+					t.Errorf("the pending wisp is still there: %+v (%v)", after, err)
+				}
+			}
+			if _, err := graph.Get(wisp.ID); err != nil {
+				t.Errorf("the closed wisp: %v", err)
+			}
+		})
 	}
 }
 

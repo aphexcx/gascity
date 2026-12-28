@@ -195,6 +195,66 @@ func TestBdStoreGetWispFallbackAndEphemeralListUseReadonlyWhenNonProxied(t *test
 	}
 }
 
+// TestBdStoreStrictReadOnlyList is a list that must start no upkeep of bd's: each
+// bd command it takes runs with --readonly. A store that is not known to have
+// that mode gets no command at all.
+func TestBdStoreStrictReadOnlyList(t *testing.T) {
+	const (
+		loops     = "list --json --type=convergence --include-infra --include-gates --include-templates --limit 0"
+		ephemeral = "query --json ephemeral=true AND type=convergence --limit 0"
+	)
+	queries := []struct {
+		name  string
+		query ListQuery
+		want  []string
+	}{
+		{"both tiers", ListQuery{Type: "convergence", TierMode: TierBoth}, []string{loops, ephemeral}},
+		{"ephemeral tier", ListQuery{Type: "convergence", TierMode: TierWisps}, []string{loops, ephemeral}},
+		{"main tier", ListQuery{Type: "convergence"}, []string{"list --json --type=convergence --include-infra --include-gates --limit 0"}},
+		{"by id", ListQuery{IDs: []string{"hq-1"}, IncludeClosed: true, TierMode: TierBoth}, []string{
+			"list --json --all --include-infra --include-gates --include-templates --limit 0 --id hq-1",
+		}},
+	}
+	for _, scope := range []struct {
+		name     string
+		metadata string // empty writes no metadata.json
+		strict   bool
+	}{
+		{"server", `{"backend":"dolt","dolt_mode":"server"}`, true},
+		{"embedded", `{"backend":"dolt","dolt_mode":"embedded"}`, true},
+		{"proxied-server", `{"backend":"dolt","dolt_mode":"proxied-server"}`, false},
+		{"no metadata", "", false},
+	} {
+		for _, tc := range queries {
+			t.Run(scope.name+"/"+tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				if scope.metadata != "" {
+					writeTestMetadata(t, dir, scope.metadata)
+				}
+				var calls []string
+				store := NewBdStore(dir, func(_, _ string, args ...string) ([]byte, error) {
+					calls = append(calls, strings.Join(args, " "))
+					return []byte("[]"), nil
+				})
+				tc.query.StrictReadOnly = true
+				_, err := store.List(tc.query)
+				var want []string
+				if scope.strict {
+					for _, call := range tc.want {
+						want = append(want, "--readonly "+call)
+					}
+				}
+				if errors.Is(err, ErrStrictReadOnlyUnsupported) == scope.strict || (scope.strict && err != nil) {
+					t.Errorf("List = %v, want a refusal: %t", err, !scope.strict)
+				}
+				if !slices.Equal(calls, want) {
+					t.Errorf("bd ran %q, want %q", calls, want)
+				}
+			})
+		}
+	}
+}
+
 func TestBDCommandTimeoutForLeadingReadonlyFlag(t *testing.T) {
 	if got := bdCommandTimeoutFor("bd", []string{"--readonly", "query", "--json", "ephemeral=true", "--limit", "1"}); got != bdQueryCommandTimeout {
 		t.Fatalf("bd --readonly query timeout = %s, want %s", got, bdQueryCommandTimeout)

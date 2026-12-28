@@ -172,6 +172,12 @@ type Handler struct {
 // the reconciler finds the speculative wisp via pending_next_wisp or
 // FindByIdempotencyKey and adopts it.
 func (h *Handler) HandleWispClosed(ctx context.Context, rootBeadID, wispID string) (HandlerResult, error) {
+	return h.handleWispClosed(ctx, rootBeadID, wispID, false)
+}
+
+// handleWispClosed is HandleWispClosed. recovered says that wispID is what
+// recoverCurrentActiveWisp found in place of an active wisp that is gone.
+func (h *Handler) handleWispClosed(ctx context.Context, rootBeadID, wispID string, recovered bool) (HandlerResult, error) {
 	now := h.clock()
 
 	// Read root bead metadata.
@@ -243,11 +249,22 @@ func (h *Handler) HandleWispClosed(ctx context.Context, rootBeadID, wispID strin
 	nextIteration := wispIteration + 1
 	nextKey := IdempotencyKey(rootBeadID, nextIteration)
 
+	// discard deletes a wisp of the next iteration that the loop does not go on
+	// to. The one the loop names as pending stays when wispID is a guess: its
+	// active wisp is gone and no processed iteration says which comes next, so
+	// the pending one may follow the lost wisp. The loop goes on naming it.
+	discard := func(nextWispID string) error {
+		if recovered && lastProcessedIteration == 0 && nextWispID == meta[FieldPendingNextWisp] {
+			return nil
+		}
+		return h.burnSpeculativeWisp(rootBeadID, nextWispID)
+	}
+
 	gateOutcomeWisp := meta[FieldGateOutcomeWisp]
 	skipGateEval := gateOutcomeWisp == wispID
 	if !skipGateEval && gateConfig.Mode == GateModeCondition && gateConfig.Condition == "" {
 		if pending := h.validPendingNextWisp(rootBeadID, nextKey, meta[FieldPendingNextWisp]); pending != "" {
-			if burnErr := h.burnSpeculativeWisp(rootBeadID, pending); burnErr != nil {
+			if burnErr := discard(pending); burnErr != nil {
 				return HandlerResult{}, fmt.Errorf("gate mode is %q but no condition path configured; additionally burning pending wisp: %w", GateModeCondition, burnErr)
 			}
 		}
@@ -279,7 +296,7 @@ func (h *Handler) HandleWispClosed(ctx context.Context, rootBeadID, wispID strin
 		}
 		if speculativeWispID != "" {
 			if err := h.Store.SetMetadata(rootBeadID, FieldPendingNextWisp, speculativeWispID); err != nil {
-				if burnErr := h.burnSpeculativeWisp(rootBeadID, speculativeWispID); burnErr != nil {
+				if burnErr := discard(speculativeWispID); burnErr != nil {
 					return HandlerResult{}, fmt.Errorf("setting pending next wisp: %w; additionally burning speculative wisp: %w", err, burnErr)
 				}
 				return HandlerResult{}, fmt.Errorf("setting pending next wisp: %w", err)
@@ -312,7 +329,7 @@ func (h *Handler) HandleWispClosed(ctx context.Context, rootBeadID, wispID strin
 	} else {
 		// Manual mode: no gate evaluation, transition to waiting_manual.
 		if gateConfig.Mode == GateModeManual {
-			if err := h.burnSpeculativeWisp(rootBeadID, speculativeWispID); err != nil {
+			if err := discard(speculativeWispID); err != nil {
 				return HandlerResult{}, fmt.Errorf("burning speculative wisp before waiting_manual: %w", err)
 			}
 			return h.transitionToWaitingManual(rootBeadID, wispID, wispIteration,
@@ -321,7 +338,7 @@ func (h *Handler) HandleWispClosed(ctx context.Context, rootBeadID, wispID strin
 
 		// Hybrid mode with no condition: fallback to manual.
 		if gateConfig.Mode == GateModeHybrid && HybridNeedsManual(gateConfig) {
-			if err := h.burnSpeculativeWisp(rootBeadID, speculativeWispID); err != nil {
+			if err := discard(speculativeWispID); err != nil {
 				return HandlerResult{}, fmt.Errorf("burning speculative wisp before waiting_manual: %w", err)
 			}
 			return h.transitionToWaitingManual(rootBeadID, wispID, wispIteration,
@@ -343,7 +360,7 @@ func (h *Handler) HandleWispClosed(ctx context.Context, rootBeadID, wispID strin
 	// Step 5: Persist gate outcome.
 	if !skipGateEval {
 		if err := h.persistGateOutcome(rootBeadID, wispID, gateResult); err != nil {
-			if burnErr := h.burnSpeculativeWisp(rootBeadID, speculativeWispID); burnErr != nil {
+			if burnErr := discard(speculativeWispID); burnErr != nil {
 				return HandlerResult{}, fmt.Errorf("persisting gate outcome: %w; additionally burning speculative wisp: %w", err, burnErr)
 			}
 			return HandlerResult{}, fmt.Errorf("persisting gate outcome: %w", err)
@@ -356,7 +373,7 @@ func (h *Handler) HandleWispClosed(ctx context.Context, rootBeadID, wispID strin
 	// Step 7: Prepare outcome.
 	// Check for timeout with manual action first.
 	if gateResult.Outcome == GateTimeout && gateConfig.TimeoutAction == TimeoutActionManual {
-		if err := h.burnSpeculativeWisp(rootBeadID, speculativeWispID); err != nil {
+		if err := discard(speculativeWispID); err != nil {
 			return HandlerResult{}, fmt.Errorf("burning speculative wisp before waiting_manual: %w", err)
 		}
 		return h.transitionToWaitingManual(rootBeadID, wispID, wispIteration,
@@ -395,7 +412,7 @@ func (h *Handler) HandleWispClosed(ctx context.Context, rootBeadID, wispID strin
 	}
 
 	// Terminal transition - burn the speculative wisp if one was poured.
-	if err := h.burnSpeculativeWisp(rootBeadID, speculativeWispID); err != nil {
+	if err := discard(speculativeWispID); err != nil {
 		return HandlerResult{}, fmt.Errorf("burning speculative wisp before terminal transition: %w", err)
 	}
 	return h.terminate(rootBeadID, wispID, wispIteration, gateConfig, gateResult,

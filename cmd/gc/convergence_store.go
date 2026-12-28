@@ -42,12 +42,25 @@ func newConvergenceStoreAdapter(store beads.Store, formulaSearchPaths []string, 
 
 // forChecks returns an adapter for the checks of a stopping city: the same scope
 // and the same loops in the index, read through a convergenceCheckStore.
-func (a *convergenceStoreAdapter) forChecks(mayRead bool) *convergenceStoreAdapter {
-	checks := newConvergenceStoreAdapter(convergenceCheckStore{Store: a.store, mayRead: mayRead}, a.formulaSearchPaths, a.relocated)
+func (a *convergenceStoreAdapter) forChecks(reads checkReads) *convergenceStoreAdapter {
+	checks := newConvergenceStoreAdapter(convergenceCheckStore{Store: a.store, reads: reads}, a.formulaSearchPaths, a.relocated)
 	checks.activeIndex = a.activeIndex
 	checks.indexReady.Store(a.indexReady.Load())
 	return checks
 }
+
+// checkReads is how far a check of a stopping city may go with the store.
+type checkReads int
+
+const (
+	// checkCacheOnly does not ask the store.
+	checkCacheOnly checkReads = iota
+	// checkStrictly asks it in bd's strict read-only mode, and not at all where a
+	// bd store has no such mode: any other bd command may do upkeep on the store.
+	checkStrictly
+	// checkAnyhow does so too, and where there is no such mode it asks as ever.
+	checkAnyhow
+)
 
 // errConvergenceUnchecked ends a check that only the store could answer, while
 // the store may not be asked.
@@ -55,13 +68,13 @@ var errConvergenceUnchecked = errors.New("the store may not be asked")
 
 // convergenceCheckStore is a scope's store as the checks of a stopping city read
 // it. An open bead comes from gc's cache when that is up to date. Anything else
-// is read from the backing store, if mayRead, and past the cache: a cached read
-// refreshes the row and publishes the close it finds. One bead is read as a list
-// of one id, because on a bd store a Get is bd show, which moves
+// is read from the backing store, as reads allows, and past the cache: a cached
+// read refreshes the row and publishes the close it finds. One bead is read as a
+// list of one id, because on a bd store a Get is bd show, which moves
 // .beads/last-touched, the bead a later bd command without an id acts on.
 type convergenceCheckStore struct {
 	beads.Store
-	mayRead bool
+	reads checkReads
 }
 
 func (s convergenceCheckStore) Get(id string) (beads.Bead, error) {
@@ -74,17 +87,24 @@ func (s convergenceCheckStore) Get(id string) (beads.Bead, error) {
 			return rows[0], nil
 		}
 	}
-	if !s.mayRead {
-		return beads.Bead{}, errConvergenceUnchecked
-	}
-	return beads.ReadExactID(beads.HandlesFor(s.Store).Live, id)
+	return beads.ReadExactID(s, id)
 }
 
 func (s convergenceCheckStore) List(query beads.ListQuery) ([]beads.Bead, error) {
-	if !s.mayRead {
+	if s.reads == checkCacheOnly {
 		return nil, errConvergenceUnchecked
 	}
-	return beads.HandlesFor(s.Store).Live.List(query)
+	live := beads.HandlesFor(s.Store).Live
+	query.StrictReadOnly = true
+	rows, err := live.List(query)
+	if !errors.Is(err, beads.ErrStrictReadOnlyUnsupported) {
+		return rows, err
+	}
+	if s.reads == checkStrictly {
+		return nil, errConvergenceUnchecked
+	}
+	query.StrictReadOnly = false
+	return live.List(query)
 }
 
 // populateIndex performs a one-time scan of all beads to build the
