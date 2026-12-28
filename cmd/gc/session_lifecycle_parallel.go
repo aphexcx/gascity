@@ -3121,7 +3121,10 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 			_ = accrueWakeFailure(result.prepared.candidate.info, sessFront, clk, tp.DisplayName())
 		}
 	} else {
-		_ = recordWakeFailure(result.prepared.candidate.info, sessFront, clk, tp.DisplayName(), pending)
+		failed := recordWakeFailure(result.prepared.candidate.info, sessFront, clk, tp.DisplayName(), pending)
+		if !pending {
+			_ = giveUpDyingConversation(failed, sessFront, name, stderr)
+		}
 	}
 	if trace != nil {
 		trace.RecordOperation(TraceSiteLifecycleStartFailed, TraceReasonStart, result.outcome, "", tp.TemplateName, name, 0, traceRecordPayload{

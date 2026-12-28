@@ -3364,6 +3364,9 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		facts := sessionExitFactsInfo(infoByID[id], cfg, alive, dt, clk, reconcileOpts.controllerStartedAt)
 		exitInfo, exit := checkSessionExit(infoByID[id], cfg, facts, sessFront, clk)
 		tick.set(id, exitInfo)
+		if exit == sessionpkg.ExitRapidCrash {
+			tick.set(id, giveUpDyingConversation(infoByID[id], sessFront, name, stderr))
+		}
 		if exit == sessionpkg.ExitRapidCrash || exit == sessionpkg.ExitChurn {
 			continue
 		}

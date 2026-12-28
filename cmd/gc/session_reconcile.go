@@ -641,6 +641,27 @@ func recordWakeFailure(info sessionpkg.Info, sessFront *sessionpkg.Store, clk cl
 	return accrueWakeFailure(info, sessFront, clk, agentIdentity)
 }
 
+// giveUpDyingConversation drops the conversation of a configured named session
+// whose starts keep failing although its file lies on disk, so that the next
+// start makes a new one. Without it the session would try the same conversation
+// for good, through every quarantine. The caller has just recorded a counted
+// failure with recordWakeFailure, which leaves a key only where the file is.
+//
+// It acts at one count and not above it: the new conversation is not given up
+// for the failures of the old one.
+func giveUpDyingConversation(info sessionpkg.Info, sessFront *sessionpkg.Store, name string, stderr io.Writer) sessionpkg.Info {
+	if !isNamedSessionInfo(info) || info.SessionKey == "" || sessionWakeAttemptsInfo(info) != maxFailedConversationStarts {
+		return info
+	}
+	next, err := sessFront.ApplyPatchInfo(info, sessionpkg.ConversationResetPatch(true))
+	if err != nil {
+		fmt.Fprintf(stderr, "session reconciler: giving up the conversation of %s: %v\n", name, err) //nolint:errcheck
+		return info
+	}
+	fmt.Fprintf(stderr, "session reconciler: gave up the conversation of %s after %d failed starts in a row; the next start makes a new one (old=%s)\n", name, maxFailedConversationStarts, info.SessionKey) //nolint:errcheck
+	return next
+}
+
 // accrueWakeFailure counts one failed wake and quarantines the session when it
 // reaches the threshold. It returns the snapshot Info advanced by its write.
 func accrueWakeFailure(info sessionpkg.Info, sessFront *sessionpkg.Store, clk clock.Clock, agentIdentity string) sessionpkg.Info {

@@ -275,6 +275,15 @@ one cannot be taken up again:
 | `provider_cannot_resume` | The provider has no resume command, or runs over ACP |
 | `no_conversation` | The session has no stored key |
 
+A conversation that was kept can still fail at every start. After three failed
+starts in a row (`maxFailedConversationStarts`) the reconciler gives it up, with
+an update or without one: it clears `session_key`, logs one `gave up the
+conversation of NAME` line, and the next start makes a new conversation. A start
+counts as failed when it returns an error or the session ends within 30 seconds.
+The third one has to have reached the provider: a start that `pre_start` refused
+gives nothing up. A resume that ends within the first two seconds gets a new
+conversation in that same start.
+
 Implementation references:
 [`internal/runtime/fingerprint.go`](https://github.com/gastownhall/gascity/blob/main/internal/runtime/fingerprint.go)
 owns the version constant and hash helpers,
