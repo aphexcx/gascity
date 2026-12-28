@@ -23,8 +23,9 @@ const (
 
 // sessionStuck answers whether a running session can still work. It returns "" for
 // one that can, and detail completes the reason for a log line. What the runtime
-// does not know never counts against the session. It judges only that: when a
-// stalled session is restarted is the reconciler's own, opt-in rule.
+// does not know never counts against the session. It judges only that. A session
+// with a full window is handed over by fullWindowLane; when a stalled one is
+// restarted is the reconciler's own, opt-in rule.
 func sessionStuck(sp runtime.Provider, info sessionpkg.Info, quietLimit time.Duration, clk clock.Clock) (reason sessionStuckReason, detail string) {
 	name := strings.TrimSpace(info.SessionNameMetadata)
 	// A session with a full window answers each message at once, so it never goes

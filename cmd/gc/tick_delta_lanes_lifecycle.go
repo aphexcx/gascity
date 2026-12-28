@@ -81,8 +81,9 @@ func (l *tickDeltaLanesRun) cancelLanes() <-chan struct{} {
 // cancelTickDeltaLanes cancels the lanes without waiting for their loops; run()
 // defers it, and shutdown() waits for them. That wait is the store call each
 // loop has in flight: once canceled the completions sweep stops before its next
-// root (runCompletionsSweepChunk) and the two backstop passes before their next
-// work leg (walkPlaneLegsContext).
+// root (runCompletionsSweepChunk), the two backstop passes before their next
+// work leg (walkPlaneLegsContext) and the full-window handover before its next
+// session.
 func (cr *CityRuntime) cancelTickDeltaLanes() {
 	cr.tickDeltaLanes.cancelLanes()
 }

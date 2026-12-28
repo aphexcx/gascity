@@ -147,12 +147,13 @@ func TestFullWindowSessionIsHandedOver(t *testing.T) {
 		mode  string
 		extra map[string]string
 	}{
-		"pool lane with a ticket":   {},
-		"always named session":      {mode: "always"},
-		"pinned named session":      {mode: "always", extra: map[string]string{"pin_awake": "true"}},
-		"on-demand named session":   {mode: "on_demand"},
-		"session with an alias":     {extra: map[string]string{"alias": "boss"}},
-		"session that is also held": {extra: map[string]string{"held_until": "2027-01-01T00:00:00Z"}},
+		"pool lane with a ticket": {},
+		"always named session":    {mode: "always"},
+		"pinned named session":    {mode: "always", extra: map[string]string{"pin_awake": "true"}},
+		"on-demand named session": {mode: "on_demand"},
+		"session with an alias":   {extra: map[string]string{"alias": "boss"}},
+		"held lane with a ticket": {extra: map[string]string{"held_until": "2027-01-01T00:00:00Z"}},
+		"held named session":      {mode: "always", extra: map[string]string{"held_until": "2027-01-01T00:00:00Z"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFullWindowFixture(t, tc.mode, tc.extra)
@@ -228,6 +229,9 @@ func TestFullWindowRoundLeavesOtherSessionsAlone(t *testing.T) {
 			}
 		},
 		"being suspended":   func(f *fullWindowFixture) { f.setMeta("state", "suspended") },
+		"put to sleep":      func(f *fullWindowFixture) { f.setMeta("sleep_intent", "user-hold") },
+		"in a wait":         func(f *fullWindowFixture) { f.setMeta("wait_hold", "true") },
+		"in quarantine":     func(f *fullWindowFixture) { f.setMeta("quarantined_until", "2027-01-01T00:00:00Z") },
 		"draining":          func(f *fullWindowFixture) { f.setMeta("state", "draining") },
 		"drained by a tick": func(f *fullWindowFixture) { f.dt.set(f.session.ID, &drainState{}) },
 	} {
@@ -381,17 +385,19 @@ func TestStartTickDeltaLanesHandsOverFullWindows(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFullWindowFixture(t, "", nil)
 		cr := &CityRuntime{
-			cityPath: t.TempDir(), cityName: "window-city", cfg: f.cfg, sp: f.sp, standaloneCityStore: beads.NewMemStore(),
-			sessionDrains: f.dt, rec: f.events, stdout: io.Discard, stderr: &f.log, pokeCh: make(chan struct{}, 1),
+			cityPath: t.TempDir(), cityName: "window-city", cfg: f.cfg, sp: f.sp, cs: &controllerState{cityBeadStore: beads.NewMemStore()},
+			sessionDrains: f.dt, rec: f.events, stdout: io.Discard, stderr: io.Discard, pokeCh: make(chan struct{}, 1),
 		}
 		cr.startTickDeltaLanes(t.Context(), nil)
 		<-time.After(fullWindowRoundEvery + time.Second)
-		cr.standaloneCityStore = f.store
+		cr.cs.mu.Lock()
+		cr.cs.cityBeadStore = f.store
+		cr.cs.mu.Unlock()
 		start := time.Now()
 		select {
 		case <-cr.pokeCh:
 		case <-time.After(time.Hour):
-			t.Fatalf("the tick was not woken; log:\n%s", f.log.String())
+			t.Fatal("the tick was not woken")
 		}
 		if took := time.Since(start); took > 2*fullWindowRoundEvery {
 			t.Errorf("handed over after %s, want two rounds", took)

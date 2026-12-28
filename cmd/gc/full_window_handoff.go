@@ -128,7 +128,7 @@ func (l *fullWindowLane) round(ctx context.Context, city fullWindowCity, clk clo
 			return asked
 		}
 		name := strings.TrimSpace(info.SessionNameMetadata)
-		if name == "" || !takesFullWindowHandover(info) || city.drains.get(info.ID) != nil || !city.sp.IsRunning(name) {
+		if name == "" || !takesFullWindowHandover(info, clk) || city.drains.get(info.ID) != nil || !city.sp.IsRunning(name) {
 			continue
 		}
 		if reason, _ := sessionStuck(city.sp, info, claimLeaseQuietLimit(city.cfg), clk); reason != sessionStuckFullWindow {
@@ -140,14 +140,14 @@ func (l *fullWindowLane) round(ctx context.Context, city fullWindowCity, clk clo
 			continue
 		}
 		full[info.ID] = window
-		left, err := l.handOverSession(ctx, city, info, name, window, clk.Now())
+		left, err := l.handOverSession(ctx, city, info, name, window, clk)
 		if err != nil {
 			left = err.Error()
 		}
 		switch {
 		case left == "":
 			asked = true
-			logf("%s: %s, handed over to a new conversation", name, sessionStuckFullWindow)
+			logf("%s: %s, handoff mail sent and a fresh restart asked for", name, sessionStuckFullWindow)
 		case left != window.left:
 			logf("%s: %s, not handed over: %s", name, sessionStuckFullWindow, left)
 		}
@@ -156,10 +156,12 @@ func (l *fullWindowLane) round(ctx context.Context, city fullWindowCity, clk clo
 	return asked
 }
 
-// takesFullWindowHandover reports a session that is in service and that nobody has
-// asked to restart yet.
-func takesFullWindowHandover(info sessionpkg.Info) bool {
-	if info.Closed || strings.TrimSpace(info.RestartRequested) == "true" {
+// takesFullWindowHandover reports a session that is in service: nobody has asked to
+// restart it yet, and nothing wants it down, such as a suspend, a wait or a
+// quarantine, which would also keep its successor from starting.
+func takesFullWindowHandover(info sessionpkg.Info, clk clock.Clock) bool {
+	if info.Closed || strings.TrimSpace(info.RestartRequested) == "true" ||
+		strings.TrimSpace(info.SleepIntent) != "" || strings.TrimSpace(info.WaitHold) != "" || sessionIsQuarantinedInfo(info, clk) {
 		return false
 	}
 	switch sessionpkg.State(strings.TrimSpace(info.MetadataState)) {
@@ -171,7 +173,8 @@ func takesFullWindowHandover(info sessionpkg.Info) bool {
 
 // handOverSession sends the session its handoff mail and asks for its fresh restart,
 // or returns why it is left alone for now.
-func (l *fullWindowLane) handOverSession(ctx context.Context, city fullWindowCity, info sessionpkg.Info, name string, window *fullWindow, now time.Time) (left string, err error) {
+func (l *fullWindowLane) handOverSession(ctx context.Context, city fullWindowCity, info sessionpkg.Info, name string, window *fullWindow, clk clock.Clock) (left string, err error) {
+	now := clk.Now()
 	if at, ok := l.handedOver[info.ID]; ok {
 		return fmt.Sprintf("last handed over at %s, and at most once in %s", at.UTC().Format(time.RFC3339), fullWindowHandoffEvery), nil
 	}
@@ -196,7 +199,7 @@ func (l *fullWindowLane) handOverSession(ctx context.Context, city fullWindowCit
 	if err != nil {
 		return "", err
 	}
-	if !takesFullWindowHandover(current) || current.InstanceToken != window.instance {
+	if !takesFullWindowHandover(current, clk) || current.InstanceToken != window.instance {
 		return "it is being restarted or stopped", nil
 	}
 	address := sessionpkg.MailboxAddressFromInfo(current)
@@ -207,6 +210,13 @@ func (l *fullWindowLane) handOverSession(ctx context.Context, city fullWindowCit
 			return "", fmt.Errorf("%s", strings.TrimSpace(failure.String()))
 		}
 		window.mailed = true
+	}
+	// The hold of a gc runtime heartbeat covers a long command of the conversation that
+	// ends here. Left standing, it would keep the successor from starting.
+	if current.HeldUntil != "" {
+		if err := sessionFrontDoor(city.sessions).ApplyPatch(info.ID, sessionpkg.MetadataPatch{"held_until": ""}); err != nil {
+			return "", fmt.Errorf("lifting its hold: %w", err)
+		}
 	}
 	if err := handle.Reset(ctx); err != nil {
 		return "", fmt.Errorf("asking for a fresh restart: %w", err)
@@ -223,7 +233,8 @@ func (l *fullWindowLane) handOverSession(ctx context.Context, city fullWindowCit
 func fullWindowHandoffBody(info sessionpkg.Info, agents []worker.InFlightSubagent) string {
 	body := "The conversation before this one filled its context window and could take no more turns. " +
 		"gc ended it and started this one; it could not write a handoff of its own.\n\n" +
-		"Work claimed by this session is still claimed by it. Messages that came in at the end may have had no answer."
+		"Its tickets are still assigned to this session unless somebody took one over meanwhile, so look before you go on. " +
+		"Messages that came in at the end may have had no answer."
 	if len(agents) > 0 {
 		body += "\n\nThese background agents may have ended with it, before they were done: " + subagentNames(agents)
 	}

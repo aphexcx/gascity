@@ -49,8 +49,9 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   session answers every message with "Context limit reached" and does no work.
   Every five minutes the controller looks at the running sessions, and when it
   finds one full twice in a row it sends the session a handoff mail and restarts
-  it with a new conversation, as `gc handoff` would; claimed work stays claimed.
-  This goes for pinned and on-demand named sessions too. A session that a person
+  it with a new conversation, as `gc handoff` would. The session stays the same
+  one, with the tickets assigned to it. This goes for pinned and on-demand named
+  sessions too, and it lifts a `gc runtime heartbeat` hold. A session that a person
   has open is left to them, one with running background agents waits for them up
   to 30 minutes, and no session is handed over twice within an hour.
 

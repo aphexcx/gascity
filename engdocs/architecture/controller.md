@@ -140,12 +140,14 @@ Each tick of `controllerLoop()` (`cmd/gc/controller.go:268-320`) performs:
    every worker has to run `gc bd heartbeat`, which makes no version.
 
    The full-window handover (`runFullWindowLoop()`) runs beside the ticks too. Every
-   five minutes it asks `sessionStuck()` about each running session, with or
-   without a claim. One whose context window is full at two looks in a row gets what
+   five minutes it asks `sessionStuck()` about each running session, with or without
+   a claim. One whose context window is full at two looks in a row gets what
    `gc handoff` does: a handoff mail and the request for a fresh restart, which the
-   next tick carries out. It leaves a session alone that is draining, that a person
-   has open, whose background agents still run (for up to 30 minutes), or that it
-   handed over within the last hour.
+   next tick carries out. A `gc runtime heartbeat` hold is lifted, because it would
+   keep the successor from starting. The handover leaves a session alone that is
+   draining, suspended, waiting (`gc session wait`) or quarantined, that a person has
+   open, whose background agents still run (for up to 30 minutes), or that it handed
+   over within the last hour.
 
 4. **Wisp GC** (`wg.runGC()`): If enabled (`wisp_gc_interval` and
    `wisp_ttl` both set), queries closed molecules via `bd list` and
