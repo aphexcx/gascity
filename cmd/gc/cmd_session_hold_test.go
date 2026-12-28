@@ -10,6 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/mail"
+	"github.com/gastownhall/gascity/internal/mail/beadmail"
 	"github.com/gastownhall/gascity/internal/nudgequeue"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/worker"
@@ -188,4 +191,149 @@ func TestSessionHoldInterceptsAllNudgeModes(t *testing.T) {
 	if len(state.SessionHolds[target.sessionID].Pending) != 3 || len(state.InFlight)+len(state.Dead) != 0 {
 		t.Fatalf("held deliveries escaped into normal retries: %+v", state)
 	}
+}
+
+// TestSessionNudgeAboutAMailEndsWithTheMail pins gc session nudge --mail. Such a
+// nudge is about what the mail reports, a gate that waits for its addressee for
+// one, so it is not delivered once that mail has left the mailbox, archived or
+// closed by the retention sweep, whether the nudge waited behind a session hold
+// or in the queue. Reading the mail does not end it, and a nudge that names no
+// mail is always delivered.
+func TestSessionNudgeAboutAMailEndsWithTheMail(t *testing.T) {
+	names := []string{"archived", "swept", "read"}
+	setup := func(t *testing.T) (cityPath, sessionID string, mailIDs map[string]string) {
+		t.Helper()
+		cityPath, sessionID, _ = setupExecMailReplyNudgeTest(t)
+		t.Setenv("GC_MAIL", "")
+		mails := beadmail.New(openMailTestStore(t, cityPath))
+		mailIDs = make(map[string]string)
+		for _, name := range names {
+			m, err := mails.Send("order:watch", "alice", "Gate open", "body")
+			if err != nil {
+				t.Fatal(err)
+			}
+			mailIDs[name] = m.ID
+		}
+		return cityPath, sessionID, mailIDs
+	}
+	nudges := func(t *testing.T, cityPath, sessionID string, mailIDs map[string]string) {
+		t.Helper()
+		for _, name := range names {
+			mustRunMailTestCommand(t, "session", "nudge", sessionID, "about the "+name+" mail", "--delivery", "queue", "--mail", mailIDs[name])
+		}
+		mustRunMailTestCommand(t, "session", "nudge", sessionID, "about no mail", "--delivery", "queue")
+		mustRunMailTestCommand(t, "mail", "archive", mailIDs["archived"])
+		mustRunMailTestCommand(t, "mail", "read", mailIDs["swept"])
+		store := beads.MailStore{Store: openMailTestStore(t, cityPath)}
+		if closed, closeErrs, err := beadmail.SweepReadMessagesBefore(store, time.Now().Add(time.Hour), 0, beadmail.RetentionSweepCloseReason); closed != 1 || len(closeErrs) != 0 || err != nil {
+			t.Fatalf("sweep closed %d mails (%v, %v), want the read one", closed, closeErrs, err)
+		}
+		mustRunMailTestCommand(t, "mail", "read", mailIDs["read"])
+	}
+
+	t.Run("held", func(t *testing.T) {
+		cityPath, sessionID, mailIDs := setup(t)
+		mustRunMailTestCommand(t, "session", "hold", sessionID, "--reason", "usage limit")
+		nudges(t, cityPath, sessionID, mailIDs)
+		// A mail store that cannot answer ends the release before the first
+		// payload that names a mail, and leaves every one held.
+		h := &replayTestHandle{answer: true}
+		if err := nudgequeue.ReleaseSessionHold(cityPath, sessionID, time.Now(), func(turn nudgequeue.ReplayTurn) error {
+			return replayHeldDelivery(t.Context(), "example", h, h, mail.NewFailFake(), turn)
+		}); err == nil || !strings.Contains(err.Error(), "checking the mail a held nudge is about") {
+			t.Fatalf("release over a failing mail store = %v, want the failed look", err)
+		}
+		held, err := nudgequeue.LoadState(cityPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if left := held.SessionHolds[sessionID].Pending; len(left) != len(names)+1 || len(held.HoldHistory) != 0 {
+			t.Fatalf("left held = %+v, history = %+v; want every nudge held", left, held.HoldHistory)
+		}
+
+		var replayed []string
+		h = &replayTestHandle{answer: true}
+		mails := beadmail.New(openMailTestStore(t, cityPath))
+		if err := nudgequeue.ReleaseSessionHold(cityPath, sessionID, time.Now(), func(turn nudgequeue.ReplayTurn) error {
+			err := replayHeldDelivery(t.Context(), "example", h, h, mails, turn)
+			if err == nil && !turn.Header {
+				replayed = append(replayed, turn.Message)
+			}
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if want := []string{"about the read mail", "about no mail"}; !slices.Equal(replayed, want) || slices.ContainsFunc(h.calls, func(call string) bool {
+			return strings.Contains(call, "archived mail") || strings.Contains(call, "swept mail")
+		}) {
+			t.Errorf("replayed %q in the calls %q, want %q alone", replayed, h.calls, want)
+		}
+		state, err := nudgequeue.LoadState(cityPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var withdrawn []string
+		for _, d := range state.HoldHistory {
+			if d.Outcome == "withdrawn" {
+				withdrawn = append(withdrawn, d.Message+": "+d.Reason)
+			}
+		}
+		gone := nudgequeue.ErrReplayWithdrawn.Error()
+		if !slices.Equal(withdrawn, []string{"about the archived mail: " + gone + ": mail-missing", "about the swept mail: " + gone + ": mail-closed"}) {
+			t.Errorf("withdrawn = %q, want the two nudges and why", withdrawn)
+		}
+	})
+
+	t.Run("queued", func(t *testing.T) {
+		cityPath, sessionID, mailIDs := setup(t)
+		nudges(t, cityPath, sessionID, mailIDs)
+		var stdout, stderr bytes.Buffer
+		if code := cmdNudgeDrainWithFormat([]string{sessionID}, false, "", &stdout, &stderr); code != 0 {
+			t.Fatalf("drain = %d; stderr=%s", code, stderr.String())
+		}
+		for text, want := range map[string]bool{
+			"about the archived mail": false, "about the swept mail": false,
+			"about the read mail": true, "about no mail": true,
+		} {
+			if got := strings.Contains(stdout.String(), text); got != want {
+				t.Errorf("%q delivered = %t, want %t:\n%s", text, got, want, stdout.String())
+			}
+		}
+	})
+
+	t.Run("two about one mail", func(t *testing.T) {
+		_, sessionID, mailIDs := setup(t)
+		about := func(text string, extra ...string) {
+			mustRunMailTestCommand(t, append([]string{"session", "nudge", sessionID, text, "--delivery", "queue", "--mail", mailIDs["read"]}, extra...)...)
+		}
+		about("first in its own words")
+		about("second in its own words")
+		about("earlier under a key", "--dedupe-key", "gate:hq-1")
+		about("later under a key", "--dedupe-key", "gate:hq-1")
+		var stdout, stderr bytes.Buffer
+		if code := cmdNudgeDrainWithFormat([]string{sessionID}, false, "", &stdout, &stderr); code != 0 {
+			t.Fatalf("drain = %d; stderr=%s", code, stderr.String())
+		}
+		for text, want := range map[string]bool{
+			"first in its own words": true, "second in its own words": true,
+			"earlier under a key": false, "later under a key": true,
+		} {
+			if got := strings.Contains(stdout.String(), text); got != want {
+				t.Errorf("%q delivered = %t, want %t:\n%s", text, got, want, stdout.String())
+			}
+		}
+	})
+
+	t.Run("no such mail", func(t *testing.T) {
+		cityPath, sessionID, _ := setup(t)
+		for _, id := range []string{"gc-none", sessionID} {
+			if stdout, stderr, code := runMailTestCommand("session", "nudge", sessionID, "text", "--delivery", "queue", "--mail", id); code != 1 || !strings.Contains(stderr, "--mail "+id) {
+				t.Errorf("nudge about %s = %d, stdout %q, stderr %q; want it refused", id, code, stdout, stderr)
+			}
+		}
+		state, err := nudgequeue.LoadState(cityPath)
+		if err != nil || len(state.Pending) != 0 {
+			t.Errorf("queued = %+v (%v), want none", state.Pending, err)
+		}
+	})
 }

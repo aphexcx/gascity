@@ -36,11 +36,15 @@ func (s *BdStore) UpdateIfAssignmentMatches(id string, expected Bead, opts Updat
 		(current.DeferUntil != nil && !current.DeferUntil.Equal(*expected.DeferUntil)) {
 		return false, nil
 	}
+	return s.updateIfStoredStatus(id, issue.Status, issue.Assignee, opts)
+}
+
+func (s *BdStore) updateIfStoredStatus(id, status, assignee string, opts UpdateOpts) (bool, error) {
 	args := bdUpdateArgs(id, opts)
 	if len(args) == 3 {
 		return false, fmt.Errorf("assignment update for %q has no field edits", id)
 	}
-	args = append(args, "--if-status", issue.Status, "--if-assignee", issue.Assignee)
+	args = append(args, "--if-status", status, "--if-assignee", assignee)
 	// Do not retry an ambiguous write: a later attempt cannot prove whether
 	// this attempt committed. Every mutation carries both backend guards.
 	out, err := s.runner(s.dir, "bd", s.bdTransientWriteArgs(args)...)

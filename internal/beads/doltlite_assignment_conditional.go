@@ -11,3 +11,11 @@ func (s *DoltliteReadStore) UpdateIfAssignmentMatches(id string, expected Bead, 
 	}
 	return updated, err
 }
+
+func (s *DoltliteReadStore) updateIfStoredStatus(id, status, assignee string, opts UpdateOpts) (bool, error) {
+	updated, err := s.BdStore.updateIfStoredStatus(id, status, assignee, opts)
+	if updated || err != nil {
+		s.resetOrderRunCache()
+	}
+	return updated, err
+}

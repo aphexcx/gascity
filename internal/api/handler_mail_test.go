@@ -1866,6 +1866,9 @@ func TestMailReplyToAnOrderIsRefused(t *testing.T) {
 			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "the mail is from "+from+", an order, which has no mailbox to reply to") {
 				t.Errorf("reply = %d %s; want %d with the reason", rec.Code, rec.Body.String(), http.StatusBadRequest)
 			}
+			if typed, err := genclient.ParseReplyMailResponse(rec.Result()); err != nil || typed.ApplicationproblemJSON400 == nil {
+				t.Errorf("generated client reads the refusal as %+v (%v), want a typed problem", typed, err)
+			}
 			if stored, err := state.cityMailProv.Inbox(from); err != nil || len(stored) != 0 {
 				t.Errorf("replies stored for %s = %+v (%v), want none", from, stored, err)
 			}

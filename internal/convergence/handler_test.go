@@ -265,6 +265,8 @@ func (s *fakeStore) ActivateWisp(id string) error {
 	return nil
 }
 
+func (s *fakeStore) ActivateKeptWisp(id string) error { return s.ActivateWisp(id) }
+
 func (s *fakeStore) HoldWisp(id string) error {
 	if s.HoldWispFunc != nil {
 		return s.HoldWispFunc(id)

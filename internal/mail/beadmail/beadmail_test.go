@@ -3559,3 +3559,40 @@ var (
 	_ mail.Provider    = (*Provider)(nil)
 	_ mail.DedupSender = (*Provider)(nil)
 )
+
+// TestReplyToChecksTheRecipientItWillHave pins which address decides whether a
+// redirected reply is refused as one to an order: the one the reply goes to, not
+// the original sender it replaces.
+func TestReplyToChecksTheRecipientItWillHave(t *testing.T) {
+	for _, tc := range []struct {
+		name, from, to string
+		refused        bool
+	}{
+		{"an order's mail, answered to somebody", "order:reaper", "second", false},
+		{"ordinary mail, answered to an order", "asker", "order:reaper", true},
+		{"ordinary mail, answered to another city's order", "asker", "alpha/order:reaper", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := beads.NewMemStore()
+			p := New(store)
+			original, err := p.Send(tc.from, "helper", "Anomalies", "Look here")
+			if err != nil {
+				t.Fatal(err)
+			}
+			reply, err := p.ReplyTo(original.ID, "helper", tc.to, "", "An answer")
+			stored, listErr := store.List(beads.ListQuery{Type: "message", TierMode: beads.TierBoth})
+			if listErr != nil {
+				t.Fatal(listErr)
+			}
+			if !tc.refused {
+				if err != nil || reply.To != tc.to || len(stored) != 2 {
+					t.Fatalf("ReplyTo = %+v, %v with %d messages stored; want the reply stored for %s", reply, err, len(stored), tc.to)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.to+" is an order, which has no mailbox to reply to") || len(stored) != 1 {
+				t.Fatalf("ReplyTo = %+v, %v with %d messages stored; want it refused and the original alone", reply, err, len(stored))
+			}
+		})
+	}
+}
