@@ -220,7 +220,8 @@ type RuntimeTmuxConfig struct {
 	ReadyDelayMs      int      // fixed delay used when prompt detection unavailable
 }
 
-// sessionNudgeLocks serializes nudges to the same session.
+// sessionNudgeLocks serializes this process's nudges to the same session;
+// lockNudges adds the lock shared with other gc processes.
 // This prevents interleaving when multiple nudges arrive concurrently,
 // which can cause garbled input and missed Enter keys.
 // Uses channel-based semaphores instead of sync.Mutex to support
@@ -2186,6 +2187,13 @@ func (t *Tmux) sendHiddenAttachedText(target, text string) (used bool, delivery 
 	if text == "" {
 		return true, runtime.NudgeDelivery{}, nil
 	}
+	// The pane's input line is the one NudgeSession types into, and another
+	// process has a hidden client of its own.
+	unlock, ok := t.lockNudges(target, t.cfg.NudgeLockTimeout)
+	if !ok {
+		return true, runtime.NudgeDelivery{}, fmt.Errorf("nudge lock timeout for session %q: previous nudge may be hung", target)
+	}
+	defer unlock()
 	// A hidden attach client injects gc's own keystrokes just like NudgeSession,
 	// so record a poke here too (the residual NudgeNow gap): capture the
 	// pre-nudge activity before the first write and stamp it only after the
@@ -3078,10 +3086,11 @@ func (g *nudgePromptGuard) key() error {
 func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(string, string, time.Duration) (int, error), noPendingPrompt func(target string) error) (delivery runtime.NudgeDelivery, deliveryErr error) {
 	// Serialize nudges to this session to prevent interleaving.
 	// Use a timed lock to avoid permanent blocking if a previous nudge hung.
-	if !acquireNudgeLock(session, t.cfg.NudgeLockTimeout) {
+	unlock, ok := t.lockNudges(session, t.cfg.NudgeLockTimeout)
+	if !ok {
 		return runtime.NudgeDelivery{}, fmt.Errorf("nudge lock timeout for session %q: previous nudge may be hung", session)
 	}
-	defer releaseNudgeLock(session)
+	defer unlock()
 	lockDeadline := time.Now().Add(t.cfg.NudgeLockTimeout)
 
 	// Resolve the correct target: in multi-pane sessions, find the pane
@@ -3935,14 +3944,15 @@ func (t *Tmux) recordUnconfirmedSubmit(session, message string) {
 // NudgePane sends a message to a specific pane reliably.
 // Same pattern as NudgeSession but targets a pane ID (e.g., "%9") instead of session name.
 // After sending, triggers SIGWINCH to wake Claude in detached sessions.
-// Nudges to the same pane are serialized to prevent interleaving.
+// Nudges to the pane and to its session are serialized to prevent interleaving.
 func (t *Tmux) NudgePane(pane, message string) error {
-	// Serialize nudges to this pane to prevent interleaving.
+	// Serialize nudges to this pane's session to prevent interleaving.
 	// Use a timed lock to avoid permanent blocking if a previous nudge hung.
-	if !acquireNudgeLock(pane, t.cfg.NudgeLockTimeout) {
+	unlock, ok := t.lockNudges(t.paneSession(pane), t.cfg.NudgeLockTimeout)
+	if !ok {
 		return fmt.Errorf("nudge lock timeout for pane %q: previous nudge may be hung", pane)
 	}
-	defer releaseNudgeLock(pane)
+	defer unlock()
 
 	// See NudgeSession for why prior is captured before the first keystroke
 	// (via pokePrior, which also carries a still-unanswered earlier poke's

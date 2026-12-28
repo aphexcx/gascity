@@ -265,10 +265,11 @@ func (t *Tmux) noClientAttached(session string) error {
 // callers come through here: StopTurn, and the replacement input of
 // interrupt_now.
 func (t *Tmux) ClearInput(ctx context.Context, session string, restoreWindow time.Duration) error {
-	if !acquireNudgeLock(session, t.cfg.NudgeLockTimeout) {
+	unlock, ok := t.lockNudges(session, t.cfg.NudgeLockTimeout)
+	if !ok {
 		return fmt.Errorf("nudge lock timeout for session %q: previous nudge may be hung", session)
 	}
-	defer releaseNudgeLock(session)
+	defer unlock()
 
 	target := session
 	if agentPane, err := t.FindAgentPane(session); err == nil && agentPane != "" {
