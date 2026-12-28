@@ -239,9 +239,8 @@ func TestOrderIndexReadsRunSideBySideAndCountWhenLate(t *testing.T) {
 	})
 }
 
-// A bd-backed store answers the index with one bd list that filters by label.
-// The bd query it adds to other reads of both tiers lists every open ephemeral
-// row.
+// A bd-backed store answers the index with one bd program that filters by label.
+// Other reads of both tiers take two, one of which lists every open ephemeral row.
 func TestOrderIndexAsksABdStoreOnce(t *testing.T) {
 	var calls []string
 	store := beads.NewBdStore(t.TempDir(), func(_, _ string, args ...string) ([]byte, error) {
@@ -254,8 +253,45 @@ func TestOrderIndexAsksABdStoreOnce(t *testing.T) {
 	if err != nil || !open {
 		t.Errorf("the index says open=%v err=%v, want the open run", open, err)
 	}
-	if len(calls) != 1 || !strings.HasPrefix(calls[0], "list ") || !strings.Contains(calls[0], "--label-any=order-tracking,order-run:sample") {
-		t.Errorf("bd was called with %q, want one list by label", calls)
+	if len(calls) != 1 || !strings.Contains(calls[0], "label=order-tracking OR label=order-run:sample") {
+		t.Errorf("bd was called with %q, want one read by label", calls)
+	}
+}
+
+// A run that somebody put into a status of their own, or pinned, is unfinished
+// work like any other that is not closed. bd list leaves such rows out unless it
+// is told otherwise.
+func TestOrderIsNotDispatchedAgainWhileItsRunIsParked(t *testing.T) {
+	for _, status := range []string{"open", "parked", "pinned", "closed"} {
+		for plane, ephemeral := range map[string]bool{"issues": false, "wisps": true} {
+			t.Run(status+"/"+plane, func(t *testing.T) {
+				orderTickTest(t, func(t *testing.T, cityPath string) {
+					bd := &bdStandIn{}
+					bd.add(beads.Bead{
+						ID: "gc-root", Title: "run", Type: "task", Status: status, Ephemeral: ephemeral,
+						Labels:   []string{orders.RunLabel("sample")},
+						Metadata: map[string]string{beadmeta.KindMetadataKey: beadmeta.KindWisp},
+					})
+					var newRuns atomic.Int32
+					store := beads.NewBdStore(cityPath, func(dir, name string, args ...string) ([]byte, error) {
+						if args[0] == "create" {
+							newRuns.Add(1)
+						}
+						return bd.run(dir, name, args...)
+					})
+					m := newOneDispatchPerTick(store, nil, "sample")
+					tickOrders(t, m, cityPath, time.Second)
+
+					want := int32(0)
+					if status == "closed" {
+						want = 1
+					}
+					if got := newRuns.Load(); got != want {
+						t.Errorf("with its last run %s, the order was dispatched %d time(s), want %d; bd was asked:\n%s", status, got, want, strings.Join(bd.listings, "\n"))
+					}
+				})
+			})
+		}
 	}
 }
 
@@ -375,10 +411,14 @@ type slowWalkStore struct {
 	slow   atomic.Bool
 	mu     sync.Mutex
 	walks  int
+	begun  []time.Time // when each walk began
 }
 
 func (s *slowWalkStore) List(q beads.ListQuery) ([]beads.Bead, error) {
 	if s.slow.Load() && q.Metadata[beadmeta.RootBeadIDMetadataKey] == s.rootID {
+		s.mu.Lock()
+		s.begun = append(s.begun, time.Now())
+		s.mu.Unlock()
 		countAndDelayGateQuery(&s.mu, &s.walks, 2*orderGateTimeout)
 	}
 	return s.Store.List(q)
@@ -466,6 +506,36 @@ func TestOrderThatAlwaysTimesOutDoesNotHoldTheRotation(t *testing.T) {
 		defer store.mu.Unlock()
 		if store.walks != 5 {
 			t.Fatalf("the slow gate was tried %d time(s) in 5 ticks, want 5", store.walks)
+		}
+	})
+}
+
+// The kept turn does not wear the store out. However often the city ticks, and
+// also over a reload, an order whose gate timed out is not tried again before
+// the backoff of its last try has run out.
+func TestOrderThatTimedOutIsNotTriedAgainInItsBackoff(t *testing.T) {
+	orderTickTest(t, func(t *testing.T, cityPath string) {
+		names := []string{"a", "b", "c", "d"}
+		m, store, _ := newSlowWalkOrders(t, "a", names...)
+		cr := &CityRuntime{od: m}
+
+		const ticks = 60
+		for tick := range ticks {
+			if tick%7 == 0 {
+				cr.replaceOrderDispatcher(newOneDispatchPerTick(store, m.execRun, names...))
+			}
+			tickOrders(t, cr.od.(*memoryOrderDispatcher), cityPath, 2*time.Second)
+		}
+
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		if len(store.begun) < 3 {
+			t.Fatalf("the slow gate was tried %d time(s) in %d ticks, too few to compare", len(store.begun), ticks)
+		}
+		for i, begun := range store.begun[1:] {
+			if since, pause := begun.Sub(store.begun[i]), orderGateTimeout+orderGateBackoffDuration; since < pause {
+				t.Errorf("try %d began %s after the one before it, want %s or more", i+2, since, pause)
+			}
 		}
 	})
 }

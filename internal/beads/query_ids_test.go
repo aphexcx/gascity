@@ -99,12 +99,6 @@ func TestListQueryLabelsAnyReachesEveryReadThatNarrows(t *testing.T) {
 	if got := nativeIssueFilterFromListQuery(q).LabelsAny; !slices.Equal(got, q.LabelsAny) {
 		t.Errorf("the native search gets the labels %v, want %v", got, q.LabelsAny)
 	}
-	if !bdListRequiresClientLimit(q, q, false) {
-		t.Error("bd list may cut rows before the filter has seen them")
-	}
-	if canApplyWispsServerLimit(q) {
-		t.Error("bd query may cut rows before the filter has seen them")
-	}
 	byID := ListQuery{IDs: []string{"gc-1"}, IncludeClosed: true}
 	if !isIDOnlyExactListQuery(byID) {
 		t.Fatal("the plain id lookup is not one; the check below proves nothing")

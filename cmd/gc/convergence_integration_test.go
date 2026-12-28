@@ -1209,10 +1209,11 @@ func TestConvergence_BurntWispKeepsItsClosedSteps(t *testing.T) {
 	}
 }
 
-// bdStandIn answers, from rows in memory, the bd commands that judging a loop on
-// a bd store takes. Its list leaves out what bd list does without --all: closed
-// and pinned rows, and rows in a custom status of the category done (here
-// "shipped") or frozen (here "parked").
+// bdStandIn answers, from rows in memory, the bd commands that judging a loop or
+// an order's open work on a bd store takes. Its list leaves out what bd list does
+// without --all: closed and pinned rows, and rows in a custom status of the
+// category done (here "shipped") or frozen (here "parked"). Its query leaves out
+// closed rows alone, as bd query does.
 type bdStandIn struct {
 	mu       sync.Mutex
 	rows     []bdStandInRow
@@ -1228,10 +1229,12 @@ type bdStandInRow struct {
 	Parent    string            `json:"parent,omitempty"`
 	CreatedAt time.Time         `json:"created_at"`
 	Metadata  map[string]string `json:"metadata"`
+	Labels    []string          `json:"labels,omitempty"`
+	Ephemeral bool              `json:"ephemeral,omitempty"`
 }
 
 func (bd *bdStandIn) add(b beads.Bead) {
-	bd.rows = append(bd.rows, bdStandInRow{b.ID, b.Title, b.Status, b.Type, b.ParentID, b.CreatedAt, b.Metadata})
+	bd.rows = append(bd.rows, bdStandInRow{b.ID, b.Title, b.Status, b.Type, b.ParentID, b.CreatedAt, b.Metadata, b.Labels, b.Ephemeral})
 }
 
 func (bd *bdStandIn) run(_, _ string, args ...string) ([]byte, error) {
@@ -1244,9 +1247,9 @@ func (bd *bdStandIn) run(_, _ string, args ...string) ([]byte, error) {
 	case "list":
 		bd.listings = append(bd.listings, strings.Join(args, " "))
 		return json.Marshal(bd.list(args))
-	case "query": // for ephemeral rows, of which there are none
+	case "query":
 		bd.listings = append(bd.listings, strings.Join(args, " "))
-		return []byte("[]"), nil
+		return json.Marshal(bd.query(args))
 	case "show", "delete", "close":
 		if at < 0 {
 			return nil, fmt.Errorf("no issue found matching %q", id)
@@ -1287,6 +1290,11 @@ func (bd *bdStandIn) list(args []string) []bdStandInRow {
 				matches = matches && row.Type == value
 			case "--status":
 				matches = matches && row.Status == value
+			case "--label", "--label-any":
+				matches = matches && row.hasOneOf(strings.Split(value, ","))
+			case "--metadata-field":
+				key, value, _ := strings.Cut(args[i+1], "=")
+				matches = matches && row.Metadata[key] == value
 			}
 		}
 		if matches {
@@ -1294,6 +1302,28 @@ func (bd *bdStandIn) list(args []string) []bdStandInRow {
 		}
 	}
 	return found
+}
+
+// query knows two expressions: one that begins with ephemeral=true, whose further
+// clauses it leaves to gc, and label=NAME clauses joined by OR.
+func (bd *bdStandIn) query(args []string) []bdStandInRow {
+	expression := args[slices.Index(args, "--json")+1]
+	labels := strings.Split(strings.ReplaceAll(expression, "label=", ""), " OR ")
+	found := []bdStandInRow{}
+	for _, row := range bd.rows {
+		matches := row.hasOneOf(labels)
+		if strings.HasPrefix(expression, "ephemeral=true") {
+			matches = row.Ephemeral
+		}
+		if matches && (row.Status != "closed" || slices.Contains(args, "--all")) {
+			found = append(found, row)
+		}
+	}
+	return found
+}
+
+func (row bdStandInRow) hasOneOf(labels []string) bool {
+	return slices.ContainsFunc(labels, func(label string) bool { return slices.Contains(row.Labels, label) })
 }
 
 // TestConvergence_BurntWispKeepsWhatBdLeavesOut is that end of a loop on a bd

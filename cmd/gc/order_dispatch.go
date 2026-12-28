@@ -834,7 +834,8 @@ func (m *memoryOrderDispatcher) turnOrder() []int {
 // skipped, keeps that turn: the next tick takes it first. So does a kept turn
 // the budget did not reach. The rotation itself does not wait for a skipped
 // order, because an order whose gate times out on every tick would then hold the
-// whole budget on the orders right behind it.
+// whole budget on the orders right behind it. Nor is a kept turn a new try at
+// once: dispatch passes the order over until the backoff of its last try is over.
 //
 // The gate backoff is the record of the skip: a time-out that skips an order
 // arms it, and it ends later than now, the start of the tick.
@@ -1474,9 +1475,7 @@ func (idx *orderDispatchTrackingIndex) entriesForStore(store beads.Store, storeK
 	// that carry an order's label: a store can hold tens of thousands of open
 	// rows, of which the orders own a handful. AllowScan covers a store that
 	// cannot filter by several labels. It reads its whole non-closed corpus and
-	// cuts it in Go, to the same rows. BDListOnly keeps a bd-backed store to its
-	// bd list, which filters by them and reads both planes; the bd query it
-	// would add reads every open ephemeral row.
+	// cuts it in Go, to the same rows.
 	//
 	// IncludeClosed stays false and no Status is set, which is exactly
 	// orders.Store.HasOpenWork's own question ("not closed"), so a wisp root that
@@ -1490,10 +1489,9 @@ func (idx *orderDispatchTrackingIndex) entriesForStore(store beads.Store, storeK
 	// for single-flight: it can only ever suppress a dispatch that already had
 	// work in flight.
 	items, err := beads.HandlesFor(store).Live.List(beads.ListQuery{
-		LabelsAny:  idx.labels,
-		AllowScan:  true,
-		TierMode:   beads.TierBoth,
-		BDListOnly: true,
+		LabelsAny: idx.labels,
+		AllowScan: true,
+		TierMode:  beads.TierBoth,
 	})
 	if err != nil {
 		wrapped := fmt.Errorf("listing order-run beads: %w", err)

@@ -186,8 +186,8 @@ type ListQuery struct {
 	// BDListOnly answers a TierBoth read of a bd-backed store with one bd list,
 	// which reads both planes itself (listByIDs relies on the same), instead of
 	// a bd list and a bd query whose rows are then merged. It is for callers
-	// that count processes, such as the hooks a prompt waits for, and for a
-	// LabelsAny read, which bd query does not narrow. Other stores ignore it.
+	// that count processes, such as the hooks a prompt waits for. Other stores
+	// ignore it, and so does a LabelsAny read, which is one bd query anyway.
 	BDListOnly bool
 	// SeekAfter is an exclusive keyset boundary for cursor pagination: only
 	// rows STRICTLY AFTER the boundary in the query's sort order match. It

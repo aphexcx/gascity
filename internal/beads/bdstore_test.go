@@ -5243,51 +5243,64 @@ func TestBdStoreListAssigneesMultipleFallsBackToClientFilter(t *testing.T) {
 }
 
 func TestBdStoreListLabelsAny(t *testing.T) {
+	const everyRow = "bd query --json priority>=0 --limit 0"
 	for _, tc := range []struct {
-		name     string
-		labels   []string
-		wantFlag string
+		name  string
+		query beads.ListQuery
+		want  string
 	}{
-		{name: "bd list filters", labels: []string{"order-tracking", "order-run:a"}, wantFlag: "--label-any=order-tracking,order-run:a"},
-		{name: "a label bd would split is cut in Go", labels: []string{"order-tracking", "order-run:a", "x,y"}},
+		{name: "bd filters", query: beads.ListQuery{LabelsAny: []string{"order-tracking", "order-run:a"}, TierMode: beads.TierBoth}, want: "bd query --json label=order-tracking OR label=order-run:a --limit 0"},
+		{name: "bd filters, closed rows too", query: beads.ListQuery{LabelsAny: []string{"order-run:a"}, TierMode: beads.TierBoth, IncludeClosed: true}, want: "bd query --json label=order-run:a --all --limit 0"},
+		{name: "a caller that wants no bd query", query: beads.ListQuery{LabelsAny: []string{"order-run:a"}, TierMode: beads.TierBoth, BDListOnly: true}, want: "bd query --json label=order-run:a --limit 0"},
+		{name: "a label with a blank is cut in Go", query: beads.ListQuery{LabelsAny: []string{"order-run:a", "x y"}, TierMode: beads.TierBoth}, want: everyRow},
+		{name: "a label bd refuses is cut in Go", query: beads.ListQuery{LabelsAny: []string{"order-run:a", "-x"}, TierMode: beads.TierBoth}, want: everyRow},
+		{name: "a label bd reads as no label is cut in Go", query: beads.ListQuery{LabelsAny: []string{"order-run:a", "None"}, TierMode: beads.TierBoth}, want: everyRow},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls []string
-			runner := func(_, name string, args ...string) ([]byte, error) {
-				full := name + " " + strings.Join(args, " ")
-				calls = append(calls, full)
-				if strings.HasPrefix(full, "bd query ") {
-					return []byte(`[
-						{"id":"bd-mail","title":"mail","status":"open","issue_type":"message","created_at":"2026-05-04T00:00:00Z","ephemeral":true},
-						{"id":"bd-run","title":"run","status":"in_progress","issue_type":"task","created_at":"2026-05-02T00:00:00Z","ephemeral":true,"labels":["order-run:a","order-tracking"]}
-					]`), nil
-				}
+			s := beads.NewBdStore("/city", func(_, name string, args ...string) ([]byte, error) {
+				calls = append(calls, name+" "+strings.Join(args, " "))
 				return []byte(`[
-					{"id":"bd-other","title":"other","status":"open","issue_type":"task","created_at":"2026-05-03T00:00:00Z","labels":["other"]},
-					{"id":"bd-root","title":"root","status":"open","issue_type":"molecule","created_at":"2026-05-01T00:00:00Z","labels":["order-run:a"]}
+					{"id":"bd-other","title":"other","status":"open","issue_type":"task","created_at":"2026-05-04T00:00:00Z","labels":["other"]},
+					{"id":"bd-mail","title":"mail","status":"open","issue_type":"message","created_at":"2026-05-03T00:00:00Z","ephemeral":true},
+					{"id":"bd-run","title":"run","status":"in_progress","issue_type":"task","created_at":"2026-05-02T00:00:00Z","ephemeral":true,"labels":["order-run:a","order-tracking"]},
+					{"id":"bd-root","title":"root","status":"parked","issue_type":"molecule","created_at":"2026-05-01T00:00:00Z","labels":["order-run:a"]},
+					{"id":"bd-old","title":"root","status":"open","issue_type":"molecule","created_at":"2026-04-01T00:00:00Z","labels":["order-run:a"]}
 				]`), nil
-			}
-			s := beads.NewBdStore("/city", runner)
-			got, err := s.List(beads.ListQuery{
-				LabelsAny: tc.labels, TierMode: beads.TierBoth, Sort: beads.SortCreatedDesc, Limit: 2, SkipLabels: true,
 			})
+			tc.query.Sort, tc.query.Limit, tc.query.SkipLabels = beads.SortCreatedDesc, 2, true
+			got, err := s.List(tc.query)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if len(got) != 2 || got[0].ID != "bd-run" || got[1].ID != "bd-root" {
-				t.Fatalf("got %+v, want bd-run and bd-root", got)
+				t.Errorf("got %+v, want bd-run and bd-root", got)
 			}
-			list := firstCommandWithPrefix(calls, "bd list ")
-			if gotFlag := strings.Contains(list, "--label-any"); gotFlag != (tc.wantFlag != "") || !strings.Contains(list, tc.wantFlag) {
-				t.Errorf("bd list command = %q, want label flag %q", list, tc.wantFlag)
+			if len(calls) != 1 || calls[0] != tc.want {
+				t.Errorf("bd was called with %q, want only %q", calls, tc.want)
 			}
-			if strings.Contains(list, "--skip-labels") {
-				t.Errorf("bd list command = %q leaves out the labels the filter needs", list)
-			}
-			for _, call := range calls {
-				if !strings.Contains(call, "--limit 0") {
-					t.Errorf("command = %q cuts rows before the filter has seen them", call)
-				}
+		})
+	}
+}
+
+// A failed or cut answer is never a short list: the order gate would read it as
+// "no run is open".
+func TestBdStoreListLabelsAnyReportsAFailedRead(t *testing.T) {
+	query := beads.ListQuery{LabelsAny: []string{"order-run:a"}, TierMode: beads.TierBoth}
+	for name, answer := range map[string]struct {
+		out string
+		err error
+	}{
+		"bd fails":           {err: errors.New("exit status 1")},
+		"a row is no bead":   {out: `[{"id":7}]`},
+		"one of two is none": {out: `[{"id":7},{"id":"bd-run","title":"run","status":"open","issue_type":"task","created_at":"2026-05-02T00:00:00Z","labels":["order-run:a"]}]`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := beads.NewBdStore("/city", func(_, _ string, _ ...string) ([]byte, error) {
+				return []byte(answer.out), answer.err
+			})
+			if got, err := s.List(query); err == nil {
+				t.Errorf("List = %+v without an error", got)
 			}
 		})
 	}

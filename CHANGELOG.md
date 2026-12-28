@@ -90,6 +90,9 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   first order and with a limit of its own of 20 seconds. An order that a
   time-out still skips keeps its turn and goes first once its pause of 24
   seconds is over. It used to wait for a whole rotation.
+  On a store that gc reads through `bd`, a run that somebody pinned or put into
+  a custom status that `bd list` hides now counts as open too, as it does on
+  every other store.
 
 - **`gc-mail-relay` leaves a dead connection to the relay at once.** All
   requests share one HTTP/2 connection. When it went dead without closing,
