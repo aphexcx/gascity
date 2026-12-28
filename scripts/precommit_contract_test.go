@@ -781,7 +781,7 @@ func restrictedPathWithoutNpm(t *testing.T, stubs map[string]string) string {
 	// sh+env are required for beads-chain.sh's `#!/usr/bin/env sh` shebang
 	// under a restricted PATH (env is absolute in the shebang, but then looks
 	// up `sh` on PATH). timeout is optional; without it the chain still runs.
-	for _, name := range []string{"bash", "sh", "env", "git", "xargs", "sed", "mktemp", "rm", "rmdir", "paste"} {
+	for _, name := range []string{"bash", "sh", "env", "git", "xargs", "sed", "mktemp", "rm", "rmdir", "sort", "paste"} {
 		realPath, err := exec.LookPath(name)
 		if err != nil {
 			t.Fatalf("resolve real %s on test host PATH: %v", name, err)

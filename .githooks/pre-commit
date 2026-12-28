@@ -67,14 +67,15 @@ did_format="the hook formatted this commit's Go files and staged them"
 dashboard_settings=(internal/api/dashboardspa/web/frontend/.env{,.local,.production,.production.local})
 changed_settings=
 
-# What the generators and the dashboard's build write, and a tree of it as the
-# folder had it before the first of them ran in this commit.
+# What the generators and the dashboard's build write, a tree of it as the folder
+# had it before those that run now, and the names of what they wrote over.
 generated=(
   'docs/reference/schema/*.json' 'docs/reference/schema/*.txt' docs/reference/cli.md docs/reference/config.md
   internal/api/openapi.json internal/api/genclient/client_gen.go
   internal/api/dashboardspa/web/shared/src/generated internal/api/dashboardspa/dist
 )
 generated_before=
+written_over=
 
 # A light commit's list of packages to lint: a temporary file.
 package_dirs=
@@ -386,26 +387,36 @@ generated_state() {
   echo "$state"
 }
 
-# Call it ahead of every step of a commit that generates something. The lane can
-# have an edit of its own in such a file, and the commit does not show that one
-# when the generator takes it back. A whole run names its repairs by itself.
-watch_generated() {
-  if [ -z "$generated_before" ]; then
-    generated_before=$(generated_state)
-    trap finish_commit EXIT
+# Run these steps of a commit, which generate something, and note which files they
+# wrote over. The lane can have an edit of its own in such a file, and the commit
+# does not show that one when a generator takes it back. A whole run does not come
+# here: it stops at its repairs and names them.
+generate() {
+  local step
+  generated_before=$(generated_state)
+  trap finish_commit EXIT
+  for step; do "$step"; done
+  note_written_over
+}
+
+# What a check or the lane changes after the generators is not theirs.
+note_written_over() {
+  local now
+  if [ -n "$generated_before" ]; then
+    now=$(generated_state)
+    written_over+=$(git diff-tree -r --name-only --no-renames "$generated_before" "$now")$'\n'
+    generated_before=
   fi
 }
 
-# However a commit ends, red or not, its last word is on the generated files.
+# However a commit ends, red or not and in a generator too, its last word is on
+# the generated files.
 finish_commit() {
-  local now written
   if [ -n "$package_dirs" ]; then rm -f "$package_dirs"; fi
-  if [ -n "$generated_before" ]; then
-    now=$(generated_state)
-    written=$(git diff-tree -r --name-only --no-renames "$generated_before" "$now")
-    if [ -n "$written" ]; then
-      echo "pre-commit: the generators wrote over these files: $(paste -sd ' ' - <<<"$written")" >&2
-    fi
+  note_written_over
+  written_over=$(LC_ALL=C sort -u <<<"$written_over" | sed '/^$/d')
+  if [ -n "$written_over" ]; then
+    echo "pre-commit: the generators wrote over these files: $(paste -sd ' ' - <<<"$written_over")" >&2
   fi
 }
 
@@ -620,8 +631,7 @@ run_light() {
   fi
   if [ -n "$schema_sources" ]; then
     echo "pre-commit: light: the supervisor schema or its source changed: regenerating the schema docs" >&2
-    watch_generated
-    generate_schema_docs
+    generate generate_schema_docs
   fi
   if [ -n "$mac_only_files" ]; then
     echo "pre-commit: light: no hosted check reads a file that only a Mac builds: linting and vetting the packages of" >&2
@@ -660,10 +670,7 @@ run_full() {
     format_go
     lint_go LINT_CHANGED_SCOPE=staged LINT_FLAGS="--new-from-rev=HEAD --whole-files"
     load_cgo_env
-    watch_generated
-    generate_spec
-    generate_go_client
-    generate_schema_docs
+    generate generate_spec generate_go_client generate_schema_docs
     vet_go
   fi
 
@@ -672,13 +679,14 @@ run_full() {
   fi
 
   find_spec_change
-  if have_npm && [ -n "$spec_changed$changed_web_src" ]; then
-    watch_generated
+  if have_npm; then
     if [ -n "$spec_changed" ]; then
       refuse_changed_settings
-      generate_dashboard_client
+      generate generate_dashboard_client
     fi
-    check_dashboard
+    if [ -n "$spec_changed" ] || [ -n "$changed_web_src" ]; then
+      generate check_dashboard
+    fi
   fi
 }
 

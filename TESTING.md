@@ -1264,7 +1264,7 @@ an edit is taken in as it is without a queue.
 A run that waited goes on with the hook that it began with, whatever the checkout
 holds by then. `make check-range` is refused when `HEAD` or any file changed
 during its wait, or when something that it needs is gone, such as `bazel`. Its
-result is the line that begins with `check-range: result=`: the hook's last line,
+result is the line that begins with `check-range: result=`. The hook writes it
 after all that the tool says, also when the tool ends before the checks began.
 Make can add lines of its own after it, and does so after every run that failed.
 

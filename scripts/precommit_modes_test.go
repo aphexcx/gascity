@@ -294,6 +294,10 @@ func TestPreCommitNamesTheGeneratedFilesItWroteOver(t *testing.T) {
 			files: []string{hookModeSpec}, names: []string{"internal/api/dashboardspa/dist/app.js", client},
 			plant: `"npm run generate:client") echo new > shared/src/generated/gc-supervisor-client/client.ts ;; "` + callDashboard + `") rm internal/api/dashboardspa/dist/app.js ;;`,
 		},
+		"an edit that the lane saves in a later check": {
+			files: []string{"alpha/alpha.go"}, names: []string{"docs/reference/schema/city-schema.json"},
+			plant: `"go run ./cmd/genschema") echo new > docs/reference/schema/city-schema.json ;; "make vet") echo later > docs/reference/config.md ;;`,
+		},
 		"only written again": {
 			files: []string{"alpha/alpha.go"},
 			plant: `"go run ./cmd/genschema") echo baseline > docs/reference/config.md ;;`,
@@ -899,11 +903,12 @@ func TestCheckRangeTargetRunsTheHookOverTheRange(t *testing.T) {
 				t.Errorf("%s does not say: %s", path, want)
 			}
 		}
-		if promise := regexp.MustCompile(`(?i)[^.]*\blast line (gives|of a run that passed)[^.]*`).FindString(text); promise != "" {
-			t.Errorf("%s promises the result by its place:%s", path, promise)
+		for _, sentence := range regexp.MustCompile(`(?i)[^.]*\blast line\b[^.]*`).FindAllString(text, -1) {
+			if !strings.Contains(sentence, "not for the last line") {
+				t.Errorf("%s speaks of the result by its place:%s", path, sentence)
+			}
 		}
 	}
-	docs = `[ -z "${MAKEFLAGS-}" ]`
 	if out, err := run("BASE="+f.base, "help"); err != nil || !regexp.MustCompile(`(?m)^check-range: result=passed .*\n(.*\n)*build `).MatchString(out) {
 		t.Errorf("err %v, want the result and then what the next goal says\n%s", err, out)
 	}
