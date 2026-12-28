@@ -207,6 +207,10 @@ func TestHeavySlotWaitingCommitRefusesAChange(t *testing.T) {
 		"full, one of its embedded files is deleted": {file: "alpha/alpha.go", change: deletes("internal/supervisor/unit.tmpl"), names: "internal/supervisor/unit.tmpl"},
 		// Without it Go names no embedded file of the package at all.
 		"light, the only file of a pattern is deleted": {file: "internal/supervisor/config.go", env: light, change: deletes("internal/supervisor/notice.txt"), names: "internal/supervisor/notice.txt"},
+		// Asked by a go.mod for a Go that it is not, Go names nothing at all.
+		"full, another version of Go": {file: "alpha/alpha.go", names: "go.mod", change: func(t *testing.T, f *hookModeFixture) {
+			f.write(t, "go.mod", "module example.com/fixture\n\ngo 1.999\n")
+		}},
 		"full, a generator reads it": {
 			file: "alpha/alpha.go", change: saves("alpha/new.go"), names: "alpha/new.go",
 			env: []string{"PLANT_AT=genspec", "PLANT_DO=cat alpha/new.go > " + hookModeSpec},
@@ -400,7 +404,7 @@ func TestHeavySlotWaitingCommitAsksTheGoOfItsGenerators(t *testing.T) {
 		q, f := newHeavyQueue(t), newHookModeFixture(t)
 		copyHeavySlotFiles(t, f.repo, "scripts/lib/go-toolchain.sh")
 		// Both installations of Go note who was asked for what, and name the
-		// second one as the root.
+		// second one as the root. In the wait that one moves, as an update does it.
 		dir, first := t.TempDir(), filepath.Join(f.bin, "go")
 		goroot, asked, fixture, git := filepath.Join(dir, "goroot"), filepath.Join(dir, "asked"), filepath.Join(dir, "fixture-go"), filepath.Join(dir, "git")
 		if err := os.Rename(first, fixture); err != nil {
@@ -412,15 +416,20 @@ func TestHeavySlotWaitingCommitAsksTheGoOfItsGenerators(t *testing.T) {
 		second := filepath.Join(goroot, "bin", "go")
 		for _, path := range []string{first, second} {
 			writeExecutable(t, path, `#!/usr/bin/env bash
-if [ "$*" = "env GOROOT" ]; then echo `+shellQuote(goroot)+`; exit; fi
+root=`+shellQuote(goroot)+`
+if [ ! -d "$root" ]; then root=$root.new; fi
+if [ "$*" = "env GOROOT" ]; then echo "$root"; exit; fi
 echo "$1 $0" >> `+shellQuote(asked)+`
-if [ "${GOROOT-}" = `+shellQuote(goroot)+` ]; then unset GOROOT; fi
+if [ "${GOROOT-}" = "$root" ]; then unset GOROOT; fi
 if [ "$1" = list ]; then export GIT_TRACE=`+shellQuote(git)+`; fi
 exec `+shellQuote(fixture)+` "$@"
 `)
 		}
 		run := start(t, q, f, "GOROOT="+filepath.Join(dir, "removed"))
 		run.waits(t)
+		if err := os.Rename(goroot, goroot+".new"); err != nil {
+			t.Fatal(err)
+		}
 		q.open(t)
 		if code, out := run.result(t); code != 0 {
 			t.Fatalf("exit %d\n%s", code, out)
@@ -429,15 +438,12 @@ exec `+shellQuote(fixture)+` "$@"
 		if err != nil {
 			t.Fatal(err)
 		}
-		verbs := map[string]int{}
-		for _, match := range regexp.MustCompile(`(?m)^(list|run|generate) (.*)$`).FindAllStringSubmatch(string(body), -1) {
-			verbs[match[1]]++
-			if match[2] != second {
-				t.Errorf("go %s was %s, want %s", match[1], match[2], second)
-			}
-		}
-		if verbs["list"] == 0 || verbs["run"] == 0 || verbs["generate"] == 0 {
-			t.Errorf("Go was asked for %v, want list, run and generate\n%s", verbs, body)
+		// The look after the wait asks what PATH still has, for the version that
+		// the first one had.
+		moved := filepath.Join(goroot+".new", "bin", "go")
+		want := []string{"list " + second, "list " + first, "run " + moved, "generate " + moved, "run " + moved}
+		if got := regexp.MustCompile(`(?m)^(list|run|generate) .*$`).FindAllString(string(body), -1); !slices.Equal(got, want) {
+			t.Errorf("Go was asked for\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 		}
 		// It would take the lock of the index in which the hook collects the names.
 		if started, err := os.ReadFile(git); err == nil {
@@ -461,6 +467,17 @@ exec `+shellQuote(fixture)+` "$@"
 func TestHeavySlotLightCommitWaitsAfterItsFormatter(t *testing.T) {
 	t.Parallel()
 	const formatted = "//go:build darwin\n\npackage alpha\n\n// formatted\n"
+	// Refused for the setting it has no wait. "Nothing ran" is of the slot's run.
+	t.Run("no setting", func(t *testing.T) {
+		t.Parallel()
+		f := newHookModeFixture(t)
+		f.write(t, "alpha/alpha.go", askedContent)
+		f.git(t, "add", "alpha/alpha.go")
+		out, err := f.try(append(heavySlotSetting(t, ""), "GC_PRECOMMIT=light", "PLANT_AT=fmt-staged-go", "FORMATTED="+formatted, `PLANT_DO=printf %s "$FORMATTED" > alpha/alpha.go`), "git", "commit", "-qm", "change")
+		if err == nil || !strings.Contains(out, "heavy-slot: nothing ran: ") || !strings.HasSuffix(out, "\npre-commit: what had to be formatted before that is formatted and staged") {
+			t.Errorf("%v, want a red end that says what stands\n%s", err, out)
+		}
+	})
 	for name, tc := range map[string]struct {
 		change  bool
 		steps   []string

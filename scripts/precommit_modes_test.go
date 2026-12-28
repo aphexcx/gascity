@@ -782,22 +782,26 @@ func TestCheckRangeTargetRunsTheHookOverTheRange(t *testing.T) {
 		t.Errorf("err %v, output %s", err, out)
 	}
 	f.requireCalls(t, callBeads, callDocs)
+	const receipt = "check-range: result="
 	for _, args := range [][]string{nil, {"BASE=x'; echo injected #"}} {
-		if out, err := run(args...); err == nil || !strings.Contains(out, "40-hex") || strings.Contains(out, "\ninjected") {
+		if out, err := run(args...); err == nil || !strings.Contains(out, "40-hex") || strings.Contains(out, "\ninjected") || strings.Contains(out, receipt) {
 			t.Errorf("%v: err %v, output %s", args, err, out)
 		}
 	}
 
 	// Where the contract stands it says how to find the result, and it holds for
-	// this command: after a run that failed the last line is Make's own.
-	const receipt, rule = "check-range: result=", "the line that begins with `check-range: result=`"
-	for _, path := range []string{"CONTRIBUTING.md", "TESTING.md", ".claude/skills/verify/SKILL.md"} {
+	// this command: a run that is refused before it begins has none, as above, and
+	// after one that failed the last line is Make's own.
+	const rule, none = "the line that begins with `check-range: result=`", "A run that is refused before it begins has no such line"
+	for path, wants := range map[string][]string{"CONTRIBUTING.md": {rule, none}, "TESTING.md": {rule}, ".claude/skills/verify/SKILL.md": {rule}} {
 		body, err := os.ReadFile(filepath.Join(repoRoot(t), path))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(strings.Join(strings.Fields(string(body)), " "), rule) {
-			t.Errorf("%s does not say to read %s", path, rule)
+		for _, want := range wants {
+			if !strings.Contains(strings.Join(strings.Fields(string(body)), " "), want) {
+				t.Errorf("%s does not say: %s", path, want)
+			}
 		}
 	}
 	for result, plant := range map[string]string{"passed": docs, "failed": "exit 1"} {

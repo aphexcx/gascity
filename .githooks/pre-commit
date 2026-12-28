@@ -84,7 +84,13 @@ take_heavy_slot() {
   fi
   # shellcheck source=../scripts/lib/heavy-slot.sh disable=SC1091
   source "$repo_root/scripts/lib/heavy-slot.sh"
+  # Where this Mac has no setting, or this run no ticket, that ends the script with
+  # "nothing ran".
+  if [ -n "$formatted" ]; then
+    trap 'echo "pre-commit: what had to be formatted before that is formatted and staged" >&2' EXIT
+  fi
   gc_heavy_slot_find 60
+  trap - EXIT
   # shellcheck disable=SC2154 # gc_heavy_slot_find sets it.
   if [ "${#gc_heavy_slot_ask[@]}" -eq 0 ]; then
     return
@@ -142,13 +148,13 @@ say_wait() {
 }
 
 # Run the rest of a whole run in its slot, and stay to say how it ended. The tool
-# speaks after the checks too, and what looks at a whole run reads its last line.
-# The tool ends when its parent is gone, and that is this shell now, so this one
-# looks for its own. (Not when it was started to outlive it, by nohup.) A number
-# alone does not name a process: one that has ended keeps it until somebody asks
-# for its result, and then another process can have it. So this looks who its
-# parent is now, and asks Bash whether the tool still runs. Ends the script, with
-# the run's own exit code.
+# speaks after the checks too, and the result comes after all of that. The tool
+# ends when its parent is gone, and that is this shell now, so this one looks for
+# its own. (Not when it was started to outlive it, by nohup.) A number alone does
+# not name a process: one that has ended keeps it until somebody asks for its
+# result, and then another process can have it. So this looks who its parent is
+# now, and asks Bash whether the tool still runs. Ends the script, with the run's
+# own exit code.
 follow_range() {
   local tool signal parent code=0 ended='' at='' caller=''
   GC_PRECOMMIT_TELL_RESULT=$(mktemp "${TMPDIR:-/var/tmp}/gc-check-range.XXXXXX")
@@ -213,8 +219,8 @@ tell_tool() {
 # the dashboard's settings alone. Trees, because two of them name the files that
 # differ. Git writes them from a copy, and the index stays as it is. No content is
 # stored: a file that Git ignores can hold a password. The second look gives the
-# first one's tree of the programs, whose files count whether Go still names them
-# or not: it is silent about one that is gone.
+# first one's trees of the folder and of the programs. The files of the programs
+# count whether Go still names them or not: it is silent about one that is gone.
 commit_state() (
   set -e
   scratch=$(mktemp -d "${TMPDIR:-/var/tmp}/gc-precommit-state.XXXXXX")
@@ -230,8 +236,11 @@ commit_state() (
   git read-tree --empty
   if [ "$generates" != no ]; then
     {
-      program_files
-      if [ -n "${1-}" ]; then git ls-tree -r -z --name-only --full-tree "$1"; fi
+      # Another go.mod refuses the commit by itself, and Go may not answer by it.
+      if [ -z "$(git diff-tree -r --name-only "${1:-$folder}" "$folder" -- go.mod)" ]; then
+        program_files
+      fi
+      if [ -n "${2-}" ]; then git ls-tree -r -z --name-only --full-tree "$2"; fi
     } | git update-index -z --info-only --add --remove --stdin
   fi
   programs=$(git write-tree --missing-ok)
@@ -301,7 +310,7 @@ refuse_changes_since() {
   if [ -n "$formatted" ]; then
     so_far='refused after the formatting, which is staged'
   fi
-  now=$(commit_state "$programs")
+  now=$(commit_state "$folder" "$programs")
   read -r now_head now_index now_folder now_programs now_settings <<<"$now"
   changed_settings=$(git diff-tree -r --name-only --no-renames "$settings" "$now_settings")
   changed=$(
@@ -648,9 +657,10 @@ refuse_another_commit() {
   stop_at_repair "something else, $1,"
 }
 
-# The last line of every whole run. Tools read it, so keep its shape and its first
-# words: when the run fails, `make check-range` adds Make's own line after it. A run
-# in its slot tells the shell that waits for it, which speaks last: follow_range.
+# The last line of every whole run that has begun. Tools read it, so keep its shape
+# and its first words: when the run fails, `make check-range` adds Make's own line
+# after it. A run in its slot tells the shell that waits for it, which speaks last:
+# follow_range.
 report_range() {
   local failed_step=
   if [ -n "$tell_result" ]; then

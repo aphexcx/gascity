@@ -1245,8 +1245,8 @@ the wait:
   `Makefile`, `GNUmakefile`, `.golangci.yml`, `.gitattributes`, and the scripts
   `precommit-format-staged-go` and `lib/go-toolchain.sh`.
 - When the commit generates the schema docs: any Go file, any file that `gc`
-  embeds (one that is deleted too), and the generated files. A full commit with a Go file does, and a light
-  one with the supervisor schema.
+  embeds (one that is deleted too), and the generated files. A full commit with a
+  Go file does, and a light one with the supervisor schema.
 - When a full commit has a Go file, also `scripts/gen-client.sh`, the dashboard's
   sources and its `dist`.
 - When a full commit with a Go file builds the dashboard, also the dashboard's
