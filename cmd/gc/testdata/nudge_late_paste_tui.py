@@ -6,9 +6,14 @@ into rows at the pane width the way Claude Code breaks them (whole words wrap,
 a token longer than a row splits). A control file holds input back: while it
 reads "hide" the composer shows nothing of the draft (the terminal took the
 paste and the app has not shown it); while it reads "drop" input is discarded
-(the app lost it). Each submitted prompt is logged as one JSON line.
+(the app lost it). While it reads "turn N" a turn runs that takes no Enter, and
+while it reads "deaf N" an idle client takes none; in both the composer shows
+the draft from the Nth paste on. "over" ends either. In these three the screen is
+drawn only when it or the window's size changed: a capture never meets half a
+frame of a row that stands. Each submitted prompt is logged as one JSON line.
 
-argv: LOG CONTROL [BUSY_SECONDS]
+argv: LOG CONTROL [BUSY_SECONDS [COLLAPSE]]
+A paste of fewer than COLLAPSE newlines (1 when left out) shows inline.
 """
 import json
 import os
@@ -23,6 +28,7 @@ PASTE_START, PASTE_END = b"\x1b[200~", b"\x1b[201~"
 
 log_path, control_path = sys.argv[1], sys.argv[2]
 busy_seconds = float(sys.argv[3]) if len(sys.argv) > 3 else 1.0
+collapse = int(sys.argv[4]) if len(sys.argv) > 4 else 1
 
 lock = threading.Lock()
 segments = []  # [text, placeholder or None]
@@ -45,22 +51,30 @@ def log(record):
 
 def shown(width):
     text = "".join(placeholder or value for value, placeholder in segments)
-    rows = textwrap.wrap(text, width=width, expand_tabs=False, replace_whitespace=False,
-                         drop_whitespace=False, break_on_hyphens=False) or [""]
+    rows = []
+    for line in text.split("\n"):
+        rows += textwrap.wrap(line, width=width, expand_tabs=False, replace_whitespace=False,
+                              drop_whitespace=False, break_on_hyphens=False) or [""]
     return "\r\n  ".join(rows)
 
 
 def render():
+    last = None
     while True:
         with lock:
-            busy = time.monotonic() < busy_until
-            draft = "" if mode() == "hide" else shown(os.get_terminal_size().columns - 4)
+            word, _, first = mode().partition(" ")
+            busy = word == "turn" or time.monotonic() < busy_until
+            hidden = word == "hide" or pastes < int(first or 0)
+            draft = "" if hidden else shown(os.get_terminal_size().columns - 4)
         frame = ["\x1b[2J\x1b[H", "fake-claude-tui\r\n", "\r\n"]
         frame.append("✻ Thinking… (1s · esc to interrupt)\r\n" if busy else "\r\n")
         frame.append("────────────────────\r\n❯ %s\r\n────────────────────\r\n" % draft)
         frame.append("  ? for shortcuts\r\n")
-        sys.stdout.write("".join(frame))
-        sys.stdout.flush()
+        drawn = ("".join(frame), os.get_terminal_size())
+        if drawn != last or word not in ("turn", "deaf", "over"):
+            sys.stdout.write(drawn[0])
+            sys.stdout.flush()
+        last = drawn
         time.sleep(0.05)
 
 
@@ -68,6 +82,8 @@ def take(ch):
     global busy_until
     if ch == b"\x15":
         segments.clear()
+    elif ch in (b"\r", b"\n") and mode().startswith(("turn", "deaf")):
+        log({"event": "lost-enter"})
     elif ch in (b"\r", b"\n"):
         text = "".join(value for value, _ in segments)
         if text.strip():
@@ -105,7 +121,7 @@ try:
                 text = pasting.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
                 with lock:
                     pastes += 1
-                    placeholder = "[Pasted text #%d +%d lines]" % (pastes, text.count("\n")) if "\n" in text else None
+                    placeholder = "[Pasted text #%d +%d lines]" % (pastes, text.count("\n")) if text.count("\n") >= collapse else None
                     segments.append([text, placeholder])
                 pasting, escape = None, bytearray()
                 continue

@@ -45,6 +45,7 @@ case "$*" in
 "mail archive "*)
     [ -z "$ARCHIVE_SAYS" ] || { echo "$ARCHIVE_SAYS" >&2; exit 1; }
     case "$*" in
+    *" --include-read --dry-run "*) [ -z "$LOOK_FAILS" ] || exit 1; echo '{"count":1,"ids":["hq-mail-1"]}' ;;
     *" --dry-run "*) if [ -n "$MAIL_READ" ]; then echo '{"count":0,"ids":[]}'; else echo '{"count":1,"ids":["hq-mail-1"]}'; fi ;;
     "mail archive hq-mail-1") : >"$0.archived" ;;
     esac ;;
@@ -113,8 +114,8 @@ func TestRenudgeStaleHumanGatesAsksForTheTurnWhileTheMailStands(t *testing.T) {
 
 	calls, _, declared := r.pass(false, "MAIL_STANDS=1")
 	r.wantCalls(calls, "gc mail send manager ", "gc session nudge manager Human gate hq-1 is still open after ")
-	if !strings.Contains(calls[1], "gc mail read hq-mail-1") || declared != "" {
-		t.Fatalf("nudge = %q, declared %q; want it to name the mail and nothing declared", calls[1], declared)
+	if !strings.Contains(calls[1], "gc mail read hq-mail-1") || !strings.HasSuffix(calls[1], " --dedupe-key gate:hq-1 --mail hq-mail-1") || declared != "" {
+		t.Fatalf("nudge = %q, declared %q; want it to name the mail, for gc too, and nothing declared", calls[1], declared)
 	}
 
 	calls, _, _ = r.pass(false, "MAIL_STANDS=1", "GC_STALE_GATE_RENUDGE_INTERVAL=1h")
@@ -235,11 +236,33 @@ func TestRenudgeStaleHumanGatesRetiresAGateThatIsGone(t *testing.T) {
 	r.wantCalls(calls, retireGateMail)
 }
 
+// TestRenudgeStaleHumanGatesSaysWhichMailItCouldNotRetire pins that a failed
+// look for the gate's mail in other mailboxes is loud but takes nothing from the
+// reminder that was delivered, and that a mail provider without dedup keys has
+// no such mail to look for.
+func TestRenudgeStaleHumanGatesSaysWhichMailItCouldNotRetire(t *testing.T) {
+	r := newGateReminderRun(t)
+	calls, out, _ := r.pass(true, "LOOK_FAILS=1")
+	r.wantCalls(calls, "gc mail send manager ")
+	if !strings.Contains(out, "FAILED to retire the mail about gate hq-1 in another mailbox than that of 'manager'") {
+		t.Fatalf("output does not name the failure:\n%s", out)
+	}
+	calls, _, _ = r.pass(false, "LOOK_FAILS=1", "GC_STALE_GATE_RENUDGE_INTERVAL=1h")
+	r.wantCalls(calls)
+	calls, _, _ = r.pass(false, "ARCHIVE_SAYS=gc mail archive: mail provider does not support --dedup")
+	r.wantCalls(calls, "gc mail send manager ")
+}
+
 // mailboxGC is a fake gc that keeps the live mail of every mailbox in the file
 // $MAILBOX, one "<id> <unread or read> <to> <key> <subject>" a line, and holds a
 // second mail under a key back as gc mail send --dedup does, whether or not the
-// first was read. GATES is "<id>:<status>" for each gate.
-const mailboxGC = `gate() { printf '{"id":"%s","issue_type":"gate","await_type":"human","status":"%s","created_at":"2020-01-01T00:00:00Z"}' "${1%:*}" "${1#*:}"; }
+// first was read. GATES is "<id>:<status>" for each gate, and "@<addressee>"
+// after that for one given to somebody.
+const mailboxGC = `gate() {
+    status=${1#*:} assignee=
+    case "$status" in *@*) assignee=${status#*@} status=${status%@*} ;; esac
+    printf '{"id":"%s","issue_type":"gate","await_type":"human","status":"%s","assignee":"%s","created_at":"2020-01-01T00:00:00Z"}' "${1%:*}" "$status" "$assignee"
+}
 key= prev=
 for arg in "$@"; do
     [ "$prev" != --dedup ] || key=$arg
@@ -250,7 +273,7 @@ case "$*" in
 "bd gate list "*)
     sep='['
     for g in $GATES; do
-        [ "${g#*:}" = open ] || continue
+        case "${g#*:}" in open | open@*) ;; *) continue ;; esac
         printf '%s%s' "$sep" "$(gate "$g")"; sep=,
     done
     [ "$sep" = , ] || printf '['
@@ -267,9 +290,10 @@ case "$*" in
         echo "Sent message $id to $3"
     fi ;;
 "mail archive --all-recipients --dedup "*" --dry-run "*)
-    awk -v key="$key" '$2 == "unread" && $4 == key { print $1 }' "$MAILBOX" | jq -Rsc 'split("\n") | map(select(. != "")) | {count: length, ids: .}' ;;
+    case "$*" in *" --include-read "*) states='unread read' ;; *) states=unread ;; esac
+    awk -v key="$key" -v states=" $states " 'index(states, " " $2 " ") && $4 == key { print $1 }' "$MAILBOX" | jq -Rsc 'split("\n") | map(select(. != "")) | {count: length, ids: .}' ;;
 "mail archive "*)
-    awk -v key="$key" -v id="$3" 'key != "" ? $4 != key : $1 != id' "$MAILBOX" >"$MAILBOX.left"
+    awk -v key="$key" -v ids=" $* " 'key != "" ? $4 != key : !index(ids, " " $1 " ")' "$MAILBOX" >"$MAILBOX.left"
     mv -f "$MAILBOX.left" "$MAILBOX" ;;
 esac
 exit 0
@@ -323,6 +347,17 @@ func TestHumanGateHasOneLiveMail(t *testing.T) {
 		}},
 		{"a read creation notice gives way to a reminder", []step{
 			{"hq-1:open", []string{create, read, remind}, []string{"human gate:hq-1 " + still + "hq-1"}},
+		}},
+		{"a gate given to another addressee", []step{
+			{"hq-1:open@manager", []string{create}, []string{"manager gate:hq-1 " + created + "hq-1"}},
+			{"hq-1:open", []string{remind}, []string{"human gate:hq-1 " + still + "hq-1"}},
+			{"hq-1:open@clerk", []string{read, remind}, []string{"clerk gate:hq-1 " + still + "hq-1"}},
+			{"hq-1:open@clerk", []string{read, remind}, []string{"clerk gate:hq-1 " + still + "hq-1 (read)"}},
+			{"hq-1:closed", []string{remind}, nil},
+		}},
+		{"one of two gates given to another addressee", []step{
+			{"hq-1:open@manager hq-2:open@manager", []string{remind}, []string{"manager gate:hq-1 " + still + "hq-1", "manager gate:hq-2 " + still + "hq-2"}},
+			{"hq-1:open hq-2:open@manager", []string{remind}, []string{"manager gate:hq-2 " + still + "hq-2", "human gate:hq-1 " + still + "hq-1"}},
 		}},
 		{"a gate closed before its first reminder", []step{
 			{"hq-1:open", []string{create}, []string{"human gate:hq-1 " + created + "hq-1"}},

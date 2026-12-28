@@ -82,6 +82,15 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
 
 ### Fixed
 
+- **`gc-mail-relay` leaves a dead connection to the relay at once.** All
+  requests share one HTTP/2 connection. When it went dead without closing,
+  every read and every publish ran into its limit on that same connection for
+  about a quarter of an hour, and no mail came or went. The program now asks a
+  silent connection with a ping after 10 seconds and closes it when no answer
+  comes within 5, and it opens a new one after any request that ran out of
+  time. The log says so: `relay-connection given-up reason=...`, then
+  `relay-connection opened`.
+
 - **A repair of the managed Dolt server no longer ends the healthy server it has
   just started.** gc took a warning of the dolt client for a part of its answer.
   The client writes one for each folder below its working directory that it may
@@ -93,6 +102,25 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   server at once.** The pause of 30 seconds that all processes share now protects
   a server that lives. It also held, for every process, when no server ran. The
   process that made the repair still waits 30 seconds before its next one.
+
+- **gc's own unsent pastes no longer block a Claude session's reminders.** Two of
+  them side by side in the input box counted as a person's draft, and every later
+  reminder waited behind them until somebody cleared the box. gc now remembers
+  each paste the box has not shown and submits such a row when the turn ends,
+  each message once. While the turn runs, such a row costs its queued reminder no
+  delivery attempt. A Claude Code that draws nothing gets no second paste: it
+  has not read the first one yet. After somebody clears the box, the queue goes
+  on at once where gc had seen input in it. Text that gc cannot prove to be its
+  own stays, and holds the queue as before.
+
+- **The city's log names a message that waits for a named session which does not
+  start.** A line in a chat room of a configured named session starts that
+  session, or makes the next one of its name. When that start fails too, or is not
+  tried because the agent is suspended, the line stays in the queue for up to a
+  day, and nobody was told. After five minutes in which no session of the name
+  runs, the controller now writes one entry for the message: its id, the name, and
+  the time until which it is kept, never its text. `gc session submit` and
+  `gc session nudge` messages are named in the same way.
 
 - **Chat rooms of a configured named session outlive a failed start.** gc closed
   the rooms bound to the session, or joined by it, when its start failed, and
@@ -143,6 +171,18 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   `[[named_session]]` says so, and names the agent's sessions if it has any,
   instead of `unknown recipient`.
 
+- **The local Dolt backup no longer grows without end.** A sync only adds to
+  `<city>/.dolt-backup/<db>`, so the folder kept everything the store had
+  dropped, and Dolt's own prune does not remove it. The `mol-dog-backup` order
+  now replaces a backup that has reached four times the size of its store (and
+  1 GiB) with a fresh one, after a restore has proved it. The old one stays for
+  three days (`GC_DOLT_BACKUP_RENEW_KEEP_DAYS`), and the first sync that works
+  after that removes it. `GC_DOLT_BACKUP_RENEW_FACTOR=0` turns this off. The
+  order no longer runs or previews Dolt's prune, so it writes no `dolt` lines for
+  `GC_RETENTION_APPLY` and `GC_RETENTION_RECEIPTS`; both still steer the JSONL
+  archive and the reconciler trace. The order's timeout is now 3900s, and an
+  offsite publication sends new pieces before the manifests that name them.
+
 - **`[mail] You have mail from …` reminders no longer echo after the mail
   is read.** A `gc mail send --notify` reminder was keyed on the send event
   only: nothing on the queued-delivery path asked whether the mail it
@@ -182,6 +222,21 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   wisp_gc_interval` and `wisp_ttl`) collects expired wisps, including on
   split-storage cities, where `gc bd` refuses the script's writes. Ported
   from upstream #8630. (#4937)
+
+- **`gc status` no longer ends with two notes for good on a city whose store gc
+  reads through bd.** "bead cache unavailable" stood on every such city whose
+  tickets hold no blocking dependency, and "store health: ... list timed out"
+  once some thousands of closed order records were in the store; idle agents
+  read "unknown (partial status)" beside them. The ready count now comes from
+  bd's own verdict on each ticket, without the ones bd holds back for their
+  status, and the size of the store from one count inside bd.
+  The first note still shows while a ticket waits for another by a link other
+  than `blocks`, and until the cache's next refresh after such a link is gone.
+
+- **A blocked ticket set to open through the API becomes open.** On a city whose
+  store gc reads through bd, a bead update with nothing but `status: open`
+  answered "updated" for a ticket that bd held as blocked or hooked, and never
+  reached bd: gc's cache shows such a ticket as open already.
 
 ## [Unreleased]
 

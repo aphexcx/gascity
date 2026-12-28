@@ -423,6 +423,9 @@ func shouldReturnImmediatelyAfterRoute(exp dispatchExplanation, b beads.Bead, de
 		return true
 	case dispatchReasonStartFailed:
 		deferReason, until, deferred := workStartDeferral(b, time.Now().UTC())
+		if !deferred && b.Status == "in_progress" {
+			return false // its holder's next start is due
+		}
 		if !deferred || deferReason == TraceReasonParked {
 			return true
 		}
@@ -551,8 +554,9 @@ func isSlingInsideWorkflowStep(deps slingDeps, sessStore beads.Store) bool {
 	if sessID == "" || sessStore == nil {
 		return false
 	}
-	claimID, err := sessionpkg.NewStore(beads.SessionStore{Store: sessStore}).CurrentClaimBeadID(sessID)
-	if err != nil || strings.TrimSpace(claimID) == "" {
+	sess, err := readDispatchBead(sessStore, sessID)
+	claimID := strings.TrimSpace(sess.Metadata[beadmeta.CurrentClaimBeadIDMetadataKey])
+	if err != nil || claimID == "" || !sessionpkg.IsSessionBeadOrRepairable(sess) {
 		return false
 	}
 	if found, isStep := claimBeadIsWorkflowStep(deps.Store, claimID); found {
@@ -568,7 +572,7 @@ func claimBeadIsWorkflowStep(st beads.Store, claimID string) (found, isStep bool
 	if st == nil {
 		return false, false
 	}
-	claimed, err := liveBeadRead(st, claimID)
+	claimed, err := readDispatchBead(st, claimID)
 	if err != nil {
 		return false, false
 	}

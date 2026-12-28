@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -616,10 +618,12 @@ func TestReconcileSessionBeads_ConfigDriftDefersPinnedNamedSession(t *testing.T)
 // trustGateProvider stands in for a host-side provider up to its launch: it
 // brings the work folder up to date, lets the trust step judge the Codex hook
 // file as the last pre_start command, and launches on the fake runtime only
-// when the lines in it are the trusted ones.
+// when the lines in it are the trusted ones. A folder without a decision gets
+// one for the lines it has, as the trust step does.
 type trustGateProvider struct {
 	*runtime.Fake
-	trusted  string
+	trusted  string // empty: no decision yet
+	only     string // the one ticket whose starts are judged; empty: every start
 	refusals int
 }
 
@@ -631,7 +635,10 @@ func (p *trustGateProvider) Start(ctx context.Context, name string, cfg runtime.
 	if err != nil {
 		return err
 	}
-	if string(lines) != p.trusted {
+	if p.trusted == "" {
+		p.trusted = string(lines)
+	}
+	if string(lines) != p.trusted && (p.only == "" || cfg.Env["GC_TRIGGER_BEAD_ID"] == p.only) {
 		p.refusals++
 		refusal := errors.New("exit status 1; stderr: the hook has an existing trust decision; review its changed definition with /hooks")
 		return fmt.Errorf("running pre_start: pre_start[0]: %w", runtime.PreStartCommandError(ctx, refusal))
@@ -938,6 +945,524 @@ func TestRefusedStartKeepsAWorkersRowAndTicket(t *testing.T) {
 	gate.trusted = s.readHooks(t)
 	s.pass(t, gate, 5*time.Second)
 	s.wantResumed(t)
+}
+
+// stoppedWorker is a pool worker that ran Codex with an earlier gc's hook lines,
+// took its ticket and was stopped in the middle of it. The city is the regular
+// controller with its own demand, start failures and starts in the background.
+type stoppedWorker struct {
+	cr         *CityRuntime
+	sp         *runtime.Fake
+	gate       *trustGateProvider
+	store      *beads.MemStore // the city's, with the sessions
+	work       *beads.MemStore // the one with the tickets
+	id, ticket string
+	slow       time.Duration // between a pass's look at the demand and its look at the rows
+	log        synchronizedBuffer
+	dirty      atomic.Bool
+	provider   string
+	running    map[string]bool
+}
+
+// newStoppedWorker makes a worker of the city, or of the rig with that name, in
+// a pool of two places unless a change says otherwise. It must run in a synctest
+// bubble: the controller reads the clock itself.
+func newStoppedWorker(t *testing.T, rig string, changes ...func(*config.Agent)) *stoppedWorker {
+	t.Helper()
+	overlayDir, base := seedCodexOverlay(t), "builtin:codex"
+	agent := config.Agent{Name: "worker", Dir: rig, Provider: "codex", WorkDir: t.TempDir(), MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(2)}
+	for _, change := range changes {
+		change(&agent)
+	}
+	w := &stoppedWorker{store: beads.NewMemStore(), running: map[string]bool{}}
+	w.work = w.store
+	var rigs []config.Rig
+	if rig != "" {
+		w.work = beads.NewMemStore()
+		rigs = []config.Rig{{Name: rig, Path: t.TempDir()}}
+	}
+	w.cr, w.sp, _ = canonicalPoolRuntime(t, &config.City{
+		Rigs:            rigs,
+		Workspace:       config.Workspace{Name: "test-city"},
+		Session:         config.SessionConfig{Provider: "fake"},
+		Agents:          []config.Agent{agent},
+		Providers:       map[string]config.ProviderSpec{"codex": {Base: &base, PathCheck: "true"}},
+		PackOverlayDirs: []string{overlayDir},
+	}, w.store)
+	if rig != "" {
+		w.cr.cs.beadStores = map[string]beads.Store{rig: w.work}
+	}
+	w.gate = &trustGateProvider{Fake: w.sp}
+	w.cr.sp, w.cr.cs.sp, w.cr.stderr = w.gate, w.gate, &w.log
+	build := supervisorBuildAgentsFnWithSessionBeads(w.cr.cityPath, "test-city", &w.log)
+	w.cr.buildFnWithSessionBeads = func(cfg *config.City, sp runtime.Provider, store beads.Store, rigs map[string]beads.Store, rows *sessionBeadSnapshot, trace *sessionReconcilerTraceCycle) DesiredStateResult {
+		result := build(cfg, sp, store, rigs, rows, trace)
+		<-time.After(w.slow)
+		return result
+	}
+	// The pass checks the store's server unless the city's file names another kind.
+	if err := os.WriteFile(filepath.Join(w.cr.cityPath, "city.toml"), []byte("[beads]\nprovider = \"file\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	shipped := filepath.Join(overlayDir, "per-provider", "codex", ".codex", "hooks.json")
+	guarded, err := os.ReadFile(shipped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(shipped, []byte(withoutGCBinGuard(t, string(guarded))), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	w.ticket = createRoutedReadyBeadForReplacement(t, w.work, agent.QualifiedName(), "ticket").ID
+	w.tick(t, 0)
+	rows, err := loadSessionBeads(w.store)
+	if err != nil || len(rows) != 1 || !w.sp.IsRunning(rows[0].Metadata["session_name"]) {
+		t.Fatalf("the ticket started no worker: %+v, %v\n%s", rows, err, w.log.String())
+	}
+	w.id = rows[0].ID
+	w.assign(t, w.ticket, "in_progress", w.id)
+	w.set(t, w.id, map[string]string{"session_key": codexConversation})
+	w.tick(t, 10*time.Second)
+
+	w.stop(t, w.id, rows[0].Metadata["session_name"])
+	if err := os.WriteFile(shipped, guarded, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return w
+}
+
+// tick runs one controller pass, the given time after the one before, and waits
+// for the starts and stops it sent off.
+func (w *stoppedWorker) tick(t *testing.T, later time.Duration) {
+	t.Helper()
+	<-time.After(later)
+	w.cr.tick(t.Context(), &w.dirty, &w.provider, w.cr.cityPath, &w.running, "patrol")
+	w.cr.asyncStarts.wg.Wait()
+	w.cr.asyncStops.wg.Wait()
+}
+
+// look returns the worker's row and its ticket as they are stored.
+func (w *stoppedWorker) look(t *testing.T) (row, ticket beads.Bead) {
+	t.Helper()
+	row, err := w.store.Get(w.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ticket, err = w.work.Get(w.ticket); err != nil {
+		t.Fatal(err)
+	}
+	return row, ticket
+}
+
+func (w *stoppedWorker) set(t *testing.T, id string, metadata map[string]string) {
+	t.Helper()
+	if err := w.store.SetMetadataBatch(id, metadata); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (w *stoppedWorker) assign(t *testing.T, ticket, status, assignee string) {
+	t.Helper()
+	if err := w.work.Update(ticket, beads.UpdateOpts{Status: &status, Assignee: &assignee}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// wantKept fails unless the worker's row is open with its conversation and the
+// ticket is still its work in progress.
+func (w *stoppedWorker) wantKept(t *testing.T, when string) {
+	t.Helper()
+	row, ticket := w.look(t)
+	if row.Status == "closed" || row.Metadata["session_key"] != codexConversation || row.Metadata["started_config_hash"] == "" {
+		t.Fatalf("%s: the worker's row is %q (close_reason %q) with session_key %q and started_config_hash %q, want it open with its conversation\n%s",
+			when, row.Status, row.Metadata["close_reason"], row.Metadata["session_key"], row.Metadata["started_config_hash"], w.log.String())
+	}
+	if ticket.Status != "in_progress" || ticket.Assignee != w.id {
+		t.Fatalf("%s: the ticket is %q with assignee %q, want in_progress with %q\n%s", when, ticket.Status, ticket.Assignee, w.id, w.log.String())
+	}
+}
+
+// refuse runs passes until the trust step has refused four starts, each when the
+// wait that the refusal before it wrote on the ticket is over. It returns the
+// end of the fourth wait.
+func (w *stoppedWorker) refuse(t *testing.T) time.Time {
+	t.Helper()
+	w.tick(t, 5*time.Second)
+	for refused := 1; ; refused++ {
+		_, ticket := w.look(t)
+		until, _ := parseRFC3339Metadata(ticket.Metadata[beadmeta.StartBackoffUntilMetadataKey])
+		wait := time.Until(until)
+		if w.gate.refusals != refused || metadataInt(ticket.Metadata[beadmeta.StartFailuresMetadataKey]) != refused || wait.Round(time.Second) != startFailureBackoff(refused) {
+			t.Fatalf("refusals = %d, gc.start_failures = %q, wait = %v, want refusal %d and a wait of %v\n%s",
+				w.gate.refusals, ticket.Metadata[beadmeta.StartFailuresMetadataKey], wait, refused, startFailureBackoff(refused), w.log.String())
+		}
+		w.wantKept(t, fmt.Sprintf("after refusal %d", refused))
+		if refused == 4 {
+			return until
+		}
+		w.tick(t, wait)
+	}
+}
+
+// TestRefusedWorkerKeepsItsTicketThroughTheRetryWait: every refused start makes
+// the ticket's wait longer, and while it waits nothing asks for its worker. The
+// fourth wait, 80 seconds, is longer than the minute that a row in creating is
+// left alone for. The worker and its ticket stay together to its end, and the
+// first pass after it takes the conversation up again.
+func TestRefusedWorkerKeepsItsTicketThroughTheRetryWait(t *testing.T) {
+	const step = 13 * time.Second
+	twoPlaces := func(*config.Agent) {}
+	for _, tc := range []struct {
+		name   string
+		rig    string
+		passes []time.Duration
+		slow   time.Duration
+		pool   func(*config.Agent)
+		during func(t *testing.T, w *stoppedWorker)
+	}{
+		{"one pass, 65 seconds into the wait", "", []time.Duration{65 * time.Second}, 0, twoPlaces, nil},
+		{"a pass every 13 seconds, the ticket in a rig's store", "rig", []time.Duration{step, step, step, step, step, step}, 0, twoPlaces, nil},
+		{"the wait ends while a pass runs", "", []time.Duration{79 * time.Second}, 2 * time.Second, twoPlaces, nil},
+		{"a pool of one place", "", []time.Duration{65 * time.Second, step}, 0, onePlace, nil},
+		{"a pool of one place that is never to be empty", "", []time.Duration{65 * time.Second, step}, 0, func(agent *config.Agent) {
+			onePlace(agent)
+			agent.MinActiveSessions = intPtr(1)
+		}, nil},
+		{"a pool of one place, another ticket waits for a retry too", "", []time.Duration{65 * time.Second, step}, 0, onePlace, func(t *testing.T, w *stoppedWorker) {
+			other := createRoutedReadyBeadForReplacement(t, w.work, "worker", "other").ID
+			w.set(t, other, map[string]string{beadmeta.StartBackoffUntilMetadataKey: time.Now().Add(time.Hour).UTC().Format(time.RFC3339)})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := newStoppedWorker(t, tc.rig, tc.pool)
+				until := w.refuse(t)
+				w.slow = tc.slow
+				if tc.during != nil {
+					tc.during(t, w)
+				}
+				for _, later := range tc.passes {
+					w.tick(t, later)
+					w.wantKept(t, fmt.Sprintf("%v before the wait ends", time.Until(until)))
+				}
+				if over := !time.Now().Before(until); w.gate.refusals != 4 || over != (tc.slow > 0) {
+					t.Fatalf("refusals = %d, the wait is over = %t, want no start before its end\n%s", w.gate.refusals, over, w.log.String())
+				}
+
+				w.gate.trusted, w.slow = "", 0 // the operator takes the old decision out
+				w.tick(t, max(0, time.Until(until)))
+				w.wantKept(t, "after the wait")
+				row, _ := w.look(t)
+				name := row.Metadata["session_name"]
+				if command := w.sp.LastStartConfig(name).Command; !w.sp.IsRunning(name) || !strings.Contains(command, "resume "+codexConversation) {
+					t.Fatalf("the first pass after the wait: running = %t, last launch %q, want the worker with its conversation\n%s",
+						w.sp.IsRunning(name), command, w.log.String())
+				}
+			})
+		})
+	}
+}
+
+// colleague adds a second worker of the pool, which runs.
+func (w *stoppedWorker) colleague(t *testing.T) string {
+	t.Helper()
+	info, err := createPoolSessionBead(sessionFrontDoor(w.store), "worker", time.Now(), poolSessionCreateIdentity{AgentName: "worker-2", Slot: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	setPoolSessionActive(t, w.store, info.ID)
+	if err := w.sp.Start(t.Context(), info.SessionNameMetadata, runtime.Config{Command: "codex"}); err != nil {
+		t.Fatal(err)
+	}
+	return info.ID
+}
+
+// secondTicket gives the worker another ticket in progress. The controller
+// sweeps a worker without any before the pass comes to it.
+func (w *stoppedWorker) secondTicket(t *testing.T) {
+	t.Helper()
+	w.assign(t, createRoutedReadyBeadForReplacement(t, w.store, "worker", "second").ID, "in_progress", w.id)
+}
+
+// TestRefusedWorkerWithoutARetryToWaitForIsRetired holds the other side: only
+// the last start's own refusal and a retry time on the worker's own ticket keep
+// a worker that nothing asks for. Each case takes one of them away in the fourth
+// wait, and the pass 65 seconds into it retires the worker as ever.
+func TestRefusedWorkerWithoutARetryToWaitForIsRetired(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(t *testing.T, w *stoppedWorker) (assignee string) // of the ticket after the pass
+	}{
+		{"no mark", func(t *testing.T, w *stoppedWorker) string {
+			w.set(t, w.id, map[string]string{"state_reason": ""})
+			return ""
+		}},
+		{"the mark of an earlier start", func(t *testing.T, w *stoppedWorker) string {
+			row, _ := w.look(t)
+			earlier := metadataInt(row.Metadata["generation"]) - 1
+			w.set(t, w.id, map[string]string{"state_reason": unlaunchedStartReason(strconv.Itoa(earlier))})
+			return ""
+		}},
+		{"the ticket was given back", func(t *testing.T, w *stoppedWorker) string {
+			w.secondTicket(t)
+			w.assign(t, w.ticket, "open", "")
+			return ""
+		}},
+		{"the ticket is another worker's", func(t *testing.T, w *stoppedWorker) string {
+			w.secondTicket(t)
+			other := w.colleague(t)
+			w.assign(t, w.ticket, "in_progress", other)
+			return other
+		}},
+		{"the ticket is parked", func(t *testing.T, w *stoppedWorker) string {
+			w.set(t, w.ticket, map[string]string{
+				beadmeta.ParkedAtMetadataKey:          time.Now().UTC().Format(time.RFC3339),
+				beadmeta.StartBackoffUntilMetadataKey: "",
+			})
+			return ""
+		}},
+		{"the wait is over and the pool is full", func(t *testing.T, w *stoppedWorker) string {
+			w.set(t, w.ticket, map[string]string{
+				beadmeta.StartBackoffUntilMetadataKey: time.Now().Add(30 * time.Second).UTC().Format(time.RFC3339),
+			})
+			w.cr.cfg.Agents[0].MaxActiveSessions = intPtr(1)
+			urgent, err := w.store.Create(beads.Bead{Title: "urgent", Type: "task", Priority: intPtr(0), Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "worker"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			w.assign(t, urgent.ID, "in_progress", w.colleague(t))
+			return ""
+		}},
+		{"the agent is suspended", func(_ *testing.T, w *stoppedWorker) string {
+			w.cr.cfg.Agents[0].Suspended = true
+			return ""
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := newStoppedWorker(t, "")
+				w.refuse(t)
+				assignee := tc.change(t, w)
+				w.tick(t, 65*time.Second)
+				if row, ticket := w.look(t); row.Status != "closed" || ticket.Assignee != assignee || w.gate.refusals != 4 {
+					t.Fatalf("the worker's row is %q, the ticket %q with assignee %q, refusals = %d, want a closed row, assignee %q and no start\n%s",
+						row.Status, ticket.Status, ticket.Assignee, w.gate.refusals, assignee, w.log.String())
+				}
+			})
+		})
+	}
+}
+
+// onePlace makes a pool of one place that never parks a ticket.
+func onePlace(agent *config.Agent) {
+	agent.MaxActiveSessions, agent.MaxStartFailures = intPtr(1), intPtr(0)
+}
+
+// workerOf returns the open row of the running worker that was started for the
+// ticket, and how many workers run.
+func (w *stoppedWorker) workerOf(t *testing.T, ticket string) (row beads.Bead, running int) {
+	t.Helper()
+	rows, err := loadSessionBeads(w.store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rows {
+		if r.Status == "closed" || !w.sp.IsRunning(r.Metadata["session_name"]) {
+			continue
+		}
+		running++
+		if r.Metadata[beadmeta.TriggerBeadIDMetadataKey] == ticket {
+			row = r
+		}
+	}
+	return row, running
+}
+
+// TestRefusedWorkerGivesItsPlaceToAnotherTicket: only one ticket's preparation
+// is refused, again and again, in a pool of one place that never parks a ticket.
+// Another ticket comes in the fourth wait. The waiting worker holds the only
+// place, so the pass that finds no place for the other ticket retires it, and the
+// next one starts a worker for that ticket.
+func TestRefusedWorkerGivesItsPlaceToAnotherTicket(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newStoppedWorker(t, "", onePlace)
+		w.gate.only = w.ticket
+		until := w.refuse(t)
+		other := createRoutedReadyBeadForReplacement(t, w.work, "worker", "other").ID
+
+		passes := []time.Duration{65 * time.Second, 13 * time.Second}
+		start := time.Now()
+		var worker beads.Bead
+		for n := 0; worker.ID == "" && w.gate.refusals <= 6; n++ {
+			later := 30 * time.Second
+			if n < len(passes) {
+				later = passes[n]
+			}
+			w.tick(t, later)
+			var running int
+			if worker, running = w.workerOf(t, other); running > 1 {
+				t.Fatalf("%d workers run in a pool of one place\n%s", running, w.log.String())
+			}
+		}
+		if worker.ID == "" {
+			row, ticket := w.look(t)
+			t.Fatalf("no worker for the other ticket after %v and %d refusals; the refused worker's row is %q in state %q, its ticket %q with assignee %q\n%s",
+				time.Since(start), w.gate.refusals, row.Status, row.Metadata["state"], ticket.Status, ticket.Assignee, w.log.String())
+		}
+		if waited := time.Since(start); waited != 78*time.Second || !time.Now().Before(until) || w.gate.refusals != 4 {
+			t.Fatalf("the other ticket got its worker after %v and %d refusals, want the second pass, in the fourth wait\n%s", waited, w.gate.refusals, w.log.String())
+		}
+		if command := w.sp.LastStartConfig(worker.Metadata["session_name"]).Command; worker.ID == w.id || strings.Contains(command, codexConversation) {
+			t.Fatalf("the other ticket's worker is %s with launch %q, want a new one without the refused worker's conversation", worker.ID, command)
+		}
+
+		// The refused ticket waits on as an open one: its count and its retry time stay.
+		row, ticket := w.look(t)
+		if retry, _ := parseRFC3339Metadata(ticket.Metadata[beadmeta.StartBackoffUntilMetadataKey]); row.Status != "closed" ||
+			ticket.Status != "open" || ticket.Assignee != "" || !retry.Equal(until) || ticket.Metadata[beadmeta.StartFailuresMetadataKey] != "4" {
+			t.Fatalf("the refused worker's row is %q, its ticket %q with assignee %q, %s failures and retry time %v, want a closed row and an open ticket with 4 and %v",
+				row.Status, ticket.Status, ticket.Assignee, ticket.Metadata[beadmeta.StartFailuresMetadataKey], retry, until)
+		}
+	})
+}
+
+// TestRefusedWorkersGiveNoMorePlacesThanTicketsNeed: both places of the pool are
+// taken when another ticket comes in the fourth wait. It costs one waiting worker
+// its place at most, and none when the colleague's comes free anyway.
+func TestRefusedWorkersGiveNoMorePlacesThanTicketsNeed(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		colleague func(t *testing.T, w *stoppedWorker, id, session string)
+		retired   int
+	}{
+		{"the colleague waits for a retry too", func(t *testing.T, w *stoppedWorker, id, session string) {
+			w.stop(t, id, session)
+			ticket := createRoutedReadyBeadForReplacement(t, w.work, "worker", "colleague's").ID
+			w.assign(t, ticket, "in_progress", id)
+			w.set(t, ticket, map[string]string{beadmeta.StartBackoffUntilMetadataKey: time.Now().Add(time.Hour).UTC().Format(time.RFC3339)})
+			row, err := w.store.Get(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w.set(t, id, map[string]string{
+				beadmeta.TriggerBeadIDMetadataKey: ticket,
+				"state_reason":                    unlaunchedStartReason(row.Metadata["generation"]),
+			})
+		}, 1},
+		{"the colleague has stopped without a ticket", func(t *testing.T, w *stoppedWorker, id, session string) {
+			w.stop(t, id, session)
+		}, 0},
+		{"the colleague drains", func(t *testing.T, w *stoppedWorker, id, _ string) {
+			w.set(t, id, map[string]string{"state": "draining"})
+		}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				w := newStoppedWorker(t, "")
+				w.gate.only = w.ticket
+				w.refuse(t)
+				colleague := w.colleague(t)
+				row, err := w.store.Get(colleague)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tc.colleague(t, w, colleague, row.Metadata["session_name"])
+				createRoutedReadyBeadForReplacement(t, w.work, "worker", "other")
+
+				w.tick(t, 65*time.Second)
+				retired := 0
+				for _, id := range []string{w.id, colleague} {
+					if row, err = w.store.Get(id); err != nil {
+						t.Fatal(err)
+					}
+					if row.Status == "closed" && row.Metadata["state_reason"] != "" {
+						retired++
+					}
+				}
+				if retired != tc.retired {
+					t.Fatalf("%d waiting workers were retired, want %d\n%s", retired, tc.retired, w.log.String())
+				}
+				if retired == 0 {
+					w.wantKept(t, "after the pass")
+				}
+			})
+		})
+	}
+}
+
+// stop ends a worker's runtime and puts its row to sleep.
+func (w *stoppedWorker) stop(t *testing.T, id, session string) {
+	t.Helper()
+	if err := w.sp.Stop(session); err != nil {
+		t.Fatal(err)
+	}
+	if err := sessionFrontDoor(w.store).Sleep(id, string(sessionpkg.SleepReasonCityStop), time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestDispatchStatusNamesTheRetryOfARefusedWorker: the worker sleeps through the
+// rest of the fourth wait and is started again after it. gc dispatch status names
+// that retry for its ticket, and neither it nor the health file sends anybody to
+// take the ticket away from the worker.
+func TestDispatchStatusNamesTheRetryOfARefusedWorker(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		w := newStoppedWorker(t, "")
+		w.set(t, w.ticket, map[string]string{dispatchAtMetadataKey: time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)}) // long overdue
+		until := w.refuse(t)
+		w.tick(t, 65*time.Second)
+		w.wantKept(t, "65 seconds into the wait")
+		if row, _ := w.look(t); row.Metadata["state"] != "asleep" {
+			t.Fatalf("the worker is %q, want it asleep", row.Metadata["state"])
+		}
+		status := func(now time.Time) (string, dispatchHealthItem) {
+			opts := truthOptions(t, w.cr.cfg, w.store)
+			opts.Now = now
+			health, _, err := buildDispatchHealth(opts)
+			if err != nil || len(health.Items) != 1 {
+				t.Fatalf("health items = %+v, %v, want the ticket's", health.Items, err)
+			}
+			return strings.Join(truthStatus(t, opts), "\n"), health.Items[0]
+		}
+
+		started := fmt.Sprintf("in progress: %s under %s (asleep); start failed 4 times: ", w.ticket, w.id)
+		for _, tc := range []struct {
+			when, want string
+			now        time.Time
+		}{
+			{"in the wait", "; next try " + until.UTC().Format(time.RFC3339), time.Now()},
+			{"after the wait, before the pass that starts it", "changed definition with /hooks", until.Add(5 * time.Second)},
+		} {
+			lines, item := status(tc.now)
+			if !strings.HasPrefix(lines, started) || !strings.HasSuffix(lines, tc.want) {
+				t.Fatalf("%s gc dispatch status says %q, want %q ... %q", tc.when, lines, started, tc.want)
+			}
+			if item.Reason != string(dispatchReasonStartFailed) || item.Action != "inspect start error" || item.SessionID != w.id {
+				t.Fatalf("%s the health item is %+v, want the failed start of %s and no advice to reassign", tc.when, item, w.id)
+			}
+		}
+
+		// A sling of the ticket to its own pool waits for that start.
+		_, ticket := w.look(t)
+		due := dispatchExplanation{Reason: dispatchReasonStartFailed}
+		if deadline := until.Add(time.Minute); shouldReturnImmediatelyAfterRoute(due, ticket, deadline) {
+			t.Fatal("in the wait: the sling gives up before the worker's next start")
+		}
+		if !shouldReturnImmediatelyAfterRoute(due, ticket, until.Add(-time.Second)) {
+			t.Fatal("in the wait: the sling waits for a start that comes after its own bound")
+		}
+		<-time.After(time.Until(until) + time.Second)
+		if shouldReturnImmediatelyAfterRoute(due, ticket, time.Now().Add(time.Minute)) {
+			t.Fatal("after the wait: the sling gives up when the worker's next start is due")
+		}
+
+		// A worker that no start waits for is gone, as ever.
+		w.set(t, w.id, map[string]string{"state_reason": ""})
+		if lines, item := status(time.Now()); !strings.HasPrefix(lines, "holder_gone: "+w.ticket) || item.Action != "reopen or reassign" {
+			t.Fatalf("without the refusal's mark: status %q, health item %+v, want holder_gone", lines, item)
+		}
+	})
 }
 
 // TestRefusedFirstStartAfterAResetIsTriedAgain: a reset leaves a new id that no

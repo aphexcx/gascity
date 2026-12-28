@@ -2,19 +2,25 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/convergence"
+	"github.com/gastownhall/gascity/internal/doltauth"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/molecule"
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -115,6 +121,38 @@ func (s getPanicStore) Get(string) (beads.Bead, error) {
 func sendAndReceive(t *testing.T, cr *CityRuntime, req convergenceRequest) convergenceReply {
 	t.Helper()
 	return cr.handleConvergenceRequest(context.Background(), req)
+}
+
+// forbidAccountLookup fails t when gc asks the system in whose account it runs,
+// as it does for a convergence request without a user.
+func forbidAccountLookup(t *testing.T) {
+	t.Helper()
+	prev := currentUsername
+	currentUsername = func() string {
+		t.Error("gc asked the system for the account: a convergence request of this test has no user")
+		return "nobody"
+	}
+	t.Cleanup(func() { currentUsername = prev })
+}
+
+// ownConditionHome gives t a HOME in its own temp folder, for the shell
+// conditions it runs: gc looks for bd's credentials file there, to name it to
+// the condition.
+func ownConditionHome(t *testing.T) {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("BEADS_CREDENTIALS_FILE", "")
+}
+
+// checkConditionHome fails t when gc would look for the credentials file of a
+// shell condition outside t's own temp folder. It opens no file and prints no
+// path.
+func checkConditionHome(t *testing.T) {
+	t.Helper()
+	path := cmp.Or(os.Getenv("BEADS_CREDENTIALS_FILE"), doltauth.DefaultCredentialsPath())
+	if inside, err := filepath.Rel(filepath.Dir(t.TempDir()), path); err != nil || !filepath.IsLocal(inside) {
+		t.Error("the credentials file that gc would name to a shell condition lies outside the test's temp folder")
+	}
 }
 
 // --- Channel-level tests ---
@@ -944,6 +982,388 @@ func TestConvergence_RetryRoutesToRigScope(t *testing.T) {
 	}
 	if bead.Metadata[convergence.FieldRig] != "gascity-prod" {
 		t.Errorf("retry bead rig = %q, want %q", bead.Metadata[convergence.FieldRig], "gascity-prod")
+	}
+}
+
+// TestConvergence_IterateKeepsToTheLimit takes a loop that a person judges, and
+// its operator's iterate commands, to the iteration limit. The closed iterations
+// count: the second is numbered 2 and is judged when it closes, and a third is
+// refused without a wisp for it.
+func TestConvergence_IterateKeepsToTheLimit(t *testing.T) {
+	for _, limit := range []int{1, 2} {
+		t.Run(fmt.Sprintf("limit %d", limit), func(t *testing.T) {
+			forbidAccountLookup(t)
+			cr, store := setupConvergenceRuntime(t)
+			reply := sendAndReceive(t, cr, convergenceRequest{Command: "create", User: "someone", Params: map[string]string{
+				"formula": "test-formula", "target": "test-agent", "max_iterations": strconv.Itoa(limit),
+			}})
+			var created convergence.CreateResult
+			if err := json.Unmarshal(reply.Result, &created); err != nil {
+				t.Fatalf("create answered (%q, %s): %v", reply.Error, reply.Result, err)
+			}
+			if err := hqScope(t, cr).adapter.populateIndex(); err != nil {
+				t.Fatalf("populateIndex: %v", err)
+			}
+			iterate := func() convergenceReply {
+				return sendAndReceive(t, cr, convergenceRequest{Command: "iterate", BeadID: created.BeadID, User: "someone"})
+			}
+			wisp := created.FirstWispID
+			for iteration := 1; iteration <= limit; iteration++ {
+				if iteration > 1 {
+					reply := iterate()
+					var iterated convergence.HandlerResult
+					if err := json.Unmarshal(reply.Result, &iterated); err != nil {
+						t.Fatalf("iterate %d answered (%q, %s): %v", iteration, reply.Error, reply.Result, err)
+					}
+					if iterated.Iteration != iteration {
+						t.Errorf("iterate began iteration %d, want %d", iterated.Iteration, iteration)
+					}
+					wisp = iterated.NextWispID
+				}
+				if err := store.Close(wisp); err != nil {
+					t.Fatalf("closing the wisp of iteration %d: %v", iteration, err)
+				}
+				cr.convergenceTick(t.Context())
+				loop, err := store.Get(created.BeadID)
+				if err != nil {
+					t.Fatalf("reading the loop: %v", err)
+				}
+				got := fmt.Sprintf("%s after %s, last judged %s", loop.Metadata[convergence.FieldState],
+					loop.Metadata[convergence.FieldIteration], loop.Metadata[convergence.FieldLastProcessedWisp])
+				if want := fmt.Sprintf("%s after %d, last judged %s", convergence.StateWaitingManual, iteration, wisp); got != want {
+					t.Errorf("the loop is %s, want %s", got, want)
+				}
+			}
+
+			before := beadLines(t, store)
+			if reply, want := iterate(), fmt.Sprintf("at max iterations (%d/%d)", limit, limit); !strings.Contains(reply.Error, want) {
+				t.Errorf("iterate at the limit answered (%q, %s), want an error with %q", reply.Error, reply.Result, want)
+			}
+			if after := beadLines(t, store); !slices.Equal(after, before) {
+				t.Errorf("iterate at the limit changed the store:\n got %s\nwant %s", strings.Join(after, "\n     "), strings.Join(before, "\n     "))
+			}
+		})
+	}
+}
+
+// TestConvergence_RefusedLoopIsNotMade is a create or a retry, in a running
+// city, that is wrong in itself. It is refused for that, or for the limit when
+// its agent is at the limit too, and no loop is made for it.
+func TestConvergence_RefusedLoopIsNotMade(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		req  convergenceRequest
+		want string
+	}{
+		{"create, formula not there", convergenceRequest{Command: "create", User: "someone", Params: map[string]string{
+			"formula": "no-such-formula", "target": "idle",
+		}}, "no-such-formula"},
+		{"retry, formula not there", convergenceRequest{Command: "retry", BeadID: "gc-failed-no-formula", User: "someone"}, "no-such-formula"},
+		{"create, unknown gate mode, agent at its limit", convergenceRequest{Command: "create", User: "someone", Params: map[string]string{
+			"formula": "test-formula", "target": "busy", "gate_mode": "guess",
+		}}, "per-agent limit reached (2/2 active loops)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			forbidAccountLookup(t)
+			cr, _ := setupConvergenceRuntime(t)
+			store := seedQueuedCommandLoops(t)
+			useConvergenceStore(t, cr, store)
+			before := beadLines(t, store)
+			if reply := sendAndReceive(t, cr, tc.req); !strings.Contains(reply.Error, tc.want) {
+				t.Errorf("answered (%q, %s), want an error with %q", reply.Error, reply.Result, tc.want)
+			}
+			if after := beadLines(t, store); !slices.Equal(after, before) {
+				t.Errorf("the refused command changed the store:\n got %s\nwant %s", strings.Join(after, "\n     "), strings.Join(before, "\n     "))
+			}
+		})
+	}
+}
+
+// TestConvergence_RetryOfTheOnlyLoop is a retry of a loop that is still active
+// and is the one loop its agent may have. Both are wrong with the command, and
+// the limit is its answer.
+func TestConvergence_RetryOfTheOnlyLoop(t *testing.T) {
+	forbidAccountLookup(t)
+	cr, store := setupConvergenceRuntime(t)
+	cr.cfg.Convergence.MaxPerAgent = 1
+	reply := sendAndReceive(t, cr, convergenceRequest{Command: "create", User: "someone", Params: map[string]string{
+		"formula": "test-formula", "target": "test-agent",
+	}})
+	var created convergence.CreateResult
+	if err := json.Unmarshal(reply.Result, &created); err != nil {
+		t.Fatalf("create answered (%q, %s): %v", reply.Error, reply.Result, err)
+	}
+	if err := hqScope(t, cr).adapter.populateIndex(); err != nil {
+		t.Fatalf("populateIndex: %v", err)
+	}
+	before := beadLines(t, store)
+	reply = sendAndReceive(t, cr, convergenceRequest{Command: "retry", BeadID: created.BeadID, User: "someone"})
+	if want := "per-agent limit reached (1/1 active loops)"; !strings.Contains(reply.Error, want) {
+		t.Errorf("answered (%q, %s), want an error with %q", reply.Error, reply.Result, want)
+	}
+	if after := beadLines(t, store); !slices.Equal(after, before) {
+		t.Errorf("the refused retry changed the store:\n got %s\nwant %s", strings.Join(after, "\n     "), strings.Join(before, "\n     "))
+	}
+}
+
+// TestConvergence_FullAgentIsTheAnswer is a create or a retry that is wrong in
+// itself, for an agent that has all the loops it may have. Where gc can count
+// them, the limit is the answer and nothing is made: in a running city, and in
+// one that stops with the command in its queue, also before it has indexed its
+// loops.
+func TestConvergence_FullAgentIsTheAnswer(t *testing.T) {
+	create := func(more map[string]string) convergenceRequest {
+		params := map[string]string{"formula": "test-formula", "target": "busy"}
+		maps.Copy(params, more)
+		return convergenceRequest{Command: "create", User: "someone", Params: params}
+	}
+	retry := func(id string) convergenceRequest {
+		return convergenceRequest{Command: "retry", BeadID: id, User: "someone"}
+	}
+	settle := func(t *testing.T, cr *CityRuntime, req convergenceRequest) convergenceReply {
+		withConvergenceSettleBudget(t, stopSweepWait)
+		req.replyCh = make(chan convergenceReply, 1)
+		cr.settleConvergenceRequests(req)
+		return <-req.replyCh
+	}
+	for _, city := range []struct {
+		name    string
+		indexed bool
+		answer  func(t *testing.T, cr *CityRuntime, req convergenceRequest) convergenceReply
+	}{
+		{"running", true, sendAndReceive},
+		{"stopping", true, settle},
+		{"stopping, loops not indexed", false, settle},
+	} {
+		for _, tc := range []struct {
+			name string
+			req  convergenceRequest
+		}{
+			{"create, unknown gate mode", create(map[string]string{"gate_mode": "guess"})},
+			{"create, no formula", create(map[string]string{"formula": ""})},
+			{"create, formula not there", create(map[string]string{"formula": "no-such-formula"})},
+			{"retry, loop has not ended", retry("gc-active")},
+			{"retry, approved loop", retry("gc-approved")},
+			{"retry, unknown gate mode", retry("gc-failed-bad-gate")},
+			{"retry, formula not there", retry("gc-failed-no-formula")},
+		} {
+			t.Run(city.name+"/"+tc.name, func(t *testing.T) {
+				forbidAccountLookup(t)
+				cr, _ := setupConvergenceRuntime(t)
+				store := seedQueuedCommandLoops(t)
+				for _, id := range []string{"gc-approved", "gc-failed-bad-gate", "gc-failed-no-formula"} {
+					if err := store.SetMetadata(id, convergence.FieldTarget, "busy"); err != nil {
+						t.Fatal(err)
+					}
+				}
+				cr.standaloneCityStore = store
+				cr.convScopes[""] = cr.newConvergenceScope("", store, cr.cityPath, []string{sharedTestFormulaDir}, false)
+				if city.indexed {
+					useConvergenceStore(t, cr, store)
+				}
+				before := beadLines(t, store)
+				if reply, want := city.answer(t, cr, tc.req), "per-agent limit reached (2/2 active loops)"; !strings.Contains(reply.Error, want) {
+					t.Errorf("answered (%q, %s), want an error with %q", reply.Error, reply.Result, want)
+				}
+				if after := beadLines(t, store); !slices.Equal(after, before) {
+					t.Errorf("the refused command changed the store:\n got %s\nwant %s", strings.Join(after, "\n     "), strings.Join(before, "\n     "))
+				}
+			})
+		}
+	}
+}
+
+// TestConvergence_BurntWispKeepsItsClosedSteps is a loop that ends while the
+// wisp of its next iteration is ready. That wisp is deleted with its open
+// steps. A step of it that somebody has closed stays.
+func TestConvergence_BurntWispKeepsItsClosedSteps(t *testing.T) {
+	ownConditionHome(t)
+	loop, wisp := dueConvergenceLoop(t, "gc-loop", "3", convergence.GateModeCondition)
+	loop.Metadata[convergence.FieldPendingNextWisp] = "gc-next"
+	under := func(id, status, parent string) beads.Bead {
+		b := makeGCBeadWithMetadata(id, time.Now(), status, "task", nil)
+		b.ParentID = parent
+		return b
+	}
+	next := under("gc-next", "open", loop.ID)
+	next.Metadata = map[string]string{"idempotency_key": convergence.IdempotencyKey(loop.ID, 2)}
+	store := beads.NewMemStoreFrom(0, []beads.Bead{
+		loop, wisp, next, under("gc-next-open", "open", next.ID), under("gc-next-closed", "closed", next.ID),
+	}, nil)
+	cr, _ := setupConvergenceRuntime(t)
+	useConvergenceStore(t, cr, store)
+	checkConditionHome(t)
+
+	cr.convergenceTick(t.Context())
+	if got, want := judgedAs(t, store, loop.ID), "closed "+convergence.TerminalApproved; got != want {
+		t.Fatalf("the tick left the loop %q, want %q", got, want)
+	}
+	var left []string
+	for _, id := range []string{wisp.ID, next.ID, "gc-next-open", "gc-next-closed"} {
+		if _, err := store.Get(id); err == nil {
+			left = append(left, id)
+		}
+	}
+	if want := []string{wisp.ID, "gc-next-closed"}; !slices.Equal(left, want) {
+		t.Errorf("the ended loop left %v, want %v", left, want)
+	}
+}
+
+// bdStandIn answers, from rows in memory, the bd commands that judging a loop on
+// a bd store takes. Its list leaves out what bd list does without --all: closed
+// and pinned rows, and rows in a custom status of the category done (here
+// "shipped") or frozen (here "parked").
+type bdStandIn struct {
+	mu       sync.Mutex
+	rows     []bdStandInRow
+	listings []string // the arguments of each listing, in order
+	deleted  []string // the ids deleted, in order
+}
+
+type bdStandInRow struct {
+	ID        string            `json:"id"`
+	Title     string            `json:"title"`
+	Status    string            `json:"status"`
+	Type      string            `json:"issue_type"`
+	Parent    string            `json:"parent,omitempty"`
+	CreatedAt time.Time         `json:"created_at"`
+	Metadata  map[string]string `json:"metadata"`
+}
+
+func (bd *bdStandIn) add(b beads.Bead) {
+	bd.rows = append(bd.rows, bdStandInRow{b.ID, b.Title, b.Status, b.Type, b.ParentID, b.CreatedAt, b.Metadata})
+}
+
+func (bd *bdStandIn) run(_, _ string, args ...string) ([]byte, error) {
+	bd.mu.Lock()
+	defer bd.mu.Unlock()
+	args = slices.DeleteFunc(slices.Clone(args), func(arg string) bool { return arg == "--readonly" })
+	verb, id := args[0], args[len(args)-1]
+	at := slices.IndexFunc(bd.rows, func(r bdStandInRow) bool { return r.ID == id })
+	switch verb {
+	case "list":
+		bd.listings = append(bd.listings, strings.Join(args, " "))
+		return json.Marshal(bd.list(args))
+	case "query": // for ephemeral rows, of which there are none
+		bd.listings = append(bd.listings, strings.Join(args, " "))
+		return []byte("[]"), nil
+	case "show", "delete", "close":
+		if at < 0 {
+			return nil, fmt.Errorf("no issue found matching %q", id)
+		}
+		row := bd.rows[at]
+		switch verb {
+		case "delete":
+			bd.deleted = append(bd.deleted, id)
+			bd.rows = slices.Delete(bd.rows, at, at+1)
+		case "close":
+			bd.rows[at].Status = "closed"
+		}
+		return json.Marshal([]bdStandInRow{row})
+	case "update": // --json ID --set-metadata KEY=VALUE ...
+		at := slices.IndexFunc(bd.rows, func(r bdStandInRow) bool { return r.ID == args[2] })
+		if at < 0 {
+			return nil, fmt.Errorf("no issue found matching %q", args[2])
+		}
+		for i := 3; i+1 < len(args) && args[i] == "--set-metadata"; i += 2 {
+			key, value, _ := strings.Cut(args[i+1], "=")
+			bd.rows[at].Metadata[key] = value
+		}
+		return json.Marshal([]bdStandInRow{bd.rows[at]})
+	default:
+		return nil, fmt.Errorf("the stand-in does not know bd %s", strings.Join(args, " "))
+	}
+}
+
+func (bd *bdStandIn) list(args []string) []bdStandInRow {
+	found := []bdStandInRow{}
+	for _, row := range bd.rows {
+		matches := slices.Contains(args, "--all") || !slices.Contains([]string{"closed", "pinned", "shipped", "parked"}, row.Status)
+		for i, arg := range args {
+			switch name, value, _ := strings.Cut(arg, "="); name {
+			case "--parent":
+				matches = matches && row.Parent == args[i+1]
+			case "--type":
+				matches = matches && row.Type == value
+			case "--status":
+				matches = matches && row.Status == value
+			}
+		}
+		if matches {
+			found = append(found, row)
+		}
+	}
+	return found
+}
+
+// TestConvergence_BurntWispKeepsWhatBdLeavesOut is that end of a loop on a bd
+// store. The wisp is deleted with the steps that bd list shows by default. A
+// pinned step stays, as does one in a custom status that bd leaves out, with all
+// that lies below them. gc cannot tell either from an open step once it has read
+// it, so the deletion rests on listings without --all. The count of the loop's
+// iterations asks for the closed ones too.
+func TestConvergence_BurntWispKeepsWhatBdLeavesOut(t *testing.T) {
+	ownConditionHome(t)
+	loop, wisp := dueConvergenceLoop(t, "gc-loop", "3", convergence.GateModeCondition)
+	loop.Metadata[convergence.FieldPendingNextWisp] = "gc-next"
+	bd := &bdStandIn{}
+	bd.add(loop)
+	bd.add(wisp)
+	for _, row := range []struct{ id, status, parent string }{
+		{"gc-next", "open", loop.ID},
+		{"gc-next-open", "open", "gc-next"},
+		{"gc-next-open-pinned", "pinned", "gc-next-open"},
+		{"gc-next-pinned", "pinned", "gc-next"},
+		{"gc-next-pinned-open", "open", "gc-next-pinned"},
+		{"gc-next-shipped", "shipped", "gc-next"},
+		{"gc-next-parked", "parked", "gc-next"},
+		{"gc-next-closed", "closed", "gc-next"},
+	} {
+		b := makeGCBeadWithMetadata(row.id, loop.CreatedAt, row.status, "task", map[string]string{})
+		b.ParentID = row.parent
+		if row.id == "gc-next" {
+			b.Metadata["idempotency_key"] = convergence.IdempotencyKey(loop.ID, 2)
+		}
+		bd.add(b)
+	}
+	cr, _ := setupConvergenceRuntime(t)
+	cached := beads.NewCachingStoreForTest(beads.NewBdStore(t.TempDir(), bd.run), nil)
+	if err := cached.Prime(t.Context()); err != nil {
+		t.Fatalf("priming the cache: %v", err)
+	}
+	store := wrapStoreWithBeadPolicies(cached, cr.cfg)
+	useConvergenceStore(t, cr, store)
+	checkConditionHome(t)
+
+	cr.convergenceTick(t.Context())
+	if got, want := judgedAs(t, store, loop.ID), "closed "+convergence.TerminalApproved; got != want {
+		t.Fatalf("the tick left the loop %q, want %q", got, want)
+	}
+	bd.mu.Lock()
+	defer bd.mu.Unlock()
+	if want := []string{"gc-next-open", "gc-next"}; !slices.Equal(bd.deleted, want) {
+		t.Errorf("the ended loop deleted %v, want %v", bd.deleted, want)
+	}
+	var below []string
+	counted := false
+	for _, listing := range bd.listings {
+		switch {
+		case strings.Contains(listing, "gc-next"):
+			below = append(below, listing)
+		case strings.HasPrefix(listing, "list ") && strings.HasSuffix(listing, " --parent "+loop.ID):
+			counted = counted || strings.Contains(listing, " --all ")
+		}
+	}
+	var want []string
+	for _, id := range []string{"gc-next", "gc-next-open"} {
+		want = append(want, "list --json --include-infra --include-gates --include-templates --limit 0 --parent "+id,
+			"query --json ephemeral=true AND parent="+id+" --limit 0")
+	}
+	if !slices.Equal(below, want) {
+		t.Errorf("the deletion rests on the listings\n     %s\nwant %s", strings.Join(below, "\n     "), strings.Join(want, "\n     "))
+	}
+	if !counted {
+		t.Errorf("no listing of the loop's iterations asked for the closed ones; all listings:\n%s", strings.Join(bd.listings, "\n"))
 	}
 }
 
