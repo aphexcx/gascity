@@ -1589,6 +1589,7 @@ go_test(
         "session_template_overrides_test.go",
         "session_template_start_test.go",
         "session_types_test.go",
+        "session_update_conversation_test.go",
         "session_w3_split_equiv_test.go",
         "session_w4_split_equiv_test.go",
         "session_wake_fairness_pin_test.go",
