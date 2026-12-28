@@ -1140,6 +1140,20 @@ func TestCmdMailInboxRemote_ListsAndDefaultsRecipient(t *testing.T) {
 	if got["recipient"] != "alpha/mayor" {
 		t.Errorf("json recipient=%v", got["recipient"])
 	}
+
+	// An order sends as itself but has no mailbox: its script reads the one of
+	// the session it runs for.
+	writeCityOrder(t, os.Getenv("GC_CITY"), "reaper")
+	t.Setenv("BEADS_ACTOR", "order:reaper")
+	if from := remoteMailSender(""); from != "alpha/order:reaper" {
+		t.Fatalf("sender in the order = %q, want alpha/order:reaper", from)
+	}
+	if code := cmdMailInboxRemote(remoteTestClient(t, srv.URL), remoteTestTarget(srv.URL), nil, true, &out, &errb); code != 0 {
+		t.Fatalf("exit %d; stderr=%q", code, errb.String())
+	}
+	if len(gotAgents) != 3 || gotAgents[2] != "alpha/mayor" {
+		t.Errorf("mailbox read in an order = %v, want alpha/mayor", gotAgents[2:])
+	}
 }
 
 // The remote inbox pages through the server's keyset pagination until the

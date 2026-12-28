@@ -15371,6 +15371,10 @@ export type ReplyMailData = {
 
 export type ReplyMailErrors = {
     /**
+     * Bad Request
+     */
+    400: ErrorModel;
+    /**
      * Unauthorized
      */
     401: ErrorModel;

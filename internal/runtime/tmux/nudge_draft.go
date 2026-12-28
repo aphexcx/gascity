@@ -249,7 +249,29 @@ func (t *Tmux) observeNudgeDraftRendering(ctx context.Context, target, message, 
 	if !observed || draft == "" {
 		return nudgeRendering{}, nil
 	}
-	collapsed := collapsedNudgeDraftMatches(draft, message) ||
+	var earlier []earlierPaste
+	if claude && !attachedStage {
+		if earlier, err = t.earlierNudgePastes(ctx, target); err != nil {
+			return nudgeRendering{}, err
+		}
+	}
+	_, together := showsOwnPastes(draft, payload, strings.TrimSpace(shape), earlier)
+	// A row that an earlier look of this wait has recorded.
+	together = together || (len(earlier) > 0 && parts[4] == runtime.NudgePayloadDigest(draft))
+	alone := len(earlier) > 0 && !together
+	if alone {
+		// An earlier paste shows before this one. Only a line that stays as it
+		// is can show this paste, and says then that the earlier ones are lost.
+		time.Sleep(earlierPasteGrace)
+		if content, err = t.runCtx(ctx, "capture-pane", "-p", "-e", "-J", "-t", exactPaneTarget(target), "-S", fmt.Sprintf("-%d", promptObservationLines)); err != nil {
+			return nudgeRendering{}, err
+		}
+		if reading = readNudgeComposer(content, prefix, claude); !reading.observed || reading.draft != draft {
+			return nudgeRendering{}, nil
+		}
+		lineReadEmpty = false // an earlier paste of gc can have put it there
+	}
+	collapsed := together || collapsedNudgeDraftMatches(draft, message) ||
 		(claude && lineReadEmpty && !attachedStage && claudeCollapsedPaste.MatchString(draft))
 	var clipped bool
 	if !collapsed {
@@ -264,14 +286,10 @@ func (t *Tmux) observeNudgeDraftRendering(ctx context.Context, target, message, 
 		// must never acquire a reusable rendering mark.
 		return nudgeRendering{draft: draft, clipped: clipped, hookPhase: hookPhase}, nil
 	}
-	if err := t.recordNudgeDraftRendering(ctx, target, payload, draft, parts, collapsed); err != nil {
+	if err := t.saveNudgeDraftShape(ctx, target, strings.TrimSpace(shape), payload, observedNudgeShape(parts, draft, collapsed && showsCollapsedPaste(draft)), alone); err != nil {
 		return nudgeRendering{}, err
 	}
 	return nudgeRendering{draft: draft, clipped: clipped, hookPhase: hookPhase}, nil
-}
-
-func (t *Tmux) recordNudgeDraftRendering(ctx context.Context, target, payload, draft string, parts []string, collapsed bool) error {
-	return t.saveNudgeDraftShape(ctx, target, strings.TrimSpace(strings.Join(parts, ":")), payload, observedNudgeShape(parts, draft, collapsed))
 }
 
 // observedNudgeShape fills a staged shape's rendering slots from the draft the
@@ -328,11 +346,18 @@ func lateInlineRenderingIs(draft string, newlines int, want string) bool {
 	return reads(1, newlines, rows[0])
 }
 
-func (t *Tmux) saveNudgeDraftShape(ctx context.Context, target, shape, payload, updated string) error {
+// saveNudgeDraftShape records the observed rendering of the current paste. alone
+// says that the line showed this paste and none of the earlier ones on record:
+// those are lost, and their list goes in the same command, so that no submit of
+// this rendering counts for them.
+func (t *Tmux) saveNudgeDraftShape(ctx context.Context, target, shape, payload, updated string, alone bool) error {
+	save := shellquote.Join([]string{"set-option", "-p", "-t", exactPaneTarget(target), nudgeDraftShapeOption, updated})
+	if alone {
+		save = shellquote.Join([]string{"set-option", "-p", "-t", exactPaneTarget(target), nudgeEarlierPastesOption, ""}) + " ; " + save
+	}
 	out, err := t.runCtx(ctx, "if-shell", "-F", "-t", exactPaneTarget(target),
 		fmt.Sprintf("#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},%s},#{==:#{session_attached},0}}}", nudgeDraftShapeOption, shape, nudgeDraftPayloadOption, payload),
-		shellquote.Join([]string{"set-option", "-p", "-t", exactPaneTarget(target), nudgeDraftShapeOption, updated}),
-		"display-message -p draft-ownership-changed")
+		save, "display-message -p draft-ownership-changed")
 	if err != nil {
 		return err
 	}
@@ -360,7 +385,7 @@ func (t *Tmux) recordResumedNudgeRendering(target, digest, draft string, clipped
 	if parts[4] == runtime.NudgePayloadDigest(draft) {
 		return nil
 	}
-	if err := t.recordNudgeDraftRendering(context.Background(), target, digest, draft, parts, false); err != nil {
+	if err := t.saveNudgeDraftShape(context.Background(), target, strings.TrimSpace(shape), digest, observedNudgeShape(parts, draft, false), false); err != nil {
 		return fmt.Errorf("%w: recording retry rendering: %w", ErrNudgeDraftDeferred, err)
 	}
 	return nil
