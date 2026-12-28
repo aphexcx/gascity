@@ -94,14 +94,17 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   a server that lives. It also held, for every process, when no server ran. The
   process that made the repair still waits 30 seconds before its next one.
 
-- **The city's log names a message that waits for a named session which does not
-  start.** A line in a chat room of a configured named session starts that
-  session, or makes the next one of its name. When that start fails too, or is not
-  tried because the agent is suspended, the line stays in the queue for up to a
-  day, and nobody was told. After five minutes in which no session of the name
-  runs, the controller now writes one entry for the message: its id, the name, and
-  the time until which it is kept, never its text. `gc session submit` and
-  `gc session nudge` messages are named in the same way.
+- **The city's log names a message that is queued for a named session of which no
+  active record is seen.** When the message is five minutes in the queue, and for
+  five minutes the controller saw no such record, it writes one line: the city, the
+  message's id, the configured name, since when the message is queued, its nominal
+  expiry or that this has passed, and since when no active record was seen. It
+  never shows the text, gives no cause and promises no delivery. It covers lines
+  from chat rooms and messages of `gc session submit` and `gc session nudge`, not
+  the reminders of a mail, a wait or a ticket. The controller reads the queue for
+  this at most once a minute, and one longer than 1 MiB less often: once in as many
+  minutes as it has MiB, begun ones counted. So the line can come that much later.
+  A city without a configured named session does not read the queue for this.
 
 - **Chat rooms of a configured named session outlive a failed start.** gc closed
   the rooms bound to the session, or joined by it, when its start failed, and
