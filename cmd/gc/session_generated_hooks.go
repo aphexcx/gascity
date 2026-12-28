@@ -133,7 +133,7 @@ func generatedHookFilesRewritten(storedHash, storedJSON string, current runtime.
 		return false, nil
 	}
 	// No record means that an earlier gc started the session. What was selected
-	// then is unknown, so the other checks decide alone until its next start.
+	// then is unknown, so the other checks decide alone until a start records it.
 	if stored.InstallAgentHooks != nil && !slices.Equal(stored.InstallAgentHooks, runtime.HookInstallSelection(current)) {
 		return false, nil
 	}
@@ -175,10 +175,10 @@ func holdForHookComparison(info sessionpkg.Info, sessFront *sessionpkg.Store, cl
 // folder and its content hash, holds what a controller pass writes into an empty
 // work folder. It writes them there with the pass's own staging and install, for
 // no single template says it: overlays are staged over each other, and the install
-// binds some files to the city. Of the overlays it copies these files alone, so
-// that nothing else in them can fail it. A file that also holds something else,
-// such as hooks of a person's own or a line the install does not bring up to date,
-// is not gc's own.
+// binds some files to the city. It writes these files alone, so that nothing else
+// in an overlay can fail it. A file that also holds something else, such as hooks
+// of a person's own or a line the install does not bring up to date, is not gc's
+// own.
 func hookFilesAreGenerated(files map[string]string, cfg runtime.Config, cityPath string, providers map[string]config.ProviderSpec) (generated bool, err error) {
 	dir, err := os.MkdirTemp("", "gc-hook-files-")
 	if err != nil {
@@ -190,14 +190,12 @@ func hookFilesAreGenerated(files map[string]string, cfg runtime.Config, cityPath
 		}
 	}()
 	cfg.WorkDir, cfg.CopyFiles = dir, nil
-	if err := runtime.StageSessionWorkDirWithWarnings(cfg, io.Discard, runtime.WithOnlyFiles(slices.Collect(maps.Keys(files)))); err != nil {
+	only := slices.Collect(maps.Keys(files))
+	if err := runtime.StageSessionWorkDirWithWarnings(cfg, io.Discard, runtime.WithOnlyFiles(only)); err != nil {
 		return false, fmt.Errorf("staging gc's own hook files: %w", err)
 	}
 	family := func(name string) string { return config.BuiltinFamily(name, providers) }
-	install := slices.DeleteFunc(slices.Clone(cfg.InstallAgentHooks), func(name string) bool {
-		return !installMayWriteHookFile(hooks.ResolveFamily(family, name), files)
-	})
-	if err := hooks.InstallWithResolver(fsys.OSFS{}, cityPath, dir, install, family); err != nil {
+	if err := hooks.InstallFilesWithResolver(fsys.OSFS{}, cityPath, dir, only, cfg.InstallAgentHooks, family); err != nil {
 		return false, fmt.Errorf("installing gc's own hook files: %w", err)
 	}
 	for rel, hash := range files {
@@ -206,22 +204,6 @@ func hookFilesAreGenerated(files map[string]string, cfg runtime.Config, cityPath
 		}
 	}
 	return true, nil
-}
-
-// installMayWriteHookFile reports whether the install of a provider family can
-// write one of files. Claude's writes into the city folder and none of them. For a
-// family without a row in orderedWorkDirHookProviders the answer is yes, because
-// the install maps some of these onto another one's files.
-func installMayWriteHookFile(family string, files map[string]string) bool {
-	if family == "claude" {
-		return false
-	}
-	for _, provider := range orderedWorkDirHookProviders {
-		if provider.name == family {
-			return slices.ContainsFunc(provider.relPaths, func(rel string) bool { _, ok := files[rel]; return ok })
-		}
-	}
-	return true
 }
 
 // preserveGeneratedHookSourceBaseline keeps the actual startup evidence across

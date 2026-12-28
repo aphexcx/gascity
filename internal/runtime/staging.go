@@ -225,7 +225,7 @@ func WithPreserve(preserve PreserveFunc) StageOption {
 func WithOnlyFiles(files []string) StageOption {
 	only := make(map[string]bool, len(files))
 	for _, file := range files {
-		for rel := filepath.Clean(file); rel != "."; rel = filepath.Dir(rel) {
+		for rel := filepath.Clean(file); !only[rel]; rel = filepath.Dir(rel) {
 			only[rel] = true
 		}
 	}

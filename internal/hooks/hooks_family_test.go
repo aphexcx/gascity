@@ -1,6 +1,7 @@
 package hooks
 
 import (
+	"bytes"
 	"path/filepath"
 	"testing"
 
@@ -112,5 +113,37 @@ func TestValidateWithResolver_UnknownNameErrors(t *testing.T) {
 	err := ValidateWithResolver([]string{"my-unknown-alias"}, nil)
 	if err == nil {
 		t.Fatal("ValidateWithResolver should error for unknown alias")
+	}
+}
+
+// InstallFilesWithResolver writes the named files with the text a whole install
+// gives them, and nothing else. A provider named like Claude is installed by its
+// family, and Claude's own install into the city folder is left out.
+func TestInstallFilesWithResolver(t *testing.T) {
+	family := func(name string) string {
+		return map[string]string{"claude": "kimi", "real-claude": "claude"}[name]
+	}
+	providers := []string{"claude", "real-claude", "codex"}
+	const script = ".kimi/hooks/gascity-session-start.py"
+	whole, some := fsys.NewFake(), fsys.NewFake()
+	if err := InstallWithResolver(whole, "/city", "/work", providers, family); err != nil {
+		t.Fatal(err)
+	}
+	if err := InstallFilesWithResolver(some, "/city", "/work", []string{script}, providers, family); err != nil {
+		t.Fatal(err)
+	}
+	if len(some.Files) != 1 || !bytes.Equal(some.Files["/work/"+script], whole.Files["/work/"+script]) || len(whole.Files["/work/"+script]) == 0 {
+		t.Errorf("wrote %d files, want only %s as a whole install writes it", len(some.Files), script)
+	}
+	if len(whole.Files["/city/.gc/settings.json"]) == 0 {
+		t.Error("the whole install did not write Claude's settings, so this test says nothing about them")
+	}
+
+	none := fsys.NewFake()
+	if err := InstallFilesWithResolver(none, "/city", "/work", nil, providers, family); err != nil {
+		t.Fatal(err)
+	}
+	if len(none.Files) != 0 {
+		t.Errorf("wrote %d files for an empty list", len(none.Files))
 	}
 }

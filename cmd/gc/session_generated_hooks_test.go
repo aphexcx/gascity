@@ -1009,8 +1009,11 @@ func TestAsleepNamedSessionWakesWhenHookFilesStayIncomparable(t *testing.T) {
 		}
 	}
 
+	if held := c.env.clk.Now().Sub(since); held < 2*time.Minute || held > 3*time.Minute {
+		t.Errorf("the wanted wake was held back for %s, want two minutes and the passes around them: %s", held, log)
+	}
 	if !c.env.sp.IsRunning(c.name) {
-		t.Errorf("the wanted wake was held back for %s: %s", c.env.clk.Now().Sub(since), log)
+		t.Errorf("the session did not wake: %s", log)
 	} else if got := c.env.sp.LastStartConfig(c.name).Command; !strings.Contains(got, " --session "+hookRollConversation) {
 		t.Errorf("the wake ran %q, want it to resume %s", got, hookRollConversation)
 	}

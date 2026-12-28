@@ -7214,6 +7214,10 @@ func silentRebaselineSessionHashes(info sessionpkg.Info, sessFront *sessionpkg.S
 		return nil, err
 	}
 	if preserveLive {
+		if fresh.StartedConfigHash == info.StartedConfigHash {
+			// A start without the controller may have added its hook installs since.
+			storedBreakdown = fresh.CoreHashBreakdown
+		}
 		if err := preserveGeneratedHookSourceBaseline(patch, storedBreakdown); err != nil {
 			return nil, err
 		}

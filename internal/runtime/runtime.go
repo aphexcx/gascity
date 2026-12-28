@@ -873,8 +873,8 @@ type Config struct {
 	// ProviderOverlayName's. Populated from the agent's install_agent_hooks
 	// config, so an agent running Claude can still get a materialized
 	// .gemini/settings.json for parallel tooling. On a start without the
-	// controller nil says that nobody resolved the setting, and an empty list
-	// that it selects none.
+	// controller an empty list says that the setting selects none, and nil that
+	// it may not have been resolved.
 	InstallAgentHooks []string
 
 	// PackOverlayDirs lists overlay directories from packs. Contents are

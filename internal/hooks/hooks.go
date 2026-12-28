@@ -15,6 +15,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -86,11 +87,10 @@ func SupportedProviders() []string {
 // format without pulling the config package into hooks.
 type FamilyResolver func(name string) string
 
-// ResolveFamily returns the hook family InstallWithResolver installs for name:
-// what fn says, or name itself when fn is nil or returns "". The identity
-// fallback preserves Install/Validate's existing contract for callers that pass
-// raw built-in names directly.
-func ResolveFamily(fn FamilyResolver, name string) string {
+// resolveFamily applies fn to name, falling back to name itself when fn
+// is nil or returns "". The identity fallback preserves Install/Validate's
+// existing contract for callers that pass raw built-in names directly.
+func resolveFamily(fn FamilyResolver, name string) string {
 	if fn == nil {
 		return name
 	}
@@ -122,7 +122,7 @@ func ValidateWithResolver(providers []string, resolve FamilyResolver) error {
 	}
 	var bad []string
 	for _, p := range providers {
-		family := ResolveFamily(resolve, p)
+		family := resolveFamily(resolve, p)
 		if sup[family] {
 			continue
 		}
@@ -153,16 +153,34 @@ func Install(fs fsys.FS, cityDir, workDir string, providers []string) error {
 // with base = "builtin:claude" installs claude-style hooks). Passing a
 // nil resolver is equivalent to Install.
 func InstallWithResolver(fs fsys.FS, cityDir, workDir string, providers []string, resolve FamilyResolver) error {
+	return installWithResolver(fs, cityDir, workDir, nil, providers, resolve)
+}
+
+// InstallFilesWithResolver is InstallWithResolver for files alone, given by their
+// path in workDir. It writes nothing else there and nothing into cityDir, where
+// Claude's hooks lie.
+func InstallFilesWithResolver(fs fsys.FS, cityDir, workDir string, files, providers []string, resolve FamilyResolver) error {
+	if files == nil {
+		files = []string{}
+	}
+	return installWithResolver(fs, cityDir, workDir, files, providers, resolve)
+}
+
+// installWithResolver installs the hooks of providers, or only files of them when
+// files is not nil.
+func installWithResolver(fs fsys.FS, cityDir, workDir string, files, providers []string, resolve FamilyResolver) error {
 	for _, p := range providers {
-		family := ResolveFamily(resolve, p)
+		family := resolveFamily(resolve, p)
 		var err error
 		switch family {
 		case "claude":
-			err = installClaude(fs, cityDir)
+			if files == nil {
+				err = installClaude(fs, cityDir)
+			}
 		case "codex", "gemini", "antigravity", "kiro", "opencode", "mimocode", "copilot", "cursor", "pi", "omp", "kimi":
-			err = installOverlayManaged(fs, cityDir, workDir, family)
+			err = installOverlayManaged(fs, cityDir, workDir, family, files)
 		case "groq", "cerebras":
-			err = installOverlayManaged(fs, cityDir, workDir, "opencode")
+			err = installOverlayManaged(fs, cityDir, workDir, "opencode", files)
 		default:
 			return fmt.Errorf("unsupported hook provider %q", p)
 		}
@@ -173,7 +191,7 @@ func InstallWithResolver(fs fsys.FS, cityDir, workDir string, providers []string
 	return nil
 }
 
-func installOverlayManaged(fs fsys.FS, cityDir, workDir, provider string) error {
+func installOverlayManaged(fs fsys.FS, cityDir, workDir, provider string, files []string) error {
 	if strings.TrimSpace(workDir) == "" {
 		return nil
 	}
@@ -189,6 +207,9 @@ func installOverlayManaged(fs fsys.FS, cityDir, workDir, provider string) error 
 			return nil
 		}
 		rel := strings.TrimPrefix(name, base+"/")
+		if files != nil && !slices.Contains(files, rel) {
+			return nil
+		}
 		data, err := iofs.ReadFile(core.PackFS, name)
 		if err != nil {
 			return fmt.Errorf("reading %s: %w", name, err)

@@ -259,13 +259,14 @@ Switching `install_agent_hooks` on or off can leave such a file too, and the has
 does not show it when the only name that comes or goes is the session's own
 provider. So `core_hash_breakdown` also records the selected installs, as
 `install_agent_hooks`, and the change is accepted only when they are still the
-same. The record belongs to the stored hashes and says which selection they stand
-for. That is not always the selection of the last start:
+same. The record goes with the stored hashes, so it is not always the selection of
+the last start:
 
 - A start by the controller stores new hashes and its own selection.
 - A start without the controller (`gc session attach`, a message to a session that
-  is down) leaves the stored hashes alone. It records its selection only when there
-  is none yet.
+  is down) leaves the stored hashes alone. Where they have a record, it stays. Where
+  they have none, the start fills in its own selection: which one the hashes stand
+  for is unknown, and this is the last one the session ran with.
 - A repair of generated hook files carries the record on, also a missing one.
 - What accepts the present configuration as the baseline without a start stores the
   present selection, also for a session that sleeps: a soft reload that finds a
