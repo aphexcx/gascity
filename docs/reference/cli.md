@@ -2687,18 +2687,26 @@ For large advisory backlogs, use --to or --all-recipients with
 --subject-prefix, --subject-contains, or --from to archive a bounded matching
 slice without enumerating IDs by hand.
 
-Use --dedup &lt;key&gt; to retire what gc mail send --dedup &lt;key&gt; sent, once the
-condition it reports is over. The key alone selects it and no other mail is
-read. Add --include-read to take a copy the recipient has read as well.
+Use --dedup &lt;key&gt; with --to or --all-recipients to retire what
+gc mail send --dedup &lt;key&gt; sent, once the condition it reports is over. No mail
+under another key is read. Add --include-read to take a copy the recipient has
+read as well.
 
 ```
 gc mail archive <id>... [flags]
 ```
 
+**Example:**
+
+```
+gc mail archive gc-42 gc-43
+gc mail archive --all-recipients --dedup "disk-warn:hq" --include-read
+```
+
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `--all-recipients` | bool |  | archive matching messages across all recipients |
-| `--dedup` | string |  | archive matching unread messages sent under this dedup key (provider permitting) |
+| `--dedup` | string |  | archive matching unread messages sent under this dedup key, with --to or --all-recipients (provider permitting) |
 | `--dry-run` | bool |  | list matching messages without archiving them |
 | `--empty-body` | bool |  | only archive matching messages whose body is empty |
 | `--from` | string |  | archive matching unread messages from this exact sender |
@@ -3036,7 +3044,8 @@ gc mail send worker -s "disk warning" --dedup "disk-warn:hq"
 
 List messages sent by the current identity (or --from) with their
 delivery and acknowledgement state. Use --unacked to show only messages still
-waiting for acknowledgement.
+waiting for acknowledgement. In an order's script the current identity is the
+order, "order:&lt;name&gt;".
 
 Read-only. Changes no store state.
 
@@ -4667,7 +4676,9 @@ the reason, start time and pending count. Repeating --reason keeps the queue.
 --release waits for an idle session and an answered summary turn, then sends
 one message at a time in arrival order, waiting for idle between turns.
 The 50-turn limit includes the summary. It lists older (over 48h), superseded
-and excess items by source and count. Their payloads stay in the queue record.
+and excess items by source and count, and drops a nudge when the mail it is
+about (gc session nudge --mail) has left its mailbox by its turn. Their
+payloads stay in the queue record.
 On failure the remaining messages stay held. Arrivals during replay wait for
 the next --release. Releasing an unheld session has no effect.
 
@@ -4803,6 +4814,11 @@ equivalent to typing the message into the session's terminal.
 Accepts a session ID or session alias. Multi-word messages are
 joined automatically.
 
+Use --mail &lt;id&gt; when the message is about something that mail reports. A nudge
+that has to wait, in the queue or behind a session hold, is dropped when the
+mail has left its mailbox in the meantime. With --dedupe-key too, it takes the
+place of an earlier one in the queue about the same mail.
+
 ```
 gc session nudge <id-or-alias> <message...> [flags]
 ```
@@ -4812,6 +4828,7 @@ gc session nudge <id-or-alias> <message...> [flags]
 | `--dedupe-key` | string |  | Keep only the latest nudge with this key in a session hold replay |
 | `--delivery` | string | `wait-idle` | delivery mode: immediate, wait-idle, or queue |
 | `--json` | bool |  | JSON output |
+| `--mail` | string |  | Drop a queued or held nudge once this mail has left its mailbox |
 | `--order-key` | string |  | Identify a routed order for session hold replay |
 
 ## gc session peek

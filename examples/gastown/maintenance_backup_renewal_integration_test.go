@@ -97,6 +97,9 @@ func newGrownBackupCity(t *testing.T, proxied bool) *grownBackupCity {
 // pads the journal by 4 MB at the first write after a collection.
 func (g *grownBackupCity) collectStore(t *testing.T) {
 	t.Helper()
+	// Dolt's statistics worker reads the store's root when a cycle begins, and
+	// every collection keeps that root until the cycle ends, many tables later.
+	g.bdIn(t, g.scope, "sql", "CALL dolt_stats_stop()")
 	// A collection keeps what a client session that is still closing has seen,
 	// and the next one does nothing unless the store has changed since.
 	for collections := 1; folderBytes(t, g.backup) < 6*folderBytes(t, g.store); collections++ {
