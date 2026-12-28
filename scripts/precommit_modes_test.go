@@ -105,8 +105,10 @@ case "$name $*" in *"${PLANT_AT:-no such call}"*) eval "$PLANT_DO" ;; esac
 	f.write(t, "internal/supervisor/config.go", "package supervisor\n")
 	// What the generators' programs are built from: the hook asks Go for it.
 	f.write(t, "cmd/gc/main.go", "package main\n\nimport _ \"example.com/fixture/internal/supervisor\"\n\nfunc main() {}\n")
-	f.write(t, "internal/supervisor/units.go", "package supervisor\n\nimport \"embed\"\n\n//go:embed *.tmpl\nvar units embed.FS\n")
-	f.write(t, "internal/supervisor/unit.tmpl", "baseline\n")
+	f.write(t, "internal/supervisor/units.go", "package supervisor\n\nimport \"embed\"\n\n//go:embed *.tmpl notice.txt\nvar units embed.FS\n")
+	for _, path := range []string{"unit.tmpl", "socket.tmpl", "notice.txt"} {
+		f.write(t, "internal/supervisor/"+path, "baseline\n")
+	}
 	for _, path := range hookModeDocuments {
 		f.write(t, path, "baseline\n")
 	}
@@ -767,10 +769,11 @@ func TestCheckRangeTargetRunsTheHookOverTheRange(t *testing.T) {
 	if err != nil || goroot == "" {
 		t.Fatalf("go env GOROOT: %v: %q", err, goroot)
 	}
+	docs := `[ -z "${MAKEFLAGS-}" ]` // What the docs check does.
 	run := func(args ...string) (string, error) {
 		f.reset(t)
 		cmd := makeCommand(append([]string{"--no-print-directory", "-f", filepath.Join(repoRoot(t), "Makefile"), "SYS_USR_CGO_FALLBACK=0", "check-range"}, args...)...)
-		cmd.Dir, cmd.Env = f.repo, append(slices.Clone(f.env), "GOROOT="+goroot, "PLANT_AT=check-docs", `PLANT_DO=[ -z "${MAKEFLAGS-}" ]`)
+		cmd.Dir, cmd.Env = f.repo, append(slices.Clone(f.env), "GOROOT="+goroot, "PLANT_AT=check-docs", "PLANT_DO="+docs)
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
@@ -782,6 +785,31 @@ func TestCheckRangeTargetRunsTheHookOverTheRange(t *testing.T) {
 	for _, args := range [][]string{nil, {"BASE=x'; echo injected #"}} {
 		if out, err := run(args...); err == nil || !strings.Contains(out, "40-hex") || strings.Contains(out, "\ninjected") {
 			t.Errorf("%v: err %v, output %s", args, err, out)
+		}
+	}
+
+	// Where the contract stands it says how to find the result, and it holds for
+	// this command: after a run that failed the last line is Make's own.
+	const receipt, rule = "check-range: result=", "the line that begins with `check-range: result=`"
+	for _, path := range []string{"CONTRIBUTING.md", "TESTING.md", ".claude/skills/verify/SKILL.md"} {
+		body, err := os.ReadFile(filepath.Join(repoRoot(t), path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(strings.Join(strings.Fields(string(body)), " "), rule) {
+			t.Errorf("%s does not say to read %s", path, rule)
+		}
+	}
+	for result, plant := range map[string]string{"passed": docs, "failed": "exit 1"} {
+		docs = plant
+		out, err := run("BASE=" + f.base)
+		lines := strings.Split(strings.TrimSpace(out), "\n")
+		at := slices.IndexFunc(lines, func(line string) bool { return strings.HasPrefix(line, receipt) })
+		if (err == nil) != (result == "passed") || at < 0 || !strings.HasPrefix(lines[at], receipt+result+" ") || strings.Count(out, receipt) != 1 {
+			t.Fatalf("err %v, want one line with %s\n%s", err, receipt+result, out)
+		}
+		if after := lines[at+1:]; (result == "passed") != (len(after) == 0) || slices.ContainsFunc(after, func(line string) bool { return !strings.HasPrefix(line, "make: ***") }) {
+			t.Errorf("%s: after the result comes %q, want only Make's own line, and only after a failed run", result, after)
 		}
 	}
 }

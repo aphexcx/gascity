@@ -1234,8 +1234,10 @@ A slot changes one thing in the environment of the tests: `GC_HEAVY_SLOT` is
 A commit that has to wait says so in one line, before anything is formatted or
 staged: its place in the queue, that the place is kept for an hour, and that a
 command in the foreground is cut at its limit, so run it again in the
-background. The commit is refused, with one line that names what changed, when
-one of these changed during the wait:
+background. A light commit can come to its wait after its formatting, when that
+turns a file into one that only a Mac builds, and its line says so. The commit is
+refused, with one line that names what changed, when one of these changed during
+the wait:
 
 - `HEAD`, the branch that it names, or the index.
 - A Go file of the commit, in the folder. The formatter stages it whole.
@@ -1243,7 +1245,7 @@ one of these changed during the wait:
   `Makefile`, `GNUmakefile`, `.golangci.yml`, `.gitattributes`, and the scripts
   `precommit-format-staged-go` and `lib/go-toolchain.sh`.
 - When the commit generates the schema docs: any Go file, any file that `gc`
-  embeds, and the generated files. A full commit with a Go file does, and a light
+  embeds (one that is deleted too), and the generated files. A full commit with a Go file does, and a light
   one with the supervisor schema.
 - When a full commit has a Go file, also `scripts/gen-client.sh`, the dashboard's
   sources and its `dist`.
@@ -1260,8 +1262,22 @@ an edit is taken in as it is without a queue.
 A run that waited goes on with the hook that it began with, whatever the checkout
 holds by then. `make check-range` is refused when `HEAD` or any file changed
 during its wait, or when something that it needs is gone, such as `bazel`. Its
-result is the hook's last line, after all that the tool says, also when the tool
-ends before the checks began.
+result is the line that begins with `check-range: result=`: the hook's last line,
+after all that the tool says, also when the tool ends before the checks began.
+After a run that failed Make adds a line of its own.
+
+The tool keeps a place for the command that the hook gives it. A hook that gives
+another one does not find it again. That happened once: a place that the hook of
+before 2026-12-28 has asked for stays behind when the checkout gets the present
+one. The tool then says that the place is kept for another job, and the run stands
+at the end of the line. Stop it, and take the old place over by hand, with the
+whole commit or `make check-range BASE=<sha>` as the command:
+
+```bash
+heavy-slot.py run --same --ticket ID --minutes 60 -- git commit
+```
+
+Such a commit begins when it has its slot, and takes what is staged by then.
 
 A whole run typed by hand (`go test ./...`, `go vet ./...`, a test binary made
 with `go test -c`) goes through the tool too:

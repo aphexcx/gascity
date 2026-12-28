@@ -64,6 +64,8 @@ go_test(
         ["**"],
         exclude = ["BUILD.bazel"],
     ) + [
+        "//:.claude/skills/verify/SKILL.md",
+        "//:CONTRIBUTING.md",
         "//:Makefile",
         "//:go.mod",
         "//:repo_meta",
