@@ -101,7 +101,9 @@ func cancelDrainAckAtMinFloor(
 ) bool {
 	if selfInitiatedDrainAckAtMinFloor(infoByID, cfg, dops, sp, dt, template, name, id) &&
 		!opts.asyncTracker.startActiveSince(id, opts.rowsReadAt) {
-		drainStopFenced(sp, store, infoByID[id], name, opts.workStartFailures.cityAlert(), clk, stderr)
+		seat := infoByID[id]
+		seat.DrainAt = "" // nobody asked this seat to drain; the row can date an earlier one
+		drainStopFenced(sp, store, seat, name, opts.workStartFailures.cityAlert(), clk, stderr)
 	}
 	return cancelSelfInitiatedDrainAckAtMinFloor(infoByID, cfg, dops, sp, dt, template, name, id, stderr)
 }
@@ -169,7 +171,7 @@ func reportFencedDrain(sp runtime.Provider, store beads.Store, info sessionpkg.I
 		agentAcknowledgedWord(sp, name), firstNonEmpty(strings.TrimSpace(info.DrainAt), "not recorded"),
 		advice)
 	if err := alert.send(subject, body, "drain-fenced:"+info.ID+":"+pair); err != nil {
-		return fmt.Errorf("mailing %q, next try in %s: %w", alert.to, drainFencedMailRetry, err)
+		return fmt.Errorf("mailing %q, not tried again for %s: %w", alert.to, drainFencedMailRetry, err)
 	}
 	if err := store.SetMetadataBatch(info.ID, map[string]string{drainFencedToldKey: pair}); err != nil {
 		return fmt.Errorf("recording the sent mail on the row: %w", err)

@@ -219,7 +219,10 @@ func newWarmFloorSeat(t *testing.T, split, wanted bool) (*incarnationEnv, *mail.
 		t.Fatal("setup: the seat still carries the mark of its start")
 	}
 	if split {
-		if err := e.store.SetMetadata(e.id, "instance_token", "tok-of-a-later-wake"); err != nil {
+		if err := e.store.SetMetadataBatch(e.id, map[string]string{
+			"instance_token": "tok-of-a-later-wake",
+			"drain_at":       "2026-01-02T03:04:05Z", // of an earlier drain; a wake leaves it on the row
+		}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -266,7 +269,7 @@ func (e *incarnationEnv) assertReportedOnce(box *mail.Fake) {
 	if len(sent) != 1 || sent[0].To != "overseer" {
 		e.t.Fatalf("mails = %+v, want one to the city's recipient", sent)
 	}
-	for _, want := range []string{e.id, "Acknowledged by an agent: yes"} {
+	for _, want := range []string{e.id, "Acknowledged by an agent: yes", "Draining since: not recorded"} {
 		if !strings.Contains(sent[0].Body, want) {
 			e.t.Errorf("the mail does not contain %q:\n%s", want, sent[0].Body)
 		}
@@ -308,8 +311,9 @@ func TestSplitSeatAtThePoolFloorIsReportedWhenItAcknowledges(t *testing.T) {
 	}
 }
 
-// While a start of the seat runs, its row can name a token the start is still
-// settling. That is no difference to tell a person about.
+// While a start of the seat runs, and in a pass that read its rows before that
+// start ended, the row can name a token the start has settled since. That is no
+// difference to tell a person about.
 func TestSeatAtThePoolFloorIsNotReportedWhileItsStartRuns(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -322,15 +326,24 @@ func TestSeatAtThePoolFloorIsNotReportedWhileItsStartRuns(t *testing.T) {
 			e, box := newWarmFloorSeat(t, true, tc.wanted)
 			starts := &asyncStartTracker{}
 			ended := starts.holdStart(e.id)
-			e.startOptions = append(e.startOptions, withAsyncStartTracker(starts))
-
-			e.pass()
-			e.assertKeptWarm()
-			if got := len(box.Messages()); got != 0 || strings.Contains(e.log.String(), fencedLogLine) {
-				t.Errorf("mails = %d, want none while the start runs; log:\n%s", got, e.log.String())
+			e.startOptions = append(e.startOptions, withAsyncStartTracker(starts), withRowsReadAt(time.Now()))
+			assertNotReported := func(when string) {
+				t.Helper()
+				e.assertKeptWarm()
+				if got := len(box.Messages()); got != 0 || strings.Contains(e.log.String(), fencedLogLine) {
+					t.Errorf("%s: mails = %d, want none; log:\n%s", when, got, e.log.String())
+				}
 			}
 
+			e.pass()
+			assertNotReported("while the start runs")
+
 			ended()
+			e.acknowledgeAgain()
+			e.pass()
+			assertNotReported("rows from before the start ended")
+
+			e.startOptions = append(e.startOptions, withRowsReadAt(time.Time{}))
 			e.acknowledgeAgain()
 			e.pass()
 			e.assertKeptWarm()
