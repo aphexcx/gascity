@@ -1723,8 +1723,9 @@ func TestStoppedCityKeepsARetrysRefusal(t *testing.T) {
 // that stops before it has indexed its loops, so that they are counted in the
 // store. A bd command that is not strictly read-only may bring bd's version
 // markers up to date, and a database with them. So the checks ask bd with
-// --readonly. A store that has no such mode is not asked to count for a command
-// that is wrong in itself: that is its answer.
+// --readonly. A store that has no such mode is asked nothing about a command that
+// gc knows to be wrong without it: that is its answer. About any other command it
+// is asked as ever, and it counts for a retry once it has told what is wrong.
 func TestStoppedCityStartsNoBdUpkeep(t *testing.T) {
 	const (
 		server  = `{"backend":"dolt","dolt_mode":"server"}`

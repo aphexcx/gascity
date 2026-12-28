@@ -327,7 +327,7 @@ func (h *Handler) StopHandler(ctx context.Context, beadID, username, _ string) (
 	activeWisp := meta[FieldActiveWisp]
 	lastProcessedWisp := meta[FieldLastProcessedWisp]
 	forceClosedWisp := false
-	recovered := false
+	keep := "" // the pending wisp that the drain leaves alone
 
 	// Step 2: Drain completed iteration — if the active wisp is already closed,
 	// process it through HandleWispClosed before stopping. This prevents
@@ -338,7 +338,7 @@ func (h *Handler) StopHandler(ctx context.Context, beadID, username, _ string) (
 			if !errors.Is(err, beads.ErrNotFound) {
 				return HandlerResult{}, fmt.Errorf("reading active wisp %q: %w", activeWisp, err)
 			}
-			recoveredWisp, found, recoverErr := h.recoverCurrentActiveWisp(beadID, lastProcessedWisp)
+			recoveredWisp, found, recoverErr := h.recoverCurrentActiveWisp(beadID, lastProcessedWisp, meta[FieldPendingNextWisp])
 			if recoverErr != nil {
 				return HandlerResult{}, recoverErr
 			}
@@ -346,14 +346,14 @@ func (h *Handler) StopHandler(ctx context.Context, beadID, username, _ string) (
 				activeWisp = ""
 			} else {
 				activeWisp = recoveredWisp.ID
-				wispInfo = recoveredWisp
-				recovered = true
+				wispInfo = recoveredWisp.BeadInfo
+				keep = recoveredWisp.keep
 			}
 		}
 
 		if activeWisp != "" && wispInfo.Status == "closed" {
 			// Drain: process the completed wisp through the normal handler.
-			_, drainErr := h.handleWispClosed(ctx, beadID, activeWisp, recovered)
+			_, drainErr := h.handleWispClosed(ctx, beadID, activeWisp, keep)
 			if drainErr != nil {
 				return HandlerResult{}, fmt.Errorf("draining completed wisp %q: %w", activeWisp, drainErr)
 			}
@@ -384,7 +384,7 @@ func (h *Handler) StopHandler(ctx context.Context, beadID, username, _ string) (
 			if !errors.Is(err, beads.ErrNotFound) {
 				return HandlerResult{}, fmt.Errorf("reading active wisp %q for force-close: %w", activeWisp, err)
 			}
-			recoveredWisp, found, recoverErr := h.recoverCurrentActiveWisp(beadID, lastProcessedWisp)
+			recoveredWisp, found, recoverErr := h.recoverCurrentActiveWisp(beadID, lastProcessedWisp, "")
 			if recoverErr != nil {
 				return HandlerResult{}, recoverErr
 			}
@@ -392,7 +392,7 @@ func (h *Handler) StopHandler(ctx context.Context, beadID, username, _ string) (
 				activeWisp = ""
 			} else {
 				activeWisp = recoveredWisp.ID
-				wispInfo = recoveredWisp
+				wispInfo = recoveredWisp.BeadInfo
 			}
 		}
 		if activeWisp != "" && wispInfo.Status != "closed" {
@@ -507,10 +507,23 @@ func (h *Handler) StopHandler(ctx context.Context, beadID, username, _ string) (
 	}, nil
 }
 
-func (h *Handler) recoverCurrentActiveWisp(beadID, lastProcessedWisp string) (BeadInfo, bool, error) {
+// standInWisp is a wisp found in place of a loop's active wisp that is gone.
+type standInWisp struct {
+	BeadInfo
+	// keep is the wisp that the loop names as pending after this one, where this
+	// one is a guess: no processed iteration says which one comes next, so the
+	// pending wisp may follow the one that is gone. The end of the loop, or its
+	// wait for a person, does not delete it.
+	keep string
+}
+
+// recoverCurrentActiveWisp finds the wisp that stands in for the active wisp of
+// beadID, which is gone. pendingNextWisp is the one that the loop names as
+// pending.
+func (h *Handler) recoverCurrentActiveWisp(beadID, lastProcessedWisp, pendingNextWisp string) (standInWisp, bool, error) {
 	children, err := h.Store.Children(beadID)
 	if err != nil {
-		return BeadInfo{}, false, fmt.Errorf("listing children for stale active wisp recovery: %w", err)
+		return standInWisp{}, false, fmt.Errorf("listing children for stale active wisp recovery: %w", err)
 	}
 
 	nextIter := 0
@@ -519,7 +532,7 @@ func (h *Handler) recoverCurrentActiveWisp(beadID, lastProcessedWisp string) (Be
 		lastProcessedInfo, err := h.Store.GetBead(lastProcessedWisp)
 		if err != nil {
 			if !errors.Is(err, beads.ErrNotFound) {
-				return BeadInfo{}, false, fmt.Errorf("reading last processed wisp %q: %w", lastProcessedWisp, err)
+				return standInWisp{}, false, fmt.Errorf("reading last processed wisp %q: %w", lastProcessedWisp, err)
 			}
 		} else if iter, ok := ParseIterationFromKey(lastProcessedInfo.IdempotencyKey); ok {
 			nextIter = iter + 1
@@ -531,29 +544,33 @@ func (h *Handler) recoverCurrentActiveWisp(beadID, lastProcessedWisp string) (Be
 		nextKey := IdempotencyKey(beadID, nextIter)
 		candidateID, found, err := h.Store.FindByIdempotencyKey(nextKey)
 		if err != nil {
-			return BeadInfo{}, false, fmt.Errorf("looking up replacement active wisp %q: %w", nextKey, err)
+			return standInWisp{}, false, fmt.Errorf("looking up replacement active wisp %q: %w", nextKey, err)
 		}
 		if found {
 			wispInfo, err := h.Store.GetBead(candidateID)
 			if err != nil {
 				if errors.Is(err, beads.ErrNotFound) {
-					return BeadInfo{}, false, nil
+					return standInWisp{}, false, nil
 				}
-				return BeadInfo{}, false, fmt.Errorf("reading replacement active wisp %q: %w", candidateID, err)
+				return standInWisp{}, false, fmt.Errorf("reading replacement active wisp %q: %w", candidateID, err)
 			}
-			return wispInfo, true, nil
+			return standInWisp{BeadInfo: wispInfo}, true, nil
 		}
-		return BeadInfo{}, false, nil
+		return standInWisp{}, false, nil
 	}
 
 	// Fall back to the highest-iteration open wisp, then the highest-iteration
 	// closed wisp, among the convergence children.
 	stats := childStats(children, beadID)
 	if stats.HighestOpenFound {
-		return stats.HighestOpen, true, nil
+		return standInWisp{BeadInfo: stats.HighestOpen}, true, nil
 	}
 	if stats.HighestClosedFound {
-		return stats.HighestClosed, true, nil
+		nextKey := IdempotencyKey(beadID, stats.HighestClosedIter+1)
+		return standInWisp{
+			BeadInfo: stats.HighestClosed,
+			keep:     h.validPendingNextWisp(beadID, nextKey, pendingNextWisp),
+		}, true, nil
 	}
-	return BeadInfo{}, false, nil
+	return standInWisp{}, false, nil
 }

@@ -172,12 +172,12 @@ type Handler struct {
 // the reconciler finds the speculative wisp via pending_next_wisp or
 // FindByIdempotencyKey and adopts it.
 func (h *Handler) HandleWispClosed(ctx context.Context, rootBeadID, wispID string) (HandlerResult, error) {
-	return h.handleWispClosed(ctx, rootBeadID, wispID, false)
+	return h.handleWispClosed(ctx, rootBeadID, wispID, "")
 }
 
-// handleWispClosed is HandleWispClosed. recovered says that wispID is what
-// recoverCurrentActiveWisp found in place of an active wisp that is gone.
-func (h *Handler) handleWispClosed(ctx context.Context, rootBeadID, wispID string, recovered bool) (HandlerResult, error) {
+// handleWispClosed is HandleWispClosed, except that it does not delete keep: see
+// standInWisp.
+func (h *Handler) handleWispClosed(ctx context.Context, rootBeadID, wispID, keep string) (HandlerResult, error) {
 	now := h.clock()
 
 	// Read root bead metadata.
@@ -250,11 +250,9 @@ func (h *Handler) handleWispClosed(ctx context.Context, rootBeadID, wispID strin
 	nextKey := IdempotencyKey(rootBeadID, nextIteration)
 
 	// discard deletes a wisp of the next iteration that the loop does not go on
-	// to. The one the loop names as pending stays when wispID is a guess: its
-	// active wisp is gone and no processed iteration says which comes next, so
-	// the pending one may follow the lost wisp. The loop goes on naming it.
+	// to, unless it is keep, which the loop goes on naming.
 	discard := func(nextWispID string) error {
-		if recovered && lastProcessedIteration == 0 && nextWispID == meta[FieldPendingNextWisp] {
+		if keep != "" && nextWispID == keep {
 			return nil
 		}
 		return h.burnSpeculativeWisp(rootBeadID, nextWispID)

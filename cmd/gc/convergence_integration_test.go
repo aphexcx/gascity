@@ -1499,6 +1499,43 @@ func TestConvergence_RecoveryKeepsThePendingSuccessor(t *testing.T) {
 	}
 }
 
+// TestConvergence_CutShortRecoveryGoesOn is a loop whose active wisp is gone and
+// that names no pending one. Its recovery pours the wisp of the next iteration
+// and is then cut short by a failed write. The next recovery takes up the closed
+// wisp again, not the poured one, whose assignment waits until the loop is
+// through with the closed one.
+func TestConvergence_CutShortRecoveryGoesOn(t *testing.T) {
+	cr, _ := setupConvergenceRuntime(t)
+	loop, wisp := dueConvergenceLoop(t, "gc-loop", "3", convergence.GateModeCondition)
+	maps.Copy(loop.Metadata, map[string]string{
+		convergence.FieldActiveWisp:      "gc-gone",
+		convergence.FieldGateOutcome:     convergence.GateFail,
+		convergence.FieldGateOutcomeWisp: wisp.ID,
+	})
+	store := beads.NewMemStoreFrom(0, []beads.Bead{loop, wisp}, nil)
+	cr.convScopes[""] = cr.newConvergenceScope("", &failOnceStore{Store: store, field: convergence.FieldAgentVerdict}, cr.cityPath, []string{sharedTestFormulaDir}, false)
+
+	cr.convergenceStartupReconcile(t.Context())
+	after, err := store.Get(loop.ID)
+	if err != nil {
+		t.Fatalf("reading the loop: %v", err)
+	}
+	poured := after.Metadata[convergence.FieldPendingNextWisp]
+	if poured == "" || after.Metadata[convergence.FieldLastProcessedWisp] != "" {
+		t.Fatalf("the first recovery was not cut short after the pour: %v", after.Metadata)
+	}
+	cr.convergenceStartupReconcile(t.Context())
+	if after, err = store.Get(loop.ID); err != nil {
+		t.Fatalf("reading the loop: %v", err)
+	}
+	if got := after.Metadata[convergence.FieldLastProcessedWisp]; got != wisp.ID {
+		t.Errorf("the loop's last processed wisp is %q, want %q", got, wisp.ID)
+	}
+	if got := after.Metadata[convergence.FieldActiveWisp]; got != poured {
+		t.Errorf("the loop's active wisp is %q, want the poured one, %q", got, poured)
+	}
+}
+
 func TestConvergence_EnqueueTimeout(t *testing.T) {
 	cr, _ := setupConvergenceRuntime(t)
 
