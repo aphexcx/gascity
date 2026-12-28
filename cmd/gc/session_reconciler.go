@@ -3280,7 +3280,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		// true branch is the only snapshot advance. Pre-pass-masked (STEP6-PREPASS-AUDIT group 2).
 		if stabInfo, stab := checkStability(infoByID[id], cfg, alive, dt, sessFront, clk, nil); stab {
 			if startCameUp(infoByID[id]) {
-				stabInfo = countFailedResume(stabInfo, sessFront, name, stderr)
+				stabInfo = countFailedResume(stabInfo, sessFront, name, clk, stderr)
 			}
 			tick.set(id, stabInfo)
 			continue // rapid exit recorded, skip further processing
