@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -413,6 +415,11 @@ func TestUpdateKeepsTheConversationOfASleepingNamedSession(t *testing.T) {
 			c.set(sessionpkg.StartupContentBaselinePatch(content))
 			c.changeSkill(t)
 		}},
+		{name: "a second update before the start that a full disk stopped", update: func(t *testing.T, c *updatedCity) {
+			c.changeSkill(t)
+			c.starts(t, 2, errsBeforeLaunch["a full disk"], false)
+			c.wantFailedStart(t, "")
+		}},
 		{name: "a work folder behind a link", update: func(t *testing.T, c *updatedCity) {
 			c.writeFile(t, c.claudeConversation(c.linkWorkDir(t)), "{}\n")
 			c.changeSkill(t)
@@ -510,7 +517,7 @@ func TestUpdateResetsAConversationThatCannotBeTakenUpAgain(t *testing.T) {
 		}},
 		{name: "its starts died until a quarantine that is over", reason: "last_start_died", update: func(_ *testing.T, c *updatedCity) {
 			c.set(map[string]string{
-				"wake_attempts": "5", "sleep_reason": "quarantine",
+				"wake_attempts": "5", "sleep_reason": "quarantine", "failed_resumes": hookRollConversation + ":2",
 				"quarantined_until": c.env.clk.Now().Add(-time.Minute).UTC().Format(time.RFC3339),
 			})
 		}},
@@ -571,65 +578,123 @@ func TestUpdateAfterUpdateKeepsTheConversation(t *testing.T) {
 	}
 }
 
-// dyingResumes runs up to n passes in which every start that resumes the old
-// conversation fails: the session ends right after the start or, with atLaunch,
-// never comes up. It jumps over a quarantine. It ends at the first start of a new
-// conversation and returns the starts that resumed, that start and gc's log.
-func (c *updatedCity) dyingResumes(t *testing.T, n int, atLaunch bool) (resumed int, fresh *runtime.Config, log string) {
+// starts runs passes until n starts were tried, or a start that does not resume
+// the old conversation, and jumps over every quarantine. A start that err fails
+// never reaches the provider. The others bring it up, and each one that resumes
+// ends at once: during its start with atStart, else right after it. It returns
+// how many resumed, the start of a new conversation and gc's log.
+func (c *updatedCity) starts(t *testing.T, n int, err error, atStart bool) (resumed int, fresh *runtime.Config, log string) {
 	t.Helper()
-	for range n {
-		if until, err := time.Parse(time.RFC3339, c.metadata("quarantined_until")); err == nil {
+	options := c.env.startOptions
+	defer func() { c.env.startOptions = options }()
+	if atStart {
+		c.env.startOptions = append(slices.Clone(options), withStartStabilityWaiter(func(context.Context, string) bool {
+			if strings.Contains(c.env.sp.LastStartConfig(c.name).Command, hookRollConversation) {
+				if err := c.env.sp.Stop(c.name); err != nil {
+					t.Error(err)
+				}
+			}
+			return true
+		}))
+	}
+	if err != nil {
+		c.env.sp.StartErrors[c.name] = err
+		defer delete(c.env.sp.StartErrors, c.name)
+	}
+	for range 5 * n {
+		if until, parseErr := time.Parse(time.RFC3339, c.metadata("quarantined_until")); parseErr == nil {
 			c.env.clk.Time = until.Add(time.Second)
-		}
-		if atLaunch && c.metadata("session_key") == hookRollConversation {
-			c.env.sp.StartErrors[c.name] = errors.New("the provider did not come up in time")
-		} else if atLaunch {
-			delete(c.env.sp.StartErrors, c.name)
 		}
 		seen := len(c.env.sp.SnapshotCalls())
 		log += c.pass()
 		for _, call := range c.env.sp.SnapshotCalls()[seen:] {
-			switch {
-			case call.Method != "Start" || call.Name != c.name:
-			case !strings.Contains(call.Config.Command, hookRollConversation):
+			if call.Method != "Start" || call.Name != c.name {
+				continue
+			}
+			if !strings.Contains(call.Config.Command, hookRollConversation) {
 				return resumed, &call.Config, log
-			default:
-				resumed++
-				if !atLaunch {
-					if err := c.env.sp.Stop(c.name); err != nil {
-						t.Fatal(err)
-					}
+			}
+			resumed++
+			if err == nil && !atStart {
+				if stopErr := c.env.sp.Stop(c.name); stopErr != nil {
+					t.Fatal(stopErr)
 				}
 			}
+		}
+		if resumed == n {
+			return resumed, nil, log + c.settle()
 		}
 	}
 	return resumed, nil, log
 }
 
-// A conversation that fails at every start is given up after a few of them, or
-// the session would stay silent for good. It is given up once.
+// settle runs the pass that sees the end of the last start and no further start.
+func (c *updatedCity) settle() string {
+	c.env.sp.StartErrors[c.name] = errors.New("no further start in this pass")
+	defer delete(c.env.sp.StartErrors, c.name)
+	return c.pass()
+}
+
+// errsBeforeLaunch are failures in which the provider never ran.
+var errsBeforeLaunch = map[string]error{
+	"staging a file":         errors.New("staging overlay: is a directory"),
+	"a full disk":            fmt.Errorf("creating session: %w", syscall.ENOSPC),
+	"no answer in time":      fmt.Errorf("starting session: %w", context.DeadlineExceeded),
+	"refused in pre_start":   runtime.PreStartFailed(errors.New("exit status 1")),
+	"the runtime was absent": errors.New("tmux: no server running"),
+}
+
+// A start that failed before its launch says nothing about the conversation. It
+// uses up no try, through a quarantine and over a further update.
+func TestFailuresBeforeTheLaunchKeepTheConversation(t *testing.T) {
+	for name, startErr := range errsBeforeLaunch {
+		t.Run(name, func(t *testing.T) {
+			c := newUpdatedCity(t, "claude")
+			c.changeSkill(t)
+			tried, fresh, log := c.starts(t, 7, startErr, false)
+			if tried != 7 || fresh != nil || c.metadata("session_key") != hookRollConversation {
+				t.Fatalf("after %d failed starts: session_key %q, new conversation %+v, want 7 and the conversation: %s", tried, c.metadata("session_key"), fresh, log)
+			}
+			c.changeSkill(t)
+			if until, err := time.Parse(time.RFC3339, c.metadata("quarantined_until")); err == nil {
+				c.env.clk.Time = until.Add(time.Second)
+			}
+			c.before = len(c.env.sp.SnapshotCalls())
+			more, starts, stops := c.passes(4)
+			if len(starts) != 1 || stops != 0 || !strings.Contains(starts[0].Command, "--resume "+hookRollConversation) {
+				t.Errorf("starts %+v, %d stops, want one start that resumes: %s", starts, stops, more)
+			}
+		})
+	}
+}
+
+// A wake that left its stamp and never came up, as when gc could not write the
+// end of a start that failed, is no death of the conversation.
+func TestWakeThatNeverCameUpKeepsTheConversation(t *testing.T) {
+	c := newUpdatedCity(t, "claude")
+	c.env.cfg.NamedSessions[0].Mode = "on_demand"
+	c.env.clk.Time = c.env.clk.Time.Add(time.Hour)
+	c.set(map[string]string{"sleep_reason": "", "last_woke_at": c.env.clk.Now().UTC().Format(time.RFC3339)})
+	log := c.pass()
+	if got := c.metadata("failed_resumes"); got != "" || c.metadata("wake_attempts") != "1" || c.metadata("session_key") != hookRollConversation {
+		t.Errorf("failed_resumes %q, wake_attempts %q, session_key %q, want a counted wake and the conversation without a count: %s", got, c.metadata("wake_attempts"), c.metadata("session_key"), log)
+	}
+}
+
+// A conversation that ends right after every start is given up at the third in a
+// row, or the session would stay silent for good. It is given up once.
 func TestConversationThatDiesAtEveryStartIsGivenUp(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		provider string
-		atLaunch bool
-		before   func(*testing.T, *updatedCity)
+		atStart  bool
+		between  error // two of these between the second and the third
 		resumed  int
 		said     int
 	}{
 		{name: "it ends after its start", resumed: 3, said: 1},
-		{name: "it never comes up", atLaunch: true, resumed: 3, said: 1},
-		{name: "a refused start among them, and a quarantine", resumed: 5, said: 1, before: func(t *testing.T, c *updatedCity) {
-			if resumed, _, log := c.dyingResumes(t, 5, false); resumed != 2 || c.metadata("wake_attempts") != "2" {
-				t.Fatalf("%d starts resumed, wake_attempts %q, want 2 and 2: %s", resumed, c.metadata("wake_attempts"), log)
-			}
-			c.env.sp.StartErrors[c.name] = runtime.PreStartFailed(errors.New("exit status 1"))
-			c.pass()
-			delete(c.env.sp.StartErrors, c.name)
-			if key := c.metadata("session_key"); key != hookRollConversation || c.metadata("wake_attempts") != "3" {
-				t.Fatalf("session_key %q, wake_attempts %q after the refused start, want the conversation and 3", key, c.metadata("wake_attempts"))
-			}
-		}},
+		{name: "it ends during its start", atStart: true, resumed: 3, said: 1},
+		{name: "failures before the launch and a quarantine lie between", between: errsBeforeLaunch["a full disk"], resumed: 3, said: 1},
 		{name: "codex, whose conversation goes at the first failure", provider: "codex", resumed: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -639,12 +704,17 @@ func TestConversationThatDiesAtEveryStartIsGivenUp(t *testing.T) {
 			}
 			c := newUpdatedCity(t, provider)
 			c.changeSkill(t)
-			if tc.before != nil {
-				tc.before(t, c)
+			died, log := 0, ""
+			if tc.between != nil {
+				died, _, log = c.starts(t, 2, nil, tc.atStart)
+				if tried, fresh, more := c.starts(t, 3, tc.between, false); tried != 3 || fresh != nil || c.metadata("failed_resumes") != hookRollConversation+":2" {
+					t.Fatalf("%d starts failed before the launch, failed_resumes %q, want 3 and a count of two: %s%s", tried, c.metadata("failed_resumes"), log, more)
+				}
 			}
-			resumed, fresh, log := c.dyingResumes(t, 24, tc.atLaunch)
-			if fresh == nil || resumed != tc.resumed {
-				t.Fatalf("%d starts resumed, then %+v, want %d and then a new conversation: %s", resumed, fresh, tc.resumed, log)
+			resumed, fresh, more := c.starts(t, 12, nil, tc.atStart)
+			log += more
+			if died += resumed; fresh == nil || died != tc.resumed {
+				t.Fatalf("%d starts resumed, then %+v, want %d and then a new conversation: %s", died, fresh, tc.resumed, log)
 			}
 			if said := strings.Count(log, "gave up the conversation of "+c.name+" after 3 failed starts"); said != tc.said {
 				t.Errorf("gc said %d times that it gave the conversation up, want %d: %s", said, tc.said, log)
@@ -659,16 +729,16 @@ func TestConversationThatDiesAtEveryStartIsGivenUp(t *testing.T) {
 	}
 }
 
-// Failures that a good start parts are not added up.
-func TestConversationSurvivesFailuresThatAGoodStartParts(t *testing.T) {
+// Deaths that a good start parts are not added up.
+func TestConversationSurvivesDeathsThatAGoodStartParts(t *testing.T) {
 	c := newUpdatedCity(t, "claude")
 	c.changeSkill(t)
 	for range 2 {
-		if resumed, fresh, log := c.dyingResumes(t, 4, false); resumed != 2 || fresh != nil {
-			t.Fatalf("%d starts resumed, then %+v, want 2: %s", resumed, fresh, log)
+		if resumed, fresh, log := c.starts(t, 2, nil, false); resumed != 2 || fresh != nil || c.metadata("failed_resumes") != hookRollConversation+":2" {
+			t.Fatalf("%d starts resumed, then %+v, failed_resumes %q, want a count of two: %s", resumed, fresh, c.metadata("failed_resumes"), log)
 		}
-		if log, _, _ := c.passes(3); !c.env.sp.IsRunning(c.name) || c.metadata("wake_attempts") != "0" {
-			t.Fatalf("running %v, wake_attempts %q, want a session that lives: %s", c.env.sp.IsRunning(c.name), c.metadata("wake_attempts"), log)
+		if log, _, _ := c.passes(4); !c.env.sp.IsRunning(c.name) || c.metadata("failed_resumes") != "" {
+			t.Fatalf("running %v, failed_resumes %q, want a session that lives and no count: %s", c.env.sp.IsRunning(c.name), c.metadata("failed_resumes"), log)
 		}
 		if err := c.env.sp.Stop(c.name); err != nil {
 			t.Fatal(err)
@@ -680,11 +750,20 @@ func TestConversationSurvivesFailuresThatAGoodStartParts(t *testing.T) {
 	}
 }
 
-// The floor is for a configured named session: a pool session keeps its key.
-func TestPoolSessionKeepsAConversationThatFailsAtItsStarts(t *testing.T) {
-	info := sessionpkg.Info{ID: "b1", SessionKey: hookRollConversation, WakeAttemptsMetadata: strconv.Itoa(maxFailedConversationStarts)}
+// The count belongs to one conversation, and to a configured named session.
+func TestFailedResumesCountOneConversation(t *testing.T) {
+	named := sessionpkg.Info{ID: "b1", SessionKey: "key-2", FailedResumes: "key-1:2", ConfiguredNamedSession: true}
+	if got := failedResumes(named); got != 0 {
+		t.Errorf("the count of another conversation = %d, want 0", got)
+	}
+	named.SessionKey = "key-1"
+	if got := failedResumes(named); got != 2 {
+		t.Errorf("the count = %d, want 2", got)
+	}
+	pool := named
+	pool.ConfiguredNamedSession = false
 	var log strings.Builder
-	if got := giveUpDyingConversation(info, sessionFrontDoor(newTestStore()), "pool-1", &log); got.SessionKey != hookRollConversation || log.Len() != 0 {
-		t.Errorf("session_key = %q, want %q: %s", got.SessionKey, hookRollConversation, log.String())
+	if got := countFailedResume(pool, sessionFrontDoor(newTestStore()), "pool-1", &log); got.SessionKey != "key-1" || log.Len() != 0 {
+		t.Errorf("the pool session's key = %q, want it kept: %s", got.SessionKey, log.String())
 	}
 }

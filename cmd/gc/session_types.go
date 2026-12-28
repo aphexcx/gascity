@@ -385,11 +385,10 @@ const (
 	// quarantine.
 	defaultMaxWakeAttempts = 5
 
-	// maxFailedConversationStarts is how many wake failures in a row a named
-	// session's stored conversation gets before the next start makes a new one.
-	// It lies below defaultMaxWakeAttempts: the end of a quarantine clears the
-	// count.
-	maxFailedConversationStarts = 3
+	// maxFailedResumes is how many starts in a row may bring a named session's
+	// provider up on its stored conversation and see it end at once before the next
+	// start makes a new conversation.
+	maxFailedResumes = 3
 
 	// rateLimitPeekLines is the amount of pane scrollback inspected before a
 	// rapid dead process is classified as a crash. Known provider rate-limit

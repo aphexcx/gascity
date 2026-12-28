@@ -3122,8 +3122,8 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 		}
 	} else {
 		failed := recordWakeFailure(result.prepared.candidate.info, sessFront, clk, tp.DisplayName(), pending)
-		if !pending {
-			_ = giveUpDyingConversation(failed, sessFront, name, stderr)
+		if result.diedDuringStartup {
+			_ = countFailedResume(failed, sessFront, name, stderr)
 		}
 	}
 	if trace != nil {
