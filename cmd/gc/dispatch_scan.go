@@ -514,7 +514,7 @@ func (in dispatchExplainInput) claimOf(s dispatchSession, id string, got dispatc
 		key := dispatchHolderKey(got.work)
 		byNameAlone := strings.TrimSpace(got.work.Assignee) == "" && key == dispatchRecordedName(got.work)
 		somebodyElses := key != "" && (got.home != dispatchHome(s.scope) || byNameAlone) && !in.names(got.work, s)
-		if claimedWorkStillHeldBy(got.work, s.ID) && !somebodyElses && !in.namesOther(got, s) {
+		if claimedWorkStillHeldBy(got.work, s.ID) && !somebodyElses && !in.namesOther(got.work, s) {
 			claim.state = dispatchClaimHeld
 		}
 	}
@@ -566,16 +566,15 @@ func dispatchRecordedName(b beads.Bead) string {
 }
 
 // namesOther reports whether a ticket's record means another session of s's id: the one
-// that has the recorded name, open or ended, or the one the ticket's own store had, when
-// gc has emptied its name since. A session alone under its id is meant under any name,
-// for it can have been renamed since.
-func (in dispatchExplainInput) namesOther(got dispatchLookup, s dispatchSession) bool {
-	name, own := dispatchRecordedName(got.work), strings.TrimSpace(s.SessionNameMetadata)
+// that has the recorded name, open or ended, or one whose name gc has emptied since. A
+// session alone under its id is meant under any name, for it can have been renamed since.
+func (in dispatchExplainInput) namesOther(b beads.Bead, s dispatchSession) bool {
+	name, own := dispatchRecordedName(b), strings.TrimSpace(s.SessionNameMetadata)
 	if name == "" || own == "" || name == own {
 		return false
 	}
 	for other := range in.namesakes("", s.ID) {
-		if other.name == name || other.name == "" && other.home == got.home {
+		if other.name == name || other.name == "" {
 			return true
 		}
 	}
@@ -785,9 +784,9 @@ func (in dispatchExplainInput) rival(got dispatchLookup, s dispatchSession) disp
 // dispatchNamesake is a session of a home that a ticket names, or the record of one that
 // has ended.
 type dispatchNamesake struct {
-	name, home string // the name is empty where the record has none
-	live       bool
-	ticket     func() string // the id its record names, by its last claim or else by the ticket it was started for
+	name   string // empty where the record has none
+	live   bool
+	ticket func() string // the id of its home's ticket that its record names, by its last claim or else by the ticket it was started for
 }
 
 // namesakes are the sessions of a home, or of every one where it is empty, that a ticket
@@ -795,10 +794,14 @@ type dispatchNamesake struct {
 // second handle on a store shows again is none beside the first.
 func (in dispatchExplainInput) namesakes(home, key string) iter.Seq[dispatchNamesake] {
 	ticketOf := func(home, stamped, trigger, ref string) string {
-		if startedIn := dispatchHomeOfRef(ref); stamped == "" && (startedIn == "" || startedIn == home) {
-			return strings.TrimSpace(trigger)
+		trigger = strings.TrimSpace(trigger)
+		if stamped != "" && stamped != trigger {
+			return stamped
 		}
-		return stamped
+		if startedIn := dispatchHomeOfRef(ref); startedIn != "" && startedIn != home {
+			return "" // that one is another store's
+		}
+		return trigger
 	}
 	return func(yield func(dispatchNamesake) bool) {
 		for _, s := range in.Scanned {
@@ -807,7 +810,7 @@ func (in dispatchExplainInput) namesakes(home, key string) iter.Seq[dispatchName
 				continue
 			}
 			if !yield(dispatchNamesake{
-				name: strings.TrimSpace(s.SessionNameMetadata), home: at, live: in.sessionLiveness(s.Info).live(),
+				name: strings.TrimSpace(s.SessionNameMetadata), live: in.sessionLiveness(s.Info).live(),
 				ticket: func() string { return ticketOf(at, in.stampedClaim(s), s.TriggerBeadID, s.TriggerBeadStoreRef) },
 			}) {
 				return
@@ -828,9 +831,14 @@ func (in dispatchExplainInput) namesakes(home, key string) iter.Seq[dispatchName
 			}) {
 				continue
 			}
-			if !yield(dispatchNamesake{name: strings.TrimSpace(b.Metadata["session_name"]), home: at, ticket: func() string {
-				return ticketOf(at, strings.TrimSpace(b.Metadata[beadmeta.CurrentClaimBeadIDMetadataKey]), b.Metadata[beadmeta.TriggerBeadIDMetadataKey], b.Metadata[beadmeta.TriggerBeadStoreRefMetadataKey])
-			}}) {
+			// gc sling scans the city's sessions alone, so this one can be open.
+			info := sessionpkg.Info{ID: b.ID, Closed: b.Status == "closed", MetadataState: b.Metadata["state"], SleepReason: b.Metadata["sleep_reason"]}
+			if !yield(dispatchNamesake{
+				name: strings.TrimSpace(b.Metadata["session_name"]), live: in.sessionLiveness(info).live(),
+				ticket: func() string {
+					return ticketOf(at, strings.TrimSpace(b.Metadata[beadmeta.CurrentClaimBeadIDMetadataKey]), b.Metadata[beadmeta.TriggerBeadIDMetadataKey], b.Metadata[beadmeta.TriggerBeadStoreRefMetadataKey])
+				},
+			}) {
 				return
 			}
 		}

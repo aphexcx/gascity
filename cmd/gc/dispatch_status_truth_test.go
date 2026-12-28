@@ -575,6 +575,72 @@ func TestDispatchStatusTellsTwoSessionsOfOneIDApartByTheirNames(t *testing.T) {
 	}
 }
 
+// The recorded name decides between two sessions of one id wherever the other one was:
+// gc keeps the sessions it starts for a rig in the city's store, and empties the name of a
+// configured one that has ended. What a session's record says of another store's ticket
+// is no claim to this one.
+func TestDispatchStatusLetsTheNameDecideAlsoAgainstARetiredSession(t *testing.T) {
+	const gone = "holder_gone: gc-2 in progress under gc-1 (not live) after 600 s"
+	under := func(name string) *beads.Bead {
+		b := truthClaimed("", "rig/worker-a", "gc-1")
+		b.Metadata[beadmeta.SessionNameMetadataKey] = name
+		return &b
+	}
+	noted := map[string]string{beadmeta.CurrentClaimBeadIDMetadataKey: "gc-2"}
+	started := func(store string) map[string]string {
+		return map[string]string{
+			beadmeta.CurrentClaimBeadIDMetadataKey: "gc-2", beadmeta.TriggerBeadIDMetadataKey: "gc-2", beadmeta.TriggerBeadStoreRefMetadataKey: store,
+		}
+	}
+	for _, tc := range []struct {
+		name          string
+		cityIs, rigIs string            // the states of the sessions gc-1, sess-city and sess-rig
+		cityHas       map[string]string // what their records say beside
+		rigHas        map[string]string
+		city, rig     *beads.Bead // their tickets gc-2
+		want          []string
+	}{
+		{"the rig's ticket names the city's session, which has retired", "retired", "active", noted, nil, nil, under("sess-city"), []string{gone}},
+		{"the rig's ticket names the city's session, which has retired, and the rig's noted that id", "retired", "active", noted, noted, nil, under("sess-city"), []string{gone}},
+		{"each ticket names the other store's session, and the rig's has retired", "active", "retired", noted, noted, under("sess-rig"), under("sess-city"), []string{gone + " [city]"}},
+		{"the rig's ticket records no name, and its own session was started for the city's", "active", "asleep", started("rig:beta"), started("city:truth-city"), nil, under(""), nil},
+	} {
+		for _, confirm := range []string{"", config.DispatchConfirmOn} {
+			t.Run(tc.name+", confirm "+confirm, func(t *testing.T) {
+				cfg := truthConfig(truthLane("worker-a"), truthLane("worker-b"))
+				cfg.Rigs = []config.Rig{{Name: "beta", Path: "/tmp/beta"}}
+				cfg.Dispatch.Confirm = confirm
+				dir := t.TempDir()
+				city := truthFileStore(t, filepath.Join(dir, "city", "beads.json"))
+				rig := truthFileStore(t, filepath.Join(dir, "rig", "beads.json"))
+				for _, side := range []struct {
+					store    beads.Store
+					name, is string
+					has      map[string]string
+					ticket   *beads.Bead
+				}{{city, "sess-city", tc.cityIs, tc.cityHas, tc.city}, {rig, "sess-rig", tc.rigIs, tc.rigHas, tc.rig}} {
+					record := map[string]string{"session_name": side.name}
+					maps.Copy(record, side.has)
+					if side.is == "retired" {
+						s := truthCreate(t, side.store, truthNamed("", "rig/front", "active", record))
+						if err := sessionpkg.NewManagerWithOptions(side.store, runtime.NewFake()).Close(s.ID); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						truthCreate(t, side.store, makeDispatchSessionBead("", "rig/worker-b", side.is, record))
+					}
+					if side.ticket != nil {
+						truthCreate(t, side.store, *side.ticket)
+					}
+				}
+				opts := truthOptions(t, cfg, city)
+				opts.RigStores = map[string]beads.Store{"beta": rig}
+				requireStatusLines(t, truthStatus(t, opts), tc.want...)
+			})
+		}
+	}
+}
+
 // A ticket whose holder the records do not settle is no overdue one: a session that
 // runs can hold it. One that was overdue before stays so until they do.
 func TestDispatchTickCallsNoUnsettledHolderOverdue(t *testing.T) {

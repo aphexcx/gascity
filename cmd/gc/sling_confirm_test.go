@@ -1601,6 +1601,32 @@ func TestSlingConfirmTakesAnAssigneeForTheSessionThatHasTheNameNow(t *testing.T)
 	}
 }
 
+// A sling scans the city's sessions alone. A rig's own session that runs and holds the
+// rig's ticket leaves a session of the city of the same id free all the same.
+func TestSlingConfirmLeavesARigsTicketWithTheRigsOwnSession(t *testing.T) {
+	stubSlingPoke(t, func(string) error { return nil })
+	previous := slingOpenCityStore
+	t.Cleanup(func() { slingOpenCityStore = previous })
+	cfg := slingConfirmTestConfig("35ms")
+	cfg.Rigs = []config.Rig{{Name: "rig", Path: "/tmp/beta"}}
+	noted := map[string]string{beadmeta.CurrentClaimBeadIDMetadataKey: "gc-2"}
+	city := truthStore(makeDispatchSessionBead("gc-1", "rig/worker-a", "active", noted), beads.Bead{ID: "gc-2", Title: "released", Type: "task", Status: "open"})
+	rig := truthStore(
+		makeDispatchSessionBead("gc-1", "rig/worker-b", "active", noted), truthClaimed("gc-2", "rig/worker-b", "gc-1"),
+		beads.Bead{ID: "gc-7", Title: "ticket", Type: "task", Status: "open"},
+	)
+	slingOpenCityStore = func(string) (beads.Store, error) { return city, nil }
+	defer setSlingConfirmFlags(false, true)()
+	deps, stdout, stderr := makeSlingConfirmDeps(t, cfg, rig)
+	deps.StoreRef = "rig:rig"
+	opts := testOpts(cfg.Agents[0], "gc-7")
+	opts.NoConvoy, opts.Force = true, true // a file store's ids carry no rig's prefix
+	const want = "not claimed after 0 s: gc-7 (gc-1 is active and has not run its claim)\n"
+	if code := doSling(opts, deps, rig, stdout, stderr); code != 0 || stdout.String() != want {
+		t.Errorf("gc sling --no-wait = %d, %q %q; want 0 and %q", code, stdout.String(), stderr.String(), want)
+	}
+}
+
 // A sling to a template wakes a session that serves it.
 func TestSlingConfirmWakesOnlyASeatOfTheLane(t *testing.T) {
 	stubSlingPoke(t, func(string) error { return nil })

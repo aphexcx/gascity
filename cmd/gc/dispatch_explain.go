@@ -333,7 +333,7 @@ func describeGoneHolder(in dispatchExplainInput, holder sessionpkg.Info, found b
 // records do not say if it does.
 func (in dispatchExplainInput) holderUnsettled(sessions []dispatchSession) bool {
 	return slices.ContainsFunc(sessions, func(s dispatchSession) bool {
-		if !in.names(in.Bead, s) || in.namesOther(dispatchLookup{work: in.Bead, home: in.home()}, s) {
+		if !in.names(in.Bead, s) || in.namesOther(in.Bead, s) {
 			return false
 		}
 		claim := in.claimOnTicket(s)
@@ -349,10 +349,9 @@ func (in dispatchExplainInput) holderUnsettled(sessions []dispatchSession) bool 
 // had none. Of two sessions of one id the ticket means the one whose name it records.
 func (in dispatchExplainInput) findHolder(sessions []dispatchSession, meant func(dispatchSession) bool) (dispatchSession, dispatchClaim, bool) {
 	home := in.home()
-	ticket := dispatchLookup{work: in.Bead, home: home}
 	var own, others []dispatchSession
 	for _, s := range sessions {
-		if !meant(s) || in.namesOther(ticket, s) {
+		if !meant(s) || in.namesOther(in.Bead, s) {
 			continue
 		}
 		if s.scope == "" || dispatchHome(s.scope) == home {
@@ -380,7 +379,7 @@ func (in dispatchExplainInput) findHolder(sessions []dispatchSession, meant func
 	if i < 0 {
 		return dispatchSession{}, dispatchClaim{}, false
 	}
-	if in.rival(ticket, others[i]) != dispatchRivalNone { // that one has ended
+	if in.rival(dispatchLookup{work: in.Bead, home: home}, others[i]) != dispatchRivalNone { // that one has ended
 		return dispatchSession{}, dispatchClaim{}, false
 	}
 	return others[i], claims[i], true

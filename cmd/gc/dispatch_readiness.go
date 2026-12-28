@@ -200,15 +200,19 @@ func (r *dispatchReadyReader) heldParent(in dispatchExplainInput, b beads.Bead) 
 // leaves out a ticket that nothing but a gate with a closed or a pinned target keeps
 // back. It names the tickets below, so one that is not blocked itself has no such parent.
 func (r *dispatchReadyReader) gateHidden(b, parent beads.Bead) (bool, error) {
-	gates := slices.DeleteFunc(dispatchBlockingEdges(r, parent), func(dep beads.Dep) bool { return !dispatchEdgeIsWaitsFor(dep) })
-	if len(gates) == 0 {
+	if len(parent.Dependencies) > 0 && !slices.ContainsFunc(parent.Dependencies, dispatchEdgeIsWaitsFor) {
 		return false, nil
 	}
 	if b, err := r.judged(b); err != nil || b.IsBlocked != nil && !*b.IsBlocked {
 		return false, err
 	}
 	edges, err := r.edgeVerdicts(parent.ID)
-	return slices.ContainsFunc(gates, func(dep beads.Dep) bool { return edges[strings.TrimSpace(dep.DependsOnID)].Blocks }), err
+	for _, edge := range edges {
+		if edge.Blocks {
+			return true, nil
+		}
+	}
+	return false, err
 }
 
 // heldByParent says which parent keeps a ticket back and what holds that one, for a
