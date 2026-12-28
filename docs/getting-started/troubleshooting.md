@@ -769,7 +769,8 @@ maintenance orders raise their failures as **incidents**, each under a key:
 - **At most one unread mail of an incident stands in the mailbox.** While it
   does, nothing more is mailed for that key, even when the failure changes. A
   recipient that is an agent is woken again instead: once for a change, and once
-  for each reminder interval.
+  for each reminder interval. After a change, that wake says that the unread mail
+  is older than the change.
 - **Once you have read or archived it, a change in what failed mails on the
   next run.** An unchanged failure stays quiet until
   `GC_ESCALATE_REMINDER_SECONDS` (default: one day) have passed since it was
@@ -813,6 +814,9 @@ once, archive its mail and delete its state file. From the city directory:
 gc mail archive --all-recipients --dedup reaper:anomalies --include-read
 rm -f "$(grep -l '^key=reaper:anomalies$' .gc/incidents/*.state)"
 # ...or all of them.
+sed -n 's/^key=//p' .gc/incidents/*.state | while IFS= read -r key; do
+    gc mail archive --all-recipients --dedup "$key" --include-read </dev/null
+done
 rm -f .gc/incidents/*.state
 ```
 
