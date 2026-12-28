@@ -340,7 +340,7 @@ func TestMakefileICUGateTargets(t *testing.T) {
 					"scripts/test-local-parallel", "scripts/test-gitconfig-path", "scripts/test-path",
 					"scripts/push-gate-lock-lib.sh", "scripts/lib/go-toolchain.sh",
 					"scripts/lib/test-slice.sh", "scripts/lib/inner-parallelism.sh",
-					"scripts/lib/harness-reap.sh", "scripts/lib/check-icu.sh",
+					"scripts/lib/harness-reap.sh", "scripts/lib/check-icu.sh", "scripts/lib/heavy-slot.sh",
 				} {
 					content, err := os.ReadFile(filepath.Join(repoRoot(t), path))
 					if err != nil {

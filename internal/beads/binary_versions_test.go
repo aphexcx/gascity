@@ -1,6 +1,10 @@
 package beads
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 func TestParseBDVersion(t *testing.T) {
 	tests := []struct {
@@ -56,6 +60,30 @@ func TestProbeVersionsAgainstHostBinaries(t *testing.T) {
 			}
 			if v == "" || v[0] < '0' || v[0] > '9' {
 				t.Errorf("%s version = %q, want a digit-led version string", tc.name, v)
+			}
+		})
+	}
+}
+
+// The dolt client warns on standard error about each folder it may not read
+// below its working directory. The version is standard output alone.
+func TestProbeVersionsReadStandardOutputAlone(t *testing.T) {
+	for _, tc := range []struct {
+		name, answer, want string
+		probe              func() (string, error)
+	}{
+		{"bd", "bd version 1.3.2 (0123456789)", "1.3.2", ProbeBDVersion},
+		{"dolt", "dolt version 2.7.7", "2.7.7", ProbeDoltVersion},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			binDir := t.TempDir()
+			script := "#!/bin/sh\necho 'level=warning msg=\"failed to load /home/alice/tool-1.2.3\"' >&2\necho '" + tc.answer + "'\n"
+			if err := os.WriteFile(filepath.Join(binDir, tc.name), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			if got, err := tc.probe(); err != nil || got != tc.want {
+				t.Fatalf("version = %q, %v, want %q", got, err, tc.want)
 			}
 		})
 	}

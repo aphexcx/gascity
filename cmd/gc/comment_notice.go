@@ -620,6 +620,15 @@ func dispatchOverdueKeyOf(item dispatchHealthItem) dispatchOverdueKey {
 	return dispatchOverdueKey{kind: item.Kind, store: item.Store, id: item.ID}
 }
 
+// dispatchOverdueEvent is the event of an item that became overdue or was cleared.
+// One outside the city's own store names its store.
+func dispatchOverdueEvent(item dispatchHealthItem, message string) events.Event {
+	if item.Store != "" {
+		message += " [" + item.Store + "]"
+	}
+	return events.Event{Type: events.DispatchOverdue, Actor: "dispatch", Subject: item.ID, Message: message}
+}
+
 // emitDispatchOverdueTransitions records one dispatch.overdue event when an
 // item enters overdue state or clears back from overdue, preventing per-tick
 // event spam while preserving transition history in the event log.
@@ -635,37 +644,28 @@ func emitDispatchOverdueTransitions(opts dispatchScanOptions, prev dispatchHealt
 		return
 	}
 
-	prevOverdue := make(map[dispatchOverdueKey]dispatchHealthItem)
-	if hadPrev {
-		for _, item := range prev.Items {
+	overdue := func(health dispatchHealth) map[dispatchOverdueKey]bool {
+		keys := make(map[dispatchOverdueKey]bool)
+		for _, item := range health.Items {
 			if item.State == string(dispatchItemStateOverdue) {
-				prevOverdue[dispatchOverdueKeyOf(item)] = item
+				keys[dispatchOverdueKeyOf(item)] = true
 			}
 		}
+		return keys
 	}
-	currOverdue := make(map[dispatchOverdueKey]dispatchHealthItem)
+	if !hadPrev {
+		prev = dispatchHealth{}
+	}
+	was, is := overdue(prev), overdue(curr)
 	for _, item := range curr.Items {
-		if item.State == string(dispatchItemStateOverdue) {
-			key := dispatchOverdueKeyOf(item)
-			currOverdue[key] = item
-			if _, wasOverdue := prevOverdue[key]; !wasOverdue {
-				rec.Record(events.Event{
-					Type:    events.DispatchOverdue,
-					Actor:   "dispatch",
-					Subject: item.ID,
-					Message: fmt.Sprintf("overdue:%s:%s", item.Kind, item.Reason),
-				})
-			}
+		if key := dispatchOverdueKeyOf(item); is[key] && !was[key] {
+			rec.Record(dispatchOverdueEvent(item, fmt.Sprintf("overdue:%s:%s", item.Kind, item.Reason)))
 		}
 	}
-	for key, item := range prevOverdue {
-		if _, stillOverdue := currOverdue[key]; !stillOverdue {
-			rec.Record(events.Event{
-				Type:    events.DispatchOverdue,
-				Actor:   "dispatch",
-				Subject: item.ID,
-				Message: fmt.Sprintf("cleared:%s", item.Kind),
-			})
+	for _, item := range prev.Items {
+		if key := dispatchOverdueKeyOf(item); was[key] && !is[key] {
+			was[key] = false
+			rec.Record(dispatchOverdueEvent(item, "cleared:"+item.Kind))
 		}
 	}
 }

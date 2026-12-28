@@ -31,23 +31,23 @@ type promptHookScope struct {
 	seat *ownSeat
 	// stop is shared by a hook and the hooks it runs in itself.
 	stop *hookStop
-	// output is the length of the one text the hook prints, in bytes.
-	output atomic.Int64
+	// output is the one text the hook prints.
+	output atomic.Pointer[string]
 }
 
-// noteHookOutput keeps the length of the text the running hook prints.
+// noteHookOutput keeps the text the running hook prints.
 func noteHookOutput(text string) {
 	if scope := activePromptHook.Load(); scope != nil {
-		scope.output.Store(int64(len(text)))
+		scope.output.Store(&text)
 	}
 }
 
-// hookOutputBytes returns the length kept by noteHookOutput, or known when the
-// hook has noted none.
-func hookOutputBytes(known int) int {
+// hookOutput returns the text kept by noteHookOutput, or known when the hook has
+// noted none.
+func hookOutput(known string) string {
 	if scope := activePromptHook.Load(); scope != nil {
-		if n := int(scope.output.Load()); n > 0 {
-			return n
+		if text := scope.output.Load(); text != nil {
+			return *text
 		}
 	}
 	return known

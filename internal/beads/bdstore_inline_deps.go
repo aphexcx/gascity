@@ -23,8 +23,7 @@ type inlineDependencyProjection struct {
 	// witnessed latches on the first listed row bd said had blocking edges AND
 	// carried them. Nothing short of a row with edges proves the projection is
 	// live, so a store whose ledger has no dependencies at all never claims
-	// completeness — it keeps today's behavior, which is correct and merely
-	// slower.
+	// completeness. listProvesNoBlockingEdges names that state separately.
 	witnessed atomic.Bool
 	// contradicted latches on the first listed row whose dependency_count and
 	// inline blocking edges disagree, and is authoritative over witnessed. It
@@ -32,6 +31,11 @@ type inlineDependencyProjection struct {
 	// vouch for, and the cost of being wrong is offering the control dispatcher
 	// work whose gate has not opened.
 	contradicted atomic.Bool
+	// counted and uncounted latch on the first listed row with, and without, a
+	// dependency_count. Together they say whether bd has counted the blocking
+	// edges of EVERY row it listed (see listProvesNoBlockingEdges).
+	counted   atomic.Bool
+	uncounted atomic.Bool
 }
 
 // noteInlineDependencyProjection records what one page of bd output proved
@@ -47,13 +51,15 @@ func (s *BdStore) noteInlineDependencyProjection(rows []bdIssue, beads []Bead) {
 	if s == nil || len(rows) != len(beads) || s.inlineDeps.contradicted.Load() {
 		return
 	}
-	witnessed := false
+	witnessed, counted := false, false
 	for i := range rows {
 		// A bd that does not project the count cannot testify either way. Skip
 		// the row rather than reading its silence as a disagreement.
 		if rows[i].DependencyCount == nil {
+			s.inlineDeps.uncounted.Store(true)
 			continue
 		}
+		counted = true
 		blocking := 0
 		for _, dep := range beads[i].Dependencies {
 			// dependency_count is COUNT(*) WHERE type = 'blocks' exactly — not
@@ -73,6 +79,10 @@ func (s *BdStore) noteInlineDependencyProjection(rows []bdIssue, beads []Bead) {
 	}
 	if witnessed {
 		s.inlineDeps.witnessed.Store(true)
+	}
+	if counted {
+		// Last, so that a reader never sees a page's count before its edges.
+		s.inlineDeps.counted.Store(true)
 	}
 }
 
@@ -112,4 +122,17 @@ func (s *BdStore) listIncludesCompleteDependencies() bool {
 		return false
 	}
 	return s.inlineDeps.witnessed.Load()
+}
+
+// listProvesNoBlockingEdges reports whether bd has counted the blocking edges of
+// every row it listed so far and each count was zero.
+//
+// It is the state a young ledger is in, and it is NOT completeness: with no edge
+// to witness, nothing shows that this bd projects edges inline, so
+// listIncludesCompleteDependencies keeps saying no. It is bd's own statement
+// that there is no blocking edge to miss, which is enough for a reader that
+// takes each row's readiness from bd's is_blocked verdict and not from edges.
+func (s *BdStore) listProvesNoBlockingEdges() bool {
+	return s != nil && s.inlineDeps.counted.Load() && !s.inlineDeps.uncounted.Load() &&
+		!s.inlineDeps.witnessed.Load() && !s.inlineDeps.contradicted.Load()
 }
