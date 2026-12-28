@@ -24,10 +24,12 @@ const stagedHeader = "# The sums of the hooks gc put into the settings file. A s
 // stagedRecord says which hooks of a work folder's settings file are gc's. The file
 // holds a person's too, and does not tell them apart by itself.
 //
-// A hook the record does not name is of unknown hand and stays. So where there is no
-// record, or a broken one, a staging takes out nothing but what it puts back.
+// A hook the record does not name is of unknown hand and stays, also when a layer brings
+// the same one: then it stands for the layer's and does not become gc's. So where there
+// is no record, or a broken one, a staging takes out nothing but a line that gc wrote
+// itself, see gcs.
 type stagedRecord struct {
-	sums map[string]bool // see eachHook
+	sums map[string]int // see eachHook → how many of the hooks with this sum are gc's
 	// city is the city whose session the folder is staged for, or "" if that is not known.
 	city string
 	// wrapBareHooks is WrapsBareHooks of the settings file.
@@ -40,32 +42,48 @@ func stagedRecordPath(settings string) string {
 
 // readStagedRecord returns the record of the settings file, without sums if it has none.
 func readStagedRecord(files fsys.FS, settings, city string, wrapBareHooks bool) *stagedRecord {
-	record := &stagedRecord{sums: make(map[string]bool), city: city, wrapBareHooks: wrapBareHooks}
+	record := &stagedRecord{sums: make(map[string]int), city: city, wrapBareHooks: wrapBareHooks}
 	data, err := files.ReadFile(stagedRecordPath(settings))
 	if err != nil {
 		return record
 	}
 	for _, line := range strings.Split(string(data), "\n") {
 		if line != "" && line != stagedHeader {
-			record.sums[line] = true
+			record.sums[line]++
 		}
 	}
 	return record
 }
 
-// note brings the record to what the settings file holds after a layer went in: of the
-// hooks it named those that are still there, and the layer's.
-func (r *stagedRecord) note(files fsys.FS, settings string, layer, now []byte) error {
-	ofLayer, next := make(map[string]bool), make(map[string]bool)
-	for _, sum := range r.names(layer) {
-		ofLayer[sum] = true
-	}
-	for _, sum := range r.names(now) {
-		if r.sums[sum] || ofLayer[sum] {
-			next[sum] = true
+// note brings the record to what the settings file holds now that a layer went in: every
+// hook but those that stood there before and were not gc's.
+func (r *stagedRecord) note(files fsys.FS, settings string, layer, before, now []byte) error {
+	next := make(map[string]int)
+	r.eachHookOf(now, func(sum string, _ any) { next[sum]++ })
+	isGCs := r.gcs(r.names(layer))
+	r.eachHookOf(before, func(sum string, hook any) {
+		if !isGCs(sum, hook) {
+			next[sum]--
 		}
-	}
+	})
+	maps.DeleteFunc(next, func(_ string, n int) bool { return n <= 0 })
 	return r.write(files, settings, next)
+}
+
+// gcs returns a function that tells gc's hooks from all others when it is asked for the
+// hooks of a settings file in their order. gc's are as many of each as the record says,
+// and an earlier line of gc's own for a call of the layer, whose sums ofLayer has: a gc
+// that kept no record yet has put it there. Its words are the proof, not the call.
+func (r *stagedRecord) gcs(ofLayer []string) func(sum string, hook any) bool {
+	left := maps.Clone(r.sums)
+	return func(sum string, hook any) bool {
+		if left[sum] > 0 {
+			left[sum]--
+			return true
+		}
+		_, command := commandOf(hook)
+		return hasGCsLaunch(command) && slices.Contains(ofLayer, sum)
+	}
 }
 
 // RenameStagedHooks tells the record of a settings file that an install has changed the
@@ -73,17 +91,19 @@ func (r *stagedRecord) note(files fsys.FS, settings string, layer, now []byte) e
 // and after are the file with the old words and the new, hook for hook.
 func RenameStagedHooks(files fsys.FS, settings, city string, before, after []byte) error {
 	record := readStagedRecord(files, settings, city, false)
-	was, is, next := record.names(before), record.names(after), make(map[string]bool)
+	was, is, next := record.names(before), record.names(after), make(map[string]int)
+	left := maps.Clone(record.sums)
 	for i := range min(len(was), len(is)) {
-		if record.sums[was[i]] {
-			next[is[i]] = true
+		if left[was[i]] > 0 {
+			left[was[i]]--
+			next[is[i]]++
 		}
 	}
 	return record.write(files, settings, next)
 }
 
 // write puts these sums into the record beside the settings file, for its owner alone.
-func (r *stagedRecord) write(files fsys.FS, settings string, sums map[string]bool) error {
+func (r *stagedRecord) write(files fsys.FS, settings string, sums map[string]int) error {
 	if maps.Equal(sums, r.sums) {
 		return nil
 	}
@@ -95,25 +115,33 @@ func (r *stagedRecord) write(files fsys.FS, settings string, sums map[string]boo
 	if err := fsys.WriteFileIfChangedAtomic(files, filepath.Join(filepath.Dir(path), ".gitignore"), []byte("*\n"), 0o644); err != nil {
 		return err
 	}
-	lines := append([]string{stagedHeader}, slices.Sorted(maps.Keys(sums))...)
+	lines := []string{stagedHeader}
+	for _, sum := range slices.Sorted(maps.Keys(sums)) {
+		lines = append(lines, slices.Repeat([]string{sum}, sums[sum])...)
+	}
 	return fsys.WriteFileAtomic(files, path, []byte(strings.Join(lines, "\n")+"\n"), 0o600)
 }
 
 // names returns the sum of every hook of a settings file, event by event in their order.
 func (r *stagedRecord) names(settings []byte) []string {
+	var sums []string
+	r.eachHookOf(settings, func(sum string, _ any) { sums = append(sums, sum) })
+	return sums
+}
+
+// eachHookOf is eachHook for all the entries of a settings file.
+func (r *stagedRecord) eachHookOf(settings []byte, visit func(sum string, hook any)) {
 	var doc map[string]any
 	if json.Unmarshal(settings, &doc) != nil {
-		return nil // no settings, no hooks
+		return // no settings, no hooks
 	}
-	var sums []string
 	events := toMapStringAny(doc["hooks"])
 	for _, event := range slices.Sorted(maps.Keys(events)) {
 		entries, _ := toSliceAny(events[event])
 		for _, entry := range entries {
-			r.eachHook(event, entry, func(sum string, _ any) { sums = append(sums, sum) })
+			r.eachHook(event, entry, visit)
 		}
 	}
-	return sums
 }
 
 // eachHook calls visit for every hook of an entry with the sum that names it in the
@@ -138,7 +166,8 @@ func (r *stagedRecord) eachHook(event string, entry any, visit func(sum string, 
 		named := hook
 		if call, ok := r.gcCall(hook); ok {
 			fields := maps.Clone(toMapStringAny(hook))
-			fields["command"] = "gc " + call
+			field, _ := commandOf(hook)
+			fields[field] = "gc " + call
 			named = fields
 		}
 		// This cannot fail for what was parsed from JSON.
@@ -149,12 +178,22 @@ func (r *stagedRecord) eachHook(event string, entry any, visit func(sum string, 
 }
 
 func (r *stagedRecord) gcCall(hook any) (string, bool) {
-	fields := toMapStringAny(hook)
-	if kind, ok := fields["type"]; ok && kind != "command" {
+	if kind, ok := toMapStringAny(hook)["type"]; ok && kind != "command" {
 		return "", false
 	}
-	command, _ := fields["command"].(string)
+	_, command := commandOf(hook)
 	return GCCall(command, r.city)
+}
+
+// commandOf returns the command of a hook and the field that has it: Copilot's is "bash".
+func commandOf(hook any) (field, command string) {
+	fields := toMapStringAny(hook)
+	for _, field := range []string{"command", "bash"} {
+		if command, ok := fields[field].(string); ok {
+			return field, command
+		}
+	}
+	return "", ""
 }
 
 // kept hides an entry from the merge of a staging: it has no identity, so nothing
@@ -163,68 +202,74 @@ type kept struct{ entry any }
 
 // merge puts a layer's entries of one event among those of a work folder's file. Under
 // a matcher the layer has, its entries take the place of all the hooks that are gc's,
-// however many come and go. A hook that is not gc's stays in its entry.
+// however many come and go. A hook that is not gc's stays in its entry. An entry without
+// a matcher is known by its hooks, so it goes when all of them are gc's or stays whole.
 //
-// One that is equal to a hook of the layer counts as gc's: a gc that kept no record yet
-// may have put it there. A call of gc's own to which a person has given a field, a
-// timeout for one, is theirs and stands for the layer's.
+// A hook that stays stands for one of the layer that equals it. So does a call of gc's own
+// to which a person has given a field, a timeout for one.
 func (r *stagedRecord) merge(event string, base, layer []any) []any {
-	under, ofLayer := make(map[string]bool), make(map[string]bool)
+	under := make(map[string]bool)
+	var ofLayer []string
 	for _, entry := range layer {
 		if key, ok := hookEntryKey(entry); ok {
 			under[key] = true
 		}
-		r.eachHook(event, entry, func(sum string, _ any) { ofLayer[sum] = true })
+		r.eachHook(event, entry, func(sum string, _ any) { ofLayer = append(ofLayer, sum) })
 	}
 
-	type call struct{ matcher, arguments string }
-	made := make(map[call]bool) // by a hook that stays
+	// What the hooks that stay are, and the calls of gc they make.
+	type call struct{ key, arguments string }
+	stand, made := make(map[string]bool), make(map[call]bool)
+	isGCs := r.gcs(ofLayer)
 	lower := slices.Clone(base)
 	for i, entry := range base {
-		matcher, ok := entryMatcher(entry)
-		if !ok || !under[matcher] {
+		key, ok := hookEntryKey(entry)
+		if !ok || !under[key] {
 			continue
 		}
-		stays := r.hooksLeft(event, entry, func(sum string, hook any) bool {
-			if r.sums[sum] || ofLayer[sum] {
-				return false
-			}
-			if arguments, ok := r.gcCall(hook); ok {
-				made[call{matcher, arguments}] = true
-			}
-			return true
-		})
-		if stays != nil {
-			lower[i] = kept{stays}
+		stays := r.hooksLeft(event, entry, func(sum string, hook any) bool { return !isGCs(sum, hook) })
+		if stays == nil {
+			continue
 		}
+		if _, byMatcher := toMapStringAny(entry)["matcher"]; !byMatcher {
+			stays = entry
+		}
+		lower[i] = kept{stays}
+		r.eachHook(event, stays, func(sum string, hook any) {
+			stand[sum] = true
+			if arguments, ok := r.gcCall(hook); ok {
+				made[call{key, arguments}] = true
+			}
+		})
 	}
 
 	var needed []any
-	place := make(map[string]bool) // the matchers of what is left of the layer
+	place := make(map[string]bool) // the identities of what is left of the layer
 	for _, entry := range layer {
-		if matcher, ok := entryMatcher(entry); ok && len(made) > 0 {
-			entry = r.hooksLeft(event, entry, func(_ string, hook any) bool {
-				arguments, ok := r.gcCall(hook)
-				return !ok || !made[call{matcher, arguments}]
+		key, ok := hookEntryKey(entry)
+		if ok && len(stand) > 0 {
+			entry = r.hooksLeft(event, entry, func(sum string, hook any) bool {
+				arguments, isCall := r.gcCall(hook)
+				return !stand[sum] && (!isCall || !made[call{key, arguments}])
 			})
 			if entry == nil {
 				continue
 			}
 		}
-		if matcher, ok := entryMatcher(entry); ok {
-			place[matcher] = true
+		if ok {
+			place[key] = true
 		}
 		needed = append(needed, entry)
 	}
 
-	// The first of gc's entries of a matcher is the place of the layer's.
+	// The first of gc's entries of an identity is the place of the layer's.
 	lower = slices.DeleteFunc(lower, func(entry any) bool {
-		matcher, ok := entryMatcher(entry)
-		if !ok || !under[matcher] {
+		key, ok := hookEntryKey(entry)
+		if !ok || !under[key] {
 			return false
 		}
-		free := place[matcher]
-		place[matcher] = false
+		free := place[key]
+		place[key] = false
 		return !free
 	})
 	merged := mergeHookArray(lower, needed)
@@ -257,11 +302,6 @@ func (r *stagedRecord) hooksLeft(event string, entry any, stays func(sum string,
 	return wrapper
 }
 
-func entryMatcher(entry any) (string, bool) {
-	matcher, ok := toMapStringAny(entry)["matcher"].(string)
-	return matcher, ok
-}
-
 // gcLaunch is what gc writes before a call of its own in the hook files of Claude, Codex
 // and Gemini, or has written: the folders it adds to PATH, the check of GC_BIN, its two
 // variables and the program.
@@ -269,6 +309,13 @@ var gcLaunch = regexp.MustCompile(`^(?:export PATH="(?:\$HOME/go/bin:\$HOME/\.lo
 	`(?:\{ \[ -x "\$\{GC_BIN:-\}" \] \|\| unset GC_BIN; \} && )?` +
 	`(?:GC_MANAGED_SESSION_HOOK=1 )?(?:GC_HOOK_EVENT_NAME=\w+ )?` +
 	`(?:gc|"\$\{GC_BIN:-gc\}") `)
+
+// hasGCsLaunch reports whether a hook command opens with words that gc writes and nobody
+// types. The bare name of the program is not enough: gc has lines with it, and so may a
+// person.
+func hasGCsLaunch(command string) bool {
+	return len(gcLaunch.FindString(command)) > len("gc ")
+}
 
 // gcPromptLimit is the time limit gc puts around the calls of its prompt hooks.
 const gcPromptLimit = `hook run --timeout 15s --timeout-exit-code 0 -- `

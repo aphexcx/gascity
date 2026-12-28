@@ -916,6 +916,57 @@ func TestInstallClaudeTakesOutSecondTextOfEarlierInstall(t *testing.T) {
 	}
 }
 
+// TestInstallCodexClaimsNoHookOfAPersons holds that an install, which writes the city into
+// each call of gc's, leaves a person's own copy of a staged one theirs: it stays when the
+// pack has something else.
+func TestInstallCodexClaimsNoHookOfAPersons(t *testing.T) {
+	const (
+		city   = "/a city/of ours"
+		staged = `{"type":"command","command":"gc handoff --auto --hook-format codex \"context cycle\""}`
+	)
+	work, pack := t.TempDir(), t.TempDir()
+	path := filepath.Join(work, ".codex", "hooks.json")
+	write := func(name string, entries ...string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+			t.Fatalf("MkdirAll: %v", err)
+		}
+		if err := os.WriteFile(name, []byte(`{"hooks":{"PreCompact":[`+strings.Join(entries, ",")+`]}}`), 0o644); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+	}
+	start := func(command string) {
+		t.Helper()
+		write(filepath.Join(pack, "per-provider/codex/.codex/hooks.json"), `{"matcher":"","hooks":[`+command+`]}`)
+		if err := runtime.StageSessionWorkDir(runtime.Config{
+			WorkDir: work, ProviderName: "codex", PackOverlayDirs: []string{pack}, Env: map[string]string{"GC_CITY_PATH": city},
+		}); err != nil {
+			t.Fatalf("StageSessionWorkDir: %v", err)
+		}
+	}
+
+	start(staged)
+	write(path, `{"matcher":"","hooks":[`+staged+`]}`, `{"matcher":"","hooks":[`+staged+`,{"type":"command","command":"own"}]}`)
+	if err := Install(fsys.OSFS{}, city, work, []string{"codex"}); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	start(`{"type":"command","command":"c"}`)
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	var got []string
+	for _, entry := range claudeHookEntries(t, data, "PreCompact") {
+		for _, hook := range entry.Hooks {
+			got = append(got, hook.Command)
+		}
+	}
+	if want := []string{"c", "handoff --auto", "own"}; !slices.EqualFunc(got, want, strings.Contains) {
+		t.Errorf("under PreCompact are %q, want one with each of %q", got, want)
+	}
+}
+
 // TestStagingKnowsCodexHooksOfInstall holds that a session start puts the pack's hooks in
 // the place of the ones an install left, which has written the city into gc's calls, and
 // leaves a person's alone. The folder may be from before gc kept a record of them.

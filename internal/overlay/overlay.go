@@ -384,10 +384,14 @@ func providerPreserveExisting(providerName string) preserveExistingFunc {
 // that the next staging can take them out again.
 func stageFiles(city string, stderr io.Writer) copyFileFunc {
 	return func(src, dst, relPath string) error {
-		if err := copyOrMergeFile(src, dst, relPath, city); err != nil || !IsMergeablePath(relPath) {
+		if !IsMergeablePath(relPath) {
+			return copyFile(src, dst)
+		}
+		before, _ := os.ReadFile(dst) // one that cannot be read is written anew, so no hook of it stays
+		if err := copyOrMergeFile(src, dst, relPath, city); err != nil {
 			return err
 		}
-		if err := noteStagedHooks(src, dst, relPath, city); err != nil {
+		if err := noteStagedHooks(src, dst, relPath, city, before); err != nil {
 			// No reason to refuse a start: what the record does not name stays.
 			fmt.Fprintf(stderr, "%s%q: cannot note which hooks are gc's, so a later start leaves them in: %v\n", PreserveExistingWarningPrefix, dst, err) //nolint:errcheck
 		}
@@ -395,8 +399,9 @@ func stageFiles(city string, stderr io.Writer) copyFileFunc {
 	}
 }
 
-// noteStagedHooks notes the hooks of the layer's file src in the record of dst.
-func noteStagedHooks(src, dst, relPath, city string) error {
+// noteStagedHooks notes in the record of dst which hooks the layer's file src has added
+// to it. before is what dst held until then.
+func noteStagedHooks(src, dst, relPath, city string, before []byte) error {
 	layer, err := os.ReadFile(src)
 	if err != nil {
 		return err
@@ -405,15 +410,14 @@ func noteStagedHooks(src, dst, relPath, city string) error {
 	if err != nil {
 		return err
 	}
-	return readStagedRecord(fsys.OSFS{}, dst, city, WrapsBareHooks(relPath)).note(fsys.OSFS{}, dst, layer, now)
+	return readStagedRecord(fsys.OSFS{}, dst, city, WrapsBareHooks(relPath)).note(fsys.OSFS{}, dst, layer, before, now)
 }
 
 // copyOrMergeFile copies src to dst, merging JSON if relPath is a mergeable
 // path and dst already exists. For a path that wraps bare hooks (Claude
 // settings), bare hook entries in the result are normalized into wrapped form,
-// both when merging and when creating the file fresh. Under a matcher that src
-// has too, a hook of dst goes only if it is gc's: see stagedRecord.merge. Falls
-// back to plain copy on any merge error.
+// both when merging and when creating the file fresh. A hook of dst goes only if
+// it is gc's: see stagedRecord.merge. Falls back to plain copy on any merge error.
 func copyOrMergeFile(src, dst, relPath, city string) error {
 	if !IsMergeablePath(relPath) {
 		return copyFile(src, dst)

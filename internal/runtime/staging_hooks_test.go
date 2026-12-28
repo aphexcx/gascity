@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -179,8 +180,9 @@ func TestStagingKeepsAPersonsHooks(t *testing.T) {
 }
 
 // TestStagingFollowsThePack holds that what gc staged goes when a layer has something
-// else under the matcher, however many entries come and went, and that a person's hook
-// beside it is not taken for gc's.
+// else under the matcher, however many entries come and went, and that a hook that stood
+// there before is not taken for gc's: not a person's, and not one of the pack's either
+// that a gc without a record has left, for nothing tells the two apart.
 func TestStagingFollowsThePack(t *testing.T) {
 	t.Parallel()
 	type pass struct{ pack, agent []string }
@@ -212,7 +214,7 @@ func TestStagingFollowsThePack(t *testing.T) {
 				{"no file before", nil},
 				{"a person's hook before", []string{"own"}},
 				{"a hook of unknown hand before", []string{"old"}},
-				{"what an earlier gc left before", append([]string{"own"}, earlier...)},
+				{"what an earlier gc left before", append([]string{"own"}, earlier...)}, // of unknown hand too
 			} {
 				t.Run(road.name+"/"+tc.name+"/"+before.name, func(t *testing.T) {
 					t.Parallel()
@@ -223,9 +225,11 @@ func TestStagingFollowsThePack(t *testing.T) {
 					for _, pass := range tc.passes {
 						f.stage(pass.pack, pass.agent)
 					}
-					want := tc.want
-					if before.file != nil {
-						want = append([]string{before.file[0]}, want...)
+					want := slices.Clone(before.file)
+					for _, command := range tc.want {
+						if !slices.Contains(before.file, command) {
+							want = append(want, command)
+						}
 					}
 					f.want("after the last change", want...)
 					last := tc.passes[len(tc.passes)-1]
@@ -248,6 +252,149 @@ func TestStagingKnowsTheHooksOfEveryLayer(t *testing.T) {
 	f.want("after the first staging", "own", "a", "edit x")
 	f.stage([]string{"c"}, []string{"edit y"})
 	f.want("after both layers changed", "own", "c", "edit y")
+}
+
+// TestStagingClaimsNoHookThatStoodThere holds that a hook the folder's file had before a
+// layer brought the same one is not gc's. It stands for the layer's, and stays when an
+// agent's overlay or a later release of the pack has something else under the matcher.
+func TestStagingClaimsNoHookThatStoodThere(t *testing.T) {
+	t.Parallel()
+	const (
+		typed   = `gc own-tool --limit 3`
+		call    = `handoff --auto --hook-format codex "context cycle"`
+		earlier = `export PATH="$HOME/go/bin:$HOME/.local/bin:$PATH" && gc ` + call
+		today   = `export PATH="$PATH:$HOME/go/bin:$HOME/.local/bin" && "${GC_BIN:-gc}" ` + call
+	)
+	type start struct{ pack, agent, want []string }
+	for _, road := range hookRoads {
+		for _, tc := range []struct {
+			name   string
+			file   []string
+			starts []start
+		}{
+			{"before an older one, and the agent has another", []string{"a", "old"}, []start{
+				{[]string{"a"}, []string{"c"}, []string{"a", "old", "c"}},
+				{[]string{"a"}, []string{"c"}, []string{"a", "old", "c"}},
+			}},
+			{"before an older one, and the pack changes to another", []string{"a", "old"}, []start{
+				{[]string{"a"}, nil, []string{"a", "old"}},
+				{[]string{"c"}, nil, []string{"a", "old", "c"}},
+				{[]string{"c"}, nil, []string{"a", "old", "c"}},
+			}},
+			{"a later release brings the same and the next gives it up", []string{"a", "old"}, []start{
+				{[]string{"x"}, nil, []string{"a", "old", "x"}},
+				{[]string{"x", "a"}, nil, []string{"a", "old", "x"}},
+				{[]string{"c"}, nil, []string{"a", "old", "c"}},
+			}},
+			{"alone, and one of the pack's two", []string{"a"}, []start{
+				{[]string{"a", "b"}, []string{"c"}, []string{"a", "c"}},
+				{[]string{"a", "b"}, nil, []string{"a", "b"}},
+			}},
+			{"a call of gc that a person has typed", []string{typed, "old"}, []start{
+				{[]string{typed}, []string{"c"}, []string{typed, "old", "c"}},
+				{[]string{"c"}, nil, []string{typed, "old", "c"}},
+			}},
+			{"but a line that gc itself wrote in an earlier release", []string{earlier, "old"}, []start{
+				{[]string{today}, nil, []string{today, "old"}},
+				{[]string{"c"}, nil, []string{"c", "old"}},
+			}},
+		} {
+			t.Run(road.name+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				f := newHookFolder(t, road)
+				f.write(f.file(), tc.file)
+				for n, start := range tc.starts {
+					f.stage(start.pack, start.agent)
+					f.want(fmt.Sprintf("after start %d", n+1), start.want...)
+				}
+			})
+		}
+
+		t.Run(road.name+"/written beside the pack's", func(t *testing.T) {
+			t.Parallel()
+			f := newHookFolder(t, road)
+			f.stage([]string{"a"}, nil)
+			f.add("a")
+			for n := 1; n <= 2; n++ {
+				f.stage([]string{"c"}, nil)
+				f.want(fmt.Sprintf("after %d starts with another pack", n), "c", "a")
+			}
+		})
+	}
+}
+
+// TestStagingLeavesAPersonsEntryWhole holds the same for the entry around a hook and for
+// one without a matcher: the hooks beside it, their order and a person's fields stay.
+func TestStagingLeavesAPersonsEntryWhole(t *testing.T) {
+	t.Parallel()
+	const (
+		a       = `{"type":"command","command":"a"}`
+		b       = `{"type":"command","command":"b"}`
+		c       = `{"type":"command","command":"c"}`
+		limited = `{"type":"command","command":"a","timeout":7}`
+		call    = `"export PATH=\"$PATH:$HOME/go/bin:$HOME/.local/bin\" && \"${GC_BIN:-gc}\" handoff --auto"`
+		both    = `{"hooks":[{"type":"command","command":` + call + `},` + a + `]}`
+	)
+	bash := func(hooks string) string { return `{"matcher":"Bash","hooks":[` + hooks + `]}` }
+	for _, tc := range []struct {
+		name, provider, file string
+		person               string
+		pack, agent          string
+		want                 string
+	}{
+		{"a hook of the pack in it", "claude", ".claude/settings.json", bash(a + "," + b), bash(a), bash(c), bash(a+","+b) + "," + bash(c)},
+		{"bare, with a field", "codex", ".codex/hooks.json", limited, a, "", limited + "," + a},
+		{"bare, the same", "codex", ".codex/hooks.json", a, a, "", a},
+		{"bare, with a field and bash", "copilot", ".github/hooks/gascity.json", `{"bash":"a","timeoutSec":7}`, `{"bash":"a"}`, "", `{"bash":"a","timeoutSec":7},{"bash":"a"}`},
+		{"bare, gc's call with a field", "cursor", ".cursor/hooks.json", `{"command":` + call + `,"timeout":7}`, `{"command":` + call + `}`, "", `{"command":` + call + `,"timeout":7}`},
+		{"bare, gc's call with a field and bash", "copilot", ".github/hooks/gascity.json", `{"bash":` + call + `,"timeoutSec":7}`, `{"bash":` + call + `,"timeoutSec":30}`, "", `{"bash":` + call + `,"timeoutSec":7}`},
+		{"no matcher, with a field", "claude", ".claude/settings.json", `{"note":"own","hooks":[` + a + `]}`, `{"hooks":[` + a + `]}`, "", `{"note":"own","hooks":[` + a + `]},{"hooks":[` + a + `]}`},
+		{"no matcher, the same with gc's call in it", "claude", ".claude/settings.json", both, both, "", both},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			work, pack, agent := t.TempDir(), t.TempDir(), t.TempDir()
+			write := func(path, entries string) {
+				t.Helper()
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatalf("MkdirAll: %v", err)
+				}
+				if err := os.WriteFile(path, []byte(`{"hooks":{"PreToolUse":[`+entries+`]}}`), 0o644); err != nil {
+					t.Fatalf("WriteFile: %v", err)
+				}
+			}
+			layerFile := filepath.Join("per-provider", tc.provider, tc.file)
+			write(filepath.Join(work, tc.file), tc.person)
+			write(filepath.Join(pack, layerFile), tc.pack)
+			cfg := Config{WorkDir: work, ProviderName: tc.provider, PackOverlayDirs: []string{pack}}
+			if tc.agent != "" {
+				write(filepath.Join(agent, layerFile), tc.agent)
+				cfg.OverlayDir = agent
+			}
+			want := entriesOfPreToolUse(t, []byte(`{"hooks":{"PreToolUse":[`+tc.want+`]}}`))
+			for n := 1; n <= 3; n++ {
+				if err := StageSessionWorkDir(cfg); err != nil {
+					t.Fatalf("StageSessionWorkDir: %v", err)
+				}
+				data, err := os.ReadFile(filepath.Join(work, tc.file))
+				if err != nil {
+					t.Fatalf("ReadFile: %v", err)
+				}
+				if !reflect.DeepEqual(entriesOfPreToolUse(t, data), want) {
+					t.Errorf("after start %d the folder has\n%s\nwant the entries %s", n, data, tc.want)
+				}
+			}
+		})
+	}
+}
+
+func entriesOfPreToolUse(t *testing.T, settings []byte) []any {
+	t.Helper()
+	var doc struct{ Hooks map[string][]any }
+	if err := json.Unmarshal(settings, &doc); err != nil {
+		t.Fatalf("parsing hooks: %v", err)
+	}
+	return doc.Hooks["PreToolUse"]
 }
 
 // TestStagingTellsHooksApartByTheirPlace holds that a command of a person's under another
