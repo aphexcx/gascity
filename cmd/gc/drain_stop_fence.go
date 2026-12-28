@@ -20,6 +20,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/clock"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/mail"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
@@ -81,6 +82,30 @@ func runtimeHoldsOtherToken(sp runtime.Provider, name, rowToken string) (string,
 	return live, true
 }
 
+// cancelDrainAckAtMinFloor keeps the floor's warm seat, as
+// cancelSelfInitiatedDrainAckAtMinFloor does, and first reports a seat that no
+// drain can end. Its acknowledgement is taken back here, so it never becomes
+// stop-pending, where such a session is reported otherwise. While a start of the
+// seat runs, the row's token can still change, so nothing is reported yet.
+func cancelDrainAckAtMinFloor(
+	infoByID map[string]sessionpkg.Info,
+	cfg *config.City,
+	dops drainOps,
+	sp runtime.Provider,
+	store beads.Store,
+	dt *drainTracker,
+	opts startExecutionOptions,
+	clk clock.Clock,
+	template, name, id string,
+	stderr io.Writer,
+) bool {
+	if selfInitiatedDrainAckAtMinFloor(infoByID, cfg, dops, sp, dt, template, name, id) &&
+		!opts.asyncTracker.startActiveSince(id, opts.rowsReadAt) {
+		drainStopFenced(sp, store, infoByID[id], name, opts.workStartFailures.cityAlert(), clk, stderr)
+	}
+	return cancelSelfInitiatedDrainAckAtMinFloor(infoByID, cfg, dops, sp, dt, template, name, id, stderr)
+}
+
 // drainStopFenced reports whether the token fence refuses every stop of this
 // row, and reports such a row to the city once for each pair of tokens.
 func drainStopFenced(sp runtime.Provider, store beads.Store, info sessionpkg.Info, name string, alert cityAlert, clk clock.Clock, stderr io.Writer) bool {
@@ -139,10 +164,10 @@ func reportFencedDrain(sp runtime.Provider, store beads.Store, info sessionpkg.I
 		"The controller stops a session only when both tokens agree, so that an old drain never ends a new session. "+
 		"It asks nobody again and leaves this one running, with its place in the pool.\n\n"+
 		"Acknowledged by an agent: %s\nDraining since: %s\n\n"+
-		"%s\nLook at what runs there: gc session peek %s\n",
+		"%s\n",
 		info.ID, name, cause,
 		agentAcknowledgedWord(sp, name), firstNonEmpty(strings.TrimSpace(info.DrainAt), "not recorded"),
-		advice, info.ID)
+		advice)
 	if err := alert.send(subject, body, "drain-fenced:"+info.ID+":"+pair); err != nil {
 		return fmt.Errorf("mailing %q, next try in %s: %w", alert.to, drainFencedMailRetry, err)
 	}
@@ -154,18 +179,25 @@ func reportFencedDrain(sp runtime.Provider, store beads.Store, info sessionpkg.I
 
 // explainFencedDrain says what was read and what a person can do. The tokens are
 // capabilities, so only digests leave the process. gc session close stops
-// whatever runs under the session's name, so where the runtime names another
-// session, that one's fate decides. The other one can be long gone: a pane the
-// adoption barrier took in names the row it was launched for.
+// whatever runs under the session's name, so it is advised only when the runtime
+// says whose it is, and never before the advice to look. Where the runtime names
+// another session, that one's fate decides. The other one can be long gone: a
+// pane the adoption barrier took in names the row it was launched for.
 func explainFencedDrain(sp runtime.Provider, info sessionpkg.Info, name, pair string) (cause, advice string) {
-	if owner, err := sp.GetMeta(name, "GC_SESSION_ID"); err == nil {
-		if owner = strings.TrimSpace(owner); owner != "" && owner != info.ID {
-			return fmt.Sprintf("the runtime under its name names session %s as its own", owner),
-				fmt.Sprintf("While session %s is open, do not close this one by hand: that would stop session %s. If it is closed or gone and the work here is done, end this one: gc session close %s", owner, owner, info.ID)
-		}
+	look := fmt.Sprintf("First look at what runs there (gc session peek %s). ", info.ID)
+	differ := fmt.Sprintf("its row and its runtime hold different instance tokens (digests %s)", pair)
+	owner, err := sp.GetMeta(name, "GC_SESSION_ID")
+	owner = strings.TrimSpace(owner)
+	switch {
+	case err != nil || owner == "":
+		return differ + ", and it is not known whose runtime it is",
+			look + "Do not close this session by hand while that is not known: a close stops whatever runs under its name, and that can be another session."
+	case owner != info.ID:
+		return fmt.Sprintf("the runtime under its name names session %s as its own", owner),
+			look + fmt.Sprintf("While session %s is open, do not close this one by hand: that would stop session %s. If it is closed or gone and the work here is done, end this one: gc session close %s", owner, owner, info.ID)
+	default:
+		return differ, look + fmt.Sprintf("If its work is done, end it: gc session close %s", info.ID)
 	}
-	return fmt.Sprintf("its row and its runtime hold different instance tokens (digests %s)", pair),
-		fmt.Sprintf("If its work is done, end it: gc session close %s", info.ID)
 }
 
 func agentAcknowledgedWord(sp runtime.Provider, name string) string {

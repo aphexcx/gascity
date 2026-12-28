@@ -253,6 +253,27 @@ func cancelSelfInitiatedDrainAckAtMinFloor(
 	template, name, id string,
 	stderr io.Writer,
 ) bool {
+	if !selfInitiatedDrainAckAtMinFloor(infoByID, cfg, dops, sp, dt, template, name, id) {
+		return false
+	}
+	if err := dops.clearDrain(name); err != nil {
+		fmt.Fprintf(stderr, "session reconciler: clearing min-floor drain-ack for '%s': %v\n", name, err) //nolint:errcheck
+		return false
+	}
+	telemetry.RecordDrainTransition(context.Background(), name, "min-floor", "cancel")
+	return true
+}
+
+// selfInitiatedDrainAckAtMinFloor holds every precondition of
+// cancelSelfInitiatedDrainAckAtMinFloor. It changes nothing.
+func selfInitiatedDrainAckAtMinFloor(
+	infoByID map[string]sessionpkg.Info,
+	cfg *config.City,
+	dops drainOps,
+	sp runtime.Provider,
+	dt *drainTracker,
+	template, name, id string,
+) bool {
 	if dops == nil || cfg == nil || sp == nil || name == "" || id == "" {
 		return false
 	}
@@ -273,15 +294,7 @@ func cancelSelfInitiatedDrainAckAtMinFloor(
 	if dt != nil && dt.get(id) != nil {
 		return false
 	}
-	if !isMinFloorProtectedDrainAckSession(infoByID, cfg, template, id) {
-		return false
-	}
-	if err := dops.clearDrain(name); err != nil {
-		fmt.Fprintf(stderr, "session reconciler: clearing min-floor drain-ack for '%s': %v\n", name, err) //nolint:errcheck
-		return false
-	}
-	telemetry.RecordDrainTransition(context.Background(), name, "min-floor", "cancel")
-	return true
+	return isMinFloorProtectedDrainAckSession(infoByID, cfg, template, id)
 }
 
 func assignedWorkDrainCancelReason(session beads.Bead, sp runtime.Provider, dt *drainTracker, name string) string {
@@ -2438,7 +2451,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 							// honoring a self-initiated ack here would drop the template
 							// below min_active_sessions, and min_fill would immediately boot
 							// a replacement that acks again. Keep the floor seat warm instead.
-							if cancelSelfInitiatedDrainAckAtMinFloor(infoByID, cfg, dops, sp, dt, template, name, id, stderr) {
+							if cancelDrainAckAtMinFloor(infoByID, cfg, dops, sp, store, dt, reconcileOpts, clk, template, name, id, stderr) {
 								fmt.Fprintf(stdout, "Canceled drain-acked session '%s' (min_active_sessions floor)\n", name) //nolint:errcheck
 								if trace != nil {
 									trace.RecordDecision(TraceSiteDrainCancel, TraceReasonMinFloorIdleWorker, TraceOutcomeCancelMinFloor, template, name, nil)
@@ -2980,7 +2993,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					// "acknowledged", outcome stop_pending, once per boot. It sits after
 					// the config-drift and pending-interaction arms so a drain that must
 					// be honored has already been handled and returned.
-					if alive && cancelSelfInitiatedDrainAckAtMinFloor(infoByID, cfg, dops, sp, dt, tp.TemplateName, name, id, stderr) {
+					if alive && cancelDrainAckAtMinFloor(infoByID, cfg, dops, sp, store, dt, reconcileOpts, clk, tp.TemplateName, name, id, stderr) {
 						fmt.Fprintf(stdout, "Canceled drain-acked session '%s' (min_active_sessions floor)\n", name) //nolint:errcheck
 						if trace != nil {
 							trace.RecordDecision(TraceSiteDrainCancel, TraceReasonMinFloorIdleWorker, TraceOutcomeCancelMinFloor, tp.TemplateName, name, nil)
