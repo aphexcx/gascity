@@ -260,6 +260,8 @@ esac
 	if err != nil {
 		t.Fatal(err)
 	}
+	look := time.NewTicker(50 * time.Millisecond)
+	defer look.Stop()
 	// shown is the state of a process, and nothing when it is gone.
 	shown := func(pid int) string {
 		if row := regexp.MustCompile(`(?m)^ *` + strconv.Itoa(pid) + ` +\d+ +(\S)`).FindStringSubmatch(processes()); row != nil {
@@ -275,17 +277,17 @@ esac
 		if err := syscall.Kill(step.pid, step.signal); err != nil {
 			t.Fatal(err)
 		}
-		for begin := time.Now(); step.until != "" && !strings.Contains(step.until, shown(step.pid)); time.Sleep(20 * time.Millisecond) {
+		for begin := time.Now(); step.until != "" && !strings.Contains(step.until, shown(step.pid)); <-look.C {
 			if time.Since(begin) > 30*time.Second {
 				t.Fatalf("process %d is in state %q after signal %v", step.pid, shown(step.pid), step.signal)
 			}
 		}
 	}
-	for begin := time.Now(); !strings.Contains(run.said(t), "check-range: result=") && time.Since(begin) < 30*time.Second; {
-		time.Sleep(50 * time.Millisecond)
-	}
-	if !strings.Contains(run.said(t), "check-range: result=") {
-		t.Error("the hook waits for another process that has the number of its tool")
+	for begin := time.Now(); !strings.Contains(run.said(t), "check-range: result="); <-look.C {
+		if time.Since(begin) > 30*time.Second {
+			t.Error("the hook waits for another process that has the number of its tool")
+			break
+		}
 	}
 	_ = os.Remove(inUse) // The hook of a red run ends now too.
 	code, out := run.result(t)
