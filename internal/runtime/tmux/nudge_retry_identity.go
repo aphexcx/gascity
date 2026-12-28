@@ -1,8 +1,10 @@
 package tmux
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -259,7 +261,12 @@ func (p *Provider) ReleaseNudgeReservation(name, id string, invalidate bool) (er
 		return err
 	}
 	parts := strings.SplitN(strings.TrimSpace(value), ":", 2)
-	if len(parts) != 2 || parts[1] != id {
+	earlier, err := p.tm.earlierNudgePastes(context.Background(), target)
+	if err != nil {
+		return err
+	}
+	listed := slices.Contains(earlierPasteOwners(earlier), id)
+	if len(parts) != 2 || (parts[1] != id && !listed) {
 		return nil
 	}
 	generation, err := p.tm.run("show-options", "-p", "-qv", "-t", exactPaneTarget(target), nudgeDraftGenerationOption)
@@ -278,10 +285,23 @@ func (p *Provider) ReleaseNudgeReservation(name, id string, invalidate bool) (er
 			return nil
 		}
 	}
-	command := shellquote.Join([]string{"set-option", "-p", "-t", exactPaneTarget(target), nudgeDraftIdentityOption, parts[0] + ":"})
+	var release []string
+	if parts[1] == id {
+		release = append(release, shellquote.Join([]string{"set-option", "-p", "-t", exactPaneTarget(target), nudgeDraftIdentityOption, parts[0] + ":"}))
+	}
+	if listed {
+		for i := range earlier {
+			if earlier[i].id == id {
+				earlier[i].id = ""
+			}
+		}
+		release = append(release, shellquote.Join([]string{"set-option", "-p", "-t", exactPaneTarget(target), nudgeEarlierPastesOption, formatEarlierPastes(earlier)}))
+	}
+	command := strings.Join(release, " ; ")
 	if invalidate {
 		// A withdrawn batch must not regain submission permission. Preserve
 		// both its input and any receipt from recovery that already occurred.
+		// One Enter submits a whole row, so the mark goes for all of it.
 		command = shellquote.Join([]string{"set-option", "-p", "-t", exactPaneTarget(target), retainedNudgeOption(id), ""}) + " ; " + command
 		command = shellquote.Join([]string{"set-option", "-p", "-t", exactPaneTarget(target), nudgeDraftPayloadOption, ""}) + " ; " + command
 	}
@@ -390,6 +410,11 @@ func (t *Tmux) recoveredNudgeStatus(session, target, id string, look func() erro
 		}
 		// An intact marker permits a late original Enter. An attachment or
 		// withdrawal invalidates that marker, checked above.
+		if claude {
+			if err := t.settleEarlierPastes(target); err != nil {
+				return "", fmt.Errorf("%w: %w", ErrNudgeDraftDeferred, err)
+			}
+		}
 		return runtime.NudgeSubmitUnverified, nil
 	}
 	// Queue survivors keep their attempted batch's identity even when its
@@ -399,8 +424,9 @@ func (t *Tmux) recoveredNudgeStatus(session, target, id string, look func() erro
 
 // A nonempty identity reserves submission for the caller that owns retries.
 // A known empty identity permits recovery of a one-shot delivery. Missing
-// provenance is unknown, so a different payload cannot recover it.
-func (t *Tmux) nudgeDraftIdentity(session, target, digest string) (string, bool, error) {
+// provenance is unknown, so a different payload cannot recover it. On a Claude
+// pane the earlier pastes on record count too: one Enter submits them all.
+func (t *Tmux) nudgeDraftIdentity(session, target, digest string, claude bool) (string, bool, error) {
 	value, err := t.run("show-options", "-p", "-qv", "-t", exactPaneTarget(target), nudgeDraftIdentityOption)
 	if err != nil {
 		return "", false, fmt.Errorf("reading draft retry identity: %w", err)
@@ -409,7 +435,21 @@ func (t *Tmux) nudgeDraftIdentity(session, target, digest string) (string, bool,
 	if len(parts) != 2 || parts[0] != digest {
 		return "", false, nil
 	}
-	if id := parts[1]; id != "" && t.cfg.NudgeReservationInvalidated != nil {
+	if t.cfg.NudgeReservationInvalidated == nil {
+		return parts[1], true, nil
+	}
+	var owners []string
+	if claude {
+		earlier, err := t.earlierNudgePastes(context.Background(), target)
+		if err != nil {
+			return "", false, fmt.Errorf("%w: %w: %w", ErrNudgeDraftDeferred, runtime.ErrNudgeDraftUnowned, err)
+		}
+		owners = earlierPasteOwners(earlier)
+	}
+	if parts[1] != "" {
+		owners = append(owners, parts[1])
+	}
+	for _, id := range owners {
 		invalid, err := t.cfg.NudgeReservationInvalidated(session, id)
 		if err != nil {
 			return "", false, fmt.Errorf("%w: %w: reading reservation cancellation: %w", ErrNudgeDraftDeferred, runtime.ErrNudgeDraftUnowned, err)
