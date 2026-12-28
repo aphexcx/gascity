@@ -39,7 +39,7 @@ func TestStageSessionWorkDirWithOnlyFiles(t *testing.T) {
 	}
 
 	var staged []string
-	err := filepath.WalkDir(workDir, func(name string, entry os.DirEntry, err error) error {
+	err := filepath.WalkDir(workDir, func(name string, _ os.DirEntry, err error) error {
 		if err == nil && name != workDir {
 			rel, _ := filepath.Rel(workDir, name)
 			staged = append(staged, rel)
