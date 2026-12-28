@@ -336,10 +336,13 @@ const (
 	// clientDrawWait is how long a client gets to draw after its window changed
 	// size.
 	clientDrawWait = 3 * time.Second
-	// clientLookPause is how long the window stays one row lower, in seconds as
-	// tmux reads them. A program that finds its old height when it comes to look
-	// draws nothing: Node, for one, passes no change on then.
-	clientLookPause = "0.5"
+	// clientLookPause is how long the window stays one row lower. A program that
+	// finds its old height when it comes to look draws nothing: Node, for one,
+	// passes no change on then.
+	clientLookPause = 500 * time.Millisecond
+	// clientLookBackstop is when tmux raises the window again if gc has not, in
+	// seconds as tmux reads them.
+	clientLookBackstop = "2"
 )
 
 // clientLook is what lookAtClient learned about the program in a pane.
@@ -356,16 +359,22 @@ const (
 )
 
 // lookAtClient makes target's window one row lower for a moment and looks whether
-// the program in the pane draws. One command has tmux change the height and, after
-// clientLookPause, change it back by itself, so a gc that dies leaves nothing half
-// done. With each change goes the setting that sizes the window, which tmux turns
-// to manual: back to the window's own value, or to none where that was inherited.
-// Neither change is made to a window that a client is attached to by then, or that
-// has another height than this look has read or given it.
+// the program in the pane draws. With each change of the height goes the setting
+// that sizes the window, which tmux turns to manual: back to the window's own
+// value, or to none where that was inherited. Neither change is made to a window
+// that a client is attached to by then, or that has another height than this look
+// has read or given it.
 //
-// In a window of several panes nothing is clear: tmux counts the output of them
-// all.
-func (t *Tmux) lookAtClient(target string) clientLook {
+// tmux gets the change back together with the first one, for a gc that dies in
+// between. gc makes it itself all the same: tmux runs a delayed command in some
+// client of the server, where an open prompt holds it up. The one that comes
+// second finds the height restored and does nothing.
+//
+// tmux tells the time of the last output to the second. With proof, clientDrew
+// means output from after the change alone, for up to a second more of waiting;
+// without it, output from the same second counts too. In a window of several panes
+// nothing is clear: tmux counts the output of them all.
+func (t *Tmux) lookAtClient(target string, proof bool) clientLook {
 	pane := exactPaneTarget(target)
 	window := func() (height, drew int64, ok bool) {
 		out, err := t.run("display-message", "-p", "-t", pane, "#{window_height} #{window_activity} #{window_panes}")
@@ -396,13 +405,11 @@ func (t *Tmux) lookAtClient(target string) clientLook {
 	resize := func(rows int64) string {
 		return shellquote.Join([]string{"resize-window", "-t", pane, "-y", strconv.FormatInt(rows, 10)}) + " ; " + shellquote.Join(restore)
 	}
+	back := []string{"if-shell", "-F", "-t", pane, unwatched(height - 1), resize(height)}
 	// tmux expands the formats of a delayed command when it takes it, before the
 	// delay. Doubled, they are read when it runs.
-	back := strings.ReplaceAll(shellquote.Join([]string{"if-shell", "-F", "-t", pane, unwatched(height - 1), resize(height)}), "#", "##")
-	lower := resize(height-1) + " ; " + shellquote.Join([]string{"run-shell", "-b", "-d", clientLookPause, "-t", pane, "-C", back})
-	// tmux tells the time of the last output to the second. Output from before
-	// the change must not count.
-	if now := time.Now(); drew >= now.Unix() {
+	lower := resize(height-1) + " ; " + shellquote.Join([]string{"run-shell", "-b", "-d", clientLookBackstop, "-t", pane, "-C", strings.ReplaceAll(shellquote.Join(back), "#", "##")})
+	if now := time.Now(); proof && drew >= now.Unix() {
 		time.Sleep(time.Unix(now.Unix()+1, 0).Sub(now))
 	}
 	asked := time.Now()
@@ -412,6 +419,10 @@ func (t *Tmux) lookAtClient(target string) clientLook {
 	}
 	if err != nil || strings.TrimSpace(out) != "" {
 		return clientUnclear
+	}
+	time.Sleep(clientLookPause)
+	if _, err := t.run(back...); err != nil {
+		log.Printf("tmux nudge: target=%q: raising the window again after a look: %v", target, err)
 	}
 	for end := time.Now().Add(clientDrawWait); time.Now().Before(end); {
 		time.Sleep(submitProofPollInterval)

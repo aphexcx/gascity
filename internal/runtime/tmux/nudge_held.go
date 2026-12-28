@@ -107,7 +107,7 @@ func (t *Tmux) holdForUnseenNudgePaste(target string, now time.Time) (*runtime.N
 		return held, waiting("the earlier paste changed meanwhile, or a client is attached")
 	}
 	reason := "paste never shown, composer empty since " + held.Since.Format(time.RFC3339Nano)
-	switch look := t.lookAtClient(target); {
+	switch look := t.lookAtClient(target, !overdue); {
 	case !overdue && look != clientDrew:
 		return held, waiting("the composer showed the earlier paste and reads empty now, but nothing shows that it was cleared; " + ends)
 	case !overdue:

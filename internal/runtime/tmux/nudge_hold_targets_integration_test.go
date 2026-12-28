@@ -77,7 +77,7 @@ func checkClientLookKeepsWindow(t *testing.T, tm *Tmux) {
 		interject.before = func() {
 			looked = true
 			if when == between {
-				interject.words, interject.before = []string{"window_activity"}, meanwhile // the first command after this one
+				interject.before = meanwhile // before the next one of these
 			} else {
 				meanwhile()
 			}
@@ -90,6 +90,9 @@ func checkClientLookKeepsWindow(t *testing.T, tm *Tmux) {
 		}
 	}
 	undisturbed := func() {}
+	// tmux keeps a change back of its own for a gc that dies. This is over when
+	// that one was due.
+	settled := func() { run("run-shell", "-d", clientLookBackstop) }
 	was := height()
 	for _, own := range []string{"", "largest"} {
 		if own == "" {
@@ -98,6 +101,7 @@ func checkClientLookKeepsWindow(t *testing.T, tm *Tmux) {
 			run("set-option", "-w", "-t", exactPaneTarget(abc), "window-size", own)
 		}
 		look(before, undisturbed)
+		settled()
 		if got := setting(); got != own || height() != was {
 			t.Errorf("after the look: the window's own window-size = %q, height %s; want %q (empty is inherited) and %s", got, height(), own, was)
 		}
@@ -116,42 +120,58 @@ func checkClientLookKeepsWindow(t *testing.T, tm *Tmux) {
 		}
 		look(before, undisturbed)
 	}
+	attach := func(session string) (io.Writer, *bufio.Scanner) {
+		t.Helper()
+		client := exec.Command("tmux", "-L", tm.cfg.SocketName, "-C", "attach-session", "-t", "="+session)
+		stdin, inErr := client.StdinPipe()
+		stdout, outErr := client.StdoutPipe()
+		if err := errors.Join(inErr, outErr, client.Start()); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = stdin.Close(); _ = client.Wait() })
+		for end := time.Now().Add(20 * time.Second); run("display-message", "-p", "-t", exactPaneTarget(session), "#{session_attached}") != "1"; <-time.After(20 * time.Millisecond) {
+			if time.Now().After(end) {
+				t.Fatal("the client did not attach")
+			}
+		}
+		return stdin, bufio.NewScanner(stdout)
+	}
+	// tmux can run what it does by itself in the client of another session, and
+	// a prompt that is open there holds that up.
+	prompt, _ := attach("abc-foreign")
+	if _, err := io.WriteString(prompt, "command-prompt\n"); err != nil {
+		t.Fatal(err)
+	}
+	look(before, undisturbed)
+	if got := height(); got != was {
+		t.Fatalf("window height = %s after a look while a prompt is open in another session, want %s", got, was)
+	}
+	run("detach-client", "-s", "=abc-foreign")
+
 	for _, when := range []string{before, between} {
 		look(when, func() { run("resize-window", "-t", exactPaneTarget(abc), "-y", "31") })
+		settled()
 		if got := height(); got != "31" {
 			t.Errorf("window height = %s; want the 31 that somebody set %s", got, when)
 		}
 		run("resize-window", "-t", exactPaneTarget(abc), "-y", was, ";", "set-option", "-w", "-u", "-t", exactPaneTarget(abc), "window-size")
 	}
+	// A control client sees each change of the window's layout.
 	for _, when := range []string{before, between} {
-		// A control client sees each change of the window's layout.
-		client := exec.Command("tmux", "-L", tm.cfg.SocketName, "-C", "attach-session", "-t", "="+abc)
-		stdin, inErr := client.StdinPipe()
-		stdout, outErr := client.StdoutPipe()
-		if err := errors.Join(inErr, outErr); err != nil {
-			t.Fatal(err)
-		}
-		look(when, func() {
-			if err := client.Start(); err != nil {
-				t.Fatal(err)
-			}
-			for end := time.Now().Add(20 * time.Second); run("display-message", "-p", "-t", exactPaneTarget(abc), "#{session_attached}") != "1"; <-time.After(20 * time.Millisecond) {
-				if time.Now().After(end) {
-					t.Fatal("the client did not attach")
-				}
-			}
-		})
+		var stdin io.Writer
+		var lines *bufio.Scanner
+		look(when, func() { stdin, lines = attach(abc) })
+		settled()
 		if _, err := io.WriteString(stdin, "display-message -p the-look-is-over\n"); err != nil {
 			t.Fatal(err)
 		}
-		for lines := bufio.NewScanner(stdout); lines.Scan() && lines.Text() != "the-look-is-over"; {
+		for lines.Scan() && lines.Text() != "the-look-is-over" {
 			if strings.HasPrefix(lines.Text(), "%layout-change") {
 				t.Errorf("a client attached %s, and the window changed under it: %s", when, lines.Text())
 			}
 		}
-		if err := errors.Join(stdin.Close(), client.Wait()); err != nil {
-			t.Fatal(err)
-		}
+		run("detach-client", "-s", "="+abc)
+		run("resize-window", "-t", exactPaneTarget(abc), "-y", was, ";", "set-option", "-w", "-u", "-t", exactPaneTarget(abc), "window-size")
 	}
 }
 
