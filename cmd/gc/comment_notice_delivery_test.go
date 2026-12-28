@@ -707,6 +707,19 @@ func TestMailCountFromTheServerTouchesNoFile(t *testing.T) {
 		"a config that cannot be parsed": func(t *testing.T, cityDir string) {
 			write(t, filepath.Join(cityDir, "city.toml"), "[workspace\nnot toml")
 		},
+		"an include that is not there": func(t *testing.T, cityDir string) {
+			city, err := os.ReadFile(filepath.Join(cityDir, "city.toml"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			list, rest := "include = [", string(city)
+			if more, ok := strings.CutPrefix(rest, list); ok {
+				list, rest = list+"\"gone.toml\", ", more
+			} else {
+				list += "\"gone.toml\"]\n\n"
+			}
+			write(t, filepath.Join(cityDir, "city.toml"), list+rest)
+		},
 	} {
 		requireUntouched := func(t *testing.T, cityDir, cache string) {
 			t.Helper()
@@ -738,9 +751,6 @@ func TestMailCountFromTheServerTouchesNoFile(t *testing.T) {
 			cityDir, cache := setup(t)
 			requireUntouched(t, cityDir, cache)
 		})
-		if name == "a config that cannot be parsed" {
-			continue // it does not say which rigs the city has
-		}
 		for declared, inInclude := range map[string]bool{"city.toml": false, "an include": true} {
 			t.Run(name+", from a registered rig that "+declared+" declares", func(t *testing.T) {
 				cityDir, cache := setup(t)

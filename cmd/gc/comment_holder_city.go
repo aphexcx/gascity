@@ -270,6 +270,7 @@ func (r *ticketRoutes) selected() (openedStore, error) {
 		}
 		store.Database = rows[0].Name
 	}
+	store.proxied = settings.proxied()
 	store.byName = !strings.EqualFold(store.Database, cmp.Or(settings.Database, defaultBdDatabase))
 	return store, nil
 }

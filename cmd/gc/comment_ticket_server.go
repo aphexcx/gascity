@@ -41,6 +41,10 @@ type bdSettings struct {
 	Socket   string `json:"dolt_server_socket"`
 }
 
+func (s bdSettings) proxied() bool { return strings.EqualFold(s.Mode, "proxied-server") }
+
+func (s bdSettings) server() bool { return strings.EqualFold(s.Mode, "server") }
+
 // readBdSettings reads one of those files. One that is not there says nothing.
 func readBdSettings(path string) (settings bdSettings, found bool, err error) {
 	data, err := os.ReadFile(path)
@@ -79,7 +83,7 @@ func mayHaveDatabase(dir, database string) (bool, error) {
 	if !strings.EqualFold(named, database) && !strings.EqualFold(cmp.Or(settings.Database, defaultBdDatabase), database) {
 		return false, nil
 	}
-	if older && strings.EqualFold(settings.Mode, "server") {
+	if older && settings.server() {
 		return false, fmt.Errorf("%s has the settings of an older bd, which bd would rewrite if it were asked about them", dir)
 	}
 	return !older, nil
@@ -99,7 +103,7 @@ func (s bdScope) setting(key string, selectors ...string) (string, error) {
 // says of that store. Both go by the environment first, and then by the store's own
 // metadata.json. After those the route goes by the central server.json, which dolt show
 // does not read, and then by the yaml files of the workspace it started from, where dolt
-// show goes by those of the store.
+// show goes by those of the store. The same holds for the .env that each side has.
 type routedOpen struct {
 	asked     bdScope
 	selectors []string
@@ -125,31 +129,41 @@ func (o routedOpen) isAsShown() error {
 
 func (o routedOpen) env(variable string) string { return hookClaimEnvValue(o.asked.env, variable) }
 
-// dotEnv looks at the .env beside the workspace of the route. bd 1.3 adds it to its
-// environment, and bd 1.4 leaves the server's settings in it alone.
+// dotEnv checks that the .env files on both sides, each of which bd adds to the
+// environment of a command there, send it to one server.
 func (o routedOpen) dotEnv() error {
-	shown := map[string]string{"BEADS_DOLT_SERVER_HOST": localServerHost, "BEADS_DOLT_SERVER_MODE": "", "BEADS_DOLT_SHARED_SERVER": ""}
+	var matter []string
 	if !o.shown.Embedded {
-		shown = map[string]string{
-			"BEADS_DOLT_SERVER_HOST":   o.shown.Host,
-			"BEADS_DOLT_SERVER_PORT":   strconv.Itoa(o.shown.Port),
-			"BEADS_DOLT_SERVER_SOCKET": o.shown.Socket,
-		}
-		if o.env("BEADS_DOLT_SERVER_PORT") == "" {
-			shown["BEADS_DOLT_SHARED_SERVER"] = "" // it is on a port of its own
+		matter = append(matter, "BEADS_DOLT_SERVER_PORT", "BEADS_DOLT_SERVER_SOCKET")
+	}
+	if o.shown.Embedded || !o.named.server() {
+		matter = append(matter, "BEADS_DOLT_SERVER_MODE", "BEADS_DOLT_SHARED_SERVER")
+	} else if o.env("BEADS_DOLT_SERVER_PORT") == "" {
+		matter = append(matter, "BEADS_DOLT_SHARED_SERVER") // that server is on a port of its own
+	}
+	for _, variable := range matter {
+		followed, own := doltauth.EnvFileValue(filepath.Join(o.from, ".env"), variable), doltauth.EnvFileValue(filepath.Join(o.dir, ".env"), variable)
+		if followed != own && o.env(variable) == "" {
+			return fmt.Errorf("the .env files in %s and in %s differ on %s", o.from, o.dir, variable)
 		}
 	}
-	file := filepath.Join(o.from, ".env")
-	for variable, value := range shown {
-		said := doltauth.EnvFileValue(file, variable)
-		if variable == "BEADS_DOLT_SERVER_HOST" && said != "" {
-			said = serverHost(said)
-		}
-		if said != "" && said != value && o.env(variable) == "" {
-			return fmt.Errorf("%s sets %s, and bd does not say whether it went by that", file, variable)
-		}
+	return o.dotEnvHost()
+}
+
+// dotEnvHost looks at the host in the .env that the route goes by. bd 1.4 takes none from
+// there, and what it shows of the workspace itself tells whether this bd does. The host in
+// the store's own .env is in what dolt show says, and so is compared with the rest.
+func (o routedOpen) dotEnvHost() error {
+	const variable = "BEADS_DOLT_SERVER_HOST"
+	followed := doltauth.EnvFileValue(filepath.Join(o.from, ".env"), variable)
+	if followed == "" || o.env(variable) != "" || serverHost(followed) == serverHost(o.shown.Host) {
+		return nil
 	}
-	return nil
+	workspace, err := o.asked.database(o.selectors...)
+	if err == nil && !workspace.Embedded && workspace.Host == serverHost(followed) {
+		err = fmt.Errorf("the .env in %s sends bd to the host %s for it, and its dolt show does not", o.from, followed)
+	}
+	return err
 }
 
 // both returns what the yaml files at the two ends of the route say of a key: those that
@@ -180,7 +194,7 @@ func (o routedOpen) mode() error {
 	if o.env("BEADS_DOLT_SERVER_MODE") != "" || o.env("BEADS_DOLT_SHARED_SERVER") != "" || !contract.DoltHostIsLocal(o.env("BEADS_DOLT_SERVER_HOST")) {
 		return nil
 	}
-	same := strings.EqualFold(o.named.Mode, "server") != o.shown.Embedded
+	same := o.named.server() != o.shown.Embedded
 	if o.named.Mode == "" {
 		same = true
 		for key, server := range serverSettings {

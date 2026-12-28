@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"fmt"
 	"maps"
-	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -678,6 +677,12 @@ func writeCentralConfig(t *testing.T, text string) {
 	}
 }
 
+// listeningSocket returns a socket that somebody listens on.
+func listeningSocket(t *testing.T) string {
+	t.Helper()
+	return listenForControllerCommand(t, shortSocketTempDir(t, "gc-sock")).Addr().String()
+}
+
 func relativeTo(t *testing.T, base, dir string) string {
 	t.Helper()
 	path, err := filepath.Rel(base, dir)
@@ -697,6 +702,11 @@ func TestCommentWhereAnotherSettingNamesTheServer(t *testing.T) {
 		t.Setenv("BD_TEST_DEAD_SOCKET", "1") // bd then goes to the host and port
 		near.onServer(t, "city_canonical", "dolt.socket: /tmp/gc-test-none.sock")
 		rig.onServer(t, "explicit", "dolt.socket: /tmp/gc-test-none.sock")
+	}
+	socketOfTheRigAlone := func(t *testing.T, near, rig *commentNoticeTestEnv) {
+		t.Helper()
+		near.onManagedServer(t)
+		rig.put(t, ".env", "BEADS_DOLT_SERVER_SOCKET="+listeningSocket(t)+"\n")
 	}
 	for name, tc := range map[string]struct {
 		version string
@@ -724,6 +734,12 @@ func TestCommentWhereAnotherSettingNamesTheServer(t *testing.T) {
 			near.onManagedServer(t)
 			near.put(t, ".env", "BEADS_DOLT_PASSWORD=none\nBEADS_DOLT_SERVER_HOST=127.0.0.2\n")
 		}},
+		"a socket in the city's .env": {"1.4", "gc-test-none.sock", func(t *testing.T, near, _ *commentNoticeTestEnv) {
+			near.onManagedServer(t)
+			near.put(t, ".env", "BEADS_DOLT_SERVER_SOCKET=/tmp/gc-test-none.sock\n")
+		}},
+		"a socket in the rig's .env, which the route does not follow":         {"1.4", "127.0.0.1", socketOfTheRigAlone},
+		"a socket in the rig's .env, which the route does not follow, bd 1.3": {"1.3", "127.0.0.1", socketOfTheRigAlone},
 		"a socket nobody listens on, and the central file": {"1.4", "127.0.0.2", func(t *testing.T, near, rig *commentNoticeTestEnv) {
 			onSocket(t, near, rig)
 			writeCentralConfig(t, centralOther)
@@ -816,6 +832,11 @@ func TestCommentWhereEverySettingNamesOneServer(t *testing.T) {
 		"a password in the city's .env": func(t *testing.T, env, _ *commentNoticeTestEnv, _ string) {
 			env.put(t, ".env", "BEADS_DOLT_PASSWORD=none\n")
 		},
+		"one socket in the .env of both": func(t *testing.T, env, rig *commentNoticeTestEnv, _ string) {
+			socket := listeningSocket(t)
+			env.put(t, ".env", "BEADS_DOLT_SERVER_SOCKET="+socket+"\n")
+			rig.put(t, ".env", "BEADS_DOLT_SERVER_SOCKET="+socket+"\n")
+		},
 		"the rig's config.yaml, and no mode in its metadata.json": func(t *testing.T, env, rig *commentNoticeTestEnv, port string) {
 			rig.put(t, "metadata.json", `{"backend":"dolt","dolt_database":"own"}`)
 			explicit("127.0.0.1")(t, env, rig, port+"\ndolt.shared-server: false")
@@ -828,18 +849,14 @@ func TestCommentWhereEverySettingNamesOneServer(t *testing.T) {
 			})
 		}
 	}
+	t.Run("another host in the city's .env, which bd 1.4 leaves alone", func(t *testing.T) {
+		env := setup(t, "1.4", func(t *testing.T, env, _ *commentNoticeTestEnv, _ string) {
+			env.put(t, ".env", "BEADS_DOLT_SERVER_HOST=127.0.0.2\n")
+		})
+		requireTicketsHolderIsTold(t, env, "t-rig", "--city", env.cityDir)
+	})
 	t.Run("a socket that a server listens on, whatever the central file names", func(t *testing.T) {
-		dir, err := os.MkdirTemp("/tmp", "gc-sock") // the path of a socket is a short one
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(dir) })
-		socket := filepath.Join(dir, "dolt.sock")
-		listener, err := net.Listen("unix", socket)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = listener.Close() })
+		socket := listeningSocket(t)
 		env := setupOwnRigByRoute(t)
 		t.Setenv("BD_TEST_STORE", "shared")
 		env.onServer(t, "city_canonical", "dolt.socket: "+socket)
@@ -942,6 +959,20 @@ func TestTicketRoutesThatPrintOddly(t *testing.T) {
 			}
 		})
 	}
+	t.Run("a redirect to a rig whose .beads is a link", func(t *testing.T) {
+		env := setupOwnRigByRoute(t)
+		beadsDir := filepath.Join(ownRigDir(t, env), ".beads")
+		data := filepath.Join(t.TempDir(), "rig-data")
+		if err := os.Rename(beadsDir, data); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(data, beadsDir); err != nil {
+			t.Fatal(err)
+		}
+		appendRedirect(t, filepath.Join(env.cityDir, "to-rig"), beadsDir)
+		env.put(t, "routes.jsonl", routeLine("t-", "to-rig"))
+		requireTicketsHolderIsTold(t, env, "t-rig", "--city", env.cityDir)
+	})
 	for _, version := range []string{"1.4", "1.3"} {
 		t.Run("the holder is told and shown, bd "+version, func(t *testing.T) {
 			env := setupOwnRigByRoute(t)
@@ -984,6 +1015,24 @@ func TestCommentThroughAFlagForAnOwnRigsLedger(t *testing.T) {
 			requireTicketsHolderIsTold(t, env, "t-rig", append([]string{"--city", env.cityDir}, flags...)...)
 		})
 	}
+	t.Run("of another city, from a rig, each on a proxied store of its own", func(t *testing.T) {
+		near, far := setupHandClaimedElsewhere(t)
+		t.Setenv("BD_TEST_STORE", "proxied")
+		rig := &commentNoticeTestEnv{cityDir: filepath.Join(t.TempDir(), "own")}
+		rig.statePath = filepath.Join(rig.cityDir, ".beads", "bd-state.json")
+		writeFakeBdState(t, rig.statePath, testFakeBdState{Beads: map[string]testFakeBdRecord{}})
+		near.bindRig(t, rig.cityDir)
+		rig.put(t, "dolt-database", "own")
+		rig.put(t, "metadata.json", `{"backend":"dolt","dolt_mode":"proxied-server","dolt_database":"own"}`)
+		for _, city := range []*commentNoticeTestEnv{near, far} { // the ledgers of all cities have one name
+			city.put(t, "metadata.json", `{"backend":"dolt","dolt_mode":"proxied-server","dolt_database":"beads"}`)
+		}
+		code, stderr := near.bdAs(t, "sess-near-caller", "somebody", "--rig", "shared", "-C", far.cityDir, "comments", "add", "t-far", "for the holder only")
+		if code != 0 {
+			t.Fatalf("comment exit = %d; stderr=%q", code, stderr)
+		}
+		requireCommentToldNobody(t, near, far, far, stderr)
+	})
 	t.Run("on the city's server, where the rig has one of its own", func(t *testing.T) {
 		env, rig := onServers(t, "shared")
 		env.onServer(t, "city_canonical", "dolt.host: 127.0.0.1\ndolt.port: 4001")

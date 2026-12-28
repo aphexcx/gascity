@@ -391,26 +391,31 @@ def yaml_settings(workspace):
 def json_file(path):
     return json.load(open(path)) if path and os.path.exists(path) else {}
 
-# Where a client of the store in d finds its server, as the real bd was seen to look for
-# it. The config.yaml that has a say is that of the workspace bd runs for: for a store at
-# the end of a route that is not d. Such a store alone also takes the host of the central
-# server.json, and bd 1.3 a host from the .env beside the workspace.
+# What the .env beside a workspace adds to the environment of a bd that runs for it: what
+# the environment does not have at all. bd 1.4 takes no host from there.
+def dotenv(workspace, variable):
+    path = os.path.join(workspace, ".env")
+    if variable in os.environ or not os.path.exists(path) or (bd_version != "1.3" and variable == "BEADS_DOLT_SERVER_HOST"):
+        return ""
+    return dict(line.strip().split("=", 1) for line in open(path)).get(variable, "")
+
+# Where a client of the store in d finds its server. bd 1.4 was measured, bd 1.3 read in
+# its sources. The .env and the config.yaml that have a say are those of the workspace bd
+# runs for: for a store at the end of a route that is not d. Such a store alone also takes
+# the host of the central server.json.
 def endpoint(d, workspace):
     keys = yaml_settings(workspace)
     host = keys.get("dolt.host", "127.0.0.1")
     if d != workspace:
         host = json_file(os.environ.get("BEADS_CENTRAL_CONFIG", "")).get("dolt_server_host") or host
     host = setting(d, "dolt-server.host", "BEADS_DOLT_SERVER_HOST", json_file(os.path.join(d, "metadata.json")).get("dolt_server_host") or host)
-    dotenv = os.path.join(workspace, ".env")
-    if bd_version == "1.3" and not os.environ.get("BEADS_DOLT_SERVER_HOST") and os.path.exists(dotenv):
-        host = dict(line.strip().split("=", 1) for line in open(dotenv)).get("BEADS_DOLT_SERVER_HOST") or host
     port = setting(d, "dolt-server.port", "BEADS_DOLT_SERVER_PORT", keys.get("dolt.port", "3307"))
     if keys.get("dolt.shared-server") == "true" and not os.environ.get("BEADS_DOLT_SERVER_PORT"):
         port = "3308"  # the server of all shared workspaces, whatever d says of its own
     return {
-        "host": host,
-        "port": int(port),
-        "socket": os.environ.get("BEADS_DOLT_SERVER_SOCKET") or bound_socket(d, workspace),
+        "host": dotenv(workspace, "BEADS_DOLT_SERVER_HOST") or host,
+        "port": int(dotenv(workspace, "BEADS_DOLT_SERVER_PORT") or port),
+        "socket": os.environ.get("BEADS_DOLT_SERVER_SOCKET") or dotenv(workspace, "BEADS_DOLT_SERVER_SOCKET") or bound_socket(d, workspace),
     }
 
 # A socket in a store's own metadata.json. bd 1.3 does not go by it for a route.
@@ -435,7 +440,7 @@ legacy = os.path.join(where_dir, "config.json")
 if (cmd == "dolt" or cmd == "where" and bd_version == "1.3") and os.path.exists(legacy) and not os.path.exists(os.path.join(where_dir, "metadata.json")):
     os.replace(legacy, os.path.join(where_dir, "metadata.json"))
 
-# What a workspace's own yaml files say of a dolt.* key. No store is opened for it.
+# What a workspace's own yaml files say of a dolt.* key. bd 1.3 opens the store for it too.
 if args[:2] == ["config", "get"]:
     fail_if("config-get")
     emit({"key": args[2], "location": "config.yaml", "value": yaml_settings(where_dir).get(args[2], "")})

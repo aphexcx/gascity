@@ -213,7 +213,8 @@ type bdRoute struct{ dir, database string }
 type openedStore struct {
 	dir string // its .beads directory
 	bdDatabase
-	byName bool // the command chose the database by name, on the server of that directory
+	proxied bool // bd reaches its server through a proxy of that directory's own
+	byName  bool // the command chose the database by name, on the server of that directory
 }
 
 // storeOwnedBy is the outcome of comparing one store with the city's own.
@@ -357,7 +358,7 @@ func (r *ticketRoutes) redirected(said, dir string) (string, error) {
 			if !isArrow || normalizePathForCompare(r.asked.abs(followed[:at])) != dir {
 				continue
 			}
-			if !filepath.IsAbs(to) || filepath.Base(to) != ".beads" {
+			if info, err := os.Stat(to); !filepath.IsAbs(to) || err != nil || !info.IsDir() {
 				continue // a line break has cut the name off
 			}
 			if to = normalizePathForCompare(to); !slices.Contains(ends, to) {
@@ -445,7 +446,11 @@ func (r *ticketRoutes) isStoreOf(scope bdScope, store openedStore) (bool, error)
 		if own.Embedded || !strings.EqualFold(own.Database, store.Database) || !own.mayBeServer(store.bdEndpoint) {
 			return false, nil
 		}
-		if store.byName && own.bdEndpoint == store.bdEndpoint && !strings.EqualFold(settings.Mode, "proxied-server") {
+		proxied := store.proxied || settings.proxied()
+		if proxied && !store.byName {
+			return false, nil // one store's proxy leads to no other's, and bd names no port of its own for it
+		}
+		if !proxied && store.byName && own.bdEndpoint == store.bdEndpoint {
 			return true, nil
 		}
 		return false, fmt.Errorf("both use a database %q on %s", store.Database, store)
