@@ -1648,16 +1648,16 @@ func TestStoppedCityCannotCountTheLoops(t *testing.T) {
 	}
 }
 
-// slowCountStore is a store that takes a while to list the loops, and no time to
-// read one of them.
+// slowCountStore is a store that lists the loops once counted is closed. It takes
+// no time to read one of them.
 type slowCountStore struct {
 	beads.Store
-	takes time.Duration
+	counted chan struct{}
 }
 
 func (s slowCountStore) List(q beads.ListQuery) ([]beads.Bead, error) {
 	if q.Type == "convergence" {
-		time.Sleep(s.takes)
+		<-s.counted
 	}
 	return s.Store.List(q)
 }
@@ -1700,13 +1700,15 @@ func TestStoppedCityKeepsARetrysRefusal(t *testing.T) {
 				t.Run(count.name+"/"+tc.name+"/"+target+" agent", func(t *testing.T) {
 					synctest.Test(t, func(t *testing.T) {
 						cr, _ := setupConvergenceRuntime(t)
+						counted := make(chan struct{})
 						loops := seedQueuedCommandLoops(t)
 						if err := loops.SetMetadata(tc.id, convergence.FieldTarget, target); err != nil {
 							t.Fatal(err)
 						}
-						cr.convScopes[""] = cr.newConvergenceScope("", slowCountStore{loops, count.takes}, cr.cityPath, []string{sharedTestFormulaDir}, false)
+						cr.convScopes[""] = cr.newConvergenceScope("", slowCountStore{loops, counted}, cr.cityPath, []string{sharedTestFormulaDir}, false)
 						req := convergenceRequest{Command: "retry", BeadID: tc.id, User: "someone", replyCh: make(chan convergenceReply, 1)}
 
+						time.AfterFunc(count.takes, func() { close(counted) })
 						cr.settleConvergenceRequests(req)
 						if reply := <-req.replyCh; !strings.Contains(reply.Error, want) {
 							t.Errorf("answered %q, want an error with %q", reply.Error, want)
