@@ -88,10 +88,10 @@ var hookClaimMutationTimeout = 10 * time.Second
 // the idle-claim backstop's next idempotent (NDI) re-nudge, never a double claim.
 // GC_HOOK_CLAIM_WINDOW (resolveHookClaimWindow) still overrides this default.
 //
-// The window alone cannot be the whole fence. One claim runs the query once per
-// federated leg and once more to re-validate (hookClaimReadsPerTick), so on a
-// loaded host an honest turn's discovery outlives it. hookClaimReserve is what
-// such a turn still has; see claimWindowSpent.
+// The window alone cannot be the whole fence. One claim asks the agent's own
+// store first and the other legs after it (hookStoreSearch), so on a loaded host
+// an honest turn's discovery outlives it. hookClaimReserve is what such a turn
+// still has; see claimWindowSpent.
 var hookClaimWindowDefault = hookWorkQueryTimeout + hookClaimMutationTimeout
 
 // hookClaimWriteBudget bounds one tier's claim: up to three store commands (the
@@ -922,9 +922,9 @@ func claimFirstReadyHookAssignment(candidates []beads.Bead, opts hookClaimOption
 		}
 		// Deliberately unlike the err != nil branch above: a rejected claim is a
 		// lost race, not an operational failure. Another claimant genuinely owns
-		// the bead, so ownership is resolved and this session is free to fall
-		// through to other routed work. A mutation failure leaves ownership
-		// unresolved, so that branch fails closed instead.
+		// the bead, or it is closed, so ownership is resolved and this session is
+		// free to fall through to other routed work. A mutation failure leaves
+		// ownership unresolved, so that branch fails closed instead.
 		if !ok {
 			reportHookClaimRejected(candidate, claimed, opts, ops)
 			continue

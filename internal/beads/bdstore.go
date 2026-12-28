@@ -1293,7 +1293,11 @@ func isBdOperationUnsupported(err error) bool {
 
 func isBdClaimConflictMessage(msg string) bool {
 	msg = strings.ToLower(msg)
-	return strings.Contains(msg, "already assigned") ||
+	// "status open" names a bead that lost only to another write of the same
+	// moment and can still be claimed.
+	gone := strings.Contains(msg, "not claimable") && !strings.Contains(msg, "not claimable: status open")
+	return gone ||
+		strings.Contains(msg, "already assigned") ||
 		strings.Contains(msg, "already claimed") ||
 		strings.Contains(msg, "claimed by") ||
 		strings.Contains(msg, "claim conflict")
@@ -1958,7 +1962,8 @@ func bdSQLStringLiteral(value string) string {
 
 // Claim atomically claims an open bead through bd update --claim.
 //
-// It returns ok=false when bd reports that another actor won the claim race.
+// It returns ok=false when bd reports that another actor won the claim race, or
+// that the bead is closed or in another status nobody can claim from.
 // The caller controls the claim actor through the store's CommandRunner
 // environment, typically BEADS_ACTOR.
 func (s *BdStore) Claim(id string) (Bead, bool, error) {

@@ -489,7 +489,7 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 	// fan-out (the city-wide reader already covers them).
 	// The unscoped fan-out (legs) still reaches the claim as ops.WorkLegs, so
 	// the cross-city adoption re-check can resolve a bead whichever leg holds it.
-	stores := scopeFederatedHookStores(legs, workQuery, singleStoreHookWorkQuery(cityPath, cityName, cfg, &a, topo, stderr))
+	stores := distinctHookStores(scopeFederatedHookStores(legs, workQuery, singleStoreHookWorkQuery(cityPath, cityName, cfg, &a, topo, stderr)))
 
 	// emitQueryFailure surfaces a killed/timed-out work query on the event bus
 	// so the reconciler can escalate instead of silently treating the strand as
@@ -502,8 +502,9 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 		emitCityWorkQueryFailure(cityPath, stderr,
 			os.Getenv("GC_SESSION_ID"), failureTemplate, command, err)
 	}
+	search := newHookStoreSearch(workQuery, stores, workQueryRunnerForCity(cityPath))
 	runner := func(command, _ string) (string, error) {
-		out, _, err := bestStoreWithWork(command, stores, stores[0], workQueryRunnerForCity(cityPath))
+		out, _, err := bestStoreWithWork(command, stores, stores[0], search.ask)
 		emitQueryFailure(command, err)
 		return out, err
 	}
@@ -549,7 +550,7 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 			// the fence is off (federation.MayClaim).
 			FederationIdentity: strings.TrimSpace(cfg.Federation.Identity),
 		}
-		return claimHookWork(cityPath, workQuery, workDir, queryEnv, stores, legs, claimOpts, emitQueryFailure, stdout, stderr)
+		return claimHookWork(cityPath, workQuery, workDir, queryEnv, stores, legs, claimOpts, search.ask, emitQueryFailure, stdout, stderr)
 	}
 	// The discovery door is fenced too: a draining seat must not be handed its
 	// preassigned continuation sibling by the packs' post-close `gc hook`.
@@ -711,7 +712,7 @@ func hookClaimSessionEligibility(info session.Info, instanceToken string) (hookC
 }
 
 // claimHookWork claims routed work for gc hook --claim from the federated store
-// set, binding the production shell work-query runner and real claim ops. See
+// set, binding the real claim ops. run is the invocation's hookStoreSearch. See
 // claimHookWorkWithRunner for the federation and lost-claim-race semantics.
 //
 // The claim ops carry the CLASS axis (claim_class_route.go): every store in the
@@ -719,7 +720,7 @@ func hookClaimSessionEligibility(info session.Info, instanceToken string) (hookC
 // one, so the binding is reached through the ops rather than through a leg. On a
 // city that relocates nothing the route is nil and the ops value is the one this
 // function has always passed.
-func claimHookWork(cityPath, workQuery, workDir string, queryEnv []string, stores, legs []hookStore, claimOpts hookClaimOptions, emitFailure func(command string, err error), stdout, stderr io.Writer) int {
+func claimHookWork(cityPath, workQuery, workDir string, queryEnv []string, stores, legs []hookStore, claimOpts hookClaimOptions, run hookStoreRunner, emitFailure func(command string, err error), stdout, stderr io.Writer) int {
 	// The city relocates a class and its front door could not be projected.
 	// Claiming through the work store anyway would write ownership into a
 	// ledger that does not hold the bead, which is the wrong-answer lane this
@@ -736,21 +737,23 @@ func claimHookWork(cityPath, workQuery, workDir string, queryEnv []string, store
 	// read to the primary: the query runs on stores, but the cross-city adoption
 	// re-check must be able to reach every leg that can hold a bead.
 	ops.WorkLegs = legs
-	return claimHookWorkWithRunner(workQuery, workDir, queryEnv, stores, claimOpts, ops, workQueryRunnerForCity(cityPath), emitFailure, stdout, stderr)
+	return claimHookWorkWithRunner(workQuery, workDir, queryEnv, stores, claimOpts, ops, run, emitFailure, stdout, stderr)
 }
 
 // claimHookWorkWithRunner is claimHookWork with the work-query runner and claim
 // ops injected for tests. It selects the best-ranked store reporting ready work
-// (see bestStoreWithWork), re-validates it for claim-time freshness and falls
-// back to a later store if it emptied since discovery (claimStoreWithFallback),
-// then attempts the claim against that store's captured rows, against that
-// store's dir/env.
+// (see bestStoreWithWork) and attempts the claim against that store's captured
+// rows, against that store's dir/env. The store is not asked a second time: the
+// claim's write is a compare-and-set on the ticket's assignee and status, so it
+// refuses a row that was taken or closed since the store answered. It does not
+// look at a route, a hold label or a blocker set in that time.
 //
-// When a selected store still reports ready work but every claimable row is lost
-// to another claimant before the mutation, the single-store claim drains without
-// work. That would strand routed work waiting in a LATER federated store behind
-// the lost race, so this loop drops the exhausted store and reselects across the
-// remaining stores. It writes the shared drain exactly once, after every store
+// When every claimable row of a selected store is lost to another claimant
+// before the mutation, the single-store claim drains without work. That would
+// strand routed work waiting in a LATER federated store behind the lost race, so
+// this loop drops the exhausted store and reselects across the remaining stores.
+// In production run is a hookStoreSearch, which answers the reselection from the
+// first search. It writes the shared drain exactly once, after every store
 // has been exhausted; the drain reason is claims_errored when any exhausted
 // store's eligible claims errored rather than merely lost the race, else no_work.
 // A claim the store failed (claimUnresolved) ends in exit 1 and no drain instead.
@@ -807,26 +810,17 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 		if isZeroHookStore(selected) {
 			break // no remaining store has ready work
 		}
-		claimOutput, claimStore, err := claimStoreWithFallback(workQuery, remaining, selected, primary, discovered, run)
-		if err != nil {
-			emitFailure(workQuery, err)
-			fmt.Fprintf(stderr, "gc hook --claim: %v\n", err) //nolint:errcheck // best-effort stderr
-			return 1
-		}
-		if isZeroHookStore(claimStore) {
-			break // selected store emptied and no later store has ready work
-		}
 		storeOpts := claimOpts
 		storeOpts.Env = queryEnv
-		if len(claimStore.env) > 0 {
-			storeOpts.Env = claimStore.env
+		if len(selected.env) > 0 {
+			storeOpts.Env = selected.env
 		}
 		storeDir := workDir
-		if dir := strings.TrimSpace(claimStore.dir); dir != "" {
+		if dir := strings.TrimSpace(selected.dir); dir != "" {
 			storeDir = dir
 		}
 		storeOps := ops
-		storeOps.Runner = func(string, string) (string, error) { return claimOutput, nil }
+		storeOps.Runner = func(string, string) (string, error) { return discovered, nil }
 		res := tryHookClaim(workQuery, storeDir, &storeOpts, &storeOps, stdout, stderr)
 		if res.terminal {
 			return res.code
@@ -843,7 +837,7 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 		// reselect from the remaining stores so routed work in a later federated
 		// store is not stranded behind it; claimsErrored carries any write-failure
 		// signal to the shared drain.
-		remaining = removeHookStore(remaining, claimStore)
+		remaining = removeHookStore(remaining, selected)
 	}
 	if rootErrored {
 		return 1
@@ -1037,9 +1031,13 @@ func shellWorkQueryWithEnv(command, dir string, env []string) (string, error) {
 
 func workQueryRunnerForCity(city string) func(string, string, []string) (string, error) {
 	return func(command, dir string, env []string) (string, error) {
-		return shellWorkQueryForCity(city, command, dir, env)
+		return hookStoreQuery(city, command, dir, env)
 	}
 }
+
+// hookStoreQuery is the one door through which gc hook asks a store. A package
+// var so a test can charge the query for the programs it starts.
+var hookStoreQuery = shellWorkQueryForCity
 
 func shellWorkQueryForCity(city, command, dir string, env []string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), hookWorkQueryTimeout)

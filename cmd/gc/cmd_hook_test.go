@@ -1056,19 +1056,18 @@ func TestDoHookClaimDrainAckOnNoWork(t *testing.T) {
 }
 
 // TestClaimHookWorkRetriesLaterStoreWhenSelectedStoreLosesClaimRace is the
-// post-merge regression for the federated claim race: when the discovery-
-// selected store still reports ready work at claim-time re-validation but every
-// claimable row is lost to another claimant before the mutation, the claim must
-// drop that store and reselect across the remaining federated stores instead of
-// draining as "no work" while a later store still has claimable routed work.
+// post-merge regression for the federated claim race: when every claimable row
+// of the selected store is lost to another claimant before the mutation, the
+// claim must drop that store and reselect across the remaining federated stores
+// instead of draining as "no work" while a later store still has claimable
+// routed work.
 func TestClaimHookWorkRetriesLaterStoreWhenSelectedStoreLosesClaimRace(t *testing.T) {
 	stores := []hookStore{
 		{dir: "city", env: []string{"GC_STORE=city"}},
 		{dir: "riga", env: []string{"GC_STORE=riga"}},
 	}
-	// Both stores report ready routed work on every query, so the selected
-	// store's claim-time re-validation succeeds; the only reason the city claim
-	// fails is the lost race below, not an emptied store.
+	// Both stores report ready routed work; the only reason the city claim fails
+	// is the lost race below.
 	run := func(_, dir string, _ []string) (string, error) {
 		switch dir {
 		case "city":
@@ -1130,8 +1129,8 @@ func TestClaimHookWorkDrainsWhenPrimaryLosesRaceThenFederatedStoreErrors(t *test
 		{dir: "city", env: []string{"GC_STORE=city"}}, // primary (own) store
 		{dir: "riga", env: []string{"GC_STORE=riga"}}, // best-effort federated store
 	}
-	// The primary store always reports ready work, so discovery and claim-time
-	// re-validation both select it; the federated store errors whenever queried.
+	// The primary store always reports ready work, so it is selected; the
+	// federated store errors whenever queried.
 	run := func(_, dir string, _ []string) (string, error) {
 		switch dir {
 		case "city":
@@ -1179,28 +1178,22 @@ func TestClaimHookWorkDrainsWhenPrimaryLosesRaceThenFederatedStoreErrors(t *test
 }
 
 // TestClaimHookWorkUsesFallbackStoreDirEnvAndOutput covers the load-bearing
-// fallback-store handoff directly at the claim entrypoint: when the discovery-
-// selected store has emptied by claim-time re-validation, the claim mutation
-// must run against the LATER federated store's dir, env, and captured rows — not
-// the original selected store's coordinates.
+// fallback-store handoff directly at the claim entrypoint: when the selected
+// store's ticket was taken since the store answered, the claim mutation must run
+// against the LATER federated store's dir, env, and captured rows — not the
+// original selected store's coordinates.
 func TestClaimHookWorkUsesFallbackStoreDirEnvAndOutput(t *testing.T) {
 	stores := []hookStore{
 		{dir: "city", env: []string{"GC_STORE=city"}},
 		{dir: "riga", env: []string{"GC_STORE=riga"}},
 	}
-	cityCalls := 0
 	run := func(_, dir string, _ []string) (string, error) {
 		switch dir {
 		case "city":
-			cityCalls++
-			if cityCalls == 1 {
-				// Discovery sees ready work in the city store...
-				return `[{"id":"hw-city","status":"open","metadata":{"gc.routed_to":"worker"}}]`, nil
-			}
-			// ...but it has emptied by claim-time re-validation (and stays empty).
-			return `[]`, nil
+			// The city's row is more urgent, so its store is selected first.
+			return `[{"id":"hw-city","status":"open","priority":0,"metadata":{"gc.routed_to":"worker"}}]`, nil
 		case "riga":
-			return `[{"id":"hw-riga","status":"open","metadata":{"gc.routed_to":"worker"}}]`, nil
+			return `[{"id":"hw-riga","status":"open","priority":1,"metadata":{"gc.routed_to":"worker"}}]`, nil
 		default:
 			t.Fatalf("unexpected store dir %q", dir)
 			return "", nil
@@ -1210,9 +1203,13 @@ func TestClaimHookWorkUsesFallbackStoreDirEnvAndOutput(t *testing.T) {
 	var claimEnv []string
 	ops := hookClaimOps{
 		Claim: func(_ context.Context, dir string, env []string, beadID, assignee string) (beads.Bead, bool, error) {
+			if beadID == "hw-city" {
+				return beads.Bead{ID: beadID, Status: "in_progress", Assignee: "worker-2"}, false, nil
+			}
 			claimDir, claimEnv = dir, env
 			return beads.Bead{ID: beadID, Status: "in_progress", Assignee: assignee, Metadata: map[string]string{"gc.routed_to": "worker"}}, true, nil
 		},
+		EmitClaimRejected: func(string, string, string) {},
 		ResolveWorkBranch: func(hookClaimWorkTree) string { return "" },
 	}
 	opts := hookClaimOptions{

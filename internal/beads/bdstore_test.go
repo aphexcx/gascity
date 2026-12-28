@@ -1160,6 +1160,24 @@ func TestBdStoreClaimConflictReturnsFalse(t *testing.T) {
 	}
 }
 
+// bd refuses a claim of a ticket whose status left the claimable ones. That is an
+// answer about the ticket, not a failed write, as SQLiteStore.Claim has it. A
+// ticket that is still open is no such answer: the claim lost to another write
+// and is worth another try.
+func TestBdStoreClaimOfANotClaimableBead(t *testing.T) {
+	for status, wantErr := range map[string]bool{"closed": false, "blocked": false, "deferred": false, "open": true} {
+		t.Run(status, func(t *testing.T) {
+			runner := func(_, _ string, _ ...string) ([]byte, error) {
+				return nil, fmt.Errorf("exit status 1: Error claiming bd-42: issue not claimable: status %s", status)
+			}
+			claimed, ok, err := beads.NewBdStore("/city", runner).Claim("bd-42")
+			if ok || (err != nil) != wantErr {
+				t.Fatalf("Claim = %+v, %v, %v, want no claim and an error: %v", claimed, ok, err, wantErr)
+			}
+		})
+	}
+}
+
 func TestBdStoreUpdatePassesPriority(t *testing.T) {
 	var gotArgs []string
 	runner := func(_, _ string, args ...string) ([]byte, error) {

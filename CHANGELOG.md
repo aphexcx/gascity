@@ -82,6 +82,16 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
 
 ### Fixed
 
+- **`gc hook` asks a city's stores side by side, and each of them once.** An
+  agent of the city asked its own store and then every rig's, one after the
+  other, and `gc hook --claim` asked the chosen store a second time. On a city
+  with eight stores and a `bd` that takes a second a call, a claim now takes 22
+  seconds instead of 81. The agent's own store is still asked first and alone, so
+  a worker that comes back to its own ticket starts nothing in the rig stores,
+  and the choice between the stores is the same as before. When another worker
+  took the chosen ticket in the meantime, the claim goes on to the next store
+  with the answers it already has.
+
 - **`gc-mail-relay` leaves a dead connection to the relay at once.** All
   requests share one HTTP/2 connection. When it went dead without closing,
   every read and every publish ran into its limit on that same connection for
