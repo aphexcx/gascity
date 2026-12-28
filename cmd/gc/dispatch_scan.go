@@ -528,7 +528,7 @@ func (in dispatchExplainInput) names(b beads.Bead, s dispatchSession) bool {
 	}
 	recorded := dispatchRecordedName(b)
 	return (recorded != "" && recorded == strings.TrimSpace(s.SessionNameMetadata) || slices.Contains(sessionpkg.AssigneeIdentities(s.Info), key)) &&
-		!in.anySessionOf("", key, func(string) bool { return true })
+		!slices.ContainsFunc(in.Scanned, func(other dispatchSession) bool { return dispatchSessionAnswersTo(other.Info, key) })
 }
 
 // dispatchRecordedName is the name of the session that claimed a ticket, which gc hook
@@ -636,7 +636,7 @@ func (in dispatchExplainInput) claimByID(s dispatchSession, id, home string, not
 		return mine[0].claim
 	case len(mine) > 1:
 		return dispatchClaim{state: dispatchClaimUnsettled, id: id}
-	case len(own) > 0 && (!extra || home != "" || len(others) > 0 || len(own) > 1 || own[0].claim.state == dispatchClaimHeld):
+	case len(own) > 0 && (!extra || home != "" || len(others) > 0 || own[0].claim.state == dispatchClaimHeld):
 		return own[0].claim
 	case len(own) > 0 || len(others) == 0:
 		return in.claimOf(s, id, in.lookupClaimed(id, home))
@@ -656,14 +656,14 @@ func (in dispatchExplainInput) claimByID(s dispatchSession, id, home string, not
 
 // ticketsOfID reads the tickets of an id from the stores a session's record can mean:
 // those of the session's own home, the ticket itself before a copy of it (claimLegs),
-// and one for each other home. extra says that a store of the session's was read beside
-// the ones at hand.
+// and one for each other home. extra says that the session's own home is not that of the
+// ticket gc sling asks about, and that a store of it was read all the same.
 func (in dispatchExplainInput) ticketsOfID(s dispatchSession, id, home string, noted bool) (own, others []dispatchNamedTicket, extra bool) {
 	legs := in.claimLegs()
 	if in.Work == nil && s.store != nil && !slices.ContainsFunc(legs, func(leg dispatchWorkLeg) bool { return leg.store == s.store }) {
 		// gc sling reads the sessions from a store that can hold their tickets too. In a
 		// split city that is the graph store.
-		legs, extra = append([]dispatchWorkLeg{{scope: dispatchCityScope, store: s.store}}, legs...), true
+		legs, extra = append([]dispatchWorkLeg{{scope: dispatchCityScope, store: s.store}}, legs...), in.home() != dispatchCityScope
 	}
 	for _, leg := range legs {
 		at := dispatchHome(leg.scope)

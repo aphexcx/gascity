@@ -56,7 +56,7 @@ type dispatchExplainInput struct {
 
 	// Optional preloaded snapshots.
 	Sessions []sessionpkg.Info // SessionStore's own
-	Scanned  []dispatchSession // in place of Sessions: the open sessions of every store the check read
+	Scanned  []dispatchSession // in place of Sessions: the open sessions of every store the check read (explainDispatch fills it)
 	WorkByID map[string]beads.Bead
 	Work     []dispatchWorkLeg // every store of tickets the check read, WorkStore's among them
 	Unread   []string          // the scopes whose store the check did not read
@@ -143,6 +143,7 @@ func explainDispatch(in dispatchExplainInput) dispatchExplanation {
 	}
 
 	sessions := loadDispatchSessions(in)
+	in.Scanned = sessions
 
 	// Row 6: Slung to a group; pick the first member lane with no live claim.
 	if in.GroupName != "" && len(in.GroupMembers) > 0 {

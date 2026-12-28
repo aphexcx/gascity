@@ -390,6 +390,7 @@ func pickSlingLaneGroup(in slingGroupPickInput) slingGroupPickResult {
 	}
 
 	sessions := dispatchSessionsIn(in.SessionStore, in.Sessions)
+	explainIn.Scanned = sessions
 	var (
 		picked      string
 		busyEntries []string

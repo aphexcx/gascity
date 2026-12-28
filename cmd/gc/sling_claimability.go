@@ -26,8 +26,8 @@ const slingExitNotClaimable = 4
 // gc.work_outcome left on the open ticket from an earlier round
 // (beads.ExplainReadyExclusion), or, with [dispatch] confirm = "on", a parent that
 // waits at a gate (slingHeldByParent). A ticket that answer offers can still wait on
-// the target itself (slingTargetWillNotServeLine). A ticket with neither cause is
-// never reported, so it is confirmed and woken as any other.
+// the target itself (slingTargetWillNotServeLine). A ticket with none of these causes
+// is never reported, so it is confirmed and woken as any other.
 //
 // Only a route of the ticket itself is read: a formula launch, a graph
 // workflow, a batch expansion and a dry run route something else or nothing.

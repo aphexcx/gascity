@@ -1211,14 +1211,21 @@ func TestSlingConfirmExplainsADrainedSessionAsTheStatusDoes(t *testing.T) {
 	left := beads.Bead{ID: "gc-2", Title: "moved", Type: "task", Status: "open"}
 	moved := left
 	moved.Status = "closed"
-	for name, record := range map[string]map[string]string{
-		"by its last claim":                {beadmeta.CurrentClaimBeadIDMetadataKey: "gc-2"},
-		"by the ticket it was started for": {beadmeta.TriggerBeadIDMetadataKey: "gc-2"},
+	noted, started := map[string]string{beadmeta.CurrentClaimBeadIDMetadataKey: "gc-2"}, map[string]string{beadmeta.TriggerBeadIDMetadataKey: "gc-2"}
+	for _, tc := range []struct {
+		name   string
+		record map[string]string
+		copies []beads.Bead // in the work ledger
+	}{
+		{"by its last claim", noted, []beads.Bead{left}},
+		{"by the ticket it was started for", started, []beads.Bead{left}},
+		{"by its last claim, without a copy", noted, nil},
+		{"by the ticket it was started for, without a copy", started, nil},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			cfg := slingConfirmTestConfig("35ms")
-			work := truthStore(left, beads.Bead{ID: "gc-7", Title: "ticket", Type: "task", Status: "open"})
-			graph := truthStore(moved, makeDispatchSessionBead("sess-a", "rig/worker-a", "drained", record))
+			work := truthStore(append(tc.copies, beads.Bead{ID: "gc-7", Title: "ticket", Type: "task", Status: "open"})...)
+			graph := truthStore(moved, makeDispatchSessionBead("sess-a", "rig/worker-a", "drained", tc.record))
 			deps, stdout, stderr := makeSlingConfirmDeps(t, cfg, work)
 			routes := splitRoutes(graph)
 			registerResidencyRoutes(deps.CityPath, routes, func() beads.Store { return work })
@@ -1229,6 +1236,47 @@ func TestSlingConfirmExplainsADrainedSessionAsTheStatusDoes(t *testing.T) {
 			const want = "not claimed: gc-7 (sess-a is bound to gc-2 (closed) and drains at each wake)\n"
 			if code := doSling(opts, deps, work, stdout, stderr); code != 3 || stdout.String() != want {
 				t.Errorf("gc sling = %d, %q %q; want 3 and %q", code, stdout.String(), stderr.String(), want)
+			}
+		})
+	}
+}
+
+// A sling takes the assignee of a rig's ticket for the session that has the name now, as
+// the status does: the lane is free of a ticket that has gone to another session.
+func TestSlingConfirmTakesAnAssigneeForTheSessionThatHasTheNameNow(t *testing.T) {
+	stubSlingPoke(t, func(string) error { return nil })
+	previous := slingOpenCityStore
+	t.Cleanup(func() { slingOpenCityStore = previous })
+	for _, tc := range []struct {
+		name     string
+		moved    bool   // the alias is another session's by now
+		recorded string // the session name on the ticket
+		want     string
+	}{
+		{"a former alias", false, "", "queued: bt-7 behind bt-2 (in progress) on sess-live\n"},
+		{"a former alias that is another session's by now", true, "", "not claimed after 0 s: bt-7 (sess-live is active and has not run its claim)\n"},
+		{"another session's alias beside the name of this one", true, "live", "not claimed after 0 s: bt-7 (sess-live is active and has not run its claim)\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := slingConfirmTestConfig("35ms")
+			cfg.Rigs = []config.Rig{{Name: "rig", Path: "/tmp/beta", Prefix: "bt"}}
+			held := truthClaimed("bt-2", "rig/worker-a", "")
+			held.Assignee, held.Metadata[beadmeta.SessionNameMetadataKey] = "desk", tc.recorded
+			sessions := []beads.Bead{makeDispatchSessionBead("sess-live", "rig/worker-a", "active", map[string]string{
+				"session_name": "live", "alias_history": "desk", beadmeta.TriggerBeadIDMetadataKey: "bt-2", beadmeta.TriggerBeadStoreRefMetadataKey: "rig:rig",
+			})}
+			if tc.moved {
+				sessions = append(sessions, makeDispatchSessionBead("sess-other", "rig/worker-b", "asleep", map[string]string{"session_name": "other", "alias": "desk"}))
+			}
+			city, rig := truthStore(sessions...), truthStore(held, beads.Bead{ID: "bt-7", Title: "ticket", Type: "task", Status: "open"})
+			slingOpenCityStore = func(string) (beads.Store, error) { return city, nil }
+			defer setSlingConfirmFlags(false, true)()
+			deps, stdout, stderr := makeSlingConfirmDeps(t, cfg, rig)
+			deps.StoreRef = "rig:rig"
+			opts := testOpts(cfg.Agents[0], "bt-7")
+			opts.NoConvoy = true
+			if code := doSling(opts, deps, rig, stdout, stderr); code != 0 || stdout.String() != tc.want {
+				t.Errorf("gc sling --no-wait = %d, %q %q; want 0 and %q", code, stdout.String(), stderr.String(), tc.want)
 			}
 		})
 	}
