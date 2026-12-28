@@ -51,6 +51,7 @@ go_test(
         "binding_cache_lock_test.go",
         "binding_survival_test.go",
         "conditional_binding_test.go",
+        "configured_name_rooms_test.go",
         "default_route_test.go",
         "extmsg_test.go",
         "helpers_test.go",

@@ -2,14 +2,22 @@ package main
 
 import (
 	"bytes"
+	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	beadslib "github.com/steveyegge/beads"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
@@ -39,7 +47,7 @@ type slingConfirmTestStore struct {
 
 func newSlingConfirmTestStore(seed []beads.Bead) *slingConfirmTestStore {
 	return &slingConfirmTestStore{
-		MemStore:    beads.NewMemStoreFrom(0, seed, nil),
+		MemStore:    beads.NewMemStoreFrom(0, seed, inlineDeps(seed)),
 		routedFired: make(map[string]bool),
 		getCounts:   make(map[string]int),
 	}
@@ -719,6 +727,463 @@ func TestSlingConfirmClaimSemantics(t *testing.T) {
 			})
 		}
 	})
+}
+
+// An open blocker refuses the sling before anything is written, whatever else
+// keeps the ticket from a worker.
+func TestSlingConfirmRefusesABlockedTicketWhateverItsMark(t *testing.T) {
+	stubSlingPoke(t, func(string) error { return nil })
+	cfg := slingConfirmTestConfig("35ms")
+	const refusal = "not slung: t-1 is blocked by t-2 (open)\n"
+	shipped := map[string]string{beadmeta.WorkOutcomeMetadataKey: beadmeta.WorkOutcomeShipped, beadmeta.WorkCommitMetadataKey: strings.Repeat("a", 40)}
+	for _, tc := range []struct {
+		name     string
+		meta     map[string]string
+		assignee string
+		edge     string // the type of t-1's edge to t-2
+		inline   bool   // the ticket's row carries its edge
+		absent   bool   // t-2 is not in the ticket's store
+		offered  bool   // the store has t-1 ready all the same
+		met      bool   // the store's own word on t-1 is "not blocked" (bd's projection)
+		gaveUp   bool   // t-2 has closed as blocked, which bd's projection does not know
+		failed   bool   // t-2 has closed as failed
+		closed   bool   // t-1 is closed itself
+		force    bool
+		reassign bool
+		want     string // empty: the ticket is routed
+	}{
+		{name: "already shipped", meta: shipped, edge: "blocks", inline: true, want: refusal},
+		{name: "already shipped, the edge in the store alone", meta: shipped, edge: "blocks", want: refusal},
+		{name: "already shipped, taken from its holder", meta: shipped, assignee: "rig/worker-b", edge: "blocks", inline: true, reassign: true, want: refusal},
+		{name: "already shipped, behind a gate", meta: shipped, edge: "waits-for", inline: true, want: refusal},
+		{name: "no mark", edge: "blocks", inline: true, want: refusal},
+		{name: "already shipped, behind a blocker of another store", meta: shipped, edge: "blocks", inline: true, absent: true, want: "not slung: t-1 is blocked by t-2 (could not be read)\n"},
+		{name: "a blocker the store counts as met", edge: "blocks", inline: true, offered: true},
+		{name: "a gate the store has opened", edge: "waits-for", inline: true, offered: true},
+		{name: "already shipped, forced", meta: shipped, edge: "blocks", inline: true, force: true},
+		{name: "already shipped, taken up again behind a blocker the store counts as met", meta: shipped, edge: "blocks", inline: true, met: true, reassign: true},
+		{name: "closed, behind a blocker the store counts as met", edge: "blocks", inline: true, met: true, closed: true, want: refusal},
+		{name: "a blocker that failed, in the store's edges alone", edge: "blocks", failed: true},
+		{name: "a blocker that failed", edge: "blocks", inline: true, failed: true, want: "not slung: t-1 is blocked by t-2 (closed, failed)\n"},
+		{name: "already shipped, taken up again behind a blocker that gave up", meta: shipped, edge: "blocks", inline: true, met: true, gaveUp: true, reassign: true, want: "not slung: t-1 is blocked by t-2 (closed, gc.work_outcome blocked)\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			edges := []beads.Dep{{IssueID: "t-1", DependsOnID: "t-2", Type: tc.edge}}
+			ticket := beads.Bead{ID: "t-1", Title: "ticket", Type: "task", Status: "open", Assignee: tc.assignee, Metadata: maps.Clone(tc.meta)}
+			if tc.met {
+				ticket.IsBlocked = new(bool)
+			}
+			if tc.closed {
+				ticket.Status = "closed"
+			}
+			if tc.inline {
+				ticket.Dependencies = edges
+			}
+			seed := []beads.Bead{ticket}
+			if !tc.absent {
+				seed = append(seed, beads.Bead{ID: "t-2", Title: "blocker", Type: "task", Status: "open"})
+			}
+			if tc.gaveUp {
+				seed[1].Status, seed[1].Metadata = "closed", map[string]string{beadmeta.WorkOutcomeMetadataKey: beadmeta.WorkOutcomeBlocked}
+			}
+			if tc.failed {
+				seed[1].Status, seed[1].Metadata = "closed", map[string]string{beadmeta.OutcomeMetadataKey: "fail"}
+			}
+			mem := beads.NewMemStoreFrom(10, seed, edges)
+			var store beads.Store = mem
+			if tc.offered {
+				store = &offeringStore{MemStore: mem, offers: []string{"t-1"}}
+			}
+			rows := func() []beads.Bead {
+				all, err := mem.List(beads.ListQuery{AllowScan: true, IncludeClosed: true, TierMode: beads.TierBoth})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return all
+			}
+			before := rows()
+			deps, stdout, stderr := makeSlingConfirmDeps(t, cfg, store)
+			opts := testOpts(cfg.Agents[0], "t-1")
+			opts.Force, opts.Reassign = tc.force, tc.reassign
+			code := doSling(opts, deps, store, stdout, stderr)
+
+			if tc.want == "" {
+				assertStoreRoutedTo(t, store, "t-1", "rig/worker-a")
+				return
+			}
+			if code != 2 || stdout.String() != tc.want {
+				t.Errorf("gc sling = %d, %q; want 2 and %q; stderr=%q", code, stdout.String(), tc.want, stderr.String())
+			}
+			if after := rows(); !reflect.DeepEqual(after, before) {
+				t.Errorf("the store after a refused sling =\n%+v\nwant it unchanged:\n%+v", after, before)
+			}
+		})
+	}
+}
+
+// gatedStorage is the storage behind a native Dolt store. It judges an edge as bd
+// does: a waits-for edge keeps a ticket back while its target has a child that is
+// not done, whatever the target's own status is, and a pinned blocker keeps nothing
+// back. A row says nothing of that, as bd's do not.
+type gatedStorage struct {
+	*wispStepNativeStorage
+	blockedErr error // the store cannot say what it keeps back
+}
+
+func (s *gatedStorage) row(id string) *beadslib.Issue {
+	for _, issue := range s.issues {
+		if issue.ID == id {
+			return issue
+		}
+	}
+	return nil
+}
+
+// keepsBack is bd's is_blocked, which bd sets on no pinned row.
+func (s *gatedStorage) keepsBack(id string) bool {
+	if s.row(id).Status == beadslib.Status("pinned") {
+		return false
+	}
+	done := func(issue *beadslib.Issue) bool {
+		return issue.Status == beadslib.StatusClosed || issue.Status == beadslib.Status("pinned")
+	}
+	return slices.ContainsFunc(s.row(id).Dependencies, func(dep *beadslib.Dependency) bool {
+		switch dep.Type {
+		case beadslib.DepBlocks:
+			return !done(s.row(dep.DependsOnID))
+		case beadslib.DependencyType("waits-for"):
+			return slices.ContainsFunc(s.issues, func(child *beadslib.Issue) bool {
+				return !done(child) && slices.ContainsFunc(child.Dependencies, func(up *beadslib.Dependency) bool {
+					return up.Type == beadslib.DepParentChild && up.DependsOnID == dep.DependsOnID
+				})
+			})
+		default:
+			return false
+		}
+	})
+}
+
+func (s *gatedStorage) GetReadyWork(context.Context, beadslib.WorkFilter) ([]*beadslib.Issue, error) {
+	var ready []*beadslib.Issue
+	for _, issue := range s.issues {
+		if issue.Status == beadslib.StatusOpen && !s.keepsBack(issue.ID) {
+			ready = append(ready, issue)
+		}
+	}
+	return ready, nil
+}
+
+func (s *gatedStorage) IsBlocked(_ context.Context, id string) (bool, []string, error) { //nolint:unparam // beads.BlockedQuerier sets the signature
+	return s.keepsBack(id), nil, s.blockedErr
+}
+
+func (s *gatedStorage) IsBlockedBatch(_ context.Context, ids []string) (map[string]bool, error) {
+	blocked := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if s.row(id) != nil {
+			blocked[id] = s.keepsBack(id)
+		}
+	}
+	return blocked, s.blockedErr
+}
+
+func (s *gatedStorage) GetDependenciesWithMetadata(_ context.Context, id string) ([]*beadslib.IssueWithDependencyMetadata, error) {
+	var out []*beadslib.IssueWithDependencyMetadata
+	for _, dep := range s.row(id).Dependencies {
+		out = append(out, &beadslib.IssueWithDependencyMetadata{Issue: *s.row(dep.DependsOnID), DependencyType: dep.Type})
+	}
+	return out, nil
+}
+
+func (s *gatedStorage) GetIssue(_ context.Context, id string) (*beadslib.Issue, error) {
+	return s.row(id), nil
+}
+
+func (s *gatedStorage) UpdateIssue(_ context.Context, id string, updates map[string]any, _ string) error {
+	issue := s.row(id)
+	for field, value := range updates {
+		switch field {
+		case "assignee":
+			issue.Assignee = value.(string)
+		case "status":
+			issue.Status = beadslib.Status(value.(string))
+		case "metadata":
+			issue.Metadata = value.(json.RawMessage)
+		default:
+			return fmt.Errorf("a sling writes %s", field)
+		}
+	}
+	return nil
+}
+
+func (s *gatedStorage) UpdateIssueChecked(ctx context.Context, id string, updates map[string]any, actor string, _ beadslib.UpdateIssueOptions) error {
+	return s.UpdateIssue(ctx, id, updates, actor)
+}
+
+func (s *gatedStorage) RunInTransaction(_ context.Context, _ string, fn func(beadslib.Transaction) error) error {
+	return fn(gatedTransaction{storage: s})
+}
+
+type gatedTransaction struct {
+	beadslib.Transaction
+	storage *gatedStorage
+}
+
+func (tx gatedTransaction) GetIssue(ctx context.Context, id string) (*beadslib.Issue, error) {
+	return tx.storage.GetIssue(ctx, id)
+}
+
+func (tx gatedTransaction) UpdateIssue(ctx context.Context, id string, updates map[string]any, actor string) error {
+	return tx.storage.UpdateIssue(ctx, id, updates, actor)
+}
+
+// Only the store can say whether a gate is open or a pinned blocker is met, and it
+// says so of a ticket too that another mark keeps out of its ready list.
+func TestSlingConfirmLetsAGateThroughThatTheStoreHasOpened(t *testing.T) {
+	stubSlingPoke(t, func(string) error { return nil })
+	shipped := `{"` + beadmeta.WorkOutcomeMetadataKey + `":"` + beadmeta.WorkOutcomeShipped + `","` + beadmeta.WorkCommitMetadataKey + `":"` + strings.Repeat("a", 40) + `"}`
+	later := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	type edges = map[string]beadslib.DependencyType // of the ticket, by their targets
+	gate, plain := edges{"t-2": beadslib.DependencyType("waits-for")}, edges{"t-2": beadslib.DepBlocks}
+	const (
+		open, closed, pinned = beadslib.StatusOpen, beadslib.StatusClosed, beadslib.Status("pinned")
+		refusal              = "not slung: t-1 is blocked by t-2 (open)\n"
+	)
+	deferral := "not slung: t-1 is deferred until " + later.Format(time.RFC3339) + "\n"
+	for _, tc := range []struct {
+		name    string
+		meta    string
+		until   *time.Time
+		status  beadslib.Status // of the ticket, open where it says none
+		blocker beadslib.Status // of t-2
+		child   beadslib.Status // of the one ticket below t-2
+		edges   edges
+		err     error
+		want    string // empty: the ticket is routed
+	}{
+		{name: "shipped, the gate is open", meta: shipped, blocker: open, child: closed, edges: gate},
+		{name: "shipped, the gate is shut", meta: shipped, blocker: open, child: open, edges: gate, want: refusal},
+		{name: "no mark, the gate is open", blocker: open, child: closed, edges: gate},
+		{name: "no mark, the gate is shut", blocker: open, child: open, edges: gate, want: refusal},
+		{name: "marked blocked by hand, the gate is open", status: "blocked", blocker: open, child: closed, edges: gate},
+		{name: "marked blocked by hand, the gate is shut", status: "blocked", blocker: open, child: open, edges: gate, want: refusal},
+		{name: "marked blocked by hand, the blocker is pinned", status: "blocked", blocker: pinned, child: closed, edges: plain},
+		{name: "marked blocked by hand, the blocker is open", status: "blocked", blocker: open, child: closed, edges: plain, want: refusal},
+		{name: "pinned itself, the blocker is open", status: pinned, blocker: open, child: closed, edges: plain, want: refusal},
+		{name: "pinned itself and shipped, the blocker is open", meta: shipped, status: pinned, blocker: open, child: closed, edges: plain, want: refusal},
+		{name: "deferred, the gate is open", until: &later, blocker: open, child: closed, edges: gate, want: deferral},
+		{name: "shipped, the blocker is pinned", meta: shipped, blocker: pinned, child: closed, edges: plain},
+		{name: "deferred, the blocker is pinned", until: &later, blocker: pinned, child: closed, edges: plain, want: deferral},
+		{name: "shipped, the blocker is open", meta: shipped, blocker: open, child: closed, edges: plain, want: refusal},
+		{
+			name: "shipped, a plain blocker beside an open gate", meta: shipped, blocker: open, child: closed,
+			edges: edges{"t-2": beadslib.DependencyType("waits-for"), "t-4": beadslib.DepBlocks}, want: "not slung: t-1 is blocked by t-4 (open)\n",
+		},
+		{
+			name: "shipped, the store cannot say", meta: shipped, blocker: open, child: closed, edges: gate, err: errors.New("the read was cut off"),
+			want: "not slung: t-1 is blocked by t-2 (open); whether its store counts that as met could not be read: native ready projection: the read was cut off\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			made := time.Now().UTC().Add(-time.Hour)
+			issue := func(id string, status beadslib.Status, on edges) *beadslib.Issue {
+				row := &beadslib.Issue{ID: id, Title: id, IssueType: beadslib.TypeTask, Status: status, Priority: 2, CreatedAt: made, UpdatedAt: made}
+				for _, target := range slices.Sorted(maps.Keys(on)) {
+					row.Dependencies = append(row.Dependencies, &beadslib.Dependency{IssueID: id, DependsOnID: target, Type: on[target]})
+				}
+				return row
+			}
+			ticket := issue("t-1", cmp.Or(tc.status, open), tc.edges)
+			ticket.Metadata, ticket.DeferUntil = json.RawMessage(tc.meta), tc.until
+			storage := &gatedStorage{blockedErr: tc.err, wispStepNativeStorage: &wispStepNativeStorage{issues: []*beadslib.Issue{
+				ticket, issue("t-2", tc.blocker, nil), issue("t-3", tc.child, edges{"t-2": beadslib.DepParentChild}), issue("t-4", open, nil),
+			}}}
+			cfg := slingConfirmTestConfig("35ms")
+			store := wrapStoreWithBeadPolicies(beads.NewNativeDoltStoreWithStorage(storage, "test"), cfg)
+			if b, err := store.Get("t-1"); err != nil || b.IsBlocked != nil {
+				t.Fatalf("the ticket's row = %+v, %v; want one that says nothing of its edges", b, err)
+			}
+			rows := func() string {
+				all, err := json.Marshal(storage.issues)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return string(all)
+			}
+			before := rows()
+			deps, stdout, stderr := makeSlingConfirmDeps(t, cfg, store)
+			opts := testOpts(cfg.Agents[0], "t-1")
+			opts.Reassign, opts.NoConvoy = true, true
+			code := doSling(opts, deps, store, stdout, stderr)
+
+			if tc.want == "" {
+				if b, err := store.Get("t-1"); err != nil || b.Metadata[beadmeta.RoutedToMetadataKey] != "rig/worker-a" {
+					t.Errorf("gc sling --reassign = %d, %q %q; the ticket = %+v, %v; want it routed to rig/worker-a", code, stdout.String(), stderr.String(), b, err)
+				}
+				return
+			}
+			if code != 2 || stdout.String() != tc.want {
+				t.Errorf("gc sling --reassign = %d, %q %q; want 2 and %q", code, stdout.String(), stderr.String(), tc.want)
+			}
+			if after := rows(); after != before {
+				t.Errorf("the store after a refused sling =\n%s\nwant it unchanged:\n%s", after, before)
+			}
+		})
+	}
+}
+
+// A sling to a template wakes a session that serves it.
+func TestSlingConfirmWakesOnlyASeatOfTheLane(t *testing.T) {
+	stubSlingPoke(t, func(string) error { return nil })
+	named := func(name, mode string) config.NamedSession {
+		return config.NamedSession{Name: name, Template: "pool", Dir: "rig", Mode: mode}
+	}
+	until := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+	for _, tc := range []struct {
+		name     string
+		agent    config.Agent
+		named    []config.NamedSession
+		sessions []beads.Bead
+		wantLine string
+		woken    string
+	}{
+		{
+			"an on-demand session beside a held seat",
+			config.Agent{},
+			[]config.NamedSession{named("front", "always"), named("desk", "on_demand")},
+			[]beads.Bead{truthNamed("sess-front", "rig/front", "asleep", map[string]string{"held_until": until}), truthNamed("sess-desk", "rig/desk", "asleep", nil)},
+			"queued: t-1 on rig/pool (sess-front is held until " + until + ")", "",
+		},
+		{
+			"an on-demand session beside pool slots and an always-on one of another name",
+			config.Agent{MinActiveSessions: intPtr(1), MaxActiveSessions: intPtr(2)},
+			[]config.NamedSession{named("front", "always"), named("desk", "on_demand")},
+			[]beads.Bead{truthNamed("sess-front", "rig/front", "asleep", nil), truthNamed("sess-desk", "rig/desk", "asleep", nil)},
+			"(lane rig/pool is asleep; no live session)", "",
+		},
+		{
+			"an on-demand session beside pool slots",
+			config.Agent{MaxActiveSessions: intPtr(2)},
+			[]config.NamedSession{named("desk", "on_demand")},
+			[]beads.Bead{truthNamed("sess-desk", "rig/desk", "asleep", nil)},
+			"(lane rig/pool is asleep; no live session)", "",
+		},
+		{
+			"an on-demand session under the name of the route",
+			config.Agent{MaxActiveSessions: intPtr(2)},
+			[]config.NamedSession{named("pool", "on_demand")},
+			[]beads.Bead{truthNamed("sess-own", "rig/pool", "asleep", nil)},
+			"(sess-own is asleep; wake requested)", "sess-own",
+		},
+		{
+			"an on-demand session under the name of the route beside a held seat of another name",
+			config.Agent{MaxActiveSessions: intPtr(2)},
+			[]config.NamedSession{named("front", "always"), named("pool", "on_demand")},
+			[]beads.Bead{truthNamed("sess-front", "rig/front", "asleep", map[string]string{"held_until": until}), truthNamed("sess-own", "rig/pool", "asleep", nil)},
+			"(sess-own is asleep; wake requested)", "sess-own",
+		},
+		{
+			"an on-demand session under the name of the route beside an idle seat of another name",
+			config.Agent{MaxActiveSessions: intPtr(2)},
+			[]config.NamedSession{named("front", "always"), named("pool", "on_demand")},
+			[]beads.Bead{truthNamed("sess-front", "rig/front", "active", nil), truthNamed("sess-own", "rig/pool", "asleep", nil)},
+			"(sess-own is asleep; wake requested)", "sess-own",
+		},
+		{
+			"the always-on seat beside busy pool slots",
+			config.Agent{MinActiveSessions: intPtr(1), MaxActiveSessions: intPtr(2)},
+			[]config.NamedSession{named("pool", "always")},
+			append(truthBusy("a", "b"), truthNamed("sess-seat", "rig/pool", "asleep", nil)),
+			"(sess-seat is asleep; wake requested)", "sess-seat",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.agent.Name, tc.agent.Dir = "pool", "rig"
+			cfg := slingConfirmTestConfig("35ms")
+			cfg.Agents, cfg.NamedSessions = []config.Agent{tc.agent}, tc.named
+			store := newSlingConfirmTestStore(append(tc.sessions, beads.Bead{ID: "t-1", Title: "ticket", Type: "task", Status: "open"}))
+			defer setSlingConfirmFlags(false, true)()
+			deps, stdout, stderr := makeSlingConfirmDeps(t, cfg, store)
+			if code := doSling(testOpts(tc.agent, "t-1"), deps, store, stdout, stderr); code != 0 || !strings.Contains(stdout.String(), tc.wantLine) {
+				t.Errorf("gc sling --no-wait = %d, %q %q; want 0 and %q", code, stdout.String(), stderr.String(), tc.wantLine)
+			}
+			for _, row := range tc.sessions {
+				if row.Type != "session" {
+					continue
+				}
+				b, err := store.Get(row.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got, want := b.Metadata["wake_request"] != "", row.ID == tc.woken; got != want {
+					t.Errorf("wake requested of %s = %v, want %v", row.ID, got, want)
+				}
+			}
+		})
+	}
+}
+
+// With a bd before 1.4.0 the last ticket gc shows is the one a later bd update
+// without an id changes: after a sling that is the ticket it routed.
+func TestSlingConfirmLeavesTheRoutedTicketLastTouched(t *testing.T) {
+	stubSlingPoke(t, func(string) error { return nil })
+	ledger := newSlingBdLedger()
+	ledger.add("wk-1", "task")
+	ledger.add("wk-done", "task")
+	ledger.rows["wk-done"]["status"] = "closed"
+	ledger.add("wk-sess", "session")
+	ledger.rows["wk-sess"]["labels"] = []string{"gc:session"}
+	ledger.rows["wk-sess"]["metadata"] = map[string]any{
+		"template": "rig/worker-a", "session_name": "wk-sess", "state": "active", beadmeta.CurrentClaimBeadIDMetadataKey: "wk-done",
+	}
+	cfg := slingConfirmTestConfig("35ms")
+	deps, stdout, stderr := makeSlingConfirmDeps(t, cfg, beads.NewBdStore(t.TempDir(), ledger.run))
+	opts := testOpts(cfg.Agents[0], "wk-1")
+	opts.Force, opts.NoConvoy = true, true
+	defer setSlingConfirmFlags(false, true)()
+
+	if code := doSling(opts, deps, deps.Store, stdout, stderr); code != 0 || !strings.Contains(stdout.String(), "wk-sess") {
+		t.Fatalf("gc sling = %d, stdout=%q stderr=%q; want 0 and the session of the lane; bd calls: %q", code, stdout.String(), stderr.String(), ledger.calls)
+	}
+	if ledger.lastTouched != "wk-1" {
+		t.Errorf("a bare bd update after the sling would change %s, want wk-1; bd calls: %q", ledger.lastTouched, ledger.calls)
+	}
+}
+
+// A sling that a session runs asks whether that session is inside a workflow step,
+// in the city's store, where the session has touched a ticket of its own last.
+func TestSlingConfirmFromASessionLeavesTheCitysLastTouchedAlone(t *testing.T) {
+	stubSlingPoke(t, func(string) error { return nil })
+	city, rig := newSlingBdLedger(), newSlingBdLedger()
+	rig.add("wk-1", "task")
+	city.add("gc-last", "task")
+	city.add("gc-step", "task")
+	city.rows["gc-step"]["metadata"] = map[string]any{beadmeta.StepIDMetadataKey: "s1"}
+	city.add("gc-me", "session")
+	city.rows["gc-me"]["labels"] = []string{"gc:session"}
+	city.rows["gc-me"]["metadata"] = map[string]any{
+		"template": "rig/worker-b", "session_name": "gc-me", "state": "active", beadmeta.CurrentClaimBeadIDMetadataKey: "gc-step",
+	}
+	city.lastTouched = "gc-last"
+	cityStore := beads.NewBdStore(t.TempDir(), city.run)
+	original := slingOpenCityStore
+	slingOpenCityStore = func(string) (beads.Store, error) { return cityStore, nil }
+	t.Cleanup(func() { slingOpenCityStore = original })
+	t.Setenv("GC_SESSION_ID", "gc-me")
+
+	cfg := slingConfirmTestConfig("5s")
+	cfg.Rigs = []config.Rig{{Name: "rig", Path: "/tmp/rig"}}
+	deps, stdout, stderr := makeSlingConfirmDeps(t, cfg, beads.NewBdStore(t.TempDir(), rig.run))
+	deps.StoreRef = "rig:rig"
+	opts := testOpts(cfg.Agents[0], "wk-1")
+	opts.Force, opts.NoConvoy = true, true
+	// Inside a workflow step the sling does not wait, and its exit is 0.
+	if code := doSling(opts, deps, deps.Store, stdout, stderr); code != 0 {
+		t.Fatalf("gc sling = %d, stdout=%q stderr=%q; want 0 without a wait", code, stdout.String(), stderr.String())
+	}
+	if city.lastTouched != "gc-last" {
+		t.Errorf("a bare bd update in the city after the sling would change %s, want gc-last; bd calls: %q", city.lastTouched, city.calls)
+	}
 }
 
 func TestSlingConfirmNotSlungNoWaitWorkflowAndJSON(t *testing.T) {

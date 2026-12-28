@@ -520,7 +520,7 @@ func TestBackupOrderKeepsTheOldBackupForThreeDays(t *testing.T) {
 				"<file>", filepath.Join(artifactDir, ".renew", "swapped-prod")).Replace(tc.stays)
 			says := regexp.MustCompile(`(?s)prod: the old backup is at ` + regexp.QuoteMeta(filepath.Join(artifactDir, ".renew", "old-prod")) +
 				` \(\d+ KB\)\. ` + regexp.QuoteMeta(stays) +
-				`.*\n.*If the disk is full, write to the people who run this city for you before you delete it; never delete the other folder\.\n`)
+				`.*\n.*If the disk is full, write to the people who run this city for you before you delete it; never delete the other folder\.(?: --dedup dolt-backup:required-sync)?\n`)
 			if !says.MatchString(out) {
 				t.Errorf("the output lacks %q:\n%s", says, out)
 			}

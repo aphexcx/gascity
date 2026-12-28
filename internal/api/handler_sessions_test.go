@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -4878,6 +4879,60 @@ func TestHandleSessionMessageQueuesSuspendedSessionMessage(t *testing.T) {
 	success, failure := waitForSessionMessageResult(t, fs.eventProv, accepted.RequestID)
 	if success == nil {
 		t.Fatalf("session message failed: %s: %s", failure.ErrorCode, failure.ErrorMessage)
+	}
+}
+
+// toolHookProvider hands every message to a tool hook.
+type toolHookProvider struct {
+	*runtime.Fake
+	mu    sync.Mutex
+	taken []string
+	about []runtime.ToolBoundary
+}
+
+func (p *toolHookProvider) OfferAtToolBoundary(_, text string, about runtime.ToolBoundary) (bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.taken, p.about = append(p.taken, text), append(p.about, about)
+	return true, nil
+}
+
+// TestSessionMessagesGoBetweenToolCalls: a line for one session and a line for a
+// room take the same road, and a line that is sent again on purpose under its
+// old key is delivered again.
+func TestSessionMessagesGoBetweenToolCalls(t *testing.T) {
+	fs := newSessionFakeState(t)
+	provider := &toolHookProvider{Fake: fs.sp}
+	fs.sessionProvider = provider
+	srv := New(fs)
+	h := newTestCityHandlerWith(t, fs, srv)
+	for range 2 {
+		req := newPostRequest(cityURL(fs, "/session/worker/messages"), strings.NewReader("{\"message\":\"direct line\"}"))
+		req.Header.Set("Idempotency-Key", "turn-123")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		var out asyncAcceptedBody
+		if err := json.NewDecoder(rec.Body).Decode(&out); rec.Code != http.StatusAccepted || err != nil {
+			t.Fatalf("status = %d, err=%v", rec.Code, err)
+		}
+		if success, failure := waitForSessionMessageResult(t, fs.eventProv, out.RequestID); success == nil {
+			t.Fatalf("delivery failed: %+v", failure)
+		}
+	}
+	id, err := srv.resolveSessionIDMaterializingNamedWithContext(t.Context(), fs.cityBeadStore, "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	room := runtime.ToolBoundary{Source: "chat", Key: "chat:room:1", CreatedAt: time.Now()}
+	result, err := srv.sendBackgroundMessageToSession(t.Context(), fs.cityBeadStore, id, "room line", room)
+	if err != nil || !result.Queued || !result.AtToolCall {
+		t.Fatalf("room line: %+v, %v", result, err)
+	}
+	if want := []string{"direct line", "direct line", "room line"}; !slices.Equal(provider.taken, want) {
+		t.Fatalf("hook got %q, want %q", provider.taken, want)
+	}
+	if want := []runtime.ToolBoundary{{}, {}, room}; !slices.Equal(provider.about, want) {
+		t.Fatalf("hook was told %+v, want %+v", provider.about, want)
 	}
 }
 

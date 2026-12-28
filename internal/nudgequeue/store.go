@@ -565,7 +565,7 @@ func CanonicalCloseReason(stateCode string) string { return canonicalCloseReason
 
 func isTerminalNudgeState(state string) bool {
 	switch state {
-	case "accepted_for_injection", "injected", "expired", "failed", "superseded":
+	case "accepted_for_injection", "injected", "injected_unobserved", "expired", "failed", "superseded":
 		return true
 	default:
 		return false
@@ -576,9 +576,9 @@ func isTerminalNudgeState(state string) bool {
 // human-readable close_reason of at least 20 characters, suitable for
 // `bd close --reason` under validation.on-close=error. Terminalize stamps the
 // result in metadata.close_reason before Close; BdStore.Close forwards it as the
-// --reason argument. Without the canonical reason, validators reject the close,
-// the withNudgeQueueState transaction rolls back, and the nudge bounces between
-// InFlight and Pending until expires_at cuts in.
+// --reason argument. Without the canonical reason, validators reject the close:
+// a withdrawn nudge then goes back to the queue on every pass until expires_at
+// cuts in, and the bead of a delivered one stays owed.
 func canonicalCloseReason(stateCode string) string {
 	switch stateCode {
 	case "failed":

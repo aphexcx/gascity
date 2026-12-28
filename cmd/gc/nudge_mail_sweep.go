@@ -81,6 +81,19 @@ func nudgeMailSweepMailTTLForCity(cityPath string, fallback time.Duration, stder
 	return nudgeMailSweepMailTTLForConfig(cfg, stderr)
 }
 
+// afterDeliveredNudges runs sweep, sweepStaleNudgeMail or its dry-run twin, with
+// what the beads of delivered nudges have left of the close budget. Those beads
+// are closed first (closeOwedNudgeShadows), and the result counts them too.
+func afterDeliveredNudges(delivered, budget int, sweep func(limit int) (nudgeMailSweepResult, error)) (nudgeMailSweepResult, error) {
+	var result nudgeMailSweepResult
+	var err error
+	if left := budget - delivered; left > 0 {
+		result, err = sweep(left)
+	}
+	result.NudgeClosed += delivered
+	return result, err
+}
+
 // sweepStaleNudgeMail closes stale consumed nudge beads and read mail beads.
 //
 // Nudge candidates are open beads with label gc:nudge created before now-nudgeTTL
@@ -167,8 +180,14 @@ func countStaleNudgeMail(nudgeStore beads.NudgesStore, mailStore beads.MailStore
 	nq := nudgequeue.NewStore(nudgeStore)
 
 	// Dry-run twin of the sweep: same typed read, same cross-phase budget, no writes.
+	// The beads of delivered nudges are closed before a sweep reads, and are still
+	// among the candidates here.
+	fetch := limit
+	if limit > 0 && nudgeState != nil {
+		fetch += len(nudgeState.DeliveredShadows)
+	}
 	nudgeCutoff := now.Add(-nudgeTTL)
-	nudgeShadows, err := nq.StaleShadowsBefore(nudgeCutoff, limit, liveIDs)
+	nudgeShadows, err := nq.StaleShadowsBefore(nudgeCutoff, fetch, liveIDs)
 	if err != nil {
 		return result, fmt.Errorf("nudge-mail-sweep (dry-run): listing stale nudge beads: %w", err)
 	}
@@ -200,7 +219,8 @@ func countStaleNudgeMail(nudgeStore beads.NudgesStore, mailStore beads.MailStore
 	return result, nil
 }
 
-// liveNudgeIDSet protects queued deliveries and retained terminalization intents.
+// liveNudgeIDSet protects queued deliveries, retained terminalization intents and
+// delivered nudges whose beads the queue still has to close.
 // Returns nil (no live IDs) when nudgeState is nil.
 func liveNudgeIDSet(state *nudgequeue.State) map[string]bool {
 	if state == nil {
@@ -217,6 +237,9 @@ func liveNudgeIDSet(state *nudgequeue.State) map[string]bool {
 		live[item.ID] = true
 	}
 	for _, item := range state.Tombstones {
+		live[item.ID] = true
+	}
+	for _, item := range state.DeliveredShadows {
 		live[item.ID] = true
 	}
 	return live

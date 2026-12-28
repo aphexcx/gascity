@@ -539,6 +539,9 @@ type ArchiveFilter struct {
 	From            string
 	SubjectPrefix   string
 	SubjectContains string
+	// DedupKey selects only messages sent under this key
+	// ([Provider.SendDeduped]) and reads no other mail.
+	DedupKey        string
 	EmptyBody       bool
 	IncludeRead     bool
 	CaseInsensitive bool
@@ -576,7 +579,13 @@ func (p *Provider) Archive(id string) error {
 // them.
 func (p *Provider) ArchiveCandidates(filter ArchiveFilter) ([]mail.Message, error) {
 	routes := p.recipientRoutesForAll(filter.Recipients)
-	candidates, err := p.messageCandidatesForRoutes(routes)
+	var candidates []beads.Bead
+	var err error
+	if key := strings.TrimSpace(filter.DedupKey); key != "" {
+		candidates, err = p.messagesWithKey(mail.DedupKeyMetadataKey, key, false)
+	} else {
+		candidates, err = p.messageCandidatesForRoutes(routes)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("beadmail archive matching: %w", err)
 	}
@@ -900,7 +909,7 @@ func (p *Provider) CheckAutoHandoffs(recipients []string) ([]mail.Message, error
 
 // Reply creates a reply to an existing message. Inherits ThreadID from the
 // original, sets ReplyTo to the original's ID. Reply is addressed to the
-// original sender.
+// original sender, and refused when that is an order ([mail.CheckReplyTo]).
 func (p *Provider) Reply(id, from, subject, body string) (mail.Message, error) {
 	return p.reply(id, from, "", subject, body)
 }
@@ -931,6 +940,9 @@ func (p *Provider) reply(id, from, redirect, subject, body string) (mail.Message
 	}
 	if to == "" && redirect == "" {
 		return mail.Message{}, fmt.Errorf("beadmail reply: original message %s has no sender to reply to", id)
+	}
+	if err := mail.CheckReplyTo(to); err != nil {
+		return mail.Message{}, fmt.Errorf("beadmail reply: %w", err)
 	}
 	toDisplay := strings.TrimSpace(original.Metadata[fromDisplayMetadataKey])
 	if toDisplay == "" {

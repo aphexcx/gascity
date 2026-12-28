@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -43,6 +45,150 @@ func setupWaitingManualHandler(t *testing.T, extraMeta map[string]string) (*Hand
 	}
 
 	return handler, store, emitter
+}
+
+// --- Check Tests ---
+
+// unpourable is a formula that refuseUnpourable makes no wisp from.
+const unpourable = "unpourable-formula"
+
+// refuseUnpourable has store refuse the pours of formula unpourable, and the
+// checks of them, as the production store does: a wisp that is there already is
+// taken up without a look at the formula.
+func refuseUnpourable(store *fakeStore) {
+	store.CheckPourFunc = func(formula string) error {
+		if formula == unpourable {
+			return fmt.Errorf("no wisp can be made from %q", formula)
+		}
+		return nil
+	}
+	store.PourWispFunc = func(parentID, formula, key string, _ map[string]string, _ string) (string, error) {
+		if _, found, _ := store.FindByIdempotencyKey(key); !found {
+			if err := store.CheckPourFunc(formula); err != nil {
+				return "", err
+			}
+		}
+		return store.pourWisp(parentID, key)
+	}
+}
+
+// records returns every bead of store as text.
+func records(store *fakeStore) string {
+	lines := make([]string, 0, len(store.beads))
+	for id, b := range store.beads {
+		lines = append(lines, fmt.Sprintf("%s %+v", id, *b))
+	}
+	slices.Sort(lines)
+	return strings.Join(lines, "\n")
+}
+
+// TestCheckCreateAgreesWithHandler asks whether a loop would be refused, and
+// then creates it. The check returns the handler's own refusal and changes
+// nothing.
+func TestCheckCreateAgreesWithHandler(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		change  func(p *CreateParams)
+		refused bool
+	}{
+		{"nothing wrong", func(*CreateParams) {}, false},
+		{"no formula", func(p *CreateParams) { p.Formula = "" }, true},
+		{"unknown gate mode", func(p *CreateParams) { p.GateMode = "guess" }, true},
+		{"unknown trigger", func(p *CreateParams) { p.Trigger = "guess" }, true},
+		{"formula without a wisp", func(p *CreateParams) { p.Formula = unpourable }, true},
+		{"formula without a wisp, behind a trigger", func(p *CreateParams) {
+			p.Formula, p.Trigger, p.TriggerCondition = unpourable, TriggerEvent, "condition.sh"
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, emitter := newFakeStore(), &fakeEmitter{}
+			refuseUnpourable(store)
+			handler := &Handler{Store: store, Emitter: emitter}
+			params := CreateParams{Formula: "test-formula", Target: "test-agent", MaxIterations: 3}
+			tc.change(&params)
+			checked := handler.CheckCreate(params)
+			if len(store.beads) != 0 || len(emitter.events) != 0 {
+				t.Errorf("the check made %d beads and emitted %d events", len(store.beads), len(emitter.events))
+			}
+			_, given := handler.CreateHandler(context.Background(), params)
+			if fmt.Sprint(checked) != fmt.Sprint(given) || (checked != nil) != tc.refused {
+				t.Errorf("the check says %v, the handler %v; want a refusal: %t", checked, given, tc.refused)
+			}
+		})
+	}
+}
+
+// TestCheckAgreesWithHandler asks, for a loop in every state, whether each
+// command would be refused, and then gives that command. The check returns the
+// handler's own refusal, or nil where the handler acts, and changes nothing.
+func TestCheckAgreesWithHandler(t *testing.T) {
+	ctx := context.Background()
+	for _, loop := range []struct {
+		name string
+		meta map[string]string
+		next bool // the wisp of the next iteration is there already
+	}{
+		{"creating", map[string]string{FieldState: StateCreating}, false},
+		{"active", map[string]string{FieldState: StateActive}, false},
+		{"waiting for a trigger", map[string]string{FieldState: StateWaitingTrigger}, false},
+		{"waiting for a person", nil, false},
+		{"waiting at the last iteration", map[string]string{FieldMaxIterations: "1"}, false},
+		{"waiting with a formula without a wisp", map[string]string{FieldFormula: unpourable}, false},
+		{"waiting with a formula without a wisp, next wisp there", map[string]string{FieldFormula: unpourable}, true},
+		{"approved", map[string]string{FieldState: StateTerminated, FieldTerminalReason: TerminalApproved}, false},
+		{"stopped", map[string]string{FieldState: StateTerminated, FieldTerminalReason: TerminalStopped}, false},
+		{"ended with a gate that cannot be read", map[string]string{FieldState: StateTerminated, FieldGateMode: "guess"}, false},
+		{"ended without a formula", map[string]string{FieldState: StateTerminated, FieldFormula: ""}, false},
+		{"ended with a formula without a wisp", map[string]string{FieldState: StateTerminated, FieldFormula: unpourable}, false},
+		{"ended with a trigger that cannot be read", map[string]string{FieldState: StateTerminated, FieldTrigger: "guess"}, false},
+	} {
+		for _, command := range []struct {
+			name  string
+			check func(h *Handler, id string) error
+			give  func(h *Handler, id string) error
+		}{
+			{"approve", (*Handler).CheckApprove, func(h *Handler, id string) error {
+				_, err := h.ApproveHandler(ctx, id, "alice", "")
+				return err
+			}},
+			{"iterate", (*Handler).CheckIterate, func(h *Handler, id string) error {
+				_, err := h.IterateHandler(ctx, id, "alice", "")
+				return err
+			}},
+			{"stop", (*Handler).CheckStop, func(h *Handler, id string) error {
+				_, err := h.StopHandler(ctx, id, "alice", "")
+				return err
+			}},
+			{"retry", func(h *Handler, id string) error {
+				params, err := h.RetryParams(id, 3)
+				if err != nil {
+					return err
+				}
+				return h.CheckCreate(params)
+			}, func(h *Handler, id string) error {
+				_, err := h.RetryHandler(ctx, id, "alice", 3)
+				return err
+			}},
+		} {
+			for _, id := range []string{"root-1", "no-such-loop"} {
+				t.Run(loop.name+"/"+command.name+"/"+id, func(t *testing.T) {
+					handler, store, emitter := setupWaitingManualHandler(t, loop.meta)
+					refuseUnpourable(store)
+					if loop.next {
+						store.addBead("wisp-iter-2", "open", "root-1", IdempotencyKey("root-1", 2), nil)
+					}
+					before := records(store)
+					checked := command.check(handler, id)
+					if after := records(store); after != before || len(emitter.events) != 0 {
+						t.Errorf("the check changed the store or emitted %d events:\n%s\nwas\n%s", len(emitter.events), after, before)
+					}
+					if given := command.give(handler, id); fmt.Sprint(checked) != fmt.Sprint(given) {
+						t.Errorf("the check says %v, the handler %v", checked, given)
+					}
+				})
+			}
+		}
+	}
 }
 
 // --- ApproveHandler Tests ---

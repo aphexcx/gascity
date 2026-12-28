@@ -22,6 +22,17 @@ import (
 // Explicit database overrides are handled before this probe. An unavailable or
 // invalid answer cannot authorize a parent read from the configured store.
 func bdOwnerLabelDirectoryMatchesScope(ctx context.Context, run bdWatchRunFunc, scopeRoot, directory string, env []string) (bool, error) {
+	return bdSelectorsMatchScope(ctx, run, scopeRoot, []string{"--directory", directory}, false, env)
+}
+
+// bdSelectorsMatchScope is that comparison for any of bd's database selectors.
+// database says that one of them is a database flag (--db, --database or
+// --global). bd where and bd dolt show follow a path given with --db, but open
+// no store: for a database given by its name they answer with the configured
+// one, whatever the name. So the database itself is asked too, with bd sql,
+// which opens what a data command opens. An embedded store has no bd sql, and
+// there bd takes no database by name either.
+func bdSelectorsMatchScope(ctx context.Context, run bdWatchRunFunc, scopeRoot string, selectors []string, database bool, env []string) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	query := func(args []string, result any) error {
@@ -37,16 +48,16 @@ func bdOwnerLabelDirectoryMatchesScope(ctx context.Context, run bdWatchRunFunc, 
 	type identity struct {
 		project, dataPath, backend, database string
 	}
-	probe := func(selector []string) (identity, error) {
+	probe := func(selector []string) (store identity, embedded bool, err error) {
 		var location struct {
 			Path         string `json:"path"`
 			DatabasePath string `json:"database_path"`
 		}
 		if err := query(append([]string{"where", "--json"}, selector...), &location); err != nil {
-			return identity{}, err
+			return identity{}, false, err
 		}
 		if !filepath.IsAbs(location.Path) || (location.DatabasePath != "" && !filepath.IsAbs(location.DatabasePath)) {
-			return identity{}, fmt.Errorf("bd where returned no absolute path/database_path: %q / %q", location.Path, location.DatabasePath)
+			return identity{}, false, fmt.Errorf("bd where returned no absolute path/database_path: %q / %q", location.Path, location.DatabasePath)
 		}
 		// Proxied stores can keep their data outside the workspace, in which
 		// case bd where omits database_path. The canonical project still
@@ -58,32 +69,37 @@ func bdOwnerLabelDirectoryMatchesScope(ctx context.Context, run bdWatchRunFunc, 
 		var config struct {
 			Backend  string `json:"backend"`
 			Database string `json:"database"`
+			Embedded bool   `json:"embedded"`
 		}
 		if err := query(append([]string{"dolt", "show", "--json"}, selector...), &config); err != nil {
-			return identity{}, err
+			return identity{}, false, err
 		}
 		if strings.TrimSpace(config.Backend) == "" {
-			return identity{}, fmt.Errorf("bd dolt show returned no backend")
+			return identity{}, false, fmt.Errorf("bd dolt show returned no backend")
 		}
 		// bd reports only the backend for non-Dolt storage bindings. Their
 		// identity comes from the project and data path, without a SQL name.
 		if config.Backend == "dolt" && strings.TrimSpace(config.Database) == "" {
-			return identity{}, fmt.Errorf("bd dolt show returned no database name")
+			return identity{}, false, fmt.Errorf("bd dolt show returned no database name")
 		}
 		return identity{
 			project:  normalizePathForCompare(location.Path),
 			dataPath: dataPath,
 			backend:  config.Backend,
 			database: config.Database,
-		}, nil
+		}, config.Embedded, nil
 	}
-	configured, err := probe(nil)
+	selectedBy := "directory"
+	if database {
+		selectedBy = "database"
+	}
+	configured, _, err := probe(nil)
 	if err != nil {
 		return false, fmt.Errorf("configured store: %w", err)
 	}
-	selected, err := probe([]string{"--directory", directory})
+	selected, embedded, err := probe(selectors)
 	if err != nil {
-		return false, fmt.Errorf("directory-selected store: %w", err)
+		return false, fmt.Errorf("%s-selected store: %w", selectedBy, err)
 	}
 	// bd's data commands preserve a configured redirect source's raw database
 	// name. Its no-store diagnostics resolve the target before reading that name.
@@ -98,7 +114,7 @@ func bdOwnerLabelDirectoryMatchesScope(ctx context.Context, run bdWatchRunFunc, 
 		if inRepo {
 			gitBeads := filepath.Join(gitRoot, ".beads")
 			if _, err := os.Stat(filepath.Join(gitBeads, "redirect")); err == nil {
-				gitStore, err := probe([]string{"--directory", gitRoot})
+				gitStore, _, err := probe([]string{"--directory", gitRoot})
 				if err != nil {
 					return false, fmt.Errorf("git-root redirect: %w", err)
 				}
@@ -125,10 +141,26 @@ func bdOwnerLabelDirectoryMatchesScope(ctx context.Context, run bdWatchRunFunc, 
 			}
 			if source.Database != "" {
 				configured.database = source.Database
-				if sharedSource && selected.backend == "dolt" {
+				// A path given with --db is opened under its own database name.
+				if sharedSource && selected.backend == "dolt" && !database {
 					selected.database = source.Database
 				}
 			}
+		}
+	}
+	if database && selected.project == configured.project && selected.backend == "dolt" && !embedded {
+		var rows []struct {
+			Name string `json:"name"`
+		}
+		if err := query(append([]string{"sql", "--json", "SELECT DATABASE() AS name"}, selectors...), &rows); err != nil {
+			return false, fmt.Errorf("%s-selected store: %w", selectedBy, err)
+		}
+		if len(rows) != 1 || strings.TrimSpace(rows[0].Name) == "" {
+			return false, fmt.Errorf("%s-selected store: bd sql returned no database name", selectedBy)
+		}
+		selected.database = rows[0].Name
+		if strings.EqualFold(selected.database, configured.database) {
+			selected.database = configured.database // Dolt's database names have no case
 		}
 	}
 	return configured == selected, nil

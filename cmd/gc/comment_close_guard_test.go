@@ -9,9 +9,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/builtinpacks"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/session"
 )
 
@@ -258,8 +261,12 @@ func TestCommentCloseGuardCoversAClassOwnedTicket(t *testing.T) {
 		return cityPath, classStore
 	}
 	run := func(cityPath string, args ...string) (int, string) {
+		cfg, err := loadCityConfig(cityPath)
+		if err != nil {
+			t.Fatal(err)
+		}
 		var stdout, stderr bytes.Buffer
-		code, handled := maybeRouteBdByID(cityPath, "", args, &stdout, &stderr)
+		code, handled := maybeRouteBdByIDWithConfig(cityPath, cfg, "", args, &stdout, &stderr)
 		if !handled {
 			return -1, stderr.String()
 		}
@@ -346,6 +353,88 @@ func TestCommentCloseGuardCoversAClassOwnedTicket(t *testing.T) {
 			t.Errorf("the copy after the ticket closed = %+v (%v), want nothing owed", copied, err)
 		}
 	})
+}
+
+// classOwnedCloseCity is a city whose class binding holds gc-relic7, in progress
+// with sess-class-worker, and whose work ledger has the copy a migration left
+// behind, with one comment. Its config imports a pack through the machine's pack
+// cache.
+func classOwnedCloseCity(t *testing.T, confirm string) (cityPath string, cfg *config.City, classStore beads.Store) {
+	t.Helper()
+	cityPath, _ = foreignProviderCity(t)
+	source, ok := builtinpacks.Source("core")
+	if !ok {
+		t.Fatal("no bundled source for the core pack")
+	}
+	config.ResetRemoteCacheValidationCache()
+	t.Cleanup(config.ResetRemoteCacheValidationCache)
+	t.Setenv("GC_HOME", filepath.Join(t.TempDir(), "gchome"))
+	appendToFile(t, filepath.Join(cityPath, "city.toml"), fmt.Sprintf("\n[imports.core]\nsource = %q\n\n[dispatch]\nconfirm = %q\n", source, confirm))
+	_, classStore = classResidentWorkShapedBead(t, cityPath, "gc-relic7", "a ticket the migration moved")
+	status, assignee := "in_progress", "sess-class-worker"
+	if err := classStore.Update("gc-relic7", beads.UpdateOpts{Status: &status, Assignee: &assignee}); err != nil {
+		t.Fatal(err)
+	}
+	binDir, state := t.TempDir(), filepath.Join(t.TempDir(), "state.json")
+	if err := os.WriteFile(filepath.Join(binDir, "bd"), []byte(testFakeBdPythonScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFakeBdState(t, state, testFakeBdState{
+		Beads:    map[string]testFakeBdRecord{"gc-relic7": makeFakeWorkRecord("gc-relic7", "open", "", "")},
+		Comments: map[string][]testFakeComment{"gc-relic7": {commentBy("gc-relic7", "c-1", "reviewer", "on the copy left behind")}},
+	})
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("BD_TEST_STATE", state)
+	t.Setenv("GC_SESSION_ID", "sess-class-worker")
+	cfg, err := loadCityConfig(cityPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cityPath, cfg, classStore
+}
+
+// TestClassDoorGuardUsesTheConfigItWasGiven closes a class-owned ticket while
+// another gc holds the pack cache, as an import does for its whole download.
+func TestClassDoorGuardUsesTheConfigItWasGiven(t *testing.T) {
+	cityPath, cfg, classStore := classOwnedCloseCity(t, "on")
+	cacheRoot := filepath.Join(os.Getenv("GC_HOME"), "cache", "repos")
+	if err := os.RemoveAll(cacheRoot); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(cacheRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	config.ResetRemoteCacheValidationCache()
+	release := holdExclusiveRepoCacheLock(t, cacheRoot)
+	if _, err := loadCityConfigAdvisory(cityPath); !errors.Is(err, config.ErrRepoCacheBusy) {
+		t.Fatalf("a second load of the config = %v, want the pack cache busy: the test would prove nothing", err)
+	}
+
+	type answer struct {
+		code    int
+		handled bool
+		stderr  string
+	}
+	done := make(chan answer, 1)
+	go func() {
+		var stdout, stderr bytes.Buffer
+		code, handled := maybeRouteBdByIDWithConfig(cityPath, cfg, "", []string{"close", "gc-relic7"}, &stdout, &stderr)
+		done <- answer{code, handled, stderr.String()}
+	}()
+	var got answer
+	select {
+	case got = <-done:
+	case <-time.After(20 * time.Second):
+		release()
+		<-done
+		t.Fatal("the close waited for the pack cache")
+	}
+	if !got.handled || got.code != 1 || !strings.Contains(got.stderr, "on the copy left behind") {
+		t.Errorf("close = %d (handled %v), want a refusal that prints the comment; stderr=%q", got.code, got.handled, got.stderr)
+	}
+	if row, err := classStore.Get("gc-relic7"); err != nil || row.Status != "in_progress" {
+		t.Errorf("the class row = %+v (%v), want it open", row, err)
+	}
 }
 
 // TestCommentCloseGuardRefusesWhatItCannotCheck fails the guard's own read and
