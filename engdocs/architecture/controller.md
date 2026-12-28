@@ -116,6 +116,15 @@ Each tick of `controllerLoop()` (`cmd/gc/controller.go:268-320`) performs:
    [Health Patrol](health-patrol.md) for the reconciliation state machine,
    crash loop quarantine, and idle tracking details.
 
+   The claim lease renewal (`runClaimLeaseLoop()`) runs beside the ticks, on a
+   timer of its own, because a tick can take longer than a lease lasts. Every
+   minute it renews the leases that run low
+   and whose holder is a live session of this city, so workers need not. It stops
+   for a session that is gone or stuck (`sessionStuck()`): its context window is
+   full, or it has been quiet longer than `[session] claim_holder_stall_timeout`
+   (3h when unset) without being pinned, held, attached or waiting for an answer.
+   The lease then runs out; what that means for the claim is up to `bd reclaim`.
+
 4. **Wisp GC** (`wg.runGC()`): If enabled (`wisp_gc_interval` and
    `wisp_ttl` both set), queries closed molecules via `bd list` and
    deletes those older than the TTL cutoff.
@@ -265,6 +274,8 @@ All controller implementation lives in `cmd/gc/`:
 | `cmd/gc/order_dispatch.go` | `orderDispatcher` interface, `memoryOrderDispatcher`, `buildOrderDispatcher()` |
 | `cmd/gc/crash_tracker.go` | `crashTracker` interface, `memoryCrashTracker` |
 | `cmd/gc/idle_tracker.go` | `idleTracker` interface, `memoryIdleTracker` |
+| `cmd/gc/claim_lease_renewal.go` | `claimLeaseLane` (renews the claim leases of live holders, off the tick) |
+| `cmd/gc/session_stuck.go` | `sessionStuck()` (whether a running session can still work) |
 | `cmd/gc/cmd_agent_drain.go` | `drainOps` interface, `providerDrainOps` (session metadata-backed drain signals) |
 
 Supporting packages:

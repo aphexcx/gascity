@@ -1667,7 +1667,9 @@ type SessionConfig struct {
 	// desired, alive session that holds in-progress work but has stopped making
 	// progress. Because recycling a claim-holder interrupts work, set this above
 	// the longest legitimate quiet period. Values below 5m are clamped to 5m.
-	// Duration string (e.g. "20m"). Unset/zero disables it.
+	// Duration string (e.g. "20m"). Unset/zero disables the recycling. The
+	// controller also stops renewing the claim leases of a session that has been
+	// quiet for this long, or for 3h when this is unset.
 	ClaimHolderStallTimeout string `toml:"claim_holder_stall_timeout,omitempty"`
 	// Socket specifies the tmux socket name for per-city isolation.
 	// When set, all tmux commands use "tmux -L <socket>" to connect to

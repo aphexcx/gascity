@@ -27,6 +27,15 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
 
 ### Added
 
+- **The controller keeps a claim's lease alive while its holder's session
+  lives.** Every minute it renews the leases that run low and whose holder is a
+  live session of the city, so a worker no longer has to run `gc bd heartbeat` on
+  a timer. It stops when the session is gone, when its context window is full, or
+  when it has been quiet longer than `[session] claim_holder_stall_timeout` (3h
+  when unset); a pinned, held, attached or waiting session may stay quiet. A
+  ticket without a lease is given none, and in a store shared between cities the
+  tickets of another city are left alone.
+
 - Agents can set `mail_wake_from` to request reminders for local mail from
   selected senders. Set `mail_wake_start` to let those reminders start an
   eligible named session in a managed city. Both settings default to off.

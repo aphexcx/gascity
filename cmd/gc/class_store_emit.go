@@ -607,6 +607,32 @@ func (s *emittingClassStore) NamespaceCensusHandle() (beads.NamespaceCensus, boo
 	return beads.NamespaceCensusFor(s.Store)
 }
 
+// ClaimLeases forwards the backing engine's leases, for a caller that holds the
+// wrapper and asks directly; discovery goes through ClaimLeaseRenewerHandle.
+func (s *emittingClassStore) ClaimLeases(ctx context.Context) ([]beads.ClaimLease, error) {
+	renewer, ok := beads.ClaimLeaseRenewerFor(s.Store)
+	if !ok {
+		return nil, beads.ErrClaimLeaseUnsupported
+	}
+	return renewer.ClaimLeases(ctx)
+}
+
+// RenewClaimLease emits nothing: a renewal changes no bead.
+func (s *emittingClassStore) RenewClaimLease(ctx context.Context, id, holder string) error {
+	renewer, ok := beads.ClaimLeaseRenewerFor(s.Store)
+	if !ok {
+		return beads.ErrClaimLeaseUnsupported
+	}
+	return renewer.RenewClaimLease(ctx, id, holder)
+}
+
+// ClaimLeaseRenewerHandle keeps beads.ClaimLeaseRenewerFor honest over this
+// wrapper, as NamespaceCensusHandle does above: the methods exist for every engine,
+// and only the native Dolt engine keeps leases.
+func (s *emittingClassStore) ClaimLeaseRenewerHandle() (beads.ClaimLeaseRenewer, bool) {
+	return beads.ClaimLeaseRenewerFor(s.Store)
+}
+
 func (s *emittingClassStore) DeleteIfMatch(id string, revision int64) error {
 	writer, ok := beads.ConditionalWriterFor(s.Store)
 	if !ok {

@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "beacon.go",
         "carrier.go",
+        "context_limit_screen.go",
         "dialog.go",
         "envsecret.go",
         "fake.go",
@@ -44,6 +45,7 @@ go_test(
     srcs = [
         "beacon_test.go",
         "carrier_test.go",
+        "context_limit_screen_test.go",
         "dialog_model_switch_test.go",
         "dialog_test.go",
         "dialog_trust_closed_loop_test.go",
