@@ -2479,6 +2479,30 @@ func TestWorkQueryHasReadyWorkNonEmptyJSONArray(t *testing.T) {
 	}
 }
 
+// bd's no-work line counts as bd's own answer only. A ticket that carries the
+// words must hide neither itself nor the others.
+func TestWorkQueryHasReadyWorkReadsNoWorkLineOutsideTicketsOnly(t *testing.T) {
+	for _, tt := range []struct {
+		name, output string
+		want         bool
+	}{
+		{"title in an array", `[{"id":"ga-1","title":"No ready work found"},{"id":"ga-2"}]`, true},
+		{"description in an object", `{"id":"ga-1","description":"it prints:\n✨ No ready work found\n"}`, true},
+		{"title in rows behind a log line", "warning: slow store\n[{\"id\":\"ga-1\",\"title\":\"No ready work found\"}]", true},
+		{"title in a plain row", "○ ga-1 ● P2 No ready work found is printed twice\n", true},
+		{"bd's line", "\n✨ No ready work found (all issues have blocking dependencies)\n\n", false},
+		{"bd's line in color", "\n\x1b[33m✨\x1b[0m No ready work found\n\n", false},
+		{"bd's line without its sign", "No ready work found", false},
+		{"bd's line behind a log line", "warning: slow store\n✨ No ready work found\n", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := workQueryHasReadyWork(tt.output); got != tt.want {
+				t.Errorf("workQueryHasReadyWork(%q) = %v, want %v", tt.output, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestCmdHookUsesAgentCityAndRigRoot(t *testing.T) {
 	clearGCEnv(t)
 	disableManagedDoltRecoveryForTest(t)

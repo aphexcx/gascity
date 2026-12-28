@@ -113,6 +113,18 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   not left lying. And when the query of the agent's own store runs into its
   time-out, that store gets a second try before another store's ticket is taken.
 
+- **A `bd` that fails inside the work query no longer passes for a store without
+  tickets.** The query went on past the failure and answered "nothing", so a
+  worker could take another store's ticket while its own waited. A query that
+  finds nothing after a failed `bd` now exits 75 and names what it could not
+  read. The agent's own store then gets a second try. If that fails too and there
+  is no other ticket, the session still drains, and a `session.work_query_failed`
+  event says why. The query of a city with a federated store is unchanged.
+
+- **A ticket with the words "No ready work found" in its text no longer hides
+  the other tickets of its store.** gc took them for `bd`'s own line, and the
+  worker drained.
+
 - **A repair of the managed Dolt server no longer ends the healthy server it has
   just started.** gc took a warning of the dolt client for a part of its answer.
   The client writes one for each folder below its working directory that it may

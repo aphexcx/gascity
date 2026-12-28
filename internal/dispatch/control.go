@@ -602,6 +602,8 @@ func isTransientWorkQueryFailure(msg string) bool {
 		"exit status 137",
 		"exit status 143",
 		"timed out after",
+		// The query found nothing and could not read every tier.
+		fmt.Sprintf("exit status %d", config.WorkQueryUnreadExitCode),
 	}
 	for _, needle := range workQueryNeedles {
 		if strings.Contains(msg, needle) {
