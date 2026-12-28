@@ -10,6 +10,7 @@ import (
 	"github.com/gastownhall/gascity/internal/agentutil"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/sling"
 )
@@ -77,11 +78,9 @@ func (s laneSeat) runs(template *config.Agent, episodes map[string]session.Start
 	for _, name := range s.names {
 		ep := episodes[name.name]
 		run := laneStartRun{identity: s.identity, count: ep.ConsecutiveCount, last: ep.LastFailureAt, until: ep.QuarantinedUntil, serves: name.serves}
-		// A good start ends the run. For a lane that is so only when the hold is over,
-		// because the reconciler still holds back the slot's next session. The session
-		// of an assigned seat made the good start itself; one by hand leaves the hold
-		// on record.
-		ended := s.startedAfter(template, run.last) && (s.assigned || !run.held(now))
+		// A good start ends the run once the hold is over. Until then the reconciler
+		// still holds back the next start, also of the session that made the good one.
+		ended := s.startedAfter(template, run.last) && !run.held(now)
 		if run.count >= defaultMaxWakeAttempts && !ended {
 			runs = append(runs, run)
 		}
@@ -98,6 +97,20 @@ func (s laneSeat) runs(template *config.Agent, episodes map[string]session.Start
 		}
 	}
 	return runs
+}
+
+// live reports whether a session of the seat runs now, and whether the runtime could
+// say so.
+func (s laneSeat) live(probe *dispatchRuntimeProbe) (live, known bool) {
+	known = true
+	for _, info := range s.sessions {
+		alive, answered := probe.alive(info)
+		if alive {
+			return true, true
+		}
+		known = known && answered
+	}
+	return false, known
 }
 
 // startedAfter reports whether one of the seat's own sessions started after t. A
@@ -353,18 +366,36 @@ func startRecordsWithin(limit time.Duration, read func() (sling.StartRecords, er
 	}
 }
 
+// slingRuntimeAnswerBound leaves tmux time for one whole refresh of what it knows,
+// which can take three seconds on a loaded machine.
+const slingRuntimeAnswerBound = 4 * time.Second
+
+// slingRuntimeProbe asks the sling's runtime about template's sessions as the
+// reconciler does: a session whose agent process has ended is not alive.
+func slingRuntimeProbe(deps slingDeps, template config.Agent) *dispatchRuntimeProbe {
+	probe := dispatchRuntimeProbeForCity(deps.Cfg, deps.CityPath, func(sessionProviderContext) (runtime.Provider, error) { return deps.SP, nil })
+	probe.bound = slingRuntimeAnswerBound
+	// The names do not depend on what this shell finds on its PATH.
+	probe.processNames = config.AgentProcessNames(deps.Cfg, template, func(name string) (string, error) { return name, nil })
+	return probe
+}
+
 // slingCannotStartLine returns the NOT CLAIMABLE line for a ticket routed to
 // template when none of the sessions that can serve it can start: the lane's, or
 // the one named session assignedTo when the ticket is assigned to it. Failures that
 // leave the ticket a chance, on one slot of several or within what a single ticket
-// can cause, are a warning on stderr. The recorded error text is never printed:
-// provider errors can carry credentials (see startupHealthEpisodesCheck.Run).
+// can cause, are a warning on stderr. The one session a ticket is assigned to needs
+// no start while it runs, and a pool session gets none for a parked ticket. The
+// recorded error text is never printed: provider errors can carry credentials (see
+// startupHealthEpisodesCheck.Run).
 func slingCannotStartLine(template config.Agent, assignedTo string, deps slingDeps, ticket beads.Bead, stderr io.Writer) (string, bool) {
 	if deps.StartRecords == nil || deps.Cfg == nil {
 		return "", false
 	}
 	records, err := startRecordsWithin(slingStartRecordsTimeout, deps.StartRecords)
 	var seats []laneSeat
+	perTicket := template.EffectiveMaxStartFailures()
+	parked := false
 	if err == nil && assignedTo == "" {
 		// Before the lane's seats are chosen: they leave out a named session that
 		// takes no routed work, and an operator's.
@@ -375,6 +406,13 @@ func slingCannotStartLine(template config.Agent, assignedTo string, deps slingDe
 				// The reconciler holds the session back by this same episode.
 				episode := laneEpisodeName{name: startupHealthEpisodeKey(info, info.SessionNameMetadata), serves: true}
 				seats = []laneSeat{{identity: assignedTo, names: []laneEpisodeName{episode}, sessions: []session.Info{info}, assigned: true}}
+				// It tries this session again after each hold, so an old run blocks nothing.
+				perTicket = 0
+				// But a pool session gets no start for a parked ticket, however old the run.
+				// One opened by hand is started again without any ticket, unless an idle
+				// policy or a drain keeps it down.
+				reason, _, _ := workStartDeferral(ticket, time.Now())
+				parked = reason == TraceReasonParked && !isManualSessionInfoForAgent(info, &template)
 			}
 		}
 	}
@@ -392,7 +430,6 @@ func slingCannotStartLine(template config.Agent, assignedTo string, deps slingDe
 		}
 	}
 	now := time.Now()
-	perTicket := template.EffectiveMaxStartFailures()
 	var runs []laneStartRun
 	var blocking *laneStartRun
 	blocked := 0
@@ -407,6 +444,26 @@ func slingCannotStartLine(template config.Agent, assignedTo string, deps slingDe
 				}
 				break
 			}
+		}
+	}
+	if assignedTo != "" && (parked || len(runs) > 0) {
+		live, known := seats[0].live(slingRuntimeProbe(deps, template))
+		if live {
+			return "", false
+		}
+		if !known {
+			fmt.Fprintf(stderr, "gc sling: routed %s but could not read whether %s is running\n", ticket.ID, assignedTo) //nolint:errcheck // best-effort stderr
+			blocking = nil
+		}
+		if parked && blocking == nil {
+			redispatch, inPlace := parkReleaseCommands(template.QualifiedName(), ticket.ID)
+			cause := fmt.Sprintf("%s is parked after failed starts, so %q is not started for it; to re-dispatch: %s; to release it in place: %s",
+				ticket.ID, ticket.Assignee, redispatch, inPlace)
+			if known {
+				return "NOT CLAIMABLE: " + cause, true
+			}
+			fmt.Fprintf(stderr, "warning: %s\n", cause) //nolint:errcheck // best-effort stderr
+			return "", false
 		}
 	}
 	if blocking != nil && blocked == len(seats) && assignedTo != "" {

@@ -594,6 +594,14 @@ func recordWorkStartFailure(result startResult, clk clock.Clock, stderr io.Write
 	return workStartCharged
 }
 
+// parkReleaseCommands returns the two hand acts that release a parked work bead: a
+// new dispatch to template, and the release that leaves its assignee and route.
+func parkReleaseCommands(template, beadID string) (redispatch, inPlace string) {
+	return fmt.Sprintf("gc sling --reassign %s %s", template, beadID),
+		fmt.Sprintf("gc bd update %s --unset-metadata %s --unset-metadata %s --unset-metadata %s --unset-metadata %s",
+			beadID, beadmeta.ParkedAtMetadataKey, beadmeta.ParkReasonMetadataKey, beadmeta.ParkFailuresMetadataKey, beadmeta.ParkMailFailedMetadataKey)
+}
+
 // sendParkMail sends the one park mail. The park is already written: a missing
 // target or a failed send stamps gc.park_mail_failed and logs one loud line.
 func (p *workStartFailurePolicy) sendParkMail(store beads.Store, beadID, template string, failures int, line, stamp string, stderr io.Writer) {
@@ -604,10 +612,9 @@ func (p *workStartFailurePolicy) sendParkMail(store beads.Store, beadID, templat
 		err = fmt.Errorf("[session] park_alert_to unset or no mail provider")
 	default:
 		subject := fmt.Sprintf("PARKED %s after %d start failures", beadID, failures)
-		body := fmt.Sprintf("Work bead %s is PARKED: the pool stopped starting sessions for it.\n\nAgent:    %s\nFailures: %d consecutive failed starts\nLast:     %s\nParked:   %s\n\nThe bead keeps its status, assignee and gc.routed_to; nothing unparks it automatically.\nTo re-dispatch: gc sling --reassign %s %s\nTo release it in place: gc bd update %s --unset-metadata %s --unset-metadata %s --unset-metadata %s --unset-metadata %s\n",
-			beadID, template, failures, line, stamp,
-			template, beadID,
-			beadID, beadmeta.ParkedAtMetadataKey, beadmeta.ParkReasonMetadataKey, beadmeta.ParkFailuresMetadataKey, beadmeta.ParkMailFailedMetadataKey)
+		redispatch, inPlace := parkReleaseCommands(template, beadID)
+		body := fmt.Sprintf("Work bead %s is PARKED: the pool stopped starting sessions for it.\n\nAgent:    %s\nFailures: %d consecutive failed starts\nLast:     %s\nParked:   %s\n\nThe bead keeps its status, assignee and gc.routed_to; nothing unparks it automatically.\nTo re-dispatch: %s\nTo release it in place: %s\n",
+			beadID, template, failures, line, stamp, redispatch, inPlace)
 		_, err = p.mail.Send(workStartMailSender, to, subject, body)
 	}
 	if err == nil {
