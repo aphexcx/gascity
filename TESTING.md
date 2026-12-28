@@ -1245,8 +1245,12 @@ one of these changed during the wait:
 - When the commit generates the schema docs: any Go file, any file that `gc`
   embeds, and the generated files. A full commit with a Go file does, and a light
   one with the supervisor schema.
-- When a full commit has a Go file, also `scripts/gen-client.sh` and what the
-  dashboard is built from: its sources, its `.env` files and its `dist`.
+- When a full commit has a Go file, also `scripts/gen-client.sh`, the dashboard's
+  sources and its `dist`.
+- When a full commit with a Go file builds the dashboard, also the dashboard's
+  `.env` files. With its sources or `internal/api/openapi.json` staged the
+  commit is refused at once. When only the generators change that file, it is
+  refused after them, before the dashboard is built.
 
 A file that Git ignores counts too when one of these steps reads it. Any other
 file can change while a commit waits, also a document that lies beside them or
@@ -1255,8 +1259,9 @@ an edit is taken in as it is without a queue.
 
 A run that waited goes on with the hook that it began with, whatever the checkout
 holds by then. `make check-range` is refused when `HEAD` or any file changed
-during its wait. Its result is the hook's last line, after all that the tool
-says, also when the tool ends before the checks began.
+during its wait, or when something that it needs is gone, such as `bazel`. Its
+result is the hook's last line, after all that the tool says, also when the tool
+ends before the checks began.
 
 A whole run typed by hand (`go test ./...`, `go vet ./...`, a test binary made
 with `go test -c`) goes through the tool too:

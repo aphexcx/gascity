@@ -29,6 +29,16 @@ func startRange(t *testing.T, q heavyQueue, caller []string, env ...string) (f *
 	return f, startSlotRun(t, f.repo, append(append(slices.Clone(f.env), q.env(t)...), env...), command[0], command[1:]...), facts
 }
 
+// dirWithSpace is a temp folder of a kind that a lane's TMPDIR can be too.
+func dirWithSpace(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "run area")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 // requireLastLine wants the run's one receipt, with nothing after it.
 func requireLastLine(t *testing.T, out, want string) {
 	t.Helper()
@@ -126,10 +136,10 @@ func TestHeavySlotRangeReceiptComesLast(t *testing.T) {
 				t.Skipf("whoever started these tests has them ignore %s, and so does all that they start", signal)
 			}
 			q := newHeavyQueue(t)
-			scratch, notes := t.TempDir(), t.TempDir()
+			scratch, notes := dirWithSpace(t), dirWithSpace(t)
 			pidFile, ended := filepath.Join(notes, "pid"), filepath.Join(notes, "ended")
-			_, run, facts := startRange(t, q, nil, "TMPDIR="+scratch, "PLANT_AT="+callVet,
-				"PLANT_DO=trap 'sleep 2 || true; : > "+ended+"; exit 1' TERM INT; echo $$ > "+pidFile+"; while :; do sleep 0.1; done")
+			_, run, facts := startRange(t, q, nil, "TMPDIR="+scratch, "PID_FILE="+pidFile, "ENDED="+ended, "PLANT_AT="+callVet,
+				`PLANT_DO=trap 'sleep 2 || true; : > "$ENDED"; exit 1' TERM INT; echo $$ > "$PID_FILE"; while :; do sleep 0.1; done`)
 			waitForPIDFile(t, pidFile, 30*time.Second)
 			if err := syscall.Kill(-run.cmd.Process.Pid, signal); err != nil {
 				t.Fatal(err)

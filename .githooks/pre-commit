@@ -57,6 +57,11 @@ fi
 # schema docs alone) or all.
 generates=no
 
+# The files that give the dashboard's build its settings, and which of them
+# changed while this commit waited. They count only when it builds the dashboard.
+dashboard_settings=(internal/api/dashboardspa/web/frontend/.env{,.local,.production,.production.local})
+changed_settings=
+
 run_beads_chain() {
   # .githooks owns core.hooksPath, so this call is the only thing keeping
   # beads' own pre-commit alive.
@@ -171,11 +176,11 @@ follow_range() {
   exit "$code"
 }
 
-# What this commit is made of: HEAD, the tree of the index, and the tree that the
+# What this commit is made of: HEAD, the tree of the index, the tree that the
 # index would have with every file that the commit can still take in as the folder
-# has it now. Trees, because two of them name the files that differ. Git writes
-# them from a copy, and the index stays as it is. No content is stored: a file
-# that Git ignores can hold a password.
+# has it now, and a tree of the dashboard's settings alone. Trees, because two of
+# them name the files that differ. Git writes them from a copy, and the index stays
+# as it is. No content is stored: a file that Git ignores can hold a password.
 commit_state() (
   set -e
   scratch=$(mktemp -d "${TMPDIR:-/var/tmp}/gc-precommit-state.XXXXXX")
@@ -188,7 +193,12 @@ commit_state() (
   index=$(git write-tree)
   folder_files | git update-index -z --info-only --replace --add --remove --stdin
   folder=$(git write-tree --missing-ok)
-  echo "$head $index $folder"
+  git read-tree --empty
+  if [ "$generates" = all ]; then
+    printf '%s\0' "${dashboard_settings[@]}" | git update-index -z --info-only --add --remove --stdin
+  fi
+  settings=$(git write-tree --missing-ok)
+  echo "$head $index $folder $settings"
 )
 
 # The files that this commit can still take in from the folder: what a step reads
@@ -210,13 +220,15 @@ folder_files() {
   if [ "$generates" = all ]; then
     programs+=(./cmd/genspec ./cmd/gen-client)
     # The dashboard's build reads all of its sources, with the names of the
-    # styles in its tests, and replaces what is in dist.
+    # styles in its tests, and replaces what is in dist. Its settings are not
+    # here: commit_state looks at them by themselves.
     paths+=(
       internal/api/openapi.json internal/api/dashboardspa/dist "$web"
       ":(exclude)$web/*.md" ":(exclude)$web/frontend/e2e" ":(exclude)$web/eslint.config.mjs"
       ":(exclude)$web/frontend/playwright.config.ts" ":(exclude)$web/frontend/vitest.config.ts"
+      "${dashboard_settings[@]/#/:(exclude)}"
     )
-    printf '%s\0' scripts/gen-client.sh "$web"/frontend/.env{,.local,.production,.production.local}
+    printf '%s\0' scripts/gen-client.sh
   fi
   for kind in --modified --others; do
     git ls-files -z "$kind" --exclude-standard -- "${paths[@]}"
@@ -231,18 +243,29 @@ folder_files() {
 # A lane works on while its commit waits. What it saved, staged or committed in
 # the meantime is not what it asked to commit.
 refuse_changes_since() {
-  local head index folder now now_head now_index now_folder changed
-  read -r head index folder generates <<<"$1"
+  local head index folder settings now now_head now_index now_folder now_settings changed
+  read -r head index folder settings generates <<<"$1"
   now=$(commit_state)
-  read -r now_head now_index now_folder <<<"$now"
+  read -r now_head now_index now_folder now_settings <<<"$now"
+  changed_settings=$(git diff-tree -r --name-only --no-renames "$settings" "$now_settings")
   changed=$(
     set -e
     if [ "$now_head" != "$head" ]; then echo HEAD; fi
     git diff-tree -r --name-only --no-renames "$index" "$now_index"
     git diff-tree -r --name-only --no-renames "$folder" "$now_folder"
+    if [ -n "$changed_web_src$changed_spec" ]; then echo "$changed_settings"; fi
   )
   if [ -n "$changed" ]; then
     echo "pre-commit: refused, and nothing was formatted or staged. While this commit waited for its heavy slot, these changed: $(LC_ALL=C sort -u <<<"$changed" | paste -sd ' ' -). Stage what belongs to it and commit again" >&2
+    exit 1
+  fi
+}
+
+# Whether a commit of Go files changes the API, and so builds the dashboard, shows
+# only when the generators have run. Call it ahead of that build.
+refuse_changed_settings() {
+  if [ -n "$changed_settings" ]; then
+    echo "pre-commit: refused before the dashboard was built, which this commit needs because it changes internal/api/openapi.json. While it waited for its heavy slot, these changed: $(paste -sd ' ' - <<<"$changed_settings"). What was formatted and generated until now is staged. Commit again" >&2
     exit 1
   fi
 }
@@ -524,6 +547,7 @@ run_full() {
   find_spec_change
   if have_npm; then
     if [ -n "$spec_changed" ]; then
+      refuse_changed_settings
       generate_dashboard_client
     fi
     if [ -n "$spec_changed" ] || [ -n "$changed_web_src" ]; then
@@ -580,9 +604,10 @@ report_range() {
   echo "check-range: result=$result head=$head tree=$tree base=$base$failed_step"
 }
 
-# The part of a whole run that is ahead of its slot. It takes the slot, if one is
-# needed, and then does not return.
-start_range() {
+# Whether a whole run can begin. It looks ahead of its slot and again inside it,
+# because what was there when it asked can be gone after the wait. The first look
+# takes the slot, if one is needed, and then does not return.
+open_range() {
   # A branch name moves while other work lands. A sha says what was compared.
   if ! [[ $base =~ ^[0-9a-f]{40}$ ]]; then
     refuse_range "BASE must be the full 40-hex sha of the commit the change is based on, for example: make check-range BASE=\$(git merge-base HEAD origin/main)"
@@ -598,12 +623,15 @@ start_range() {
     refuse_range "the tree is not clean; commit these files or move them away"
   fi
 
-  head=$(git rev-parse HEAD)
-  tree=$(git rev-parse 'HEAD^{tree}')
-  result=failed
+  # What this run vouches for is the commit that it was started on.
+  if [ -z "$asked_on" ]; then
+    head=$(git rev-parse HEAD)
+    tree=$(git rev-parse 'HEAD^{tree}')
+    result=failed
+    trap report_range EXIT
+  fi
   current_step=start
   echo "check-range: base=$base head=$head tree=$tree" >&2
-  trap report_range EXIT
 
   if git diff --quiet "$base" HEAD; then
     echo "check-range: BASE and HEAD have the same files: nothing was checked" >&2
@@ -630,16 +658,13 @@ start_range() {
 
 run_range() {
   drop_caller_settings
-  if [ -z "$asked_on" ]; then
-    start_range
-  else
-    # What this run vouches for is the commit that it was started on.
+  if [ -n "$asked_on" ]; then
     read -r head tree <<<"$asked_on"
     result=failed
     trap report_range EXIT
     refuse_another_commit "while this waited for its heavy slot"
-    find_changes
   fi
+  open_range
 
   # Repairs come first, so a change they make costs no slow check.
   step "beads chain" run_beads_chain
@@ -692,11 +717,12 @@ if [ -n "$asked_on" ]; then
   if { : >&9; } 2>/dev/null; then
     exec 2>&9 9>&- 63>&-
   fi
+  find_changes
   refuse_changes_since "$asked_on"
 else
   # Beads runs first so a bead-validation rejection short-circuits before the
   # wait for a slot and the expensive codegen below.
   run_beads_chain ${1+"$@"}
+  find_changes
 fi
-find_changes
 "run_$mode"

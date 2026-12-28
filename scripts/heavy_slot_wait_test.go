@@ -256,6 +256,7 @@ func TestHeavySlotWaitingCommitRunsEachStepOnce(t *testing.T) {
 		return []string{"PLANT_AT=fmt-staged-go", "PLANT_DO=echo '// formatted' >> " + path}
 	}
 	full := []string{callBeads, callInventories, callFormat, callLintStaged, callCGO, callSpec, callClient, callSchema, callVet}
+	webSettings := []string{hookModeWebSettings, hookModeWebSettings + ".local", hookModeWebSettings + ".production", hookModeWebSettings + ".production.local"}
 	for name, tc := range map[string]struct {
 		file   string
 		before string // Content that stands unstaged when the commit begins.
@@ -277,8 +278,9 @@ func TestHeavySlotWaitingCommitRunsEachStepOnce(t *testing.T) {
 			saved: append([]string{"internal/api/dashboardspa/web/frontend/src/app.ts", hookModeWebSettings}, unrelated...), want: askedContent,
 		},
 		"full": {
+			// It builds no dashboard, so the settings of one do not count.
 			file: "alpha/alpha.go", env: formats("alpha/alpha.go"), steps: full,
-			saved: unrelated, want: askedContent + "// formatted\n",
+			saved: append(webSettings, unrelated...), want: askedContent + "// formatted\n",
 		},
 		"full, unstaged before it began": {
 			file: "alpha/alpha.go", before: askedContent + "// not staged\n", steps: full,
@@ -339,6 +341,33 @@ func TestHeavySlotWaitingCommitRunsEachStepOnce(t *testing.T) {
 	}
 }
 
+// Whether a commit of Go files moves the API, and with it the dashboard, shows
+// when the generators have run. A setting that changed in the wait still refuses
+// it then, before a build takes the setting in.
+func TestHeavySlotWaitingCommitRefusesSettingsOfALateDashboard(t *testing.T) {
+	t.Parallel()
+	q, f := newHeavyQueue(t), newHookModeFixture(t)
+	f.write(t, "alpha/alpha.go", askedContent)
+	f.git(t, "add", "alpha/alpha.go")
+	f.reset(t)
+	q.fill(t)
+	env := append(append(slices.Clone(f.env), q.env(t)...), "PLANT_AT="+callSpec, "PLANT_DO=echo moved > "+hookModeSpec)
+	run := startSlotRun(t, f.repo, env, "git", "commit", "-qm", "change")
+	run.waits(t)
+	f.write(t, hookModeWebSettings, laterContent)
+	q.open(t)
+	code, out := run.result(t)
+	said := regexp.MustCompile(`(?m)^pre-commit: refused.*$`).FindAllString(out, -1)
+	if code == 0 || len(said) != 1 || !strings.Contains(said[0], "these changed: "+hookModeWebSettings+". ") {
+		t.Errorf("exit %d, lines %q, want a red end and one line that names the settings\n%s", code, said, out)
+	}
+	f.requireCalls(t, callBeads, callInventories, callFormat, callLintStaged, callCGO, callSpec, callClient, callSchema, callVet)
+	if now := f.git(t, "rev-parse", "HEAD"); now != f.base {
+		t.Errorf("a commit was made:\n%s", f.git(t, "show", now))
+	}
+	q.requireOne(t, "ex-lane1")
+}
+
 // A light commit that gets no slot leaves the lane's files and index alone.
 func TestHeavySlotRefusedLightCommitChangesNothing(t *testing.T) {
 	t.Parallel()
@@ -378,19 +407,56 @@ func TestHeavySlotRefusedLightCommitChangesNothing(t *testing.T) {
 	}
 }
 
-// The last line of a whole run vouches for the commit it was started on.
+// pathWithoutBazel is the PATH of these tests, with links in place of a folder
+// that has a bazel. The fixture's own is then the only one.
+func pathWithoutBazel(t *testing.T) string {
+	t.Helper()
+	folders := filepath.SplitList(os.Getenv("PATH"))
+	for i, folder := range folders {
+		if _, err := os.Stat(filepath.Join(folder, "bazel")); err != nil {
+			continue
+		}
+		programs, err := os.ReadDir(folder)
+		if err != nil {
+			t.Fatal(err)
+		}
+		folders[i] = t.TempDir()
+		for _, program := range programs {
+			if program.Name() == "bazel" {
+				continue
+			}
+			if err := os.Symlink(filepath.Join(folder, program.Name()), filepath.Join(folders[i], program.Name())); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	return strings.Join(folders, string(os.PathListSeparator))
+}
+
+// The last line of a whole run vouches for the commit it was started on, and for
+// checks that had what they need.
 func TestHeavySlotWaitingRangeRefusesAChange(t *testing.T) {
 	t.Parallel()
-	for name, change := range map[string]func(*testing.T, *hookModeFixture){
-		"another commit": func(t *testing.T, f *hookModeFixture) {
+	path := pathWithoutBazel(t)
+	for name, tc := range map[string]struct {
+		change     func(*testing.T, *hookModeFixture)
+		says, step string
+	}{
+		"another commit": {says: "HEAD moved from ", step: "unchanged tree", change: func(t *testing.T, f *hookModeFixture) {
 			f.write(t, "README.md", laterContent)
 			f.git(t, "add", "README.md")
 			f.git(t, "-c", "core.hooksPath=/dev/null", "commit", "-qm", "another")
-		},
-		"a commit below the base": func(t *testing.T, f *hookModeFixture) {
+		}},
+		"a commit below the base": {says: "HEAD moved from ", step: "unchanged tree", change: func(t *testing.T, f *hookModeFixture) {
 			f.git(t, "update-ref", "HEAD", f.git(t, "commit-tree", "HEAD^{tree}", "-m", "another"))
-		},
-		"a file is saved": func(t *testing.T, f *hookModeFixture) { f.write(t, "alpha/alpha.go", laterContent) },
+		}},
+		"a file is saved": {says: "alpha/alpha.go", step: "files to commit", change: func(t *testing.T, f *hookModeFixture) { f.write(t, "alpha/alpha.go", laterContent) }},
+		// Without it the inventory check leaves the BUILD files out and still passes.
+		"bazel is gone": {says: "bazel is not on PATH", step: "inventories", change: func(t *testing.T, f *hookModeFixture) {
+			if err := os.Remove(filepath.Join(f.bin, "bazel")); err != nil {
+				t.Fatal(err)
+			}
+		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -401,16 +467,16 @@ func TestHeavySlotWaitingRangeRefusesAChange(t *testing.T) {
 			f.reset(t)
 			head, tree := f.git(t, "rev-parse", "HEAD"), f.git(t, "rev-parse", "HEAD^{tree}")
 			q.fill(t)
-			run := startSlotRun(t, f.repo, append(slices.Clone(f.env), q.env(t)...), filepath.Join(f.repo, ".githooks", "pre-commit"), "--range", f.base)
+			env := append(append(slices.Clone(f.env), q.env(t)...), "PATH="+f.bin+string(os.PathListSeparator)+path)
+			run := startSlotRun(t, f.repo, env, filepath.Join(f.repo, ".githooks", "pre-commit"), "--range", f.base)
 			run.waits(t)
-			change(t, f)
+			tc.change(t, f)
 			q.open(t)
 			code, out := run.result(t)
-			receipt := regexp.MustCompile(`(?m)^check-range: result=.*$`).FindAllString(out, -1)
-			want := "check-range: result=failed head=" + head + " tree=" + tree + " base=" + f.base + ` step="`
-			if code == 0 || len(receipt) != 1 || !strings.HasPrefix(receipt[0], want) {
-				t.Errorf("exit %d, receipt %q, want one that begins %q\n%s", code, receipt, want, out)
+			if code == 0 || !strings.Contains(out, tc.says) {
+				t.Errorf("exit %d, want a red end that says %q\n%s", code, tc.says, out)
 			}
+			requireLastLine(t, out, "check-range: result=failed head="+head+" tree="+tree+" base="+f.base+` step="`+tc.step+`"`)
 			f.requireCalls(t)
 			q.requireOne(t, "ex-lane1")
 		})
@@ -753,7 +819,7 @@ func TestHeavySlotWrongGoalDoesNotWait(t *testing.T) {
 	}
 	const one, integration, parallel = "scripts/test-go-test-shard", "scripts/test-integration-shard", "scripts/test-local-parallel"
 	manifest := func(content string) string {
-		path := filepath.Join(t.TempDir(), "tests.manifest")
+		path := filepath.Join(dirWithSpace(t), "tests.manifest")
 		writeTestFile(t, path, content)
 		return "GO_TEST_MANIFEST=" + path
 	}
@@ -792,7 +858,11 @@ func TestHeavySlotWrongGoalDoesNotWait(t *testing.T) {
 			q := newHeavyQueue(t)
 			f := newShardRunnerFixture(t)
 			q.fill(t)
-			run := startSlotRun(t, f.root, append(append(slices.Clone(f.env), q.env(t)...), strings.Fields(tc.env)...), filepath.Join(f.root, tc.command[0]), tc.command[1:]...)
+			env := append(slices.Clone(f.env), q.env(t)...)
+			if tc.env != "" {
+				env = append(env, tc.env)
+			}
+			run := startSlotRun(t, f.root, env, filepath.Join(f.root, tc.command[0]), tc.command[1:]...)
 			if code, out := run.ends(t); code != 1 || !strings.Contains(out, tc.want) || strings.Contains(out, "heavy-slot:") || f.tests(t) != 0 {
 				t.Errorf("exit %d, %d Go runs, want %q at once\n%s", code, f.tests(t), tc.want, out)
 			}
