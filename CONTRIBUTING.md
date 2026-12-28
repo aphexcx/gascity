@@ -54,12 +54,17 @@ Mac-only file.
 change that calls for `make check-inventories` where `bazel` is missing, a
 dashboard or spec change where `npm` is missing, and a Mac-only file off a Mac.
 It formats and regenerates first. If that changes a file, it stops there and
-leaves the edits unstaged for you to read and commit. Its last line gives the
-result:
+leaves the edits unstaged for you to read and commit. The result is the line that
+begins with `check-range: result=`:
 
 ```text
 check-range: result=passed head=<sha> tree=<sha> base=<sha>
 ```
+
+It is the last line of a run that passed. After a run that failed Make adds a line
+of its own (`make: *** ... Error 1`), so a tool looks for the first words and not
+for the last line. A run that is refused before it begins has no such line: `BASE`
+is not the full sha of an ancestor, or the tree is not clean.
 
 The result is about that one commit. A later commit needs a new run. A light
 commit is not a pass for a push either: the push hook runs its own checks.

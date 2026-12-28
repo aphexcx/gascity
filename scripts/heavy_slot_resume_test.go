@@ -160,42 +160,144 @@ func TestHeavySlotRangeReceiptComesLast(t *testing.T) {
 	}
 	// A lane's command limit can end the shell alone. Nobody reads the run then,
 	// and it must not take a slot for nobody. A run below nohup is meant to go on.
-	for _, nohup := range []bool{false, true} {
-		t.Run("its caller is gone, nohup "+strconv.FormatBool(nohup), func(t *testing.T) {
+	// Whoever started the shell collects its exit status, or does so much later.
+	for name, tc := range map[string]struct{ nohup, uncollected bool }{
+		"its caller is gone, nohup false":            {},
+		"its caller is gone, nohup true":             {nohup: true},
+		"its caller is gone, and nobody collects it": {uncollected: true},
+	} {
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			if !nohup && ossignal.Ignored(syscall.SIGHUP) {
+			if !tc.nohup && ossignal.Ignored(syscall.SIGHUP) {
 				t.Skip("whoever started these tests did so below nohup, and so runs all that they start")
 			}
 			q := newHeavyQueue(t)
 			q.fill(t)
 			caller, end := []string{"bash", "-c", `"$@"; exit $?`, "caller"}, "failed"
-			if nohup {
+			if tc.nohup {
 				caller, end = append(caller, "nohup"), "passed"
 			}
-			f, run, facts := startRange(t, q, caller)
+			pidFile := filepath.Join(t.TempDir(), "pid")
+			if tc.uncollected {
+				// This shell becomes a program that never asks for its children.
+				caller = append([]string{"bash", "-c", `"$@" & echo $! > "$PID_FILE"; exec sleep 90`, "parent"}, caller...)
+			}
+			f, run, facts := startRange(t, q, caller, "PID_FILE="+pidFile)
 			run.waits(t)
-			if err := run.cmd.Process.Kill(); err != nil {
+			pid := run.cmd.Process.Pid
+			if tc.uncollected {
+				pid = waitForPIDFile(t, pidFile, 30*time.Second)
+			}
+			if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
 				t.Fatal(err)
 			}
-			<-run.done
+			if !tc.uncollected {
+				<-run.done
+			}
 			// Nobody but this test would end a hook that goes on here.
 			defer func() { _ = syscall.Kill(-run.cmd.Process.Pid, syscall.SIGTERM) }()
 			look := time.NewTicker(50 * time.Millisecond)
 			defer look.Stop()
 			for begin := time.Now(); !strings.Contains(run.said(t), "check-range: result=") && time.Since(begin) < 30*time.Second; <-look.C {
 				// The hook looks for its caller once a second.
-				if nohup && len(q.held(t)) == 2 && time.Since(begin) > 3*time.Second {
+				if tc.nohup && len(q.held(t)) == 2 && time.Since(begin) > 3*time.Second {
 					q.open(t)
 				}
 			}
-			if nohup {
+			if tc.nohup {
 				requireLastLine(t, run.said(t), "check-range: result="+end+facts)
 				q.requireOne(t, "ex-lane1")
 				return
 			}
 			requireLastLine(t, run.said(t), "check-range: result="+end+facts+` step="heavy slot"`)
 			f.requireCalls(t)
+			if err := syscall.Kill(pid, 0); tc.uncollected && err != nil {
+				t.Errorf("the caller was collected: %v", err)
+			}
 		})
+	}
+}
+
+// The number of a process that has ended can be another one's right after. Here
+// the tool ends while the hook sleeps, a signal comes in the same moment, and by
+// what `kill -0` says every number is in use.
+func TestHeavySlotRangeSignalsOnlyItsTool(t *testing.T) {
+	t.Parallel()
+	q := newHeavyQueue(t)
+	q.fill(t)
+	dir := dirWithSpace(t)
+	shell, inUse, signals := filepath.Join(dir, "shell"), filepath.Join(dir, "in-use"), filepath.Join(dir, "signals")
+	writeTestFile(t, inUse, "")
+	writeTestFile(t, shell, `case $0 in */pre-commit)
+  kill() {
+    if [ "$1" = -0 ] && [ -e "$IN_USE" ]; then return 0; fi
+    printf '%s\n' "$*" >> "$SIGNALS"
+    builtin kill "$@"
+  } ;;
+esac
+`)
+	f, run, facts := startRange(t, q, nil, "BASH_ENV="+shell, "IN_USE="+inUse, "SIGNALS="+signals)
+	run.waits(t)
+	hook := run.cmd.Process.Pid
+	// A stopped hook would not hear the end of this test, and one that takes every
+	// number for its tool would not end.
+	t.Cleanup(func() {
+		_ = os.Remove(inUse)
+		_ = syscall.Kill(hook, syscall.SIGCONT)
+	})
+	processes := func() string {
+		out, err := testCommand("ps", "-A", "-ww", "-o", "pid=,ppid=,stat=,command=").Output()
+		if err != nil {
+			t.Fatalf("ps: %v", err)
+		}
+		return string(out)
+	}
+	match := regexp.MustCompile(`(?m)^ *(\d+) +` + strconv.Itoa(hook) + ` .*` + regexp.QuoteMeta(q.tool) + ` run `).FindStringSubmatch(processes())
+	if match == nil {
+		t.Fatalf("the hook has no tool below it\n%s", run.said(t))
+	}
+	tool, err := strconv.Atoi(match[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	look := time.NewTicker(50 * time.Millisecond)
+	defer look.Stop()
+	// shown is the state of a process, and nothing when it is gone.
+	shown := func(pid int) string {
+		if row := regexp.MustCompile(`(?m)^ *` + strconv.Itoa(pid) + ` +\d+ +(\S)`).FindStringSubmatch(processes()); row != nil {
+			return row[1]
+		}
+		return ""
+	}
+	for _, step := range []struct {
+		pid    int
+		signal syscall.Signal
+		until  string // The state that shows that it came.
+	}{{hook, syscall.SIGSTOP, "T"}, {tool, syscall.SIGKILL, "Z"}, {hook, syscall.SIGTERM, ""}, {hook, syscall.SIGCONT, ""}} {
+		if err := syscall.Kill(step.pid, step.signal); err != nil {
+			t.Fatal(err)
+		}
+		for begin := time.Now(); step.until != "" && !strings.Contains(step.until, shown(step.pid)); <-look.C {
+			if time.Since(begin) > 30*time.Second {
+				t.Fatalf("process %d is in state %q after signal %v", step.pid, shown(step.pid), step.signal)
+			}
+		}
+	}
+	for begin := time.Now(); !strings.Contains(run.said(t), "check-range: result="); <-look.C {
+		if time.Since(begin) > 30*time.Second {
+			t.Error("the hook waits for another process that has the number of its tool")
+			break
+		}
+	}
+	_ = os.Remove(inUse) // The hook of a red run ends now too.
+	code, out := run.result(t)
+	if code != 128+int(syscall.SIGKILL) {
+		t.Errorf("exit %d, want the tool's own end", code)
+	}
+	requireLastLine(t, out, "check-range: result=failed"+facts+` step="heavy slot"`)
+	f.requireCalls(t)
+	if sent, err := os.ReadFile(signals); err == nil {
+		t.Errorf("sent to a process after the tool, %s, had ended: kill %s", match[1], sent)
 	}
 }
 
@@ -224,6 +326,67 @@ func TestHeavySlotAsksInTheSameWords(t *testing.T) {
 	words := strings.Split(strings.TrimSpace(string(body)), "\n")
 	if len(words) != 4 || words[0] != words[2] || words[1] != words[3] || words[0] == words[1] {
 		t.Errorf("asked with %q, want the commit's words twice and the whole run's twice", words)
+	}
+	// Other words take every place away that a lane has at the moment of the
+	// change. TESTING.md says what a lane does then.
+	want := `bash -c eval "$GC_PRECOMMIT_TEXT" ` + f.git(t, "rev-parse", "--show-toplevel") + "/.githooks/pre-commit --in-slot"
+	if words[0] != want || words[1] != want+" --range "+f.base {
+		t.Errorf("asked with %q, want %q, and the same with the range", words[:2], want)
+	}
+}
+
+// The hook of before 2026-12-28 asked with other words. A lane whose checkout
+// got the new hook in the meantime gets the place back as TESTING.md says.
+func TestHeavySlotTakesOverThePlaceOfAnOlderHook(t *testing.T) {
+	t.Parallel()
+	q, f := newHeavyQueue(t), newHookModeFixture(t)
+	f.write(t, "alpha/alpha.go", askedContent)
+	f.git(t, "add", "alpha/alpha.go")
+	f.reset(t)
+	q.fill(t)
+	env := append(slices.Clone(f.env), q.env(t)...)
+	asks := func(ticket string, command ...string) *slotRun {
+		run := startSlotRun(t, f.repo, env, q.tool, append([]string{"run", "--ticket", ticket, "--minutes", "60", "--"}, command...)...)
+		run.waits(t)
+		return run
+	}
+	asks("ex-lane1", filepath.Join(f.repo, ".githooks", "pre-commit"), "--in-slot").stop()
+	other := asks("ex-other2", "true")
+
+	again := startSlotRun(t, f.repo, env, "git", "commit", "-qm", "change")
+	again.waits(t)
+	if said := again.said(t); !strings.Contains(said, "it is number 2 in the queue") || !strings.Contains(said, "is kept for another job of this ticket") || !strings.Contains(said, "ask with --same") {
+		t.Errorf("want the end of the line and the tool's own word on the place\n%s", said)
+	}
+	again.stop()
+
+	guide, err := os.ReadFile(filepath.Join(repoRoot(t), "TESTING.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	typed := regexp.MustCompile(`(?m)^heavy-slot\.py (run --same .* --) git commit$`).FindSubmatch(guide)
+	if typed == nil {
+		t.Fatal("TESTING.md does not say how a lane takes over the place that is kept for the command of an older hook")
+	}
+	args := strings.Fields(strings.Replace(string(typed[1]), " ID ", " ex-lane1 ", 1))
+	over := startSlotRun(t, f.repo, env, q.tool, append(args, "git", "commit", "-qm", "change")...)
+	over.waits(t)
+	if said := over.said(t); !strings.Contains(said, "you are the first in line") {
+		t.Errorf("the old place is not taken over\n%s", said)
+	}
+	q.open(t)
+	for _, run := range []*slotRun{over, other} {
+		if code, out := run.result(t); code != 0 {
+			t.Errorf("exit %d\n%s", code, out)
+		}
+	}
+	taken := q.taken(t)
+	slices.Sort(taken)
+	if !slices.Equal(taken, []string{"ex-lane1", "ex-other2"}) {
+		t.Errorf("slots taken by %v, want one for each ticket", taken)
+	}
+	if f.git(t, "rev-parse", "HEAD") == f.base {
+		t.Error("no commit was made")
 	}
 }
 

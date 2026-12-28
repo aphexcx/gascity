@@ -988,6 +988,18 @@ type bdIssueDep struct {
 	Type           string `json:"type"`
 	ID             string `json:"id"`
 	DependencyType string `json:"dependency_type"`
+	// Status is the state of the bead the edge ends at. Only bd show has it.
+	Status string `json:"status"`
+}
+
+// holdsBack reports whether the edge alone proves that its bead is blocked, by
+// bd's own rule: a "blocks" or a "conditional-blocks" edge onto a bead that is
+// neither closed nor pinned. A "waits-for" edge asks for the children of the bead
+// it ends at, which the edge does not carry.
+func (d bdIssueDep) holdsBack() bool {
+	status := strings.ToLower(strings.TrimSpace(d.Status))
+	return (d.DependencyType == "blocks" || d.DependencyType == "conditional-blocks") &&
+		status != "" && status != "closed" && status != bdStatusPinned
 }
 
 // PartialResultError indicates that a list-style read omitted entries because
@@ -1293,7 +1305,11 @@ func isBdOperationUnsupported(err error) bool {
 
 func isBdClaimConflictMessage(msg string) bool {
 	msg = strings.ToLower(msg)
-	return strings.Contains(msg, "already assigned") ||
+	// "status open" names a bead that lost only to another write of the same
+	// moment and can still be claimed.
+	gone := strings.Contains(msg, "not claimable") && !strings.Contains(msg, "not claimable: status open")
+	return gone ||
+		strings.Contains(msg, "already assigned") ||
 		strings.Contains(msg, "already claimed") ||
 		strings.Contains(msg, "claimed by") ||
 		strings.Contains(msg, "claim conflict")
@@ -1538,6 +1554,26 @@ func effectiveStorageFlags(b Bead, storage StorageClass) (ephemeral bool, noHist
 
 // Get retrieves a bead by ID via bd show.
 func (s *BdStore) Get(id string) (Bead, error) {
+	bead, _, err := s.show(id)
+	return bead, err
+}
+
+// GetWithBlockers is Get that keeps what the same bd call says about the bead's
+// blockers: IsBlocked is true when a bead it waits for by a "blocks" or a
+// "conditional-blocks" edge is still open. Nil is no answer. The call names no
+// blocker handed down by a parent, and does not say whether a waits-for edge is
+// satisfied.
+func (s *BdStore) GetWithBlockers(id string) (Bead, error) {
+	bead, deps, err := s.show(id)
+	if err == nil && bead.IsBlocked == nil && slices.ContainsFunc(deps, bdIssueDep.holdsBack) {
+		blocked := true
+		bead.IsBlocked = &blocked
+	}
+	return bead, err
+}
+
+// show reads one bead, and its edges as bd show prints them.
+func (s *BdStore) show(id string) (Bead, []bdIssueDep, error) {
 	// Read via the transient-retry wrapper so a Get that races a managed-Dolt
 	// restart (SIGKILL + port rebind) recovers instead of surfacing a one-shot
 	// "invalid connection"/"i/o timeout" transport error. The runner performs a
@@ -1551,7 +1587,7 @@ func (s *BdStore) Get(id string) (Bead, error) {
 		// SIGTERMs a live runtime on it), so an infrastructure failure whose
 		// text happens to say "not found" must surface as itself.
 		if !isBdBeadNotFound(err) {
-			return Bead{}, fmt.Errorf("getting bead %q: %w", id, err)
+			return Bead{}, nil, fmt.Errorf("getting bead %q: %w", id, err)
 		}
 		// bd show only queries the issues table; ephemeral beads live in the
 		// wisps table and are invisible to it. Fall back to bd query with
@@ -1564,24 +1600,24 @@ func (s *BdStore) Get(id string) (Bead, error) {
 			wisps, queryErr := s.getEphemeralByID(id)
 			for _, b := range wisps {
 				if b.ID == id {
-					return b, nil
+					return b, nil, nil
 				}
 			}
 			// The wisp lookup is half of the "absent" verdict: if it failed,
 			// absence is unproven. Return the real error so callers can tell
 			// a transient read failure from a missing bead.
 			if queryErr != nil && !isBdBeadNotFound(queryErr) {
-				return Bead{}, fmt.Errorf("getting bead %q: %w", id, queryErr)
+				return Bead{}, nil, fmt.Errorf("getting bead %q: %w", id, queryErr)
 			}
 		}
-		return Bead{}, fmt.Errorf("getting bead %q: %w", id, ErrNotFound)
+		return Bead{}, nil, fmt.Errorf("getting bead %q: %w", id, ErrNotFound)
 	}
 	var issues []bdIssue
 	if err := json.Unmarshal(extractJSON(out), &issues); err != nil {
-		return Bead{}, fmt.Errorf("bd show: parsing JSON: %w", err)
+		return Bead{}, nil, fmt.Errorf("bd show: parsing JSON: %w", err)
 	}
 	if len(issues) == 0 {
-		return Bead{}, fmt.Errorf("getting bead %q: %w", id, ErrNotFound)
+		return Bead{}, nil, fmt.Errorf("getting bead %q: %w", id, ErrNotFound)
 	}
 	bead := issues[0].toBead()
 	// Guard against bd's fuzzy/substring ID resolution silently returning a
@@ -1595,9 +1631,9 @@ func (s *BdStore) Get(id string) (Bead, error) {
 		// Return ErrIDCollision so mutation guards can distinguish this from a
 		// plain absent bead. ErrIDCollision wraps ErrNotFound so existing
 		// errors.Is(err, ErrNotFound) callers remain unaffected.
-		return Bead{}, &IDCollisionError{Requested: id, Resolved: bead.ID}
+		return Bead{}, nil, &IDCollisionError{Requested: id, Resolved: bead.ID}
 	}
-	return bead, nil
+	return bead, issues[0].Dependencies, nil
 }
 
 // bdUpdateArgs builds the `bd update` argv for opts, fanning each set field to
@@ -1958,7 +1994,8 @@ func bdSQLStringLiteral(value string) string {
 
 // Claim atomically claims an open bead through bd update --claim.
 //
-// It returns ok=false when bd reports that another actor won the claim race.
+// It returns ok=false when bd reports that another actor won the claim race, or
+// that the bead is closed or in another status nobody can claim from.
 // The caller controls the claim actor through the store's CommandRunner
 // environment, typically BEADS_ACTOR.
 func (s *BdStore) Claim(id string) (Bead, bool, error) {

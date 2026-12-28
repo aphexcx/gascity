@@ -858,7 +858,8 @@ func TestGeneratedHookRepairKeepsHookInstallRecord(t *testing.T) {
 }
 
 // A hook file gc rewrote excuses nothing else: each other difference, beside the
-// rewritten file or in the file itself, resets the sleeping session as before.
+// rewritten file or in the file itself, resets the sleeping session as before: no
+// conversation file lies on this disk that could be taken up again.
 func TestAsleepNamedSessionHookChangeDoesNotMaskOperatorDrift(t *testing.T) {
 	const rel = ".kimi/hooks/gascity-session-start.py"
 	write := func(t *testing.T, file, text string) {

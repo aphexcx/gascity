@@ -94,6 +94,15 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   a custom status that `bd list` hides now counts as open too, as it does on
   every other store.
 
+- **A named session keeps its conversation over an update that changed its
+  configuration.** When a city came back with other skills or another model, a
+  named session that was stopped with it started in a new conversation. It now
+  resumes the one it had, once, under the new configuration. It still gets a new
+  conversation where the old one cannot be taken up again, for example after a
+  change of the provider family or when its file is gone, and the log says which
+  case it was. A named session whose conversation ends right after three starts in
+  a row gets a new one too. It was tried again without end before.
+
 - **`gc-mail-relay` leaves a dead connection to the relay at once.** All
   requests share one HTTP/2 connection. When it went dead without closing,
   every read and every publish ran into its limit on that same connection for
@@ -102,6 +111,19 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   comes within 5, and it opens a new one after any request that ran out of
   time. The log says so: `relay-connection given-up reason=...`, then
   `relay-connection opened`.
+
+- **`gc hook` asks a city's stores side by side.** An
+  agent of the city asked its own store and then every rig's, one after the
+  other, and `gc hook --claim` asked the chosen store a second time. On a city
+  with eight stores and a `bd` that takes a second a call, a claim now takes 23
+  seconds instead of 81. The agent's own store is still asked first and alone, so
+  a worker that comes back to its own ticket starts nothing in the rig stores,
+  and the choice between the stores is the same as before. Right before the claim
+  the one ticket is looked at again: a ticket that was closed, blocked, put on
+  hold or routed elsewhere since its store answered is left alone. When the
+  ticket is lost, only its store is asked once more, so the next ticket there is
+  not left lying. And when the query of the agent's own store runs into its
+  time-out, that store gets a second try before another store's ticket is taken.
 
 - **A repair of the managed Dolt server no longer ends the healthy server it has
   just started.** gc took a warning of the dolt client for a part of its answer.

@@ -23,13 +23,14 @@ a spent window is a dead invocation, not an idle store.
 
 ### The claim's reserve
 
-The work query runs once per federated store and once more to re-validate, so on
-a loaded host an honest turn's discovery alone can outlast the window. The claim
-therefore keeps **40s** of its own, counted from the moment the query answers:
-room for the cross-city fence read, the claim write and the canonical readback at
-10s each, and one command more for the reads before them. The reserve applies
-only while the process that ran the command still exists. An orphaned tool call,
-whose parent is gone, gets the window and nothing more.
+The work query runs in the agent's own store first and then in the other stores,
+up to eight at a time, so on a loaded host an honest turn's discovery alone can
+outlast the window. The claim therefore keeps **40s** of its own, counted from
+the moment the query answers: room for the look at the one ticket, the claim write
+and the canonical readback at 10s each, and one command more for the reads before
+them. The reserve applies only while the process that ran the command still
+exists. An orphaned tool call, whose parent is gone, gets the window and nothing
+more.
 
 A claim that lands late on a session that is still alive is not parked: the next
 `gc hook --claim` of that session is served its own `in_progress` work first.
