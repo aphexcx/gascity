@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -45,9 +47,12 @@ type clientBox struct {
 	pasteOpensHookPhase time.Duration
 	// atLook, when set, runs once when gc changes the window's size.
 	atLook func()
-	panes  int
-	turns  []string
-	look   func(string) error
+	// overlay, when set, is what a redraw shows in the input line in place of
+	// what is in it.
+	overlay *string
+	panes   int
+	turns   []string
+	look    func(string) error
 }
 
 type boxPiece struct{ text, shown string }
@@ -65,12 +70,16 @@ func newClientBox(t *testing.T) *clientBox {
 	}
 	tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
 		b.settle()
-		if b.atLook != nil && slices.Contains(args, "resize-window") {
-			b.atLook()
-			b.atLook = nil
+		if strings.Contains(strings.Join(args, " "), "resize-window") {
+			if b.atLook != nil {
+				b.atLook()
+				b.atLook = nil
+			}
+			return "", nil // the window has its size and its setting again
 		}
-		if slices.Contains(args, "#{window_height} #{window_activity} #{window-size} #{window_panes}") {
-			return fmt.Sprintf("40 %d latest %d", b.drew.Unix(), max(1, b.panes)), nil
+		if format := args[len(args)-1]; strings.Contains(format, "#{window_activity}") {
+			return strings.NewReplacer("#{window_height}", "40", "#{window_activity}", strconv.FormatInt(b.drew.Unix(), 10),
+				"#{window-size}", "latest", "#{window_panes}", strconv.Itoa(max(1, b.panes))).Replace(format), nil
 		}
 		out, err := h.exec(args)
 		if slices.Contains(args, "C-c") {
@@ -95,6 +104,9 @@ func (b *clientBox) settle() {
 		if !time.Now().Before(b.stillUntil.Add(time.Duration(i) * b.pace)) {
 			b.draft += piece.shown
 		}
+	}
+	if b.overlay != nil {
+		b.draft = *b.overlay
 	}
 	if b.draws || !time.Now().Before(b.stillUntil) {
 		b.drew = time.Now()
@@ -152,7 +164,9 @@ func queuedReminder(id string) waiting {
 	return waiting{id, "<system-reminder>\nDeferred reminder\n\n- [mail] for " + id + "\n\nAfter this turn.\nEnd.\n</system-reminder>"}
 }
 
-func oneShot(name string) waiting { return waiting{"", queuedReminder(name).text} }
+func oneShot(name string) waiting { return oneShotText(queuedReminder(name).text) }
+
+func oneShotText(text string) waiting { return waiting{"", text} }
 
 // deliver is one delivery. It reports whether its sender is told that the
 // message arrived.
@@ -330,6 +344,78 @@ func TestNudgeOwnPastesLeaveTheInputLine(t *testing.T) {
 			t.Fatalf("pastes=%d, want the limit to count", b.pastes)
 		}
 	})
+	// Whether a client that draws nothing reads its input, gc cannot tell. The
+	// hold says so and names its end, and the first paste keeps its proof.
+	inBubble("one paste/the client reads its input and never draws", func(t *testing.T, b *clientBox) {
+		first := oneShot("one-shot")
+		b.stillUntil = time.Now().Add(48 * time.Hour)
+		b.attempt(t, first)
+		var said error
+		for start := time.Now(); b.pastes == 1; <-time.After(time.Minute) {
+			if time.Since(start) > 24*time.Hour {
+				t.Fatalf("nothing was pasted in %s, the hold has no end: %v", time.Since(start), said)
+			}
+			if _, d, err := b.deliver(t, behind); b.pastes == 1 {
+				if d.Held == nil || !errors.Is(err, runtime.ErrNudgePasteUnseen) {
+					t.Fatalf("delivery=%+v err=%v; want the empty line held", d, err)
+				}
+				said = err
+			}
+		}
+		named := regexp.MustCompile(`the client draws nothing.* ends at (\S+)`).FindStringSubmatch(said.Error())
+		if named == nil {
+			t.Fatalf("the hold did not say why it lasted and when it ends: %v", said)
+		}
+		end, err := time.Parse(time.RFC3339, named[1])
+		if late := time.Since(end); err != nil || late < 0 || late > 3*time.Minute {
+			t.Errorf("the next paste came %s after the end that the hold named, %s (%v)", late, named[1], err)
+		}
+		b.stillUntil = time.Now()
+		b.wantEachOnce(t, b.drain(t, 10*time.Minute, behind), first, behind)
+	})
+	// What another look saw in the line says nothing about a paste that it did
+	// not show. That one can still be in the terminal while the line is empty.
+	for _, draws := range []bool{false, true} {
+		inBubble(fmt.Sprintf("one paste/other text in the line for one look, then none/draws=%t", draws), func(t *testing.T, b *clientBox) {
+			first := queuedReminder("queued")
+			b.draws, b.stillUntil = draws, time.Now().Add(20*time.Minute)
+			b.attempt(t, first)
+			words := "another program's words"
+			b.overlay = &words
+			if _, d, _ := b.deliver(t, behind); d.Held == nil || d.Held.State != "unowned_draft" {
+				t.Fatalf("the text does not hold the queue: %+v", d)
+			}
+			b.overlay = nil
+			left := b.drain(t, b.tm.cfg.NudgeUnseenPasteAge-time.Minute, first, behind)
+			if b.pastes != 1 {
+				t.Errorf("%d pastes over input that is still pending, want one", b.pastes)
+			}
+			b.stillUntil = time.Now()
+			b.wantEachOnce(t, b.drain(t, 10*time.Minute, left...), first, behind)
+		})
+	}
+	// The line showed gc's paste among other text. While a redraw shows none of
+	// it, the text and the paste are still there.
+	for _, goesOn := range []bool{false, true} {
+		inBubble(fmt.Sprintf("one paste/shown among other text, then hidden by a redraw/the client goes on at the look=%t", goesOn), func(t *testing.T, b *clientBox) {
+			first := queuedReminder("queued")
+			b.stillUntil = time.Now().Add(time.Minute)
+			b.attempt(t, first)
+			<-time.After(time.Minute)
+			b.typeAt(0, "please ")
+			if _, d, _ := b.deliver(t, behind); d.Held == nil || d.Held.State != "unowned_draft" {
+				t.Fatalf("the row does not hold the queue: %+v", d)
+			}
+			b.stillUntil = time.Now().Add(b.tm.cfg.NudgeUnseenPasteAge - time.Minute)
+			if goesOn {
+				b.atLook = func() { b.stillUntil = time.Now() }
+			}
+			left := b.drain(t, 10*time.Minute, first, behind)
+			if len(left) != 2 || b.pastes != 1 || b.enters != 0 || b.draft != "please [Pasted text #1 +7 lines]" {
+				t.Fatalf("left=%d pastes=%d enters=%d line=%q; want the row untouched and the queue held", len(left), b.pastes, b.enters, b.draft)
+			}
+		})
+	}
 	inBubble("one paste/pasted again at the limit", func(t *testing.T, b *clientBox) {
 		first := queuedReminder("queued")
 		b.twoPastes(t, first, first, time.Minute)
@@ -455,6 +541,12 @@ func TestNudgeOwnPastesLeaveTheInputLine(t *testing.T) {
 		{"a row in an idle pane that takes no Enter and quotes the busy words", true, func(b *clientBox) {
 			b.loseEnter, b.transcript = true, idlePromptQuotingBoth
 		}, false},
+		{"a row in a turn whose only sign is above a task", true, func(b *clientBox) {
+			b.loseEnter, b.transcript = true, []string{"✶ Fixing the build… (1h 2m 40s · ↓ 108.6k tokens)", "  ⎿  ☐ Wait for build… (step 2 of 3)"}
+		}, true},
+		{"a row in a turn whose only sign is above a list of tasks", true, func(b *clientBox) {
+			b.loseEnter, b.transcript = true, []string{"✶ Fixing the build… (1h 2m 40s · ↓ 108.6k tokens)", "  ⎿  ☒ Read the log", "     ☐ Wait for build… (step 2 of 3)", "     ☐ Run the tests", "     ☐ Push", "", "                    ◐ medium · /effort"}
+		}, true},
 		{"one paste in a turn", false, func(b *clientBox) { b.runTurn(time.Hour) }, false},
 		{"one paste in a hook phase longer than the wait", false, func(b *clientBox) { b.pasteOpensHookPhase = time.Hour }, false},
 	} {
@@ -575,6 +667,54 @@ func TestNudgeOwnPastesLeaveTheInputLine(t *testing.T) {
 		first, second, third := queuedReminder("queue-A"), oneShot("one-shot"), queuedReminder("queue-C")
 		threePastes(t, b, first, second, third)
 		b.wantEachOnce(t, b.drain(t, 10*time.Minute, first, third, behind), first, second, third, behind)
+	})
+	inBubble("many pastes/none is shown until gc's record of them is full", func(t *testing.T, b *clientBox) {
+		pane := b.tm.exec
+		b.tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+			if len(strings.Join(args, " ")) > 16000 {
+				return "", errors.New("command too long") // tmux takes 16 KiB
+			}
+			return pane.execute(args)
+		}}
+		b.draws, b.stillUntil = true, time.Now().Add(1000*time.Hour)
+		var sent []waiting
+		held := errors.New("not held")
+		for i := 0; ; i++ {
+			next := oneShot(fmt.Sprintf("one-shot-%d", i))
+			if i%2 == 0 {
+				next = queuedReminder(fmt.Sprintf("queued-%d", i))
+			}
+			pastes := b.pastes
+			if i > 0 {
+				b.attempt(t, next) // the hold on the empty line begins
+				<-time.After(b.tm.cfg.NudgeUnseenPasteAge)
+			}
+			_, _, err := b.deliver(t, next)
+			if b.pastes == pastes {
+				held = err
+				break
+			}
+			if sent = append(sent, next); len(sent) == 250 {
+				t.Fatalf("%d pastes that nothing showed, and %d bytes on record of them; want a limit", len(sent), len(b.options[nudgeEarlierPastesOption]))
+			}
+		}
+		if !errors.Is(held, runtime.ErrNudgePasteUnseen) || !strings.Contains(held.Error(), "no room") {
+			t.Fatalf("the hold after %d pastes does not say why: %v", len(sent), held)
+		}
+		record := maps.Clone(b.options)
+		if left := b.drain(t, time.Hour, behind); len(left) != 1 || b.pastes != len(sent) || !maps.Equal(b.options, record) {
+			t.Fatalf("left=%d pastes=%d (were %d) options=%v (were %v); want nothing pasted and nothing dropped", len(left), b.pastes, len(sent), b.options, record)
+		}
+		// Somebody who attaches ends the hold as well.
+		b.attach()
+		b.attached = false
+		if b.attempt(t, behind); b.pastes != len(sent)+1 {
+			t.Fatalf("pastes=%d after a client attached, want one more than %d", b.pastes, len(sent))
+		}
+		b.pieces, b.options, b.pastes = b.pieces[:len(sent)], maps.Clone(record), len(sent)
+
+		b.stillUntil = time.Now()
+		b.wantEachOnce(t, b.drain(t, 10*time.Minute, append(retried(sent...), behind)...), append(sent, behind)...)
 	})
 	inBubble("two pastes/the first again behind them does not run twice", func(t *testing.T, b *clientBox) {
 		first, second := queuedReminder("queue-A"), oneShot("one-shot")
@@ -707,6 +847,19 @@ func TestNudgeOwnPastesLeaveTheInputLine(t *testing.T) {
 			if d, err := tm.nudgeSessionDeliveryWithIdentity(t.Name(), "one", "queue-A", pane.paste("")); err != nil || !d.Landed() {
 				t.Fatalf("delivery=%+v err=%v", d, err)
 			}
+			// The pane had a Claude Code before, whose list was left behind.
+			pane.options[nudgeEarlierPastesOption] = "cut short"
+			pane.options[nudgeDraftIdentityOption] = runtime.NudgePayloadDigest("one") + ":queue-B"
+			for _, id := range []string{"queue-A", "queue-B"} {
+				for _, invalidate := range []bool{true, false} {
+					if err := (&Provider{tm: tm}).ReleaseNudgeReservation(t.Name(), id, invalidate); err != nil {
+						t.Errorf("release of %s, invalidate=%t: %v", id, invalidate, err)
+					}
+				}
+			}
+			if got := pane.options[nudgeDraftIdentityOption]; got != runtime.NudgePayloadDigest("one")+":" {
+				t.Errorf("retry owner after its release = %q, want none", got)
+			}
 		})
 	})
 
@@ -746,6 +899,39 @@ func TestNudgeOwnPastesLeaveTheInputLine(t *testing.T) {
 	})
 
 	// (d) What gc cannot prove to be its own stays, and holds the queue.
+	untouched := func(t *testing.T, b *clientBox, queue ...waiting) {
+		t.Helper()
+		b.stillUntil, b.turnUntil = time.Time{}, time.Now()
+		b.settle()
+		line, enters, pastes := b.draft, b.enters, b.pastes
+		if left := b.drain(t, 16*time.Minute, queue...); len(left) != len(queue) || b.draft != line || b.enters != enters || b.pastes != pastes {
+			t.Fatalf("left=%d draft=%q (was %q) enters=%d (was %d) pastes=%d (was %d); want the line untouched and the queue held", len(left), b.draft, line, b.enters, enters, b.pastes, pastes)
+		}
+	}
+	for _, texts := range [][2]string{
+		{"Run gc hook --claim now.", "Finish the turn, then stop."},
+		{queuedReminder("queue-A").text, "Finish the turn, then stop."},
+		{"Run gc hook --claim now.", queuedReminder("queue-B").text},
+	} {
+		inBubble(fmt.Sprintf("a person's text/a line break between %.12q and %.12q", texts[0], texts[1]), func(t *testing.T, b *clientBox) {
+			b.twoPastes(t, waiting{"queue-A", texts[0]}, waiting{"", texts[1]}, time.Hour)
+			b.typeAt(1, "\n")
+			untouched(t, b, waiting{"queue-A", texts[0]}, behind)
+		})
+	}
+	// A row on record is gc's only as a whole.
+	for gone, pastes := range [][2]waiting{
+		{queuedReminder("queue-A"), oneShotText("Run gc hook --claim now.")},
+		{oneShotText("Run gc hook --claim now."), queuedReminder("queue-B")},
+	} {
+		inBubble(fmt.Sprintf("a person's text/piece %d is taken out of a row on record", gone), func(t *testing.T, b *clientBox) {
+			queue := append(b.twoPastes(t, pastes[0], pastes[1], time.Hour), behind)
+			b.stillUntil = time.Time{}
+			b.attempt(t, behind) // gc sees both
+			b.pieces = slices.Delete(b.pieces, gone, gone+1)
+			untouched(t, b, queue...)
+		})
+	}
 	mine := func(text string) boxPiece { return boxPiece{text, text} }
 	for _, tc := range []struct {
 		name string
@@ -754,6 +940,7 @@ func TestNudgeOwnPastesLeaveTheInputLine(t *testing.T) {
 		{"words in front", func(b *clientBox) { b.typeAt(0, "please ") }},
 		{"words between", func(b *clientBox) { b.typeAt(1, " and ") }},
 		{"one space between", func(b *clientBox) { b.typeAt(1, " ") }},
+		{"a line break between", func(b *clientBox) { b.typeAt(1, "\n") }},
 		{"words behind", func(b *clientBox) { b.typeAt(2, " go on") }},
 		{"a paste of the same size in front", func(b *clientBox) { b.pieces = slices.Insert(b.pieces, 0, mine("[Pasted text #9 +7 lines]")) }},
 		{"a paste of the same size between", func(b *clientBox) { b.pieces = slices.Insert(b.pieces, 1, mine("[Pasted text #9 +7 lines]")) }},

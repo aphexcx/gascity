@@ -108,10 +108,33 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   reminder waited behind them until somebody cleared the box. gc now remembers
   each paste the box has not shown and submits such a row when the turn ends,
   each message once. While the turn runs, such a row costs its queued reminder no
-  delivery attempt. A Claude Code that draws nothing gets no second paste: it
-  has not read the first one yet. After somebody clears the box, the queue goes
-  on at once where gc had seen input in it. Text that gc cannot prove to be its
-  own stays, and holds the queue as before.
+  delivery attempt. A Claude Code that draws nothing gets no second paste for a
+  while: it may not have read the first one yet. After somebody clears the box,
+  the queue goes on at once where gc had seen its paste in it and the program
+  draws the box empty. Text that gc cannot prove to be its own stays, and holds
+  the queue as before.
+
+- **The hold on an empty input box always has an end, and says when.** After a
+  paste that a Claude session never showed, its reminders wait for
+  `session.nudge_unseen_paste_age`. While the program drew nothing they waited
+  without a limit; now they wait twelve times that long at most, one hour by
+  default. `gc nudge status` and the NUDGE HOLD mail say what a hold waits for and
+  when it ends. gc remembers about fifteen pastes that the box has not shown. With
+  no room for another it pastes nothing more, and says so.
+
+- **Fewer ways to take the wrong text for gc's own unsent pastes.** A line break
+  that somebody put between two of them makes the row a person's draft, and a row
+  that gc has seen counts only while all of it stands there.
+
+- **A task shown under the spinner no longer hides a running turn from gc.** A
+  reminder that waited in the box for the end of such a turn used up its five
+  delivery attempts and was given up. `gc session nudge` now hands such a wait to
+  the queue without counting an attempt, as `gc mail` and `gc sling` do.
+
+- **gc's look whether a Claude session still draws leaves the window alone.** The
+  look changes the window's height by one row for a moment. It no longer leaves a
+  size setting on the window, and does nothing once a client is attached or
+  somebody else has changed the height.
 
 - **The city's log names a message that waits for a named session which does not
   start.** A line in a chat room of a configured named session starts that

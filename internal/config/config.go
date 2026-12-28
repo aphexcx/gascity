@@ -1632,8 +1632,9 @@ type SessionConfig struct {
 	// NudgeUnseenPasteAge bounds the hold on an empty composer after the
 	// terminal accepted a Claude paste that was never shown. Once the composer
 	// has stayed empty that long with no client attached, the paste is treated
-	// as lost and delivery resumes. A Claude Code that draws nothing meanwhile
-	// has not read the paste yet and keeps the hold. Defaults to "5m".
+	// as lost and delivery resumes. While Claude Code draws nothing, it may not
+	// have read the paste yet, and the hold lasts twelve times as long.
+	// Defaults to "5m".
 	NudgeUnseenPasteAge string `toml:"nudge_unseen_paste_age,omitempty" jsonschema:"default=5m"`
 	// NudgeReservationAge bounds a retry caller's exclusive ownership of its
 	// paste, measured from the paste time. Defaults to "10m". A dead, expired,

@@ -2735,6 +2735,29 @@ func TestCmdNudgeStatusSurfacesDispatchSkips(t *testing.T) {
 	if !strings.Contains(textOut.String(), "not-running=3") || !strings.Contains(textOut.String(), "observe-error=1") {
 		t.Fatalf("text status missing skip-reason lines, got: %s", textOut.String())
 	}
+	if strings.Contains(textOut.String(), "held ") {
+		t.Fatalf("text status names a hold where there is none: %s", textOut.String())
+	}
+
+	// A hold says in its own words what it waits for and when it ends.
+	now := time.Now()
+	item := newQueuedNudgeWithOptions(result.Agent, "held reminder", "session", now, queuedNudgeOptions{SessionID: result.SessionID, SessionName: result.Session})
+	if err := enqueueQueuedNudge(cityDir, item); err != nil {
+		t.Fatal(err)
+	}
+	unseen := errors.Join(tmux.ErrNudgeDraftDeferred, runtime.ErrNudgeDraftUnmatched, fmt.Errorf("%w: the client draws nothing; the hold ends at 2026-12-28T12:00:00Z", runtime.ErrNudgePasteUnseen))
+	if _, err := recordQueuedNudgeFailureForTarget(nudgeTarget{cityPath: cityDir, sessionName: result.Session, sessionID: result.SessionID}, beads.NudgesStore{}, []string{item.ID}, unseen, now); err != nil {
+		t.Fatal(err)
+	}
+	textOut.Reset()
+	if code := cmdNudgeStatus([]string{"mayor"}, false, &textOut, &textErr); code != 0 {
+		t.Fatalf("cmdNudgeStatus = %d, want 0; stderr=%s", code, textErr.String())
+	}
+	_, held, _ := strings.Cut(textOut.String(), "\nheld     since="+now.UTC().Format(time.RFC3339)+"  ")
+	held, _, _ = strings.Cut(held, "\n")
+	if !strings.HasSuffix(held, "the client draws nothing; the hold ends at 2026-12-28T12:00:00Z") {
+		t.Fatalf("text status does not say why the session's queue is held, and until when: %s", textOut.String())
+	}
 }
 
 func TestTryDeliverQueuedNudgesByPollerDeliversAndAcks(t *testing.T) {
@@ -5657,7 +5680,7 @@ func newDraftHoldNoticeCity(t *testing.T, sessionConfig string) (string, beads.S
 
 const (
 	draftHoldNoticeDraftText = "Queued nudges for worker are waiting on preserved composer input. Inspect the draft and resolve it to resume delivery. Do not press Enter by hand on gc's own stuck paste: gc cannot see that submit and delivers a second copy once the box empties, so clear the box instead and gc delivers the held nudges itself. Run gc nudge status worker --json to see the queue."
-	draftHoldNoticeEmptyText = "Queued nudges for worker are waiting on an empty composer: the box is empty, and gc's last paste was accepted by the terminal but never shown. There is no draft to resolve. The hold ends by itself once the box has stayed empty with no client attached for 7m0s (session.nudge_unseen_paste_age); gc then treats that paste as lost and delivers the queue again. Run gc nudge status worker --json to see the queue."
+	draftHoldNoticeEmptyText = "Queued nudges for worker are waiting on an empty composer: the box is empty, and gc's last paste was accepted by the terminal but never shown. There is no draft to resolve. The hold ends by itself once the box has stayed empty with no client attached for 7m0s (session.nudge_unseen_paste_age), or for 1h24m0s while the program in the session draws nothing, because it may not have read that paste yet; gc then delivers the queue again. When gc has no room left to record another paste, the hold ends once the program shows the earlier ones or a client attaches. Run gc nudge status worker --json to see the queue; the last_error of a waiting nudge says which of these holds it now, and until when."
 )
 
 // The hold notice says what is in the box. A hold on an empty box and a hold
@@ -8339,9 +8362,10 @@ func testPollerRequeuesUnconfirmedSubmit(t *testing.T, flagDown bool, submit run
 // pane is idle): the payload lands whole, the agent is never seen taking it.
 type unconfirmedImmediateVouchingFake struct {
 	*runtime.Fake
-	draft      string
-	submit     runtime.NudgeSubmit
-	deliveryID string
+	draft         string
+	submit        runtime.NudgeSubmit
+	awaitsTurnEnd bool
+	deliveryID    string
 }
 
 func (p *unconfirmedImmediateVouchingFake) NudgeNowDelivered(name string, content []runtime.ContentBlock) (runtime.NudgeDelivery, error) {
@@ -8357,7 +8381,7 @@ func (p *unconfirmedImmediateVouchingFake) NudgeNowDelivered(name string, conten
 	if submit == "" {
 		submit = runtime.NudgeSubmitUnconfirmed
 	}
-	return runtime.NudgeDelivery{Delivered: true, Bytes: len(runtime.FlattenText(content)), Submit: submit}, nil
+	return runtime.NudgeDelivery{Delivered: true, Bytes: len(runtime.FlattenText(content)), Submit: submit, AwaitsTurnEnd: p.awaitsTurnEnd}, nil
 }
 
 func (p *unconfirmedImmediateVouchingFake) NudgeDelivered(_ string, content []runtime.ContentBlock) (runtime.NudgeDelivery, error) {
@@ -8379,6 +8403,41 @@ func (p *unconfirmedImmediateVouchingFake) NudgeDelivered(_ string, content []ru
 // composer.
 func TestDeliverSessionNudgeWaitIdleQueuesUnconfirmedSubmit(t *testing.T) {
 	testLiveNudgeFallbackPreservesPayload(t, false)
+	// The live attempt can say that its paste waits for the turn to end. The
+	// queue then has the attempt on record and counts none, whoever sent it.
+	for _, route := range []string{"mail", "sling", "session"} {
+		t.Run("waits for the end of the turn via "+route, func(t *testing.T) {
+			t.Setenv("GC_BEADS", "file")
+			dir := t.TempDir()
+			fake := &unconfirmedImmediateVouchingFake{Fake: runtime.NewFake(), submit: runtime.NudgeSubmitNotSubmitted, awaitsTurnEnd: true}
+			if err := fake.Start(context.Background(), "sess-worker", runtime.Config{}); err != nil {
+				t.Fatal(err)
+			}
+			fake.WaitForIdleErrors["sess-worker"] = nil
+			target := nudgeTarget{cityPath: dir, agent: config.Agent{Name: "worker"}, resolved: &config.ResolvedProvider{Name: "claude"}, sessionName: "sess-worker"}
+			var stdout, stderr bytes.Buffer
+			switch route {
+			case "mail":
+				if err := sendMailNotifyWithProvider(target, fake); err != nil {
+					t.Fatal(err)
+				}
+			case "sling":
+				deliverSlingNudge(target, fake, nil, dir, &stdout, &stderr)
+			case "session":
+				if code := deliverSessionNudgeWithProvider(target, fake, nudgeDeliveryWaitIdle, &stdout, &stderr); code != 0 {
+					t.Fatalf("code=%d stderr=%q", code, stderr.String())
+				}
+			}
+			pending, _, dead, err := listQueuedNudges(dir, "worker", time.Now())
+			if err != nil || len(pending) != 1 || len(dead) != 0 {
+				t.Fatalf("pending=%+v dead=%+v err=%v; want the nudge queued", pending, dead, err)
+			}
+			if got := pending[0]; got.ID != fake.deliveryID || got.Attempts != 0 || got.FirstAttemptAt.IsZero() || got.LastAttemptAt.IsZero() || !strings.Contains(got.LastError, runtime.ErrNudgeAwaitsTurnEnd.Error()) {
+				t.Fatalf("id=%s (pasted as %s) attempts=%d first=%s last=%s error=%q; want the live attempt on record, not counted, with its reason",
+					got.ID, fake.deliveryID, got.Attempts, got.FirstAttemptAt, got.LastAttemptAt, got.LastError)
+			}
+		})
+	}
 }
 
 func TestSendMailNotifyQueuesUnconfirmedSubmit(t *testing.T) {

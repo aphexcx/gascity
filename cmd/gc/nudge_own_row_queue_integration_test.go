@@ -38,16 +38,17 @@ func TestOwnPastesRowQueueTmux(t *testing.T) {
 	for _, row := range []struct {
 		name, first string
 		inline      bool // the terminal shows every paste as its text
-		shown       string
+		shown, mode string
 	}{
-		{"long", long, false, "[Pasted text #1 +3 lines][Pasted text #2 +"},
-		{"mixed", short, false, short + "[Pasted text #2 +"},
-		{"short", short, true, short + "<system-reminder>"},
+		{"long", long, false, "[Pasted text #1 +3 lines][Pasted text #2 +", "turn 2"},
+		{"mixed", short, false, short + "[Pasted text #2 +", "turn 2"},
+		{"short", short, true, short + "<system-reminder>", "turn 2"},
+		{"long, a task under the spinner", long, false, "[Pasted text #1 +3 lines][Pasted text #2 +", "tasks 2"},
 	} {
 		t.Run("in a turn/"+row.name, func(t *testing.T) {
 			c := newOwnRowCity(t, row.inline)
 			synctest.Test(t, func(t *testing.T) {
-				reminder := c.pasteRow(t, row.first, "turn 2", row.shown)
+				reminder := c.pasteRow(t, row.first, row.mode, row.shown)
 				behind := c.enqueue(t, "the reminder behind them")
 				marks := c.marks(t)
 				for poll := 1; poll <= 9; poll++ { // the first is the one that pasted

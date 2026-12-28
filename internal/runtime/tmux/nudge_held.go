@@ -16,79 +16,140 @@ import (
 const (
 	nudgeDraftShapeOption = "@gc-nudge-draft-shape"
 	nudgeHeldOption       = "@gc-nudge-held"
+	// nudgeDraftShownOption holds the digest of a paste's shape once the input
+	// line has shown that paste (noteShownPaste). The shape has the paste's time
+	// in it, so the value says nothing about any other paste.
+	nudgeDraftShownOption = "@gc-nudge-draft-shown"
 )
 
 // holdForUnseenNudgePaste holds delivery to an empty composer while the mark of
 // a full paste that Claude never showed still stands: until that paste renders,
 // an empty composer cannot tell a late paste from a lost one. The hold is
-// bounded. Once the composer has been read empty for NudgeUnseenPasteAge with
-// no client attached, the paste counts as lost and the caller delivers: the
-// receipt then comes with a nil error. The mark stands until the next paste is
-// staged over it (keepUnshownPaste), because the paste can still show.
+// bounded, and its error says what it waits for and when it ends. Once the
+// composer has been read empty for NudgeUnseenPasteAge with no client attached,
+// the caller delivers: the receipt then comes with a nil error. The mark stands
+// until the next paste is staged over it (keepUnshownPaste), because the paste
+// can still show.
 //
-// A client that stands still (clientStandsStill) keeps the hold for as long as
-// it does: it has not read the paste yet.
+// A client that draws nothing (lookAtClient) may not have read the paste yet. It
+// keeps the hold for runtime.NudgeQuietClientFactor times that age and no
+// longer: gc cannot tell it from one that reads its input and has nothing to draw.
 //
-// A delivery that has met input in the composer since the paste ends the wait
-// at once: a client reads its input in order, so it had read the paste by then,
-// and a composer that is empty again was cleared.
+// A composer that has shown the paste (noteShownPaste) and is empty again was
+// cleared, and the wait ends at once. Empty readings alone do not say that, a
+// redraw can hide the input: the client must have drawn again on gc's request,
+// and the caller reads the line once more after it. Other input that a delivery
+// met in the line says nothing about this paste.
+//
+// With no room to keep the paste on record (earlierPastesFull), nothing is pasted
+// over it. That hold ends when the client shows its input or somebody attaches.
 //
 // A nil receipt with a nil error means no such hold applies.
 func (t *Tmux) holdForUnseenNudgePaste(target string, now time.Time) (*runtime.NudgeHeld, error) {
-	payload, err := t.run("show-options", "-p", "-qv", "-t", exactPaneTarget(target), nudgeDraftPayloadOption)
+	mark := func(option, what string) (string, error) {
+		value, err := t.run("show-options", "-p", "-qv", "-t", exactPaneTarget(target), option)
+		if err != nil {
+			return "", fmt.Errorf("%w: checking %s: %w", ErrNudgeDraftDeferred, what, err)
+		}
+		return strings.TrimSpace(value), nil
+	}
+	digest, err := mark(nudgeDraftPayloadOption, "unrendered paste ownership")
+	if err != nil || len(digest) != len(runtime.NudgePayloadDigest("")) {
+		return nil, err
+	}
+	shape, err := mark(nudgeDraftShapeOption, "unrendered paste shape")
 	if err != nil {
-		return nil, fmt.Errorf("%w: checking unrendered paste ownership: %w", ErrNudgeDraftDeferred, err)
+		return nil, err
 	}
-	digest := strings.TrimSpace(payload)
-	if len(digest) != len(runtime.NudgePayloadDigest("")) {
-		return nil, nil
-	}
-	shape, err := t.run("show-options", "-p", "-qv", "-t", exactPaneTarget(target), nudgeDraftShapeOption)
-	if err != nil {
-		return nil, fmt.Errorf("%w: checking unrendered paste shape: %w", ErrNudgeDraftDeferred, err)
-	}
-	shape = strings.TrimSpace(shape)
 	if parts := strings.Split(shape, ":"); len(parts) != 5 || parts[0] != digest || parts[4] != "" {
 		return nil, nil
 	}
-	prior, err := t.run("show-options", "-p", "-qv", "-t", exactPaneTarget(target), nudgeHeldOption)
+	shown, err := mark(nudgeDraftShownOption, "what the composer showed since the paste")
 	if err != nil {
-		return nil, fmt.Errorf("%w: checking what the composer showed since the paste: %w", ErrNudgeDraftDeferred, err)
+		return nil, err
 	}
-	state, input, _ := strings.Cut(strings.TrimSpace(prior), ":")
-	cleared := state == "unowned_draft" || (state == "own_paste" && !strings.HasPrefix(input, runtime.NudgePayloadDigest(shape)+":"))
-	waiting := fmt.Errorf("%w: %w: %w: waiting for earlier paste to render", ErrNudgeDraftDeferred, runtime.ErrNudgeDraftUnmatched, runtime.ErrNudgePasteUnseen)
-	held, reason := &runtime.NudgeHeld{State: "own_paste", Since: now.UTC()}, "composer showed input since the unseen paste and is empty again"
-	if !cleared {
-		// The shape carries this paste's digest and time, so the recorded first
-		// sighting of the empty composer belongs to this paste alone.
-		if held, err = t.nudgeHeldReceipt(target, shape, "own_paste", time.Time{}, now); err != nil {
-			return held, errors.Join(waiting, err)
-		}
-		limit := t.cfg.NudgeUnseenPasteAge
-		if limit <= 0 {
-			limit = DefaultConfig().NudgeUnseenPasteAge
-		}
-		if time.Duration(held.AgeMS)*time.Millisecond < limit {
-			return held, waiting
-		}
-		reason = "paste never shown, composer empty since " + held.Since.Format(time.RFC3339Nano)
+	wasShown := shown == runtime.NudgePayloadDigest(shape)
+	waiting := func(why string) error {
+		return fmt.Errorf("%w: %w: %w: %s", ErrNudgeDraftDeferred, runtime.ErrNudgeDraftUnmatched, runtime.ErrNudgePasteUnseen, why)
+	}
+	// The shape carries this paste's digest and time, so the recorded first
+	// sighting of the empty composer belongs to this paste alone.
+	held, err := t.nudgeHeldReceipt(target, shape, "own_paste", time.Time{}, now)
+	if err != nil {
+		return held, errors.Join(waiting("waiting for earlier paste to render"), err)
+	}
+	limit := t.cfg.NudgeUnseenPasteAge
+	if limit <= 0 {
+		limit = DefaultConfig().NudgeUnseenPasteAge
+	}
+	age := time.Duration(held.AgeMS) * time.Millisecond
+	overdue := age >= limit
+	quietEnd := held.Since.Add(runtime.NudgeQuietClientFactor * limit).Format(time.RFC3339)
+	ends := fmt.Sprintf("the hold ends at %s, or at %s if the client draws nothing until then", held.Since.Add(limit).Format(time.RFC3339), quietEnd)
+	if !overdue && !wasShown {
+		return held, waiting("waiting for earlier paste to render; " + ends)
 	}
 	// Only for the mark that was read, and only while no client is attached.
 	out, err := t.run("if-shell", "-F", "-t", exactPaneTarget(target),
 		fmt.Sprintf("#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},%s},#{==:#{session_attached},0}}}", nudgeDraftPayloadOption, digest, nudgeDraftShapeOption, shape),
 		"", "display-message -p draft-ownership-changed")
 	if err != nil {
-		return held, errors.Join(waiting, fmt.Errorf("checking an overdue paste: %w", err))
+		return held, errors.Join(waiting(ends), fmt.Errorf("checking an unseen paste: %w", err))
 	}
 	if strings.TrimSpace(out) != "" {
-		return held, waiting
+		return held, waiting("the earlier paste changed meanwhile, or a client is attached")
 	}
-	if !cleared && t.clientStandsStill(target) {
-		return held, fmt.Errorf("%w; the client draws nothing and has not read it yet", waiting)
+	full, err := t.earlierPastesFull(target, digest, shape)
+	if err != nil {
+		return held, errors.Join(waiting(ends), err)
 	}
-	log.Printf("nudge: %s; treating it as lost and resuming delivery target=%q", reason, target)
+	if full {
+		return held, waiting("no room is left to keep one more unshown paste on record; the hold ends when the client shows its input, or when somebody attaches to the session")
+	}
+	reason := "paste never shown, composer empty since " + held.Since.Format(time.RFC3339Nano)
+	switch look := t.lookAtClient(target); {
+	case !overdue && look != clientDrew:
+		return held, waiting("the composer showed the earlier paste and reads empty now, but nothing shows that it was cleared; " + ends)
+	case !overdue:
+		reason = "composer showed the paste and is empty after a redraw"
+		time.Sleep(lateSubmitConfirmDelay) // the caller's next look must not meet the middle of that redraw
+	case look == clientStill && age < runtime.NudgeQuietClientFactor*limit:
+		return held, waiting("the client draws nothing and may not have read the earlier paste yet; the hold ends at " + quietEnd)
+	}
+	log.Printf("nudge: %s; resuming delivery target=%q", reason, target)
 	return held, nil
+}
+
+// noteShownPaste records that the input line shows the current paste, in a line
+// that gc does not submit: with a person's text beside it, say. When the line is
+// empty later, the paste has left it (holdForUnseenNudgePaste). Of a paste that
+// is shown as text beside other text, gc has no more than a digest and cannot
+// find it there.
+func (t *Tmux) noteShownPaste(target, draft string) error {
+	shape, err := t.run("show-options", "-p", "-qv", "-t", exactPaneTarget(target), nudgeDraftShapeOption)
+	if err != nil {
+		return fmt.Errorf("reading the shape of a shown paste: %w", err)
+	}
+	shape = strings.TrimSpace(shape)
+	parts := strings.Split(shape, ":")
+	if len(parts) != 5 || parts[4] != "" {
+		return nil // no paste, or one whose rendering is on record
+	}
+	lines, err := strconv.Atoi(parts[2])
+	if err != nil {
+		return fmt.Errorf("reading the line count of a shown paste: %w", err)
+	}
+	_, shown := lateInlineRenderingIs(draft, lines, parts[3])
+	for _, placeholder := range claudePlaceholder.FindAllString(draft, -1) {
+		shown = shown || collapsedPasteHasLines(strings.ReplaceAll(placeholder, "\n", " "), lines)
+	}
+	if !shown {
+		return nil
+	}
+	if _, err := t.run("set-option", "-p", "-t", exactPaneTarget(target), nudgeDraftShownOption, runtime.NudgePayloadDigest(shape)); err != nil {
+		return fmt.Errorf("recording a shown paste: %w", err)
+	}
+	return nil
 }
 
 // lateSubmitConfirmDelay separates the two reads of an input line that must
@@ -244,7 +305,8 @@ func ownedPasteShape(stored, shape, draft string) (time.Time, bool) {
 		if showsCollapsedPaste(draft) {
 			return time.UnixMilli(at), collapsedPasteHasLines(draft, lines)
 		}
-		return time.UnixMilli(at), lateInlineRenderingIs(draft, lines, parts[3])
+		_, shown := lateInlineRenderingIs(draft, lines, parts[3])
+		return time.UnixMilli(at), shown
 	}
 	if showsCollapsedPaste(draft) {
 		return time.UnixMilli(at), runtime.NudgePayloadDigest(draft) == parts[4]
@@ -499,7 +561,7 @@ func (t *Tmux) recoverEarlierNudgePaste(session, target, draft, message, request
 		if current := read(strings.Join(lines, "\n")); !current.observed || current.draft != draft {
 			return false, time.Time{}, fmt.Errorf("%w: %w: late paste rendering changed", ErrNudgeDraftDeferred, runtime.ErrNudgeDraftUnmatched)
 		}
-		observed := observedNudgeShape(strings.Split(shape, ":"), draft, showsCollapsedPaste(draft))
+		observed := observedNudgeShape(strings.Split(shape, ":"), draft, !together && showsCollapsedPaste(draft))
 		if err := t.saveNudgeDraftShape(context.Background(), target, shape, stored, observed, alone); err != nil {
 			return false, time.Time{}, fmt.Errorf("%w: recording late paste rendering: %w", ErrNudgeDraftDeferred, err)
 		}

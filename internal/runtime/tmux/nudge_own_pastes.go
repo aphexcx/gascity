@@ -68,6 +68,30 @@ func formatEarlierPastes(pastes []earlierPaste) string {
 	return strings.Join(entries, ",")
 }
 
+// maxEarlierPastesBytes bounds the list as it is written: some fifteen pastes,
+// about as many as the input box of a window of 24 rows shows at once. The
+// commands that settle the list grow with it, and stay far below what one tmux
+// command can carry.
+const maxEarlierPastesBytes = 1024
+
+// earlierPastesFull reports whether the list has no room for the current paste,
+// of this digest and shape. Another paste over it would cost the proof of one.
+func (t *Tmux) earlierPastesFull(target, digest, shape string) (bool, error) {
+	if t.cfg.DisableOpaquePasteRecovery {
+		return false, nil // no list is kept
+	}
+	earlier, err := t.earlierNudgePastes(context.Background(), target)
+	if err != nil {
+		return false, err
+	}
+	identity, err := t.run("show-options", "-p", "-qv", "-t", exactPaneTarget(target), nudgeDraftIdentityOption)
+	if err != nil {
+		return false, fmt.Errorf("reading the retry owner of an unshown paste: %w", err)
+	}
+	owner := strings.TrimPrefix(strings.TrimSpace(identity), digest+":")
+	return len(formatEarlierPastes(append(earlier, earlierPaste{shape: shape, id: owner}))) > maxEarlierPastesBytes, nil
+}
+
 func parseEarlierPastes(value string) ([]earlierPaste, error) {
 	if value == "" {
 		return nil, nil
@@ -206,8 +230,10 @@ func showsCollapsedPaste(draft string) bool {
 // each once and in the order they were made: every earlier one, then the
 // current one with its payload mark and shape. A placeholder must have its
 // paste's line count and follow the placeholder before it by number, which
-// counts the pastes into the client. Text must read back as its paste's text.
-// It returns when the current paste was made.
+// counts the pastes into the client. Text must read back as its paste's text. A
+// row break between two pastes must be a newline that a text beside it has at
+// that end: the renderer breaks a row at a space, and none stands between two
+// pastes. It returns when the current paste was made.
 //
 // One byte more or a paste too few leaves the line somebody else's.
 func showsOwnPastes(draft, payload, shape string, earlier []earlierPaste) (time.Time, bool) {
@@ -215,43 +241,66 @@ func showsOwnPastes(draft, payload, shape string, earlier []earlierPaste) (time.
 		return time.Time{}, false
 	}
 	var since time.Time
-	owned := func(i int, text string) bool {
+	// owned also returns how many newlines the paste has at the ends of its text.
+	owned := func(i int, text string) (outer int, ok bool) {
 		stored, recorded := payload, shape
 		if i < len(earlier) {
 			stored, recorded = earlier[i].digest(), earlier[i].shape
 		}
 		at, ok := ownedPasteShape(stored, recorded, text)
 		since = at // the current paste is looked at last
-		return ok
+		if parts := strings.Split(recorded, ":"); ok && !showsCollapsedPaste(text) {
+			if lines, err := strconv.Atoi(parts[2]); err == nil {
+				outer, _ = lateInlineRenderingIs(text, lines, parts[3])
+			}
+		}
+		return outer, ok
 	}
-	var match func(rest string, i, number int) bool
-	match = func(rest string, i, number int) bool {
-		rest = strings.TrimPrefix(rest, "\n") // a row break between two pastes is the renderer's
+	// match reads rest as paste i and the ones after it. spare is how many
+	// newlines the paste before it can still have at its end.
+	var match func(rest string, i, number, spare int) bool
+	match = func(rest string, i, number, spare int) bool {
 		if i > len(earlier) {
 			return rest == ""
+		}
+		broken := false
+		if i > 0 {
+			rest, broken = strings.CutPrefix(rest, "\n")
 		}
 		end := len(rest)
 		if at := claudePlaceholder.FindStringSubmatchIndex(rest); at != nil && at[0] == 0 {
 			next, err := strconv.Atoi(rest[at[2]:at[3]])
-			return err == nil && (number == 0 || next == number+1) &&
-				owned(i, strings.ReplaceAll(rest[:at[1]], "\n", " ")) && match(rest[at[1]:], i+1, next)
+			if err != nil || (number != 0 && next != number+1) || (broken && spare == 0) {
+				return false
+			}
+			_, ok := owned(i, strings.ReplaceAll(rest[:at[1]], "\n", " "))
+			return ok && match(rest[at[1]:], i+1, next, 0)
 		} else if at != nil {
 			end = at[0]
 		}
+		// text reports whether rest[:cut] is paste i's text, with the ones after
+		// it behind.
+		text := func(cut int) bool {
+			outer, ok := owned(i, rest[:cut])
+			if broken && spare == 0 {
+				outer-- // the break in front of it is its own
+			}
+			return ok && outer >= 0 && match(rest[cut:], i+1, number, outer)
+		}
 		if i == len(earlier) {
-			return end == len(rest) && owned(i, rest)
+			return end == len(rest) && text(end)
 		}
 		for cut := end; cut > 0; cut-- {
 			if cut < end && (!utf8.RuneStart(rest[cut]) || strings.Count(rest[:cut], "\n") >= shortPasteRows) {
 				continue
 			}
-			if owned(i, rest[:cut]) && match(rest[cut:], i+1, number) {
+			if text(cut) {
 				return true
 			}
 		}
 		return false
 	}
-	ok := match(draft, 0, 0)
+	ok := match(draft, 0, 0, 0)
 	return since, ok
 }
 
@@ -286,45 +335,78 @@ func earlierPasteReceipts(target string, earlier []earlierPaste) []string {
 // clientDrawWait is how long a client gets to draw after its window changed size.
 const clientDrawWait = 3 * time.Second
 
-// clientStandsStill reports whether the program in target's pane draws nothing
-// when its window changes size. Such a client reads no input either: a paste it
-// has not shown is not lost, it waits in the terminal, and another one would
-// only join it there. The window gets its size back, and with each change the
-// setting that sizes it, which tmux turns to manual.
+// clientLook is what lookAtClient learned about the program in a pane.
+type clientLook int
+
+const (
+	// clientUnclear says that tmux could not tell.
+	clientUnclear clientLook = iota
+	// clientDrew says that the program drew when its window changed size.
+	clientDrew
+	// clientStill says that it drew nothing then. A paste it has not shown can
+	// still wait unread in the terminal, where another one would only join it.
+	clientStill
+)
+
+// lookAtClient makes target's window one row lower for a moment and looks whether
+// the program in the pane draws. One tmux command changes the height, changes it
+// back, and restores the setting that sizes the window, which tmux turns to
+// manual at each change: to the window's own value, or to none where that was
+// inherited. tmux passes both changes on, so that the program draws. The command
+// does nothing to a window that a client is attached to, or that has another
+// height by then. A gc that dies leaves nothing half done.
 //
-// When tmux cannot tell, the answer is no, and the caller's time limit counts.
-// So it is in a window of several panes: tmux counts the output of them all.
-func (t *Tmux) clientStandsStill(target string) bool {
+// In a window of several panes nothing is clear: tmux counts the output of them
+// all.
+func (t *Tmux) lookAtClient(target string) clientLook {
 	pane := exactPaneTarget(target)
-	window := func() (height, drew int64, sizing string, ok bool) {
-		out, err := t.run("display-message", "-p", "-t", pane, "#{window_height} #{window_activity} #{window-size} #{window_panes}")
+	window := func() (height, drew int64, ok bool) {
+		out, err := t.run("display-message", "-p", "-t", pane, "#{window_height} #{window_activity} #{window_panes}")
 		fields := strings.Fields(out)
-		if err != nil || len(fields) != 4 || fields[3] != "1" {
-			return 0, 0, "", false
+		if err != nil || len(fields) != 3 || fields[2] != "1" {
+			return 0, 0, false
 		}
 		height, heightErr := strconv.ParseInt(fields[0], 10, 64)
 		drew, drewErr := strconv.ParseInt(fields[1], 10, 64)
-		return height, drew, fields[2], heightErr == nil && drewErr == nil
+		return height, drew, heightErr == nil && drewErr == nil
 	}
-	height, _, sizing, ok := window()
+	height, drew, ok := window()
 	if !ok || height < 2 {
-		return false
+		return clientUnclear
 	}
-	resize := func(rows int64) error {
-		_, err := t.run("resize-window", "-t", pane, "-y", strconv.FormatInt(rows, 10), ";", "set-option", "-w", "-t", pane, "window-size", sizing)
-		return err
+	sizing, err := t.run("show-options", "-w", "-qv", "-t", pane, "window-size")
+	if err != nil {
+		log.Printf("tmux nudge: target=%q: reading how the window is sized: %v", target, err)
+		return clientUnclear
+	}
+	restore := []string{"set-option", "-w", "-u", "-t", pane, "window-size"}
+	if sizing = strings.TrimSpace(sizing); sizing != "" {
+		restore = []string{"set-option", "-w", "-t", pane, "window-size", sizing}
+	}
+	resize := func(rows int64) string {
+		return shellquote.Join([]string{"resize-window", "-t", pane, "-y", strconv.FormatInt(rows, 10)})
+	}
+	// tmux tells the time of the last output to the second. Output from before
+	// the change must not count.
+	if now := time.Now(); drew >= now.Unix() {
+		time.Sleep(time.Unix(now.Unix()+1, 0).Sub(now))
 	}
 	asked := time.Now()
-	shrinkErr := resize(height - 1)
-	time.Sleep(50 * time.Millisecond)
-	if growErr := resize(height); shrinkErr != nil || growErr != nil {
-		return false
+	out, err := t.run("if-shell", "-F", "-t", pane, fmt.Sprintf("#{&&:#{==:#{window_height},%d},#{==:#{session_attached},0}}", height),
+		strings.Join([]string{resize(height - 1), resize(height), shellquote.Join(restore)}, " ; "), "display-message -p window-changed")
+	if err != nil {
+		log.Printf("tmux nudge: target=%q: looking whether the client draws: %v", target, err)
 	}
-	for time.Since(asked) < clientDrawWait {
+	if err != nil || strings.TrimSpace(out) != "" {
+		return clientUnclear
+	}
+	for end := time.Now().Add(clientDrawWait); time.Now().Before(end); {
 		time.Sleep(submitProofPollInterval)
-		if _, drew, _, ok := window(); !ok || drew >= asked.Unix() {
-			return false
+		if _, drew, ok := window(); !ok {
+			return clientUnclear
+		} else if drew >= asked.Unix() {
+			return clientDrew
 		}
 	}
-	return true
+	return clientStill
 }

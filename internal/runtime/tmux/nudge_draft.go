@@ -286,7 +286,7 @@ func (t *Tmux) observeNudgeDraftRendering(ctx context.Context, target, message, 
 		// must never acquire a reusable rendering mark.
 		return nudgeRendering{draft: draft, clipped: clipped, hookPhase: hookPhase}, nil
 	}
-	if err := t.saveNudgeDraftShape(ctx, target, strings.TrimSpace(shape), payload, observedNudgeShape(parts, draft, collapsed && showsCollapsedPaste(draft)), alone); err != nil {
+	if err := t.saveNudgeDraftShape(ctx, target, strings.TrimSpace(shape), payload, observedNudgeShape(parts, draft, !together && collapsed && showsCollapsedPaste(draft)), alone); err != nil {
 		return nudgeRendering{}, err
 	}
 	return nudgeRendering{draft: draft, clipped: clipped, hookPhase: hookPhase}, nil
@@ -295,6 +295,10 @@ func (t *Tmux) observeNudgeDraftRendering(ctx context.Context, target, message, 
 // observedNudgeShape fills a staged shape's rendering slots from the draft the
 // composer showed. Inline recovery compares the normalized slot to the
 // rendering, including its observed row breaks, rather than to the payload.
+//
+// collapsed says that the draft is the placeholder of this paste alone, whose
+// text can still come to show in its place. A row of several pastes is not: both
+// slots hold the whole row then, and no part of it matches them.
 func observedNudgeShape(staged []string, draft string, collapsed bool) string {
 	parts := slices.Clone(staged)
 	if !collapsed {
@@ -315,13 +319,17 @@ const maxLateInlineReadings = 1 << 12
 // their breaks allow: a break is one of the paste's own newlines, at most
 // newlines of them, or one the renderer made inside a line, which stands for
 // a space or for nothing and falls only between two nonempty rows.
-func lateInlineRenderingIs(draft string, newlines int, want string) bool {
+//
+// outer is how many of the paste's newlines the draft leaves out: those stand at
+// the ends of its text.
+func lateInlineRenderingIs(draft string, newlines int, want string) (outer int, ok bool) {
 	rows := strings.Split(draft, "\n")
 	readings := 0
 	var reads func(row, left int, text string) bool
 	reads = func(row, left int, text string) bool {
 		if row == len(rows) {
 			readings++
+			outer = left
 			return runtime.NudgePayloadDigest(text) == want
 		}
 		for _, joint := range [...]string{"\n", " ", ""} {
@@ -343,7 +351,10 @@ func lateInlineRenderingIs(draft string, newlines int, want string) bool {
 		}
 		return false
 	}
-	return reads(1, newlines, rows[0])
+	if !reads(1, newlines, rows[0]) {
+		return 0, false
+	}
+	return outer, true
 }
 
 // saveNudgeDraftShape records the observed rendering of the current paste. alone

@@ -261,9 +261,13 @@ func (p *Provider) ReleaseNudgeReservation(name, id string, invalidate bool) (er
 		return err
 	}
 	parts := strings.SplitN(strings.TrimSpace(value), ":", 2)
-	earlier, err := p.tm.earlierNudgePastes(context.Background(), target)
-	if err != nil {
-		return err
+	var earlier []earlierPaste
+	if p.tm.submitVerifyFamily(target) == "claude" {
+		// Only a Claude pane has the list. A pane that another provider runs in
+		// now can still show the one of the Claude Code before it.
+		if earlier, err = p.tm.earlierNudgePastes(context.Background(), target); err != nil {
+			return err
+		}
 	}
 	listed := slices.Contains(earlierPasteOwners(earlier), id)
 	if len(parts) != 2 || (parts[1] != id && !listed) {
