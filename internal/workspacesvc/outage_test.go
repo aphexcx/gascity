@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"log"
 	"strings"
 	"testing"
 	"time"
@@ -30,17 +29,11 @@ type outageCity struct {
 func newOutageCity(t *testing.T, startErr error) *outageCity {
 	t.Helper()
 	c := &outageCity{t: t, now: time.Date(2026, 1, 2, 3, 0, 0, 0, time.UTC), startErr: startErr}
-	writer, flags := log.Writer(), log.Flags()
-	log.SetOutput(&c.log)
-	log.SetFlags(0)
-	t.Cleanup(func() {
-		log.SetOutput(writer)
-		log.SetFlags(flags)
-	})
 	c.rt = &testRuntime{
 		cityPath: t.TempDir(),
 		cityName: "test-city",
 		cfg:      &config.City{Services: []config.Service{{Name: "chat", Kind: "proxy_process"}}},
+		logTo:    &c.log, // the alarm has to reach the runtime's log, not only the process's
 	}
 	c.mgr = NewManager(c.rt)
 	c.mgr.startProxyProcess = func(context.Context, RuntimeContext, config.Service, Status) (Instance, error) {
@@ -148,6 +141,41 @@ func TestAServiceThatDoesNotRestartRaisesOneAlarmForEachOutage(t *testing.T) {
 		c.inst.status = Status{State: "ready", LocalState: "ready"}
 		c.passes(2 * patrol)
 		c.wantAlarms(outage, "ready again")
+	}
+}
+
+// A service that is ready again between two passes and fails before the next one
+// is out a second time, with an alarm and a beginning of its own.
+func TestARecoveryBetweenTwoPassesEndsTheOutage(t *testing.T) {
+	for name, repair := range map[string]func(*outageCity) error{
+		"restart by hand": func(c *outageCity) error { return c.mgr.Restart("chat") },
+		"reload":          func(c *outageCity) error { return c.mgr.Reload() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newOutageCity(t, errors.New("no"))
+			c.passes(serviceAlarmAfter + patrol)
+			c.wantAlarms(1, "first outage")
+
+			c.startErr = nil
+			if err := repair(c); err != nil {
+				t.Fatal(err)
+			}
+			if got := c.reason(); got != "" {
+				t.Fatalf("reason after the repair = %q, want none", got)
+			}
+			c.inst.status = Status{State: "degraded", LocalState: "degraded", Reason: "process exited"}
+			since := c.now.Add(patrol)
+			c.passes(serviceAlarmAfter)
+			c.wantAlarms(1, "second outage, before the limit")
+			if got := c.reason(); got != "process exited" {
+				t.Errorf("reason before the limit = %q, want it without the first outage's time", got)
+			}
+			c.passes(patrol)
+			c.wantAlarms(2, "second outage, at the limit")
+			if want := (Alarm{ServiceName: "chat", Since: since, Reason: "process exited"}); c.rt.alarms[1] != want {
+				t.Errorf("second alarm = %+v, want %+v", c.rt.alarms[1], want)
+			}
+		})
 	}
 }
 

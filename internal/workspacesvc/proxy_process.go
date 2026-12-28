@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -28,6 +29,7 @@ const (
 	proxyProcessReadyTimeout   = 5 * time.Second
 	proxyProcessRestartBackoff = 1 * time.Second
 	proxyProcessShutdownWait   = 2 * time.Second
+	proxyErrorLogInterval      = time.Minute
 	proxyNotForwardedHeader    = "X-GC-Proxy-Not-Forwarded"
 )
 
@@ -54,6 +56,7 @@ var extraHelperEnv []string
 
 type proxyProcessInstance struct {
 	rt           RuntimeContext
+	log          *log.Logger
 	svc          config.Service
 	publication  Status
 	absStateRoot string
@@ -67,6 +70,8 @@ type proxyProcessInstance struct {
 	nextRestart time.Time
 	closed      bool
 	status      Status
+	// quietUntil is when the next failure to reach the process goes in the log.
+	quietUntil time.Time
 }
 
 func newProxyProcessInstance(ctx context.Context, rt RuntimeContext, svc config.Service, publication Status) (Instance, error) {
@@ -80,6 +85,7 @@ func newProxyProcessInstance(ctx context.Context, rt RuntimeContext, svc config.
 	}
 	inst := &proxyProcessInstance{
 		rt:           rt,
+		log:          newServiceLog(rt),
 		svc:          svc,
 		publication:  publication,
 		absStateRoot: absRoot,
@@ -116,16 +122,23 @@ func (p *proxyProcessInstance) Status() Status {
 	return out
 }
 
+// HandleHTTP forwards the call to the process. Whoever may call the service may
+// not know this host, and a failure can name its paths. So the caller of a
+// service that does not answer hears only that, or one of gc's own words. The
+// failure itself is in the service's status or in the log.
 func (p *proxyProcessInstance) HandleHTTP(w http.ResponseWriter, r *http.Request, subpath string) bool {
 	p.mu.Lock()
-	ready := !p.closed && p.cmd != nil && p.status.LocalState == "ready"
-	reason := p.status.Reason
+	closed := p.closed
+	ready := !closed && p.cmd != nil && p.status.LocalState == "ready"
 	transport := p.transport
 	p.mu.Unlock()
 
 	if !ready {
-		w.Header().Set(proxyNotForwardedHeader, "true")
-		http.Error(w, serviceUnavailableMessage(reason), http.StatusServiceUnavailable)
+		reason := ""
+		if closed {
+			reason = "service_closed"
+		}
+		refuseUnforwarded(w, reason)
 		return true
 	}
 
@@ -145,7 +158,13 @@ func (p *proxyProcessInstance) HandleHTTP(w http.ResponseWriter, r *http.Request
 			if errors.As(err, &op) && op.Op == "dial" {
 				w.Header().Set(proxyNotForwardedHeader, "true")
 			}
-			http.Error(w, fmt.Sprintf("service unavailable: %v", err), http.StatusBadGateway)
+			reason := ""
+			if errors.Is(err, errServiceEnded) {
+				reason = errServiceEnded.Error()
+			} else {
+				p.logProxyError(err)
+			}
+			http.Error(w, serviceUnavailableMessage(reason), http.StatusBadGateway)
 		},
 		Rewrite: func(req *httputil.ProxyRequest) {
 			req.SetURL(target)
@@ -156,6 +175,25 @@ func (p *proxyProcessInstance) HandleHTTP(w http.ResponseWriter, r *http.Request
 	}
 	proxy.ServeHTTP(w, r)
 	return true
+}
+
+// logProxyError puts a failure to reach the process in the log, at most one in
+// each proxyErrorLogInterval: callers can cause as many as they like. A caller
+// that went away is no failure of the service.
+func (p *proxyProcessInstance) logProxyError(err error) {
+	if errors.Is(err, context.Canceled) {
+		return
+	}
+	now := time.Now()
+	p.mu.Lock()
+	quiet := now.Before(p.quietUntil)
+	if !quiet {
+		p.quietUntil = now.Add(proxyErrorLogInterval)
+	}
+	p.mu.Unlock()
+	if !quiet {
+		p.log.Printf("workspacesvc: service %s did not answer a call: %v", p.svc.Name, err)
+	}
 }
 
 func (p *proxyProcessInstance) Tick(ctx context.Context, now time.Time) {
@@ -223,7 +261,7 @@ func (p *proxyProcessInstance) start(ctx context.Context, now time.Time) error {
 	// to init; spawning next to them accumulates duplicates (ga-mukg0s).
 	// Best-effort sweep before every spawn, scoped to this instance's state
 	// root so sibling cities' orphans are untouched; see orphan_reap.go.
-	reapOrphanedServiceProcesses(newOrphanIdentity(p.svc.Name, p.absStateRoot, p.svc.Process.Command))
+	reapOrphanedServiceProcesses(p.log, newOrphanIdentity(p.svc.Name, p.absStateRoot, p.svc.Process.Command))
 
 	// The directory may be gone since the last start: it lies under the temp
 	// root, and more than this process may remove it.

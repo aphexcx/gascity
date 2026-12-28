@@ -111,3 +111,22 @@ func TestServiceDoctorNamesAMissingSocketDirectory(t *testing.T) {
 		t.Errorf("the doctor does not say that the socket directory is missing:\n%s", out)
 	}
 }
+
+// The services' log lines go where the city's own go. In a supervisor that runs
+// in the foreground only those reach supervisor.log.
+func TestServiceLogGoesToTheCitysOutput(t *testing.T) {
+	var out bytes.Buffer
+	cfg := &config.City{Services: []config.Service{{Name: "chat", Kind: "proxy_process", Process: config.ServiceProcessConfig{Command: []string{"/missing/program"}}}}}
+	t.Setenv("TMPDIR", testutil.ShortTempDir(t, "gcsl-"))
+	mgr := workspacesvc.NewManager(&serviceRuntime{cr: &CityRuntime{cityPath: t.TempDir(), cityName: "test-city", cfg: cfg, stderr: &out}})
+	t.Cleanup(func() { _ = mgr.Close() })
+	if err := mgr.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Add(time.Minute)
+	mgr.Tick(t.Context(), now)
+	mgr.Tick(t.Context(), now.Add(time.Hour))
+	if !strings.Contains(out.String(), "ALARM: service chat") {
+		t.Errorf("the city's output = %q, want the alarm in it", out.String())
+	}
+}

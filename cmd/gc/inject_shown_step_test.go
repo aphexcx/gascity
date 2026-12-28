@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,12 +12,15 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/mail"
+	"github.com/gastownhall/gascity/internal/mail/beadmail"
 )
 
 func shownStepRecordPathForTest(cityPath, sessionKey string) string {
@@ -1656,6 +1660,274 @@ func TestInjectShownStepAcknowledgesOnlyShownNudges(t *testing.T) {
 			}
 		})
 	}
+}
+
+// wispRefusingStore refuses, as bd does, to list a type it does not register.
+type wispRefusingStore struct{ beads.Store }
+
+func (s wispRefusingStore) List(query beads.ListQuery) ([]beads.Bead, error) {
+	if query.Type == "wisp" {
+		return nil, errors.New(`bd list: exit status 1: Error: invalid issue type "wisp"`)
+	}
+	return s.Store.List(query)
+}
+
+// TestSessionStartArchivesOnlyAShownHandoff: a start with hook_text absent marks
+// an automatic handoff read and closes it when the model was shown it, and
+// otherwise leaves it unread and open for a later prompt. A long ticket makes
+// room for the mail behind it. Ordinary mail stays unread and open.
+func TestSessionStartArchivesOnlyAShownHandoff(t *testing.T) {
+	longTask := strings.Repeat("One line of a long plain ticket.\n", 500)[:14_000]
+	longPrompt := strings.Repeat("One line of the startup prompt.\n", 500)
+	// 6,000 characters, 11,000 bytes: the provider counts characters.
+	twoByteText := strings.Repeat("Строка\n", 6_000/7)
+	// Each line is 19 UTF-16 units in 10 code points: the provider counts units.
+	// A start with all of the text comes to about 9,500 or 10,700 of them.
+	emojiLine := strings.Repeat("🧭", 9) + "\n"
+	emoji9000 := strings.Repeat(emojiLine, 9_000/19)
+	emoji10200 := strings.Repeat(emojiLine, 10_200/19)
+	for _, tc := range []struct {
+		name      string
+		provider  string
+		task      string
+		prompt    string // startup prompt in the hook's own output; empty when delivered before
+		unlimited bool   // gc knows no display limit for the provider
+		wantShown bool
+		wantWhole bool // the ticket's text is in the output, not only its pointer
+	}{
+		{name: "behind_a_long_task", provider: "claude", task: longTask, wantShown: true},
+		{name: "behind_a_short_task", provider: "claude", task: "Short body.", wantShown: true, wantWhole: true},
+		{name: "behind_a_prompt_and_a_long_task", provider: "claude", task: longTask, prompt: longPrompt[:5_000], wantShown: true},
+		{name: "behind_a_long_prompt", provider: "claude", task: longTask, prompt: longPrompt[:12_000], wantWhole: true},
+		{name: "behind_a_task_of_two_byte_letters", provider: "claude", task: twoByteText, wantShown: true, wantWhole: true},
+		{name: "behind_a_prompt_of_two_byte_letters", provider: "claude", task: "Short body.", prompt: twoByteText, wantShown: true, wantWhole: true},
+		{name: "behind_a_task_of_emoji_under_the_limit", provider: "claude", task: emoji9000, wantShown: true, wantWhole: true},
+		{name: "behind_a_task_of_emoji_over_the_limit", provider: "claude", task: emoji10200, wantShown: true},
+		{name: "behind_a_prompt_of_emoji_over_the_limit", provider: "claude", task: "Short body.", prompt: emoji10200, wantWhole: true},
+		{name: "behind_a_long_task_of_another_provider", provider: "codex", task: longTask, unlimited: true, wantShown: true, wantWhole: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := seedInjectShownCity(t, "", tc.provider)
+			t.Setenv(managedSessionHookEnv, "1")
+			if tc.prompt == "" {
+				t.Setenv(startupPromptDeliveredEnv, "1")
+			} else {
+				writeCatalogFile(t, f.city, "agents/worker/prompt.md", tc.prompt)
+			}
+			refuseWispTypeForTest(t)
+
+			task := mustCreateInProgressStore(t, f.store, beads.Bead{Title: "The held ticket", Description: tc.task, Type: "task", Assignee: "worker"})
+			handoff := f.createAutoHandoff(t)
+			ordinary := f.sendMail(t, "alice", "lunch", "at noon")
+			state := func(id string) string {
+				t.Helper()
+				b, err := f.store.Get(id)
+				if err != nil {
+					t.Fatalf("Get(%s): %v", id, err)
+				}
+				if beadmail.IsRead(b) {
+					return "read and " + b.Status
+				}
+				return "unread and " + b.Status
+			}
+			handoffLine := "- " + handoff.ID + " from worker [HANDOFF: context cycle]: Go on with step 2, the tests."
+			hasHandoff := func(text string) bool { return slices.Contains(strings.Split(text, "\n"), handoffLine) }
+			ordinaryLine := "- " + ordinary.ID + " "
+
+			preview := previewSessionStartForTest(t)
+			if got := state(handoff.ID); got != "unread and open" {
+				t.Errorf("the handoff is %s after a preview", got)
+			}
+			out := sessionStartContextForTest(t)
+			// The line before the hook context carries the time.
+			_, wantContext, _ := strings.Cut(out, "<system-reminder>")
+			if _, got, _ := strings.Cut(preview, "<system-reminder>"); got != wantContext {
+				t.Errorf("the preview differs from the start's output:\n%.300s\nstart:\n%.300s", got, wantContext)
+			}
+			if !hasHandoff(out) || !strings.Contains(out, ordinaryLine) {
+				t.Fatalf("SessionStart output lacks the line %q or the ordinary mail:\n%.600s", handoffLine, out)
+			}
+			if whole := strings.Contains(out, strings.TrimSpace(tc.task)); whole != tc.wantWhole {
+				t.Errorf("the ticket's whole text is in the output = %v, want %v", whole, tc.wantWhole)
+			}
+			visible := out
+			if !tc.unlimited {
+				visible = shownHookCharactersForTest(out)
+			}
+			if tc.wantShown && !strings.Contains(visible, task.ID) {
+				t.Errorf("the model is not told which ticket it holds:\n%.600s", visible)
+			}
+			shown := hasHandoff(visible)
+			if shown != tc.wantShown {
+				t.Errorf("handoff shown = %v, want %v (output %d bytes)", shown, tc.wantShown, len(out))
+			}
+			if got := strings.Contains(visible, ordinaryLine); got != tc.wantShown {
+				t.Errorf("ordinary mail shown = %v, want %v (output %d bytes)", got, tc.wantShown, len(out))
+			}
+			want := "unread and open"
+			if shown {
+				want = "read and closed"
+			}
+			if got := state(handoff.ID); got != want {
+				t.Errorf("the handoff is %s, want %s as shown = %v (output %d bytes)", got, want, shown, len(out))
+			}
+
+			prompt := f.runMailCheck(t, "", "conv-start", f.transcriptPath)
+			if got := hasHandoff(prompt); got == shown {
+				t.Errorf("the first prompt has the handoff = %v although the start showed it = %v:\n%s", got, shown, prompt)
+			}
+			if got := state(handoff.ID); got != "read and closed" {
+				t.Errorf("the handoff is %s after the first prompt", got)
+			}
+			if got := state(ordinary.ID); got != "unread and open" {
+				t.Errorf("the ordinary mail is %s", got)
+			}
+		})
+	}
+}
+
+// TestSessionStartWithAnUnreadableConfig: the provider's name alone then says
+// that the display limit holds.
+func TestSessionStartWithAnUnreadableConfig(t *testing.T) {
+	f := seedInjectShownCity(t, "", "claude")
+	t.Setenv(managedSessionHookEnv, "1")
+	t.Setenv(startupPromptDeliveredEnv, "1")
+	task := mustCreateInProgressStore(t, f.store, beads.Bead{Title: "The held ticket", Description: strings.Repeat("One line.\n", 1_500), Type: "task", Assignee: "worker"})
+	handoff := f.createAutoHandoff(t)
+	writeCatalogFile(t, f.city, "city.toml", "[workspace\n")
+	out := sessionStartContextForTest(t)
+	visible := shownHookCharactersForTest(out)
+	if !strings.Contains(visible, formatWispStepPointer(&task)) || !strings.Contains(visible, "- "+handoff.ID+" ") {
+		t.Errorf("want the ticket's pointer and the handoff in view (output %d bytes):\n%.600s", len(out), out)
+	}
+	if b, err := f.store.Get(handoff.ID); err != nil || b.Status != "closed" {
+		t.Errorf("the shown handoff is %q (%v), want it closed", b.Status, err)
+	}
+}
+
+// TestSessionStartWithHookTextNewCountsBytes: a ticket under the limit in
+// characters but over it in bytes is not cut, and the mail behind it is not taken
+// to be in view.
+func TestSessionStartWithHookTextNewCountsBytes(t *testing.T) {
+	f := seedInjectShownCity(t, "new", "claude")
+	t.Setenv(managedSessionHookEnv, "1")
+	t.Setenv(startupPromptDeliveredEnv, "1")
+	text := strings.TrimSpace(strings.Repeat("Строка\n", 6_000/7))
+	mustCreateInProgressStore(t, f.store, beads.Bead{Title: "The held ticket", Description: text, Type: "task", Assignee: "worker"})
+	handoff := f.createAutoHandoff(t)
+	if out := sessionStartContextForTest(t); !strings.Contains(out, text) || !strings.Contains(out, "- "+handoff.ID+" ") {
+		t.Errorf("want the ticket's whole text and the handoff (output %d bytes):\n%.600s", len(out), out)
+	}
+	if b, err := f.store.Get(handoff.ID); err != nil || b.Status != "open" {
+		t.Errorf("the handoff is %q (%v), want it left open for a prompt", b.Status, err)
+	}
+}
+
+// TestSessionStartCutsALongTaskOnlyForMail: with hook_text absent a long ticket
+// gives up its text for ordinary mail too, and keeps it when there is no mail.
+func TestSessionStartCutsALongTaskOnlyForMail(t *testing.T) {
+	for _, withMail := range []bool{true, false} {
+		t.Run(fmt.Sprintf("mail_%v", withMail), func(t *testing.T) {
+			f := seedInjectShownCity(t, "", "claude")
+			t.Setenv(managedSessionHookEnv, "1")
+			t.Setenv(startupPromptDeliveredEnv, "1")
+			refuseWispTypeForTest(t)
+			longTask := strings.Repeat("One line of a long plain ticket.\n", 500)
+			task := mustCreateInProgressStore(t, f.store, beads.Bead{Title: "The held ticket", Description: longTask, Type: "task", Assignee: "worker"})
+			want := formatWispStepReminder(&task)
+			if withMail {
+				ordinary := f.sendMail(t, "alice", "lunch", "at noon")
+				want = formatWispStepPointer(&task) + formatInjectOutput([]mail.Message{ordinary})
+			}
+			want = strings.TrimRight(want, "\n") // as the hook's JSON has it
+			if out := sessionStartContextForTest(t); !strings.HasSuffix(out, want) || len(out) > len(want)+200 {
+				t.Errorf("SessionStart output of %d bytes, want a beacon and these %d:\n%.600s", len(out), len(want), out)
+			}
+		})
+	}
+}
+
+// createAutoHandoff leaves the worker the mail that gc handoff --auto writes.
+func (f *injectShownFixture) createAutoHandoff(t *testing.T) beads.Bead {
+	t.Helper()
+	handoff, err := f.store.Create(beads.Bead{
+		Title:       "HANDOFF: context cycle",
+		Description: "Go on with step 2, the tests.",
+		Type:        "message",
+		Assignee:    "worker",
+		From:        "worker",
+		Labels:      []string{mail.AutoHandoffLabel, mail.ArchiveAfterInjectLabel},
+	})
+	if err != nil {
+		t.Fatalf("create auto handoff: %v", err)
+	}
+	return handoff
+}
+
+// shownHookCharactersForTest is shownHookTextForTest counted in characters as
+// Claude Code counts them, UTF-16 units.
+func shownHookCharactersForTest(out string) string {
+	units := utf16.Encode([]rune(out))
+	if len(units) <= 10_000 {
+		return out
+	}
+	cut := units[:2_000]
+	for i := len(cut) - 1; i > 1_000; i-- {
+		if cut[i] == '\n' {
+			return string(utf16.Decode(cut[:i]))
+		}
+	}
+	return string(utf16.Decode(cut))
+}
+
+// refuseWispTypeForTest gives gc stores that refuse to list the type wisp.
+func refuseWispTypeForTest(t *testing.T) {
+	t.Helper()
+	open := openScopeStore
+	t.Cleanup(func() { openScopeStore = open })
+	openScopeStore = func(ctx context.Context, opts beads.StoreOpenOptions) (beads.StoreOpenResult, error) {
+		result, err := open(ctx, opts)
+		if err == nil {
+			result.Store = wispRefusingStore{result.Store}
+		}
+		return result, err
+	}
+}
+
+// sessionStartContextForTest runs the managed startup hook and returns the
+// context it hands to the model.
+func sessionStartContextForTest(t *testing.T) string {
+	t.Helper()
+	return hookContextForTest(t, runPrimeHookForTest(t, "conv-start"))
+}
+
+// previewSessionStartForTest is sessionStartContextForTest for a caller that
+// only looks, as gc prime --json does.
+func previewSessionStartForTest(t *testing.T) (preview string) {
+	t.Helper()
+	t.Run("preview", func(t *testing.T) {
+		t.Setenv("GC_HOOK_EVENT_NAME", "SessionStart")
+		withPrimeHookStdin(t)
+		var stdout, stderr bytes.Buffer
+		if code, _ := doPrimeWithHookFormatOpts(nil, &stdout, &stderr, true, hookOutputFormatCodex, false, false); code != 0 {
+			t.Fatalf("doPrimeWithHookFormatOpts = %d, want 0; stderr=%s", code, stderr.String())
+		}
+		preview = hookContextForTest(t, stdout.String())
+	})
+	return preview
+}
+
+func hookContextForTest(t *testing.T, stdout string) string {
+	t.Helper()
+	var hook struct {
+		Output struct {
+			Context string `json:"additionalContext"`
+		} `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &hook); err != nil {
+		t.Fatalf("SessionStart output is not one JSON document: %v", err)
+	}
+	return hook.Output.Context
 }
 
 // TestInjectShownStepAliasHandoffDropsStepRecord: a hook environment without

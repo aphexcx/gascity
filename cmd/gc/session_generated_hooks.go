@@ -3,9 +3,14 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"slices"
 
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/hooks"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
 
@@ -37,37 +42,179 @@ func generatedHookFilesAdded(storedHash, storedJSON string, current runtime.Conf
 	return added && runtime.CoreFingerprint(before) == storedHash
 }
 
+// codexHookGuardAdded recognizes a session whose started configuration differs
+// from current only by the GC_BIN guard in gc's own lines of its Codex hook
+// file. It takes the guard out of the file as it is now, puts the hash of the
+// result in the place of the file's hash, and asks for the fingerprint the
+// session started with. Any other change, in the file or beside it, leaves
+// another fingerprint and stays on the ordinary drift path.
+func codexHookGuardAdded(storedHash, storedJSON string, current runtime.Config) bool {
+	var stored runtime.BreakdownV1
+	if json.Unmarshal([]byte(storedJSON), &stored) != nil || stored.Version != runtime.FingerprintVersion {
+		return false
+	}
+	before := current
+	before.CopyFiles = slices.Clone(current.CopyFiles)
+	guarded := false
+	for i, entry := range before.CopyFiles {
+		if unguarded, ok := unguardedCodexHookHash(entry, current.WorkDir); ok {
+			before.CopyFiles[i].ContentHash = unguarded
+			guarded = true
+		}
+	}
+	return guarded && runtime.CoreFingerprint(before) == storedHash
+}
+
+// unguardedCodexHookHash returns the content hash entry had before gc put the
+// GC_BIN guard into it. It answers only for workDir's Codex hook file, and only
+// while the file still holds what entry was hashed from.
+func unguardedCodexHookHash(entry runtime.CopyEntry, workDir string) (string, bool) {
+	if !entry.Probed || workDir == "" || filepath.Clean(entry.Src) != filepath.Join(workDir, ".codex", "hooks.json") {
+		return "", false
+	}
+	data, err := os.ReadFile(entry.Src)
+	if err != nil {
+		return "", false
+	}
+	if hash, err := runtime.HashHookSettingsJSON(data); err != nil || hash != entry.ContentHash {
+		return "", false
+	}
+	plain, guarded, err := hooks.CodexHooksWithoutGCBinGuard(data)
+	if err != nil || !guarded {
+		return "", false
+	}
+	hash, err := runtime.HashHookSettingsJSON(plain)
+	return hash, err == nil
+}
+
+// generatedHookFilesRewritten recognizes a session whose started configuration
+// differs from current only in the content of generated hook files that were
+// there at its start and now hold just what gc writes for them. It answers for a
+// session that is not running: such a session has none of the old files loaded,
+// and its next start reads the present ones. What a running session loaded
+// cannot be told from the files, so generatedHookFilesAdded stays its only test.
+//
+// An install switched on or off since the start leaves gc's own text as well. That
+// is a change of the configuration, and the fingerprint does not see each of them,
+// so the installs recorded at the start have to be today's too.
+//
+// An error means that hook files are the whole difference and that nobody could
+// tell whether they are gc's own.
+func generatedHookFilesRewritten(storedHash, storedJSON string, current runtime.Config, cityPath string, providers map[string]config.ProviderSpec) (bool, error) {
+	var stored runtime.BreakdownV1
+	if json.Unmarshal([]byte(storedJSON), &stored) != nil || stored.Version != runtime.FingerprintVersion {
+		return false, nil
+	}
+	started := make(map[string]string, len(stored.CopyFiles))
+	for _, entry := range stored.CopyFiles {
+		started[entry.RelDst] = entry.ContentHash
+	}
+	before := current
+	before.CopyFiles = slices.Clone(current.CopyFiles)
+	rewritten := make(map[string]string)
+	for i, entry := range before.CopyFiles {
+		startedHash, ok := started[entry.RelDst]
+		if !ok || startedHash == entry.ContentHash {
+			continue
+		}
+		rel := generatedHookPath(entry, current.WorkDir)
+		if rel == "" {
+			return false, nil
+		}
+		rewritten[rel] = entry.ContentHash
+		before.CopyFiles[i].ContentHash = startedHash
+	}
+	if len(rewritten) == 0 || runtime.CoreFingerprint(before) != storedHash {
+		return false, nil
+	}
+	// No record means that an earlier gc started the session. What was selected
+	// then is unknown, so the other checks decide alone until its next start.
+	if stored.InstallAgentHooks != nil && !slices.Equal(stored.InstallAgentHooks, runtime.HookInstallSelection(current)) {
+		return false, nil
+	}
+	return hookFilesAreGenerated(rewritten, current, cityPath, providers)
+}
+
+// hookFilesAreGenerated reports whether each file, given by its path in the work
+// folder and its content hash, holds what a controller pass writes into an empty
+// work folder. It writes them there with the pass's own staging and install, for
+// no single template says it: overlays are staged over each other, and the install
+// binds some files to the city. A file that also holds something else, such as
+// hooks of a person's own or a line the install does not bring up to date, is not
+// gc's own.
+func hookFilesAreGenerated(files map[string]string, cfg runtime.Config, cityPath string, providers map[string]config.ProviderSpec) (generated bool, err error) {
+	dir, err := os.MkdirTemp("", "gc-hook-files-")
+	if err != nil {
+		return false, fmt.Errorf("creating a folder for gc's own hook files: %w", err)
+	}
+	defer func() {
+		if rmErr := os.RemoveAll(dir); rmErr != nil && err == nil {
+			err = fmt.Errorf("removing the folder of gc's own hook files: %w", rmErr)
+		}
+	}()
+	cfg.WorkDir, cfg.CopyFiles = dir, nil
+	if err := runtime.StageSessionWorkDirWithWarnings(cfg, io.Discard); err != nil {
+		return false, fmt.Errorf("staging gc's own hook files: %w", err)
+	}
+	family := func(name string) string { return config.BuiltinFamily(name, providers) }
+	// Claude's install writes into the city folder and none of these files.
+	install := slices.DeleteFunc(slices.Clone(cfg.InstallAgentHooks), func(name string) bool {
+		return name == "claude" || family(name) == "claude"
+	})
+	if err := hooks.InstallWithResolver(fsys.OSFS{}, cityPath, dir, install, family); err != nil {
+		return false, fmt.Errorf("installing gc's own hook files: %w", err)
+	}
+	for rel, hash := range files {
+		if hash == "" || runtime.HashHookSettingsContent(filepath.Join(dir, rel), rel) != hash {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 // preserveGeneratedHookSourceBaseline keeps the actual startup evidence across
-// successive repairs. Another source may have changed before its first probe.
+// successive repairs. Another source may have changed before its first probe, and
+// today's hook installs may not be those of the start. What the start did not
+// record stays unrecorded.
 func preserveGeneratedHookSourceBaseline(patch map[string]string, storedJSON string) error {
 	var stored, updated runtime.BreakdownV1
 	if err := json.Unmarshal([]byte(storedJSON), &stored); err != nil {
-		return fmt.Errorf("reading startup overlay sources: %w", err)
+		return fmt.Errorf("reading startup evidence: %w", err)
 	}
 	if err := json.Unmarshal([]byte(patch["core_hash_breakdown"]), &updated); err != nil {
 		return fmt.Errorf("reading repaired hash breakdown: %w", err)
 	}
 	updated.OverlaySources = stored.OverlaySources
+	updated.InstallAgentHooks = stored.InstallAgentHooks
 	data, err := json.Marshal(updated)
 	if err != nil {
-		return fmt.Errorf("preserving startup overlay sources: %w", err)
+		return fmt.Errorf("preserving startup evidence: %w", err)
 	}
 	patch["core_hash_breakdown"] = string(data)
 	return nil
 }
 
-func generatedHookMatchesOverlay(entry runtime.CopyEntry, cfg runtime.Config, baseline map[string]string) bool {
-	if !entry.Probed || entry.ContentHash == "" || cfg.WorkDir == "" {
-		return false
+// generatedHookPath returns the path in the work folder of the generated hook
+// file entry was probed from, or "" when entry is no such file.
+func generatedHookPath(entry runtime.CopyEntry, workDir string) string {
+	if workDir == "" {
+		return ""
 	}
-	var rel string
 	for _, provider := range orderedWorkDirHookProviders {
-		for _, candidate := range provider.relPaths {
-			if filepath.Clean(entry.Src) == filepath.Join(cfg.WorkDir, candidate) {
-				rel = candidate
+		for _, rel := range provider.relPaths {
+			if filepath.Clean(entry.Src) == filepath.Join(workDir, rel) {
+				return rel
 			}
 		}
 	}
+	return ""
+}
+
+func generatedHookMatchesOverlay(entry runtime.CopyEntry, cfg runtime.Config, baseline map[string]string) bool {
+	if !entry.Probed || entry.ContentHash == "" {
+		return false
+	}
+	rel := generatedHookPath(entry, cfg.WorkDir)
 	if rel == "" {
 		return false
 	}

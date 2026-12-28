@@ -788,7 +788,13 @@ func resolveInjectShownSessionContext(explicitCityPath, fallbackSessionKey strin
 	if !config.HookTextEnabled(cfg.AgentDefaults.HookText, os.Getenv(config.HookTextEnvVar)) {
 		return injectShownSessionContext{}, false
 	}
+	return resolveClaudeHookSession(cityPath, cfg, fallbackSessionKey)
+}
 
+// resolveClaudeHookSession describes the session this hook runs in, whatever
+// hook_text says. ok is false when its provider is not of the Claude family.
+// cfg may be nil, and the provider is then judged by its name alone.
+func resolveClaudeHookSession(cityPath string, cfg *config.City, fallbackSessionKey string) (injectShownSessionContext, bool) {
 	ctx := injectShownSessionContext{
 		cityPath:   cityPath,
 		cfg:        cfg,
@@ -803,8 +809,12 @@ func resolveInjectShownSessionContext(explicitCityPath, fallbackSessionKey strin
 		beadTemplate = strings.TrimSpace(seat.info.Template)
 	}
 
+	var providers map[string]config.ProviderSpec
+	if cfg != nil {
+		providers = cfg.Providers
+	}
 	ctx.provider = resolveInjectShownProvider(cfg, beadProvider, beadTemplate)
-	if config.BuiltinFamily(ctx.provider, cfg.Providers) != "claude" {
+	if config.BuiltinFamily(ctx.provider, providers) != "claude" {
 		return injectShownSessionContext{}, false
 	}
 	return ctx, true

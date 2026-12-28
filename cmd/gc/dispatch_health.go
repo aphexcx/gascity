@@ -5,11 +5,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
-	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
@@ -50,6 +50,7 @@ type dispatchHealth struct {
 	QueuedCount       int                  `json:"queued_count"`
 	InTurnCount       int                  `json:"in_turn_count"`
 	SkippedScopes     []string             `json:"skipped_scopes,omitempty"`
+	StoresNamed       bool                 `json:"stores_named"` // an item without a store is in the city's own; an older gc named none
 	Items             []dispatchHealthItem `json:"items"`
 }
 
@@ -58,6 +59,7 @@ type dispatchHealth struct {
 type dispatchHealthItem struct {
 	Kind         string `json:"kind"`
 	ID           string `json:"id"`
+	Store        string `json:"store,omitempty"` // "rig NAME" or "graph"; empty for the city's own
 	Target       string `json:"target,omitempty"`
 	State        string `json:"state"`
 	Reason       string `json:"reason"`
@@ -69,6 +71,11 @@ type dispatchHealthItem struct {
 	AgeApprox    bool   `json:"age_approx,omitempty"`
 	BoundSeconds int64  `json:"bound_seconds"`
 	Action       string `json:"action,omitempty"`
+	// ReadAt is set on an overdue ticket whose store this check did not read: it is
+	// what the check of that time found, and the counts leave it out.
+	ReadAt string `json:"read_at,omitempty"`
+
+	unread bool // see dispatchExplanation.Unread
 }
 
 // dispatchScanOptions carries read-only store handles and configuration for
@@ -79,14 +86,16 @@ type dispatchScanOptions struct {
 	Now              time.Time
 	CityStore        beads.Store
 	RigStores        map[string]beads.Store
-	SkippedScopes    []string
+	SkippedScopes    []string // rigs whose store did not open
+	UnopenedScopes   []string // rigs whose store was not opened, being suspended
 	SessionStore     beads.Store
 	MailStore        beads.Store
 	Events           events.Recorder
 	SessionIdleProbe func(sessionpkg.Info) (idle bool, known bool)
+	SessionRunning   func(sessionpkg.Info) (running bool, known bool)
 	MailPasteFunc    dispatchMailPasteFunc
 	MailTurnFunc     dispatchMailTurnFunc
-	VisitWork        func(beads.Store, beads.Bead) // called for each open or in-progress row the scan reads
+	VisitWork        func(beads.Store, beads.Bead) // called for each open or in-progress row of the city's and the rigs' stores
 }
 
 func dispatchHealthPath(cityPath string) string {
@@ -95,7 +104,8 @@ func dispatchHealthPath(cityPath string) string {
 
 // buildDispatchHealth performs a read-only sweep of routed tickets (open and
 // in_progress) and notified unacked mail, classifying tickets through
-// explainDispatch so status and health can never disagree.
+// explainDispatch so status and health can never disagree. An error comes with
+// what was read before it: the skipped scopes and the tickets explained.
 func buildDispatchHealth(opts dispatchScanOptions) (dispatchHealth, []dispatchExplanation, error) {
 	now := opts.Now.UTC()
 	if now.IsZero() {
@@ -114,101 +124,60 @@ func buildDispatchHealth(opts dispatchScanOptions) (dispatchHealth, []dispatchEx
 		BoundSeconds:      int64(claimBound.Seconds()),
 		QueueBoundSeconds: int64(queueBound.Seconds()),
 		SkippedScopes:     normalizeDispatchSkippedScopes(opts.SkippedScopes),
+		StoresNamed:       true,
 		Items:             []dispatchHealthItem{},
 	}
 
-	sessStore := opts.SessionStore
-	if sessStore == nil && opts.CityStore != nil {
-		sessStore = cliSessionStore(opts.CityStore, opts.Cfg, opts.CityPath)
-	}
 	mailStore := opts.MailStore
 	if mailStore == nil && opts.CityStore != nil {
 		mailStore = cliMailStore(opts.CityStore, opts.Cfg, opts.CityPath).Store
 	}
 
-	var sessions []sessionpkg.Info
-	if sessStore != nil {
-		var err error
-		sessions, err = sessionFrontDoor(sessStore).List("", "")
-		if err != nil {
-			return dispatchHealth{}, nil, fmt.Errorf("listing sessions: %w", err)
-		}
+	scan, err := readDispatchScan(opts)
+	health.SkippedScopes = normalizeDispatchSkippedScopes(health.SkippedScopes, scan.skipped)
+	if err != nil {
+		return health, nil, err
 	}
 
-	type routedEntry struct {
-		bead  beads.Bead
-		store beads.Store
-	}
-	workByID := make(map[string]beads.Bead)
-	routedByID := make(map[string]routedEntry)
-
-	workStores := collectDispatchWorkStores(opts.CityStore, opts.RigStores)
-	for _, ws := range workStores {
-		for _, status := range []string{"open", "in_progress"} {
-			items, err := beads.HandlesFor(ws).Live.List(beads.ListQuery{
-				Status:   status,
-				TierMode: beads.FederatedReadTier,
-			})
-			if err != nil {
-				return dispatchHealth{}, nil, fmt.Errorf("listing %s work: %w", status, err)
-			}
-			for _, b := range items {
-				if opts.VisitWork != nil {
-					opts.VisitWork(ws, b)
-				}
-				if _, exists := workByID[b.ID]; !exists {
-					workByID[b.ID] = b
-				}
-				if b.Type == "session" || b.Type == "message" {
-					continue
-				}
-				if strings.TrimSpace(b.Metadata[beadmeta.RoutedToMetadataKey]) == "" {
-					continue
-				}
-				if _, exists := routedByID[b.ID]; !exists {
-					routedByID[b.ID] = routedEntry{bead: b, store: ws}
-				}
-			}
-		}
-	}
-
-	ticketIDs := make([]string, 0, len(routedByID))
-	for id := range routedByID {
-		ticketIDs = append(ticketIDs, id)
-	}
-	sort.Strings(ticketIDs)
-
+	unread := normalizeDispatchSkippedScopes(health.SkippedScopes, opts.UnopenedScopes)
 	var explanations []dispatchExplanation
-	for _, id := range ticketIDs {
-		entry := routedByID[id]
+	for _, ticket := range scan.tickets() {
 		exp := explainDispatch(dispatchExplainInput{
-			Bead:         entry.bead,
-			Now:          now,
-			Cfg:          opts.Cfg,
-			CityPath:     opts.CityPath,
-			SessionStore: sessStore,
-			WorkStore:    entry.store,
-			RigStores:    opts.RigStores,
-			Sessions:     sessions,
-			WorkByID:     workByID,
+			Bead:           ticket.Bead,
+			Now:            now,
+			Cfg:            opts.Cfg,
+			CityPath:       opts.CityPath,
+			SessionStore:   opts.SessionStore,
+			WorkStore:      ticket.leg.store,
+			RigStores:      opts.RigStores,
+			Scanned:        scan.sessions,
+			Work:           scan.work,
+			Unread:         unread,
+			UnreadSessions: health.SkippedScopes,
+			Running:        opts.SessionRunning,
 		})
 		if exp.Reason == dispatchReasonClaimed {
 			continue
 		}
+		if ticket.ambiguous {
+			exp.Line += " [" + ticket.leg.scope + "]"
+		}
 		explanations = append(explanations, exp)
+		var itemStore string
+		if ticket.leg.scope != dispatchCityScope {
+			itemStore = ticket.leg.scope
+		}
 
 		age := time.Duration(exp.AgeSeconds) * time.Second
 		if exp.Queued {
 			itemState := dispatchItemStateQueued
 			if age >= queueBound {
 				itemState = dispatchItemStateOverdue
-				health.OverdueCount++
-			} else {
-				health.QueuedCount++
 			}
 			health.Items = append(health.Items, dispatchHealthItem{
 				Kind:         "ticket",
 				ID:           exp.BeadID,
+				Store:        itemStore,
 				Target:       exp.Target,
 				State:        string(itemState),
 				Reason:       string(exp.Reason),
@@ -220,14 +189,15 @@ func buildDispatchHealth(opts dispatchScanOptions) (dispatchHealth, []dispatchEx
 				AgeApprox:    exp.AgeApprox,
 				BoundSeconds: int64(queueBound.Seconds()),
 				Action:       exp.Action,
+				unread:       exp.Unread,
 			})
 			continue
 		}
 		if age >= claimBound {
-			health.OverdueCount++
 			health.Items = append(health.Items, dispatchHealthItem{
 				Kind:         "ticket",
 				ID:           exp.BeadID,
+				Store:        itemStore,
 				Target:       exp.Target,
 				State:        string(dispatchItemStateOverdue),
 				Reason:       string(exp.Reason),
@@ -239,23 +209,105 @@ func buildDispatchHealth(opts dispatchScanOptions) (dispatchHealth, []dispatchEx
 				AgeApprox:    exp.AgeApprox,
 				BoundSeconds: int64(claimBound.Seconds()),
 				Action:       exp.Action,
+				unread:       exp.Unread,
 			})
 		}
 	}
 
 	if mailStore != nil {
-		if err := appendDispatchMailHealthItems(&health, mailStore, sessions, opts, now, claimBound, queueBound); err != nil {
-			return dispatchHealth{}, nil, err
+		if err := appendDispatchMailHealthItems(&health, mailStore, scan.readers(), opts, now, claimBound, queueBound); err != nil {
+			return health, explanations, err
 		}
 	}
 
-	switch {
-	case health.OverdueCount > 0:
-		health.State = dispatchHealthStateOverdue
-	case len(health.SkippedScopes) > 0:
-		health.State = dispatchHealthStateDegraded
-	}
+	health.count()
 	return health, explanations, nil
+}
+
+// count sums up the items this check has read.
+func (h *dispatchHealth) count() {
+	h.OverdueCount, h.QueuedCount, h.InTurnCount = 0, 0, 0
+	for _, item := range h.Items {
+		switch {
+		case item.ReadAt != "":
+		case item.State == string(dispatchItemStateOverdue):
+			h.OverdueCount++
+		case item.State == string(dispatchItemStateQueued):
+			h.QueuedCount++
+		case item.State == string(dispatchItemStateInTurn):
+			h.InTurnCount++
+		}
+	}
+	switch {
+	case h.OverdueCount > 0:
+		h.State = dispatchHealthStateOverdue
+	case len(h.SkippedScopes) > 0:
+		h.State = dispatchHealthStateDegraded
+	default:
+		h.State = dispatchHealthStateOK
+	}
+}
+
+// keepUnread takes what prev, the check before, knew of the tickets this one could
+// not judge, so that a store that was not read neither clears a ticket nor makes
+// it overdue. An overdue ticket whose own store is among the unread scopes is kept
+// as it was. One that seems to wait its turn only because a session's ticket could
+// not be read stays overdue. A ticket whose holder may live in an unread store is
+// not overdue until that store is read.
+func (h *dispatchHealth) keepUnread(prev dispatchHealth, unread []string) {
+	was := make(map[dispatchOverdueKey]bool)
+	for _, item := range prev.Items {
+		if item.State != string(dispatchItemStateOverdue) {
+			continue
+		}
+		was[dispatchOverdueKeyOf(item)] = true
+		if slices.Contains(unread, item.Store) {
+			if item.ReadAt == "" {
+				item.ReadAt = prev.CheckedAt
+			}
+			h.Items = append(h.Items, item)
+		}
+	}
+	for i := range h.Items {
+		item := &h.Items[i]
+		switch wasOverdue := was[dispatchOverdueKeyOf(*item)]; {
+		case !item.unread:
+		case wasOverdue:
+			item.State = string(dispatchItemStateOverdue)
+		case item.Reason == string(dispatchReasonHolderGone):
+			item.State = string(dispatchItemStateQueued)
+		}
+	}
+	h.count()
+}
+
+// withStoresNamed returns a health file of an older gc, which named no store, with
+// the stores of its tickets: the one curr finds a ticket in, the city's before a
+// rig's, or else an unread one that may hold it.
+func (h dispatchHealth) withStoresNamed(cfg *config.City, curr dispatchHealth, unread []string) dispatchHealth {
+	if h.StoresNamed || slices.ContainsFunc(h.Items, func(item dispatchHealthItem) bool { return item.Store != "" }) {
+		return h
+	}
+	h.Items = slices.Clone(h.Items)
+	for i := range h.Items {
+		item := &h.Items[i]
+		if item.Kind != "ticket" {
+			continue
+		}
+		var stores []string
+		for _, now := range curr.Items {
+			if now.Kind == item.Kind && now.ID == item.ID {
+				stores = append(stores, now.Store)
+			}
+		}
+		if len(stores) == 0 {
+			stores = slices.DeleteFunc(slices.Clone(unread), func(scope string) bool { return !dispatchScopeMayHold(cfg, scope, item.ID) })
+		}
+		if len(stores) > 0 && !slices.Contains(stores, "") {
+			item.Store = stores[0]
+		}
+	}
+	return h
 }
 
 func appendDispatchMailHealthItems(
@@ -308,7 +360,6 @@ func appendDispatchMailHealthItems(
 		if found && dispatchSessionIsLive(sess) && dispatchSessionIsClaude(sess, opts.Cfg) && opts.SessionIdleProbe != nil {
 			if idle, known := opts.SessionIdleProbe(sess); known && !idle {
 				if age >= queueBound {
-					health.OverdueCount++
 					health.Items = append(health.Items, dispatchHealthItem{
 						Kind:         "mail",
 						ID:           m.ID,
@@ -322,7 +373,6 @@ func appendDispatchMailHealthItems(
 						Action:       "inspect busy session",
 					})
 				} else {
-					health.InTurnCount++
 					health.Items = append(health.Items, dispatchHealthItem{
 						Kind:         "mail",
 						ID:           m.ID,
@@ -354,7 +404,6 @@ func appendDispatchMailHealthItems(
 				reason = "idle_unacked"
 				action = "pasted"
 			}
-			health.OverdueCount++
 			health.Items = append(health.Items, dispatchHealthItem{
 				Kind:         "mail",
 				ID:           m.ID,
@@ -380,8 +429,9 @@ func dispatchSessionIsClaude(info sessionpkg.Info, cfg *config.City) bool {
 	return strings.EqualFold(strings.TrimSpace(sessionpkg.ProviderFamilyFromInfo(info, fallback)), "claude")
 }
 
-// residency:allow — the dispatch scan deduplicates the city store and
-// non-suspended rig stores already opened by the caller; it resolves no owner.
+// residency:allow — the lookup of a mail's ticket reads the city store and the
+// rig stores its caller has open, each once, behind the class bindings; the
+// dispatch scan plans its own stores (dispatchWorkStoreCandidates).
 func collectDispatchWorkStores(cityStore beads.Store, rigStores map[string]beads.Store) []beads.Store {
 	var stores []beads.Store
 	seen := make(map[beads.Store]bool)

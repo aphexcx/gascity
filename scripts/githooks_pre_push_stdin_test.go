@@ -50,6 +50,7 @@ func newPrePushFixture(t *testing.T) *prePushFixture {
 		"MAKE_RECORD="+f.makeRuns,
 		"GC_PREPUSH_BASE_REF=",
 		"GC_CITY_PATH="+recordDir,
+		"GC_HEAVY_SLOT=none",
 	)
 	if err := os.WriteFile(filepath.Join(recordDir, "city.toml"), nil, 0o644); err != nil {
 		t.Fatal(err)
@@ -79,6 +80,7 @@ printf '%s\n' "$*" >> "$MAKE_RECORD"
 		}
 		writeExecutable(t, filepath.Join(repo, rel), string(body))
 	}
+	copyHeavySlotFiles(t, repo)
 	// The ownership guard talks to a live bead store; stub it so this test
 	// isolates the hook's stdin composition.
 	writeExecutable(t, filepath.Join(repo, "scripts", "push-ownership-guard.sh"), `#!/usr/bin/env bash

@@ -463,16 +463,18 @@ func (p *Provider) runPreStart(ctx context.Context, cfg runtime.Config) error {
 	diagnostics := &lanectx.PreStartDiagnostics{}
 	for i, cmd := range cfg.PreStart {
 		if err := p.runSetupCommand(ctx, cmd, cfg.Env, diagnostics); err != nil {
-			if !errors.Is(err, execgrace.ErrIdle) && !errors.Is(err, execgrace.ErrCeiling) {
+			if errors.Is(err, execgrace.ErrIdle) || errors.Is(err, execgrace.ErrCeiling) {
+				err = runtime.PreStartFailed(err)
+			} else {
 				err = runtime.PreStartCommandError(ctx, err)
 			}
 			return errors.Join(fmt.Errorf("pre_start[%d]: %w", i, err), diagnostics.Flush(cfg.Env, false))
 		}
 	}
 	if err := diagnostics.Flush(cfg.Env, true); err != nil {
-		return err
+		return runtime.PreStartFailed(err)
 	}
-	return lanectx.WriteLaneEnvironment(cfg.Env)
+	return runtime.PreStartFailed(lanectx.WriteLaneEnvironment(cfg.Env))
 }
 
 // runSetupCommand executes one setup command under the provider's setupTimeout,

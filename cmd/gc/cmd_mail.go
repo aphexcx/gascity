@@ -1223,6 +1223,9 @@ func listLiveSessionMailboxesCached(sessStore beads.Store, cache *mailIdentitySe
 type resolvedMailTarget struct {
 	display    string
 	recipients []string
+	// sessionAddresses are all the addresses of the session the target was
+	// resolved to by its record, empty for any other target.
+	sessionAddresses []string
 }
 
 // mailIdentitySessionCache memoizes a single gc:session enumeration so that
@@ -1343,8 +1346,9 @@ func resolveMailTargetsWithConfigCached(cityPath string, cfg *config.City, sessS
 				return resolvedMailTarget{}, fmt.Errorf("session %q has no mailbox identity", identifier)
 			}
 			return resolvedMailTarget{
-				display:    addresses[0],
-				recipients: addresses,
+				display:          addresses[0],
+				recipients:       addresses,
+				sessionAddresses: session.MailboxAddressesIncludingRuntimeName(b),
 			}, nil
 		}
 		if !errors.Is(err, session.ErrSessionNotFound) {
@@ -2374,7 +2378,7 @@ func cmdMailInboxWithJSON(args []string, jsonOut bool, stdout, stderr io.Writer)
 		return 1
 	}
 
-	return doMailInboxTargetWithJSON(mailbox.provider, target, jsonOut, stdout, stderr)
+	return doMailInboxTargetWithJSON(inboxReaderFor(mailbox, target), target, jsonOut, stdout, stderr)
 }
 
 type mailInboxReader interface {

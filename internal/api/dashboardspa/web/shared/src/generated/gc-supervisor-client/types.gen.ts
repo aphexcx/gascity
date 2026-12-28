@@ -4769,7 +4769,7 @@ export type SlingInputBody = {
      */
     owned?: boolean;
     /**
-     * Release the bead before routing: clear its assignee, a park and an ended run's record, whose old values stay in gc.reassign_log on the bead. A bead in progress is refused; its holder releases it first.
+     * Release the bead before routing: clear its assignee, a park and an ended run's record. The old assignee and the record's old values stay in gc.reassign_log on the bead. A bead in progress is refused; its holder releases it first.
      */
     reassign?: boolean;
     /**
