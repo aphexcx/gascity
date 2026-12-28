@@ -612,6 +612,12 @@ func resolveHookClaimCommentCount(bead beads.Bead, opts hookClaimOptions, dir st
 		return nil
 	}
 	n := len(comments)
+	if n > 0 {
+		// The ledger's ticket of a claimed ID can be another city's (commentsApart).
+		if why, err := ledger.outside(bead); err != nil || why != "" {
+			return nil
+		}
+	}
 	return &n
 }
 

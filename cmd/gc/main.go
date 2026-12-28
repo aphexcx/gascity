@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/BurntSushi/toml"
 	"github.com/gastownhall/gascity/internal/beads"
 	beadsexec "github.com/gastownhall/gascity/internal/beads/exec"
 	"github.com/gastownhall/gascity/internal/citylayout"
@@ -556,6 +557,20 @@ type contextResolutionMode struct {
 	// pack-command closures the user later runs, so a cheaper-but-different
 	// answer would end up executing pack code against the wrong city.
 	advisory bool
+	// declared marks a resolution for a command that may write nothing: a registered
+	// city is asked only which rigs its own files declare, since a load of its config can
+	// write the pack cache and the files gc generates. What those files do not tell is
+	// errRigsNotDeclared, for which the caller resolves once more in the ordinary way.
+	declared bool
+}
+
+// errRigsNotDeclared says that a city's own files do not tell which rigs it has.
+var errRigsNotDeclared = errors.New("the rigs of the city are not known without a load of its config")
+
+// couldNotLook reports whether a resolution failed because it did not get to look at a
+// registered city, which might have been the answer.
+func couldNotLook(err error) bool {
+	return errors.Is(err, config.ErrRepoCacheBusy) || errors.Is(err, errRigsNotDeclared)
 }
 
 // authoritativeResolution is the mode for anything the user actually typed: it
@@ -695,7 +710,7 @@ func resolveContextAllowRemoteMode(mode contextResolutionMode) (resolvedContext,
 	// looked and found nothing. Falling through would answer with a remote
 	// sticky default because a clone happened to be running in another
 	// terminal — a different city for the same cwd, decided by timing.
-	if errors.Is(err, config.ErrRepoCacheBusy) {
+	if couldNotLook(err) {
 		return resolvedContext{}, err
 	}
 	// Step 4: no local city discoverable — fall back to the sticky default
@@ -1110,7 +1125,7 @@ func resolveRigPathToContext(dir string) (resolvedContext, bool, error) {
 func lookupRigFromCwd(cwd string, mode contextResolutionMode) (resolvedContext, bool, error) {
 	matches, _, err := registeredRigBindingsByPath(cwd, false, mode)
 	if err != nil {
-		if errors.Is(err, config.ErrRepoCacheBusy) {
+		if couldNotLook(err) {
 			return resolvedContext{}, false, err
 		}
 		return resolvedContext{}, false, nil
@@ -1296,6 +1311,9 @@ func registeredRigBindings(failOnLoadError bool, mode contextResolutionMode, mat
 				stale = append(stale, staleRegisteredCity{Label: registeredCityLabel(c), Path: cityTOML})
 				continue
 			}
+			if errors.Is(err, errRigsNotDeclared) {
+				return nil, stale, fmt.Errorf("reading registered city rig bindings: %s: %w", registeredCityLabel(c), err), nil
+			}
 			loadErrors = append(loadErrors, registeredCityLoadError(c, err))
 			continue
 		}
@@ -1337,7 +1355,53 @@ func loadRegisteredCityConfig(cityPath string, mode contextResolutionMode) (*con
 	if mode.advisory {
 		return loadCityConfigAdvisory(cityPath)
 	}
+	if mode.declared {
+		return declaredRigs(cityPath)
+	}
 	return loadCityConfig(cityPath, io.Discard)
+}
+
+// declaredRigs returns a config with nothing but the names of the rigs that a city.toml
+// and the fragments it includes declare. No pack declares any.
+func declaredRigs(cityPath string) (*config.City, error) {
+	type declaration struct {
+		Include []string `toml:"include"`
+		Rigs    []struct {
+			Name string `toml:"name"`
+		} `toml:"rigs"`
+	}
+	declared := &config.City{}
+	read := func(path string) (includes []string, err error) {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		var file declaration
+		if _, err := toml.Decode(string(data), &file); err != nil {
+			return nil, fmt.Errorf("reading %s: %w", path, err)
+		}
+		for _, rig := range file.Rigs {
+			declared.Rigs = append(declared.Rigs, config.Rig{Name: rig.Name})
+		}
+		return file.Include, nil
+	}
+	includes, err := read(filepath.Join(cityPath, "city.toml"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, err // the registry names a city that is no more
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errRigsNotDeclared, err)
+	}
+	for _, include := range includes {
+		if !filepath.IsAbs(include) || strings.HasPrefix(include, "//") {
+			include = filepath.Join(cityPath, include)
+		}
+		// One from a repository is in the pack cache, and so not at that path.
+		if _, err := read(include); err != nil {
+			return nil, fmt.Errorf("%w: %w", errRigsNotDeclared, err)
+		}
+	}
+	return declared, nil
 }
 
 func registeredCityLoadError(city supervisor.CityEntry, err error) string {

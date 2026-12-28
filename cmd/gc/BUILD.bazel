@@ -199,6 +199,7 @@ go_library(
         "comment_ledger.go",
         "comment_notice.go",
         "comment_ticket_routes.go",
+        "comment_ticket_server.go",
         "completion.go",
         "completions_lane.go",
         "compute_awake_bridge.go",

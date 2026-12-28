@@ -567,6 +567,88 @@ func filesBelow(t *testing.T, dirs ...string) map[string]string {
 	return files
 }
 
+// fromRegisteredRig gives a city a rig, puts the city in the registry of cities, and
+// leaves the shell in the rig with nothing that names the city.
+func fromRegisteredRig(t *testing.T, cityDir string, inInclude bool) {
+	t.Helper()
+	const rig = "[[rigs]]\nname = \"own\"\nprefix = \"own\"\n"
+	cityFile := filepath.Join(cityDir, "city.toml")
+	if inInclude {
+		appendToFile(t, filepath.Join(cityDir, "rigs.toml"), rig)
+		city, err := os.ReadFile(cityFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cityFile, append([]byte("include = [\"rigs.toml\"]\n\n"), city...), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		appendToFile(t, cityFile, "\n"+rig)
+	}
+	dir := t.TempDir()
+	appendToFile(t, filepath.Join(cityDir, ".gc", "site.toml"), fmt.Sprintf("[[rig]]\nname = \"own\"\npath = %q\n", dir))
+	registerCityForRigResolution(t, os.Getenv("GC_HOME"), cityDir, "near")
+	cityFlag = ""
+	for _, name := range []string{"GC_CITY", "GC_CITY_PATH", "GC_CITY_ROOT", "GC_DIR", "GC_RIG"} {
+		t.Setenv(name, "")
+	}
+	setCwd(t, dir)
+}
+
+// TestMailCountWhereTheConfigDoesNotLoad counts, while a server answers, the mail of a
+// session that gave its name to the holder of a notice. city.toml has the switch on, and
+// the config as a whole does not load: gc then knows no session's own addresses.
+func TestMailCountWhereTheConfigDoesNotLoad(t *testing.T) {
+	for name, spoil := range map[string]func(city string) string{
+		"an include is not there":          func(city string) string { return "include = [\"gone.toml\"]\n\n" + city },
+		"another table has a wrong value":  func(city string) string { return city + "\n[[github.pr_monitor]]\nname = \"m\"\n" },
+		"another table has another's type": func(city string) string { return city + "\n[daemon]\npatrol_interval = [1]\n" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := heldTicketState("t-named")
+			former := makeFakeSessionRecord("sess-former", "retired", "worker", "active", "")
+			former.Metadata["alias_history"] = "worker"
+			state.Beads["sess-former"] = former
+			env := setupCommentNoticeCity(t, true, state)
+			if code, stderr := env.bdAs(t, "sess-reviewer", "reviewer", "comments", "add", "t-named", "for the holder only"); code != 0 || stderr != "" {
+				t.Fatalf("comment exit = %d; stderr=%q", code, stderr)
+			}
+			client := inProcessMailClient(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"total":7,"unread":3}`))
+			}))
+			orig := mailCountAPIClient
+			mailCountAPIClient = func(string) (*api.Client, string) { return client, "" }
+			t.Cleanup(func() { mailCountAPIClient = orig })
+			t.Setenv("GC_SESSION_ID", "sess-former")
+			t.Setenv("GC_ALIAS", "retired")
+			t.Setenv("GC_AGENT", "retired")
+			count := func() (stdout, stderr string, code int) {
+				var out, errOut bytes.Buffer
+				code = run([]string{"mail", "count"}, &out, &errOut)
+				return out.String(), errOut.String(), code
+			}
+			if stdout, stderr, code := count(); code != 0 || !strings.HasPrefix(stdout, "0 total, 0 unread") {
+				t.Fatalf("gc mail count = %d, %q; want the session's own mail, none; stderr=%q", code, stdout, stderr)
+			}
+			cityFile := filepath.Join(env.cityDir, "city.toml")
+			city, err := os.ReadFile(cityFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(cityFile, []byte(spoil(string(city))), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := loadCityConfig(env.cityDir); err == nil {
+				t.Fatal("the config still loads: the test would prove nothing")
+			}
+			if stdout, stderr, code := count(); code != 0 || !strings.HasPrefix(stdout, "7 total, 3 unread") {
+				t.Errorf("gc mail count = %d, %q; want the server's numbers; stderr=%q", code, stdout, stderr)
+			}
+		})
+	}
+}
+
 // TestMailCountFromTheServerTouchesNoFile counts mail with [dispatch] confirm off and
 // a server that answers, in cities whose generated files another command would mend.
 func TestMailCountFromTheServerTouchesNoFile(t *testing.T) {
@@ -626,8 +708,8 @@ func TestMailCountFromTheServerTouchesNoFile(t *testing.T) {
 			write(t, filepath.Join(cityDir, "city.toml"), "[workspace\nnot toml")
 		},
 	} {
-		t.Run(name, func(t *testing.T) {
-			cityDir, cache := setup(t)
+		requireUntouched := func(t *testing.T, cityDir, cache string) {
+			t.Helper()
 			stale(t, cityDir)
 			config.ResetRemoteCacheValidationCache()
 			builtinRuntimeReadyCache.Delete(normalizePathForCompare(cityDir)) // as in a new process
@@ -651,7 +733,21 @@ func TestMailCountFromTheServerTouchesNoFile(t *testing.T) {
 			if len(changed) > 0 {
 				t.Errorf("%d files changed, the first: %s", len(changed), slices.Min(changed))
 			}
+		}
+		t.Run(name, func(t *testing.T) {
+			cityDir, cache := setup(t)
+			requireUntouched(t, cityDir, cache)
 		})
+		if name == "a config that cannot be parsed" {
+			continue // it does not say which rigs the city has
+		}
+		for declared, inInclude := range map[string]bool{"city.toml": false, "an include": true} {
+			t.Run(name+", from a registered rig that "+declared+" declares", func(t *testing.T) {
+				cityDir, cache := setup(t)
+				fromRegisteredRig(t, cityDir, inInclude)
+				requireUntouched(t, cityDir, cache)
+			})
+		}
 	}
 	const switchOn = "\n[dispatch]\nconfirm = \"on\"\n"
 	t.Run("the switch is on", func(t *testing.T) {

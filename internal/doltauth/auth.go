@@ -126,6 +126,10 @@ func ReadStoreLocalPassword(scopeRoot string) string {
 	return readSimpleEnvValue(filepath.Join(scopeRoot, ".beads", ".env"), "BEADS_DOLT_PASSWORD")
 }
 
+// EnvFileValue returns what a .env file says of a variable that is no secret, and "" when
+// the file is not there or does not name it.
+func EnvFileValue(path, key string) string { return readSimpleEnvValue(path, key) }
+
 func readSimpleEnvValue(path, key string) string {
 	f, err := os.Open(path) //nolint:gosec // path is derived from scope roots
 	if err != nil {

@@ -114,13 +114,7 @@ func setupCommentNoticeCity(t *testing.T, confirmOn bool, initial testFakeBdStat
 		t.Fatal(err)
 	}
 
-	binDir := t.TempDir()
-	stubPath := filepath.Join(binDir, "bd")
-	if err := os.WriteFile(stubPath, []byte(testFakeBdPythonScript), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	binDir := useFakeBd(t)
 	t.Setenv("BD_TEST_STATE", statePath)
 	t.Setenv("GC_BEADS", "bd")
 	t.Setenv("GC_MAIL", "")
@@ -154,6 +148,22 @@ func setupCommentNoticeCity(t *testing.T, confirmOn bool, initial testFakeBdStat
 		env.notifyCalls = append(env.notifyCalls, testNotifyCall{sender: sender, recipient: recipient, msgID: messageID})
 	})
 	return env
+}
+
+// useFakeBd makes the stand-in the bd of this test, whatever bd and whatever settings of
+// bd the shell that started the test names. It returns the directory the stand-in is in.
+func useFakeBd(t *testing.T) (binDir string) {
+	t.Helper()
+	binDir = t.TempDir()
+	stubPath := filepath.Join(binDir, "bd")
+	if err := os.WriteFile(stubPath, []byte(testFakeBdPythonScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("BD_BIN", stubPath)
+	t.Setenv("BD_DB", "")
+	t.Setenv("BEADS_CENTRAL_CONFIG", filepath.Join(binDir, "server.json")) // else the user's own is read
+	return binDir
 }
 
 func (e *commentNoticeTestEnv) loadState(t *testing.T) testFakeBdState {
@@ -256,7 +266,8 @@ def redirected(d):
     if not os.path.exists(path):
         return d
     to = os.path.realpath(os.path.normpath(os.path.join(os.path.dirname(d), open(path).read().strip())))
-    say_routing(f"Followed redirect from {d} -> {to}")
+    if "redirect" not in os.environ.get("BD_TEST_FAIL", "").split(","):
+        say_routing(f"Followed redirect from {d} -> {to}")
     return to
 
 beads_dir = os.environ.get("BEADS_DIR", "")
@@ -366,14 +377,39 @@ def setting(d, name, variable, default):
 def own_database(d):
     return setting(d, "dolt-database", "", "beads")
 
-# Where a client of the store in d finds its server. The config.yaml that has a say is
-# that of the workspace bd runs for: for a store at the end of a route that is not d.
+# The dolt.* settings of a workspace: its config.yaml, and over it its config.local.yaml,
+# which counts only beside the other.
+def yaml_settings(workspace):
+    keys = {}
+    for name in ("config.yaml", "config.local.yaml"):
+        path = os.path.join(workspace, name)
+        if not os.path.exists(path):
+            break
+        keys.update(line.strip().split(": ", 1) for line in open(path) if ": " in line)
+    return keys
+
+def json_file(path):
+    return json.load(open(path)) if path and os.path.exists(path) else {}
+
+# Where a client of the store in d finds its server, as the real bd was seen to look for
+# it. The config.yaml that has a say is that of the workspace bd runs for: for a store at
+# the end of a route that is not d. Such a store alone also takes the host of the central
+# server.json, and bd 1.3 a host from the .env beside the workspace.
 def endpoint(d, workspace):
-    config = os.path.join(workspace, "config.yaml")
-    keys = dict(line.strip().split(": ", 1) for line in open(config) if ": " in line) if os.path.exists(config) else {}
+    keys = yaml_settings(workspace)
+    host = keys.get("dolt.host", "127.0.0.1")
+    if d != workspace:
+        host = json_file(os.environ.get("BEADS_CENTRAL_CONFIG", "")).get("dolt_server_host") or host
+    host = setting(d, "dolt-server.host", "BEADS_DOLT_SERVER_HOST", json_file(os.path.join(d, "metadata.json")).get("dolt_server_host") or host)
+    dotenv = os.path.join(workspace, ".env")
+    if bd_version == "1.3" and not os.environ.get("BEADS_DOLT_SERVER_HOST") and os.path.exists(dotenv):
+        host = dict(line.strip().split("=", 1) for line in open(dotenv)).get("BEADS_DOLT_SERVER_HOST") or host
+    port = setting(d, "dolt-server.port", "BEADS_DOLT_SERVER_PORT", keys.get("dolt.port", "3307"))
+    if keys.get("dolt.shared-server") == "true" and not os.environ.get("BEADS_DOLT_SERVER_PORT"):
+        port = "3308"  # the server of all shared workspaces, whatever d says of its own
     return {
-        "host": setting(d, "dolt-server.host", "BEADS_DOLT_SERVER_HOST", keys.get("dolt.host", "127.0.0.1")),
-        "port": int(setting(d, "dolt-server.port", "BEADS_DOLT_SERVER_PORT", keys.get("dolt.port", "3307"))),
+        "host": host,
+        "port": int(port),
         "socket": os.environ.get("BEADS_DOLT_SERVER_SOCKET") or bound_socket(d, workspace),
     }
 
@@ -390,8 +426,26 @@ bd_version = os.environ.get("BD_TEST_VERSION", "1.4")
 # configured database when a flag gives only the name of one. A relative path
 # comes back in "path" as it was given. An inherited BEADS_DB or BD_DB comes before
 # BEADS_DIR and -C for these two, and for no command that opens a store.
-if cmd in ("where", "dolt") and (not db or database == db):
+if cmd in ("where", "dolt", "config") and (not db or database == db):
     where_dir = os.environ.get("BEADS_DB") or os.environ.get("BD_DB") or where_dir
+
+# A workspace of an older bd has config.json in place of metadata.json. dolt show, and
+# in bd 1.3 where as well, writes the new file and removes the old one.
+legacy = os.path.join(where_dir, "config.json")
+if (cmd == "dolt" or cmd == "where" and bd_version == "1.3") and os.path.exists(legacy) and not os.path.exists(os.path.join(where_dir, "metadata.json")):
+    os.replace(legacy, os.path.join(where_dir, "metadata.json"))
+
+# What a workspace's own yaml files say of a dolt.* key. No store is opened for it.
+if args[:2] == ["config", "get"]:
+    fail_if("config-get")
+    emit({"key": args[2], "location": "config.yaml", "value": yaml_settings(where_dir).get(args[2], "")})
+    sys.exit(0)
+
+# These leave the ticket behind as the one that update and close take without an ID.
+# Of the reads that is show alone. bd 1.4 keeps from it with --readonly, bd 1.3 does not.
+if cmd in ("show", "update", "close", "comment") and os.path.isdir(where_dir) and not (readonly and bd_version != "1.3"):
+    with open(os.path.join(where_dir, "last-touched"), "w", encoding="utf-8") as f:
+        f.write(next((a for a in args[1:] if not a.startswith("-")), "") + "\n")
 
 if cmd == "where":
     fail_if("where")
@@ -454,7 +508,10 @@ def resolve(bid):
 # database of that name: bd-state-at-HOST.json, or -at- and the name of its socket.
 def state_at(d):
     server = {} if store_mode == "embedded" else endpoint(d, where_dir)
-    at = os.path.basename(server["socket"]) or server["host"] if server else ""
+    socket = "" if not server or os.environ.get("BD_TEST_DEAD_SOCKET") else server["socket"]  # bd then goes to the host
+    at = os.path.basename(socket) or server["host"] if server else ""
+    if server and not socket and server["port"] == 3308:
+        at = "shared-server"
     there = os.path.join(d, f"bd-state-at-{at}.json")
     return there if at and os.path.exists(there) else os.path.join(d, "bd-state.json")
 
@@ -481,10 +538,19 @@ def follow_route(bid):
     local, state_path = state_path, state_at(target)
     if os.path.exists(state_path) and bid in load()["beads"]:
         st = load()
+        if os.environ.get("BD_DEBUG_ROUTING"):
+            sys.stderr.write(os.environ.get("BD_TEST_ROUTING_SAYS", ""))
         if "route" not in failing:
-            say_routing(f"Resolved {bid} via prefix route to {route['path']} (database: {own_database(target)})")
+            say_routing(f"Resolved {bid} via prefix route to {printed(route['path'])} (database: {own_database(target)})")
     else:
         state_path = local
+
+# bd 1.4 quotes and escapes a value that a terminal would act on, bd 1.3 does not. In the
+# line on a redirect neither does.
+def printed(value):
+    if bd_version == "1.3" or value.isprintable():
+        return value
+    return '"' + value.encode("unicode_escape").decode().replace('"', "\\x22") + '"'
 
 def read_route(line):
     try:

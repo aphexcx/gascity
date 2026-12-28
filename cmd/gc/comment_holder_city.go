@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -218,6 +219,59 @@ func bdSelectorsNameAnotherLedger(scope bdScope, selectors []string) (bool, erro
 	own := scope.configured()
 	same, err := bdStoreMatchesScope(context.Background(), own.watchRunner().run, scope.watchRunner().run, scope.target.ScopeRoot, selectors, database || inherited, own.env)
 	return !same, err
+}
+
+// selectorsLeadAbroad reports whether the ledger that a command opened by its own flags,
+// or by the database that its environment names, is another city's. It is this city's when
+// it is the own store of any scope of the city, not only of the one gc resolved: a command
+// of the city can name one of its rigs with bd's own flags.
+func (r *ticketRoutes) selectorsLeadAbroad() (bool, error) {
+	other, err := bdSelectorsNameAnotherLedger(r.asked, r.selectors)
+	if err != nil || !other {
+		return other, err
+	}
+	store, err := r.selected()
+	if err != nil {
+		return false, err
+	}
+	others := slices.DeleteFunc(cityScopes(r.asked.cityPath, r.cfg, ""), func(s execStoreTarget) bool {
+		return samePath(s.ScopeRoot, r.asked.target.ScopeRoot)
+	})
+	owned := r.ownerOf(store, others)
+	return owned.scope == nil, owned.err
+}
+
+// selected returns the store that the command's flags and environment open.
+func (r *ticketRoutes) selected() (openedStore, error) {
+	dir, err := r.asked.beadsDir(r.selectors...)
+	if err != nil {
+		return openedStore{}, err
+	}
+	store := openedStore{dir: normalizePathForCompare(dir)}
+	if store.bdDatabase, err = r.asked.database(r.selectors...); err != nil || store.Embedded {
+		return store, err
+	}
+	settings, _, err := storeSettings(store.dir)
+	if err != nil {
+		return openedStore{}, err
+	}
+	store.Socket = cmp.Or(store.Socket, settings.Socket) // bd before 1.4 does not say so
+	if _, database := bdSelectorsNameStore(r.selectors); database {
+		// bd dolt show answers for the configured database when a flag gives only the name
+		// of one (bdSelectorsMatchScope).
+		var rows []struct {
+			Name string `json:"name"`
+		}
+		if err := r.asked.ask(&rows, r.selectors, "sql", "SELECT DATABASE() AS name"); err != nil {
+			return openedStore{}, err
+		}
+		if len(rows) != 1 || rows[0].Name == "" {
+			return openedStore{}, errors.New("bd sql returned no database name")
+		}
+		store.Database = rows[0].Name
+	}
+	store.byName = !strings.EqualFold(store.Database, cmp.Or(settings.Database, defaultBdDatabase))
+	return store, nil
 }
 
 // bdSelectorsNameStore reports whether database selectors name a store at all,

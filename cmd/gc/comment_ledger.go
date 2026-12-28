@@ -63,10 +63,8 @@ func newCommentLedger(cityPath string, cfg *config.City, target execStoreTarget,
 		},
 		bound:  map[string]bool{},
 		routes: ticketRoutes{cfg: cfg, asked: scope, selectors: selectors},
-		otherLedger: sync.OnceValues(func() (bool, error) {
-			return bdSelectorsNameAnotherLedger(scope, selectors)
-		}),
 	}
+	ledger.otherLedger = sync.OnceValues(ledger.routes.selectorsLeadAbroad)
 	ledger.city = &ticketCity{cfg: cfg, outside: ledger.outside, apart: func(ticket beads.Bead) bool {
 		_, bound := ledger.bound[ticket.ID]
 		return bound

@@ -3068,15 +3068,29 @@ func canonicalMailThreadID(fallback string, msgs []mail.Message) string {
 }
 
 func cmdMailCountWithJSON(args []string, jsonOut bool, stdout, stderr io.Writer) int {
-	cityPath, err := resolveCity()
+	cityPath, err := resolveCityForMailCount()
 	if err != nil {
 		return doMailCountFallback(args, jsonOut, stdout, stderr)
 	}
 	if mailConfirmEnabledInCityFile(cityPath) {
-		return routeMailCount(cityPath, args, nil, ownMailRouteReason, jsonOut, stdout, stderr)
+		// A session's own addresses come from the whole config. While that does not load,
+		// the server answers as it does with the switch off.
+		if _, err := loadCityConfig(cityPath, io.Discard); err == nil {
+			return routeMailCount(cityPath, args, nil, ownMailRouteReason, jsonOut, stdout, stderr)
+		}
 	}
 	c, reason := mailCountAPIClient(cityPath)
 	return routeMailCount(cityPath, args, c, reason, jsonOut, stdout, stderr)
+}
+
+// resolveCityForMailCount is resolveCity for a command that writes no file when a server
+// answers it.
+func resolveCityForMailCount() (string, error) {
+	ctx, err := resolveContextMode(contextResolutionMode{cityOnly: true, declared: true})
+	if err != nil {
+		return resolveCity()
+	}
+	return ctx.CityPath, nil
 }
 
 // mailConfirmEnabledInCityFile reads [dispatch] confirm for a command that a server may

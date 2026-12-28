@@ -7,14 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/beads"
-	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/config"
-	"github.com/gastownhall/gascity/internal/fsys"
 )
 
 // bdScope is how gc runs bd in one scope: with that scope's binary, environment
@@ -121,6 +121,26 @@ func (s bdScope) beadsDir(selectors ...string) (string, error) {
 	return s.abs(where.Path), nil
 }
 
+// ownBeadsDir returns the .beads directory of the scope's own store, and whether a
+// redirect leads to it. bd is asked only then: bd 1.3 rewrites the settings of an older
+// workspace that it is asked about.
+func (s bdScope) ownBeadsDir() (dir string, redirected bool, err error) {
+	dir = hookClaimEnvValue(s.env, "BEADS_DIR")
+	if dir != "" && !hasRedirect(dir) {
+		return normalizePathForCompare(s.abs(dir)), false, nil
+	}
+	if dir, err = s.beadsDir(); err != nil {
+		return "", true, err
+	}
+	return normalizePathForCompare(dir), true, nil
+}
+
+// hasRedirect reports whether a .beads directory can name another in its place.
+func hasRedirect(dir string) bool {
+	_, err := os.Lstat(filepath.Join(dir, "redirect"))
+	return !errors.Is(err, os.ErrNotExist)
+}
+
 // bdEndpoint is what holds a store's databases, as a client of the store reaches it:
 // bd itself for an embedded store, else a server.
 type bdEndpoint struct {
@@ -161,20 +181,14 @@ func (s bdScope) database(selectors ...string) (bdDatabase, error) {
 	if err := s.ask(&answer, selectors, "dolt", "show"); err != nil {
 		return bdDatabase{}, err
 	}
+	if !answer.Embedded {
+		answer.Host = serverHost(answer.Host)
+	}
 	if !answer.Embedded && answer.Socket == "" {
 		// bd before 1.4 goes by a socket and does not say so.
 		answer.Socket = strings.TrimSpace(hookClaimEnvValue(s.env, "BEADS_DOLT_SERVER_SOCKET"))
 	}
 	return answer, nil
-}
-
-// serverBinding is the server that the metadata.json of a .beads directory names.
-func serverBinding(dir string) (contract.ConfigState, error) {
-	binding, _, err := contract.ReadPersistedServerBinding(fsys.OSFS{}, filepath.Join(dir, "metadata.json"))
-	if err != nil {
-		return contract.ConfigState{}, fmt.Errorf("reading the server of the store in %s: %w", dir, err)
-	}
-	return binding, nil
 }
 
 // ticketRoutes says whose the store is that answered for a ticket which the store
@@ -195,9 +209,17 @@ type ticketRoutes struct {
 // that bd opens for it.
 type bdRoute struct{ dir, database string }
 
+// openedStore is a store that a command of the asked scope opened.
+type openedStore struct {
+	dir string // its .beads directory
+	bdDatabase
+	byName bool // the command chose the database by name, on the server of that directory
+}
+
 // storeOwnedBy is the outcome of comparing one store with the city's own.
 type storeOwnedBy struct {
-	thisCity bool
+	scope    *bdScope // the scope of this city whose own store it is, nil for none
+	onServer bool
 	err      error
 }
 
@@ -209,32 +231,47 @@ func (r *ticketRoutes) leadHome(ticketID string) (bool, error) {
 	}
 	owned, ok := r.compared[route]
 	if !ok {
-		owned.thisCity, owned.err = r.compare(route, beadPrefix(r.cfg, ticketID))
+		owned = r.compare(route, beadPrefix(r.cfg, ticketID))
 		if r.compared == nil {
 			r.compared = map[bdRoute]storeOwnedBy{}
 		}
 		r.compared[route] = owned
 	}
-	if owned.err != nil {
-		return false, fmt.Errorf("finding out which store bd found %s in: %w", ticketID, owned.err)
+	err = owned.err
+	if err == nil && owned.scope != nil && owned.onServer {
+		err = owned.scope.has(ticketID)
 	}
-	return owned.thisCity, nil
+	if err != nil {
+		return false, fmt.Errorf("finding out which store bd found %s in: %w", ticketID, err)
+	}
+	return owned.scope != nil, nil
+}
+
+// has returns an error for a ticket that the scope's own store does not have itself.
+func (s bdScope) has(ticketID string) error {
+	_, found, err := rowOf(beads.NewBdStore(s.target.ScopeRoot, s.runner()), ticketID)
+	if err == nil && !found {
+		err = fmt.Errorf("the %s store itself does not have it", scopeLabel(s.target))
+	}
+	return err
 }
 
 // route asks bd for the route by which it finds a ticket. Which of several prefixes
 // bd takes, and where a redirect at the end leads, differ between its versions and
 // from what its own diagnostics resolve, so nothing of that is worked out here: with
-// BD_DEBUG_ROUTING bd says what it did, in the same words since 1.3.
+// BD_DEBUG_ROUTING bd says what it did, in the same words since 1.3. It is asked for the
+// ticket's comments, because it writes nothing for those. A show makes the ticket the one
+// that an update or a close without an ID is for, in bd 1.3 with --readonly too.
 func (r *ticketRoutes) route(ticketID string) (bdRoute, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), commentLedgerTimeout)
 	defer cancel()
 	asked := r.asked
 	asked.env = withEnvValue(asked.env, "BD_DEBUG_ROUTING", "1")
 	var out, said bytes.Buffer
-	if code := asked.watchRunner().run(ctx, slices.Concat(r.selectors, []string{"show", "--json", ticketID}), &out, &said); code != 0 {
-		return bdRoute{}, &bdExitError{verb: "show", code: code, stderr: strings.TrimSpace(said.String())}
+	if code := asked.watchRunner().run(ctx, slices.Concat(r.selectors, []string{"--readonly", "comments", "--json", ticketID}), &out, &said); code != 0 {
+		return bdRoute{}, &bdExitError{verb: "comments", code: code, stderr: strings.TrimSpace(said.String())}
 	}
-	found, redirects := bdRoutesIn(said.String(), ticketID)
+	found := bdRoutesIn(said.String(), ticketID)
 	if len(found) != 1 {
 		return bdRoute{}, fmt.Errorf("bd named %d prefix routes to it", len(found))
 	}
@@ -245,131 +282,179 @@ func (r *ticketRoutes) route(ticketID string) (bdRoute, error) {
 		}
 		r.from = from
 	}
-	dir := normalizePathForCompare(filepath.Join(filepath.Dir(r.from), found[0].dir, ".beads"))
-	for from, to := range redirects {
-		if normalizePathForCompare(r.asked.abs(from)) == dir {
-			return bdRoute{dir: normalizePathForCompare(r.asked.abs(to)), database: found[0].database}, nil
-		}
+	path, err := routePath(filepath.Join(r.from, "routes.jsonl"), found[0].dir)
+	if err != nil {
+		return bdRoute{}, err
+	}
+	dir, err := r.redirected(said.String(), normalizePathForCompare(filepath.Join(filepath.Dir(r.from), path, ".beads")))
+	if err != nil {
+		return bdRoute{}, err
 	}
 	return bdRoute{dir: dir, database: found[0].database}, nil
 }
 
-// bdRoutesIn reads what bd says with BD_DEBUG_ROUTING: the routes by which it found a
-// ticket, each with the path that routes.jsonl has for it, and where each redirect it
-// followed leads.
-func bdRoutesIn(said, ticketID string) (routes []bdRoute, redirects map[string]string) {
-	redirects = map[string]string{}
+// bdRoutesIn reads what bd says with BD_DEBUG_ROUTING of the routes by which it found a
+// ticket. The directory of each is its path as bd prints it.
+func bdRoutesIn(said, ticketID string) (routes []bdRoute) {
+	const beforeDatabase = " (database: "
 	for line := range strings.Lines(said) {
-		line = strings.TrimRight(line, "\r\n")
-		if followed, ok := strings.CutPrefix(line, "[routing] Followed redirect from "); ok {
-			if from, to, ok := strings.Cut(followed, " -> "); ok {
-				redirects[from] = to
-			}
+		route, ok := strings.CutPrefix(strings.TrimSuffix(line, "\n"), "[routing] Resolved "+ticketID+" via prefix route to ")
+		route, whole := strings.CutSuffix(route, ")")
+		at := strings.LastIndex(route, beforeDatabase)
+		if !ok || !whole || at < 1 {
 			continue
 		}
-		route, ok := strings.CutPrefix(line, "[routing] Resolved "+ticketID+" via prefix route to ")
-		at := strings.LastIndex(route, " (database: ")
-		if !ok || at < 0 {
-			continue
-		}
-		found := bdRoute{dir: route[:at], database: strings.TrimSuffix(route[at+len(" (database: "):], ")")}
-		if !slices.Contains(routes, found) {
+		found := bdRoute{dir: route[:at], database: route[at+len(beforeDatabase):]}
+		if found.database != "" && !slices.Contains(routes, found) {
 			routes = append(routes, found)
 		}
 	}
-	return routes, redirects
+	return routes
 }
 
-// compare reports whether the store at the end of a route is one that the city's
+// routePath returns the one path in a routes.jsonl that bd printed. bd 1.4 quotes a path
+// with a character in it that a terminal would act on. bd 1.3 prints that as it is.
+func routePath(file, printed string) (string, error) {
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return "", fmt.Errorf("reading the prefix routes: %w", err)
+	}
+	spelled := []string{printed}
+	if strings.HasPrefix(printed, `"`) {
+		if path, err := strconv.Unquote(printed); err == nil {
+			spelled = append(spelled, path)
+		}
+	}
+	var paths []string
+	for line := range strings.Lines(string(data)) {
+		var route struct {
+			Path string `json:"path"`
+		}
+		if json.Unmarshal([]byte(line), &route) != nil {
+			continue // bd skips a line it cannot read
+		}
+		if slices.Contains(spelled, route.Path) && !slices.Contains(paths, route.Path) {
+			paths = append(paths, route.Path)
+		}
+	}
+	if len(paths) != 1 {
+		return "", fmt.Errorf("bd named a prefix route to %q, and %s has %d such paths", printed, file, len(paths))
+	}
+	return paths[0], nil
+}
+
+// redirected returns where bd went from a .beads directory: to the end of the redirect in
+// it, or nowhere else. bd prints both ends of a redirect as they are, with an arrow
+// between them that can be a part of either, so its line is read from the end that is
+// known.
+func (r *ticketRoutes) redirected(said, dir string) (string, error) {
+	const arrow = " -> "
+	var ends []string
+	for line := range strings.Lines(said) {
+		followed, ok := strings.CutPrefix(strings.TrimSuffix(line, "\n"), "[routing] Followed redirect from ")
+		for at := 0; ok && at < len(followed); at++ {
+			to, isArrow := strings.CutPrefix(followed[at:], arrow)
+			if !isArrow || normalizePathForCompare(r.asked.abs(followed[:at])) != dir {
+				continue
+			}
+			if !filepath.IsAbs(to) || filepath.Base(to) != ".beads" {
+				continue // a line break has cut the name off
+			}
+			if to = normalizePathForCompare(to); !slices.Contains(ends, to) {
+				ends = append(ends, to)
+			}
+		}
+	}
+	if len(ends) == 0 && !hasRedirect(dir) {
+		return dir, nil
+	}
+	if len(ends) != 1 {
+		return "", fmt.Errorf("bd named %d ends of the redirect in %s", len(ends), dir)
+	}
+	return ends[0], nil
+}
+
+// compare compares the store at the end of a route with those that the city's
 // configuration names. bd opened that store from the scope it was asked in, with that
 // scope's environment, so on the server which that environment names.
-func (r *ticketRoutes) compare(route bdRoute, prefix string) (bool, error) {
-	answered, err := r.asked.on(route.database).database("--db", route.dir)
-	if err == nil && !answered.Embedded && answered.Socket == "" {
-		err = r.serverIsKnown(route.dir)
-	}
+func (r *ticketRoutes) compare(route bdRoute, prefix string) storeOwnedBy {
+	shown, err := r.asked.on(route.database).database("--db", route.dir)
 	if err != nil {
-		return false, err
+		return storeOwnedBy{err: err}
 	}
+	named, _, err := storeSettings(route.dir)
+	if err != nil {
+		return storeOwnedBy{err: err}
+	}
+	opened := routedOpen{asked: r.asked, selectors: r.selectors, from: r.from, dir: route.dir, named: named, shown: shown}
+	if err := opened.isAsShown(); err != nil {
+		return storeOwnedBy{err: err}
+	}
+	return r.ownerOf(openedStore{dir: route.dir, bdDatabase: shown}, cityScopes(r.asked.cityPath, r.cfg, prefix))
+}
+
+// ownerOf looks among scopes for the one whose own store an opened store is.
+func (r *ticketRoutes) ownerOf(store openedStore, scopes []execStoreTarget) storeOwnedBy {
 	var unread error
-	for _, target := range cityScopes(r.asked.cityPath, r.cfg, prefix) {
-		same, err := r.isStoreOf(target, route, answered)
+	for _, target := range scopes {
+		scope, err := openBdScope(r.asked.cityPath, r.cfg, target)
+		same := false
+		if err == nil {
+			scope = scope.configured()
+			same, err = r.isStoreOf(scope, store)
+		}
 		if same {
-			return true, nil
+			return storeOwnedBy{scope: &scope, onServer: !store.Embedded}
 		}
 		if err != nil {
 			unread = errors.Join(unread, fmt.Errorf("comparing it with the %s store: %w", scopeLabel(target), err))
 		}
 	}
-	return false, unread
+	return storeOwnedBy{err: unread}
 }
 
-// serverIsKnown returns an error when bd can have found a ticket on another server than
-// its dolt show names for the store at the end of the route. Named with --db, that store
-// is asked with its own config.yaml, and by a route it is opened with the config.yaml of
-// the store the route starts from. That decides nothing where the environment names the
-// server, which comes first for both, or where the store's metadata.json names the same.
-func (r *ticketRoutes) serverIsKnown(dir string) error {
-	binding, err := serverBinding(dir)
-	if err != nil {
-		return err
-	}
-	for _, from := range []string{r.from, dir} {
-		file := filepath.Join(from, "config.yaml")
-		settings, _, err := contract.ReadConfigState(fsys.OSFS{}, file)
-		if err != nil {
-			return fmt.Errorf("reading the server in %s: %w", file, err)
-		}
-		decides := func(setting, bound, variable string) bool {
-			return setting != "" && setting != bound && hookClaimEnvValue(r.asked.env, variable) == ""
-		}
-		if decides(settings.DoltHost, binding.DoltHost, "BEADS_DOLT_SERVER_HOST") || decides(settings.DoltPort, binding.DoltPort, "BEADS_DOLT_SERVER_PORT") {
-			return fmt.Errorf("%s names a server, and bd does not say whether it went there", file)
-		}
-	}
-	return nil
-}
-
-// isStoreOf compares the store at the end of a route, whose database is answered,
-// with a scope's own.
-func (r *ticketRoutes) isStoreOf(target execStoreTarget, route bdRoute, answered bdDatabase) (bool, error) {
-	scope, err := openBdScope(r.asked.cityPath, r.cfg, target)
+// isStoreOf compares an opened store with a scope's own.
+func (r *ticketRoutes) isStoreOf(scope bdScope, store openedStore) (bool, error) {
+	dir, redirected, err := scope.ownBeadsDir()
 	if err != nil {
 		return false, err
 	}
-	scope = scope.configured()
-	dir, err := scope.beadsDir()
-	if err != nil {
-		return false, err
-	}
-	sameDir := normalizePathForCompare(dir) == route.dir
-	if answered.Embedded && !sameDir {
+	sameDir := dir == store.dir
+	if !sameDir && store.Embedded {
 		return false, nil // an embedded database is in its own directory, a server has those of many
 	}
+	if !sameDir && !redirected {
+		if may, err := mayHaveDatabase(dir, store.Database); err != nil || !may {
+			return false, err
+		}
+	}
 	own, err := scope.database()
+	if err != nil {
+		return false, err
+	}
+	settings, _, err := storeSettings(dir)
 	if err != nil {
 		return false, err
 	}
 	if !own.Embedded && own.Socket == "" {
 		// bd before 1.4 takes a socket from metadata.json for the scope's own store, does
 		// not say so, and does not take it for a store at the end of a route.
-		binding, err := serverBinding(dir)
-		if err != nil {
-			return false, err
-		}
-		own.Socket = binding.DoltSocket
+		own.Socket = settings.Socket
 	}
 	if !sameDir {
-		if !own.Embedded && strings.EqualFold(own.Database, answered.Database) && own.mayBeServer(answered.bdEndpoint) {
-			return false, fmt.Errorf("both use a database %q on %s", answered.Database, answered)
+		if own.Embedded || !strings.EqualFold(own.Database, store.Database) || !own.mayBeServer(store.bdEndpoint) {
+			return false, nil
 		}
-		return false, nil
+		if store.byName && own.bdEndpoint == store.bdEndpoint && !strings.EqualFold(settings.Mode, "proxied-server") {
+			return true, nil
+		}
+		return false, fmt.Errorf("both use a database %q on %s", store.Database, store)
 	}
-	if own.bdEndpoint != answered.bdEndpoint {
-		return false, fmt.Errorf("bd was sent to %s for it, and its own is at %s", answered, own)
+	if own.bdEndpoint != store.bdEndpoint {
+		return false, fmt.Errorf("bd was sent to %s for it, and its own is at %s", store, own)
 	}
-	return bdStoreMatchesScope(context.Background(), scope.watchRunner().run, r.asked.on(route.database).watchRunner().run,
-		target.ScopeRoot, []string{"--db", route.dir}, true, scope.env)
+	return bdStoreMatchesScope(context.Background(), scope.watchRunner().run, r.asked.on(store.Database).watchRunner().run,
+		scope.target.ScopeRoot, []string{"--db", store.dir}, true, scope.env)
 }
 
 // cityScopes returns the scopes whose stores are the city's own, as its
