@@ -12,12 +12,15 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf16"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/mail"
+	"github.com/gastownhall/gascity/internal/mail/beadmail"
 )
 
 func shownStepRecordPathForTest(cityPath, sessionKey string) string {
@@ -1669,15 +1672,20 @@ func (s wispRefusingStore) List(query beads.ListQuery) ([]beads.Bead, error) {
 	return s.Store.List(query)
 }
 
-// TestSessionStartArchivesOnlyAShownHandoff: a start with hook_text absent
-// closes an automatic handoff when the model was shown it, and otherwise leaves
-// it for a later prompt. A long ticket makes room for the mail behind it.
-// Ordinary mail is never closed.
+// TestSessionStartArchivesOnlyAShownHandoff: a start with hook_text absent marks
+// an automatic handoff read and closes it when the model was shown it, and
+// otherwise leaves it unread and open for a later prompt. A long ticket makes
+// room for the mail behind it. Ordinary mail stays unread and open.
 func TestSessionStartArchivesOnlyAShownHandoff(t *testing.T) {
 	longTask := strings.Repeat("One line of a long plain ticket.\n", 500)[:14_000]
 	longPrompt := strings.Repeat("One line of the startup prompt.\n", 500)
 	// 6,000 characters, 11,000 bytes: the provider counts characters.
 	twoByteText := strings.Repeat("Строка\n", 6_000/7)
+	// Each line is 19 UTF-16 units in 10 code points: the provider counts units.
+	// A start with all of the text comes to about 9,500 or 10,700 of them.
+	emojiLine := strings.Repeat("🧭", 9) + "\n"
+	emoji9000 := strings.Repeat(emojiLine, 9_000/19)
+	emoji10200 := strings.Repeat(emojiLine, 10_200/19)
 	for _, tc := range []struct {
 		name      string
 		provider  string
@@ -1693,6 +1701,9 @@ func TestSessionStartArchivesOnlyAShownHandoff(t *testing.T) {
 		{name: "behind_a_long_prompt", provider: "claude", task: longTask, prompt: longPrompt[:12_000], wantWhole: true},
 		{name: "behind_a_task_of_two_byte_letters", provider: "claude", task: twoByteText, wantShown: true, wantWhole: true},
 		{name: "behind_a_prompt_of_two_byte_letters", provider: "claude", task: "Short body.", prompt: twoByteText, wantShown: true, wantWhole: true},
+		{name: "behind_a_task_of_emoji_under_the_limit", provider: "claude", task: emoji9000, wantShown: true, wantWhole: true},
+		{name: "behind_a_task_of_emoji_over_the_limit", provider: "claude", task: emoji10200, wantShown: true},
+		{name: "behind_a_prompt_of_emoji_over_the_limit", provider: "claude", task: "Short body.", prompt: emoji10200, wantWhole: true},
 		{name: "behind_a_long_task_of_another_provider", provider: "codex", task: longTask, unlimited: true, wantShown: true, wantWhole: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1708,19 +1719,24 @@ func TestSessionStartArchivesOnlyAShownHandoff(t *testing.T) {
 			task := mustCreateInProgressStore(t, f.store, beads.Bead{Title: "The held ticket", Description: tc.task, Type: "task", Assignee: "worker"})
 			handoff := f.createAutoHandoff(t)
 			ordinary := f.sendMail(t, "alice", "lunch", "at noon")
-			closed := func(id string) bool {
+			state := func(id string) string {
 				t.Helper()
 				b, err := f.store.Get(id)
 				if err != nil {
 					t.Fatalf("Get(%s): %v", id, err)
 				}
-				return b.Status == "closed"
+				if beadmail.IsRead(b) {
+					return "read and " + b.Status
+				}
+				return "unread and " + b.Status
 			}
-			line := func(id string) string { return "- " + id + " " }
+			handoffLine := "- " + handoff.ID + " from worker [HANDOFF: context cycle]: Go on with step 2, the tests."
+			hasHandoff := func(text string) bool { return slices.Contains(strings.Split(text, "\n"), handoffLine) }
+			ordinaryLine := "- " + ordinary.ID + " "
 
 			preview := previewSessionStartForTest(t)
-			if closed(handoff.ID) {
-				t.Error("a preview closed the handoff")
+			if got := state(handoff.ID); got != "unread and open" {
+				t.Errorf("the handoff is %s after a preview", got)
 			}
 			out := sessionStartContextForTest(t)
 			// The line before the hook context carries the time.
@@ -1728,8 +1744,8 @@ func TestSessionStartArchivesOnlyAShownHandoff(t *testing.T) {
 			if _, got, _ := strings.Cut(preview, "<system-reminder>"); got != wantContext {
 				t.Errorf("the preview differs from the start's output:\n%.300s\nstart:\n%.300s", got, wantContext)
 			}
-			if !strings.Contains(out, line(handoff.ID)) || !strings.Contains(out, line(ordinary.ID)) {
-				t.Fatalf("SessionStart output lacks the handoff or the ordinary mail:\n%.600s", out)
+			if !hasHandoff(out) || !strings.Contains(out, ordinaryLine) {
+				t.Fatalf("SessionStart output lacks the line %q or the ordinary mail:\n%.600s", handoffLine, out)
 			}
 			if whole := strings.Contains(out, strings.TrimSpace(tc.task)); whole != tc.wantWhole {
 				t.Errorf("the ticket's whole text is in the output = %v, want %v", whole, tc.wantWhole)
@@ -1741,26 +1757,30 @@ func TestSessionStartArchivesOnlyAShownHandoff(t *testing.T) {
 			if tc.wantShown && !strings.Contains(visible, task.ID) {
 				t.Errorf("the model is not told which ticket it holds:\n%.600s", visible)
 			}
-			shown := strings.Contains(visible, line(handoff.ID))
+			shown := hasHandoff(visible)
 			if shown != tc.wantShown {
 				t.Errorf("handoff shown = %v, want %v (output %d bytes)", shown, tc.wantShown, len(out))
 			}
-			if got := strings.Contains(visible, line(ordinary.ID)); got != tc.wantShown {
+			if got := strings.Contains(visible, ordinaryLine); got != tc.wantShown {
 				t.Errorf("ordinary mail shown = %v, want %v (output %d bytes)", got, tc.wantShown, len(out))
 			}
-			if closed(handoff.ID) != shown {
-				t.Errorf("handoff closed = %v although shown = %v (output %d bytes)", closed(handoff.ID), shown, len(out))
+			want := "unread and open"
+			if shown {
+				want = "read and closed"
+			}
+			if got := state(handoff.ID); got != want {
+				t.Errorf("the handoff is %s, want %s as shown = %v (output %d bytes)", got, want, shown, len(out))
 			}
 
 			prompt := f.runMailCheck(t, "", "conv-start", f.transcriptPath)
-			if got := strings.Contains(prompt, line(handoff.ID)); got == shown {
+			if got := hasHandoff(prompt); got == shown {
 				t.Errorf("the first prompt has the handoff = %v although the start showed it = %v:\n%s", got, shown, prompt)
 			}
-			if !closed(handoff.ID) {
-				t.Error("the handoff is still open after the first prompt")
+			if got := state(handoff.ID); got != "read and closed" {
+				t.Errorf("the handoff is %s after the first prompt", got)
 			}
-			if closed(ordinary.ID) {
-				t.Error("the ordinary mail is closed")
+			if got := state(ordinary.ID); got != "unread and open" {
+				t.Errorf("the ordinary mail is %s", got)
 			}
 		})
 	}
@@ -1831,11 +1851,12 @@ func TestSessionStartCutsALongTaskOnlyForMail(t *testing.T) {
 func (f *injectShownFixture) createAutoHandoff(t *testing.T) beads.Bead {
 	t.Helper()
 	handoff, err := f.store.Create(beads.Bead{
-		Title:    "HANDOFF: context cycle",
-		Type:     "message",
-		Assignee: "worker",
-		From:     "worker",
-		Labels:   []string{mail.AutoHandoffLabel, mail.ArchiveAfterInjectLabel},
+		Title:       "HANDOFF: context cycle",
+		Description: "Go on with step 2, the tests.",
+		Type:        "message",
+		Assignee:    "worker",
+		From:        "worker",
+		Labels:      []string{mail.AutoHandoffLabel, mail.ArchiveAfterInjectLabel},
 	})
 	if err != nil {
 		t.Fatalf("create auto handoff: %v", err)
@@ -1843,20 +1864,20 @@ func (f *injectShownFixture) createAutoHandoff(t *testing.T) beads.Bead {
 	return handoff
 }
 
-// shownHookCharactersForTest is shownHookTextForTest counted in characters, as
-// Claude Code counts.
+// shownHookCharactersForTest is shownHookTextForTest counted in characters as
+// Claude Code counts them, UTF-16 units.
 func shownHookCharactersForTest(out string) string {
-	characters := []rune(out)
-	if len(characters) <= 10_000 {
+	units := utf16.Encode([]rune(out))
+	if len(units) <= 10_000 {
 		return out
 	}
-	cut := characters[:2_000]
+	cut := units[:2_000]
 	for i := len(cut) - 1; i > 1_000; i-- {
 		if cut[i] == '\n' {
-			return string(cut[:i])
+			return string(utf16.Decode(cut[:i]))
 		}
 	}
-	return string(cut)
+	return string(utf16.Decode(cut))
 }
 
 // refuseWispTypeForTest gives gc stores that refuse to list the type wisp.
