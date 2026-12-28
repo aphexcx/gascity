@@ -60,11 +60,24 @@ generates=no
 # Set once a light commit has formatted its Go files and staged them. That can
 # bring it to its first check that needs a slot.
 formatted=
+did_format="the hook formatted this commit's Go files and staged them"
 
 # The files that give the dashboard's build its settings, and which of them
 # changed while this commit waited. They count only when it builds the dashboard.
 dashboard_settings=(internal/api/dashboardspa/web/frontend/.env{,.local,.production,.production.local})
 changed_settings=
+
+# What the generators and the dashboard's build write, and a tree of it as the
+# folder had it before the first of them ran in this commit.
+generated=(
+  'docs/reference/schema/*.json' 'docs/reference/schema/*.txt' docs/reference/cli.md docs/reference/config.md
+  internal/api/openapi.json internal/api/genclient/client_gen.go
+  internal/api/dashboardspa/web/shared/src/generated internal/api/dashboardspa/dist
+)
+generated_before=
+
+# A light commit's list of packages to lint: a temporary file.
+package_dirs=
 
 run_beads_chain() {
   # .githooks owns core.hooksPath, so this call is the only thing keeping
@@ -87,7 +100,7 @@ take_heavy_slot() {
   # Where this Mac has no setting, or this run no ticket, that ends the script with
   # "nothing ran". (A whole run has a trap of its own, and nothing formatted here.)
   if [ -n "$formatted" ]; then
-    trap 'echo "pre-commit: what had to be formatted before that is formatted and staged" >&2' EXIT
+    trap 'echo "pre-commit: before that $did_format" >&2' EXIT
   fi
   gc_heavy_slot_find 60
   if [ -n "$formatted" ]; then trap - EXIT; fi
@@ -124,7 +137,7 @@ take_heavy_slot() {
 say_wait() {
   local line place held='' decided='' so_far='Nothing is formatted or staged yet'
   if [ -n "$formatted" ]; then
-    so_far='What had to be formatted is formatted and staged already'
+    so_far="Before this wait $did_format"
   fi
   trap '' HUP INT TERM
   while IFS= read -r line || [ -n "$line" ]; do
@@ -238,7 +251,7 @@ commit_state() (
     {
       # Another go.mod refuses the commit by itself, and Go may not answer by it.
       if [ -z "$(git diff-tree -r --name-only "${1:-$folder}" "$folder" -- go.mod)" ]; then
-        program_files
+        program_files ${1:+-e}
       fi
       if [ -n "${2-}" ]; then git ls-tree -r -z --name-only --full-tree "$2"; fi
     } | git update-index -z --info-only --add --remove --stdin
@@ -288,17 +301,23 @@ folder_files() {
 # What the generators' programs are built from. Go says which files they embed. It
 # finds its root from the version that use_go_toolchain has set: the folder that
 # the first look found can be gone after the wait. (-buildvcs: Go would start `git
-# status`, which takes the lock of the index that the names go into.)
+# status`, which takes the lock of the index that the names go into.) The first
+# look needs all of the names: a package with an error has none of its embedded
+# files listed, and no generator runs with it. The second look has the first one's
+# names, and with -e Go passes over what was taken away in the meantime.
 program_files() {
   local programs=(./cmd/genschema ./cmd/gc)
   if [ "$generates" = all ]; then
     programs+=(./cmd/genspec ./cmd/gen-client)
   fi
   unset GOROOT
-  go list -buildvcs=false -e -deps -f '{{if .Module}}{{if .Module.Main}}{{$dir := slice .ImportPath (len .Module.Path)}}{{range .GoFiles}}.{{$dir}}/{{.}}
+  go list -buildvcs=false "$@" -deps -f '{{if .Module}}{{if .Module.Main}}{{$dir := slice .ImportPath (len .Module.Path)}}{{range .GoFiles}}.{{$dir}}/{{.}}
 {{end}}{{range .CgoFiles}}.{{$dir}}/{{.}}
 {{end}}{{range .EmbedFiles}}.{{$dir}}/{{.}}
-{{end}}{{end}}{{end}}' "${programs[@]}" | tr '\n' '\0'
+{{end}}{{end}}{{end}}' "${programs[@]}" | tr '\n' '\0' || {
+    echo "pre-commit: refused. Go does not name all files that the generators are built from, for the reason that it gives above, and they cannot run like that. Mend it and commit again" >&2
+    return 1
+  }
 }
 
 # A lane works on while its commit waits. What it saved, staged or committed in
@@ -308,7 +327,7 @@ refuse_changes_since() {
   local so_far='refused, and nothing was formatted or staged'
   read -r head index folder programs settings generates formatted <<<"$1"
   if [ -n "$formatted" ]; then
-    so_far='refused after the formatting, which is staged'
+    so_far="refused. Before the wait $did_format"
   fi
   now=$(commit_state "$folder" "$programs")
   read -r now_head now_index now_folder now_programs now_settings <<<"$now"
@@ -349,6 +368,45 @@ find_changes() {
 
 check_inventories() {
   make --no-print-directory check-inventories GC_CHECK_INVENTORIES_TIMEOUT=300
+}
+
+# The tree that the generated files make as the folder has them now. (It cleans up
+# without a trap: at the end of a script Bash 3.2 runs none of a subshell's.)
+generated_state() {
+  local scratch state failed=
+  scratch=$(mktemp -d "${TMPDIR:-/var/tmp}/gc-precommit-generated.XXXXXX")
+  state=$(
+    git ls-files -z --cached --others --exclude-standard -- "${generated[@]}" |
+      GIT_INDEX_FILE="$scratch/index" git update-index -z --info-only --add --remove --stdin &&
+      GIT_INDEX_FILE="$scratch/index" git write-tree --missing-ok
+  ) || failed=1
+  rm -f "$scratch/index" "$scratch/index.lock"
+  rmdir "$scratch"
+  if [ -n "$failed" ]; then return 1; fi
+  echo "$state"
+}
+
+# Call it ahead of every step of a commit that generates something. The lane can
+# have an edit of its own in such a file, and the commit does not show that one
+# when the generator takes it back. A whole run names its repairs by itself.
+watch_generated() {
+  if [ -z "$generated_before" ]; then
+    generated_before=$(generated_state)
+    trap finish_commit EXIT
+  fi
+}
+
+# However a commit ends, red or not, its last word is on the generated files.
+finish_commit() {
+  local now written
+  if [ -n "$package_dirs" ]; then rm -f "$package_dirs"; fi
+  if [ -n "$generated_before" ]; then
+    now=$(generated_state)
+    written=$(git diff-tree -r --name-only --no-renames "$generated_before" "$now")
+    if [ -n "$written" ]; then
+      echo "pre-commit: the generators wrote over these files: $(paste -sd ' ' - <<<"$written")" >&2
+    fi
+  fi
 }
 
 use_go_toolchain() {
@@ -562,13 +620,14 @@ run_light() {
   fi
   if [ -n "$schema_sources" ]; then
     echo "pre-commit: light: the supervisor schema or its source changed: regenerating the schema docs" >&2
+    watch_generated
     generate_schema_docs
   fi
   if [ -n "$mac_only_files" ]; then
     echo "pre-commit: light: no hosted check reads a file that only a Mac builds: linting and vetting the packages of" >&2
     printf '%s\n' "$mac_only_files" >&2
     package_dirs=$(mktemp "${TMPDIR:-/var/tmp}/gc-precommit-dirs.XXXXXX")
-    trap 'rm -f "$package_dirs"' EXIT
+    trap finish_commit EXIT
     # A package that lost its last Go file has nothing left to check.
     printf '%s\n' "$mac_only_files" | while IFS= read -r file; do
       directory=$(dirname "$file")
@@ -601,6 +660,7 @@ run_full() {
     format_go
     lint_go LINT_CHANGED_SCOPE=staged LINT_FLAGS="--new-from-rev=HEAD --whole-files"
     load_cgo_env
+    watch_generated
     generate_spec
     generate_go_client
     generate_schema_docs
@@ -612,14 +672,13 @@ run_full() {
   fi
 
   find_spec_change
-  if have_npm; then
+  if have_npm && [ -n "$spec_changed$changed_web_src" ]; then
+    watch_generated
     if [ -n "$spec_changed" ]; then
       refuse_changed_settings
       generate_dashboard_client
     fi
-    if [ -n "$spec_changed" ] || [ -n "$changed_web_src" ]; then
-      check_dashboard
-    fi
+    check_dashboard
   fi
 }
 

@@ -329,64 +329,108 @@ func TestHeavySlotAsksInTheSameWords(t *testing.T) {
 	}
 	// Other words take every place away that a lane has at the moment of the
 	// change. TESTING.md says what a lane does then.
-	want := `bash -c eval "$GC_PRECOMMIT_TEXT" ` + f.git(t, "rev-parse", "--show-toplevel") + "/.githooks/pre-commit --in-slot"
-	if words[0] != want || words[1] != want+" --range "+f.base {
-		t.Errorf("asked with %q, want %q, and the same with the range", words[:2], want)
+	want := []string{"bash", "-c", `eval "$GC_PRECOMMIT_TEXT"`, f.git(t, "rev-parse", "--show-toplevel") + "/.githooks/pre-commit", "--in-slot"}
+	for i, more := range [][]string{nil, {"--range", f.base}} {
+		if got := strings.Split(strings.TrimSuffix(words[i], "\x1f"), "\x1f"); !slices.Equal(got, append(slices.Clone(want), more...)) {
+			t.Errorf("asked with %q, want %q and then %q", got, want, more)
+		}
 	}
 }
 
 // The hook of before 2026-12-28 asked with other words. A lane whose checkout
-// got the new hook in the meantime gets the place back as TESTING.md says.
+// got the new hook in the meantime gets the place back by the commands of
+// TESTING.md, run here as they stand there, in a shell that belongs to no lane.
 func TestHeavySlotTakesOverThePlaceOfAnOlderHook(t *testing.T) {
 	t.Parallel()
-	q, f := newHeavyQueue(t), newHookModeFixture(t)
-	f.write(t, "alpha/alpha.go", askedContent)
-	f.git(t, "add", "alpha/alpha.go")
-	f.reset(t)
-	q.fill(t)
-	env := append(slices.Clone(f.env), q.env(t)...)
-	asks := func(ticket string, command ...string) *slotRun {
-		run := startSlotRun(t, f.repo, env, q.tool, append([]string{"run", "--ticket", ticket, "--minutes", "60", "--"}, command...)...)
-		run.waits(t)
-		return run
-	}
-	asks("ex-lane1", filepath.Join(f.repo, ".githooks", "pre-commit"), "--in-slot").stop()
-	other := asks("ex-other2", "true")
-
-	again := startSlotRun(t, f.repo, env, "git", "commit", "-qm", "change")
-	again.waits(t)
-	if said := again.said(t); !strings.Contains(said, "it is number 2 in the queue") || !strings.Contains(said, "is kept for another job of this ticket") || !strings.Contains(said, "ask with --same") {
-		t.Errorf("want the end of the line and the tool's own word on the place\n%s", said)
-	}
-	again.stop()
-
 	guide, err := os.ReadFile(filepath.Join(repoRoot(t), "TESTING.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	typed := regexp.MustCompile(`(?m)^heavy-slot\.py (run --same .* --) git commit$`).FindSubmatch(guide)
-	if typed == nil {
-		t.Fatal("TESTING.md does not say how a lane takes over the place that is kept for the command of an older hook")
-	}
-	args := strings.Fields(strings.Replace(string(typed[1]), " ID ", " ex-lane1 ", 1))
-	over := startSlotRun(t, f.repo, env, q.tool, append(args, "git", "commit", "-qm", "change")...)
-	over.waits(t)
-	if said := over.said(t); !strings.Contains(said, "you are the first in line") {
-		t.Errorf("the old place is not taken over\n%s", said)
-	}
-	q.open(t)
-	for _, run := range []*slotRun{over, other} {
-		if code, out := run.result(t); code != 0 {
-			t.Errorf("exit %d\n%s", code, out)
-		}
-	}
-	taken := q.taken(t)
-	slices.Sort(taken)
-	if !slices.Equal(taken, []string{"ex-lane1", "ex-other2"}) {
-		t.Errorf("slots taken by %v, want one for each ticket", taken)
-	}
-	if f.git(t, "rev-parse", "HEAD") == f.base {
-		t.Error("no commit was made")
+	for name, tc := range map[string]struct {
+		typed string   // How the command in TESTING.md ends.
+		lane  []string // What the lane runs, and starts again after the update.
+		older []string // How the older hook's command for the tool ended.
+	}{
+		"a commit": {
+			typed: "git commit",
+			lane:  []string{"git", "commit", "-qm", "change"},
+		},
+		"a range": {
+			typed: "make check-range BASE=<sha>",
+			lane:  []string{".githooks/pre-commit", "--range", "<sha>"},
+			older: []string{"--range", "<sha>"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			typed := regexp.MustCompile(`(?m)^.* run --same .* -- ` + regexp.QuoteMeta(tc.typed) + `$`).FindString(string(guide))
+			if typed == "" {
+				t.Fatalf("TESTING.md does not say how a lane takes over the place that is kept for an older hook's %q", tc.typed)
+			}
+			q, f := newHeavyQueue(t), newHookModeFixture(t)
+			f.write(t, "alpha/alpha.go", askedContent)
+			if tc.older == nil {
+				f.git(t, "add", "alpha/alpha.go")
+			} else {
+				f.lightCommit(t)
+			}
+			f.reset(t)
+			before := f.git(t, "rev-parse", "HEAD")
+			q.fill(t)
+			plain := append(append(slices.Clone(f.env), heavySlotSetting(t, q.tool)...), "HEAVY_SLOTS_BASE="+q.base)
+			lane := append(slices.Clone(f.env), q.env(t)...)
+			asks := func(env []string, command ...string) *slotRun {
+				run := startSlotRun(t, f.repo, env, command[0], command[1:]...)
+				run.waits(t)
+				return run
+			}
+			byHand := func(ticket string, command ...string) *slotRun {
+				return asks(lane, append([]string{q.tool, "run", "--ticket", ticket, "--minutes", "60", "--"}, command...)...)
+			}
+			withBase := func(words []string) []string {
+				words = slices.Clone(words)
+				for i := range words {
+					words[i] = strings.ReplaceAll(words[i], "<sha>", f.base)
+				}
+				return words
+			}
+			byHand("ex-lane1", append([]string{filepath.Join(f.repo, ".githooks", "pre-commit"), "--in-slot"}, withBase(tc.older)...)...).stop()
+			other := byHand("ex-other2", "true")
+
+			again := asks(lane, withBase(tc.lane)...)
+			if said := again.said(t); !strings.Contains(said, " 1 ahead of you\n") || !strings.Contains(said, "is kept for another job of this ticket") || !strings.Contains(said, "ask with --same") {
+				t.Errorf("want a new place and the tool's own word on the old one\n%s", said)
+			}
+			// It leaves a place too, behind the other lane's. The oldest one counts.
+			again.stop()
+
+			// The fixture's Make only records its goal. This is the goal's recipe.
+			plain = append(plain, "GIT_EDITOR=echo change >", "PLANT_AT=make check-range", `PLANT_DO=.githooks/pre-commit --range "${2#BASE=}"`)
+			over := asks(plain, withBase([]string{"bash", "-c", strings.Replace(typed, " ID ", " ex-lane1 ", 1)})...)
+			if said := over.said(t); !strings.Contains(said, "you are the first in line") {
+				t.Errorf("the old place is not taken over\n%s", said)
+			}
+			// One slot is free now, and the other lane waits for it too.
+			q.open(t, "1")
+			for _, run := range []*slotRun{over, other} {
+				if code, out := run.result(t); code != 0 {
+					t.Errorf("exit %d\n%s", code, out)
+				}
+			}
+			if taken := q.taken(t); !slices.Equal(taken, []string{"ex-lane1", "ex-other2"}) {
+				t.Errorf("the slot went to %v, want it in the order of asking", taken)
+			}
+			if !slices.Contains(f.calls(t), callVet) {
+				t.Errorf("the checks did not run\n%s", over.said(t))
+			}
+			if tc.older != nil {
+				if want := "\ncheck-range: result=passed head=" + before; !strings.Contains(over.said(t), want) {
+					t.Errorf("no line begins with %q\n%s", want[1:], over.said(t))
+				}
+			} else if f.git(t, "rev-parse", "HEAD") == before {
+				t.Errorf("no commit was made\n%s", over.said(t))
+			}
+		})
 	}
 }
 

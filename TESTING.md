@@ -1246,7 +1246,9 @@ the wait:
   `precommit-format-staged-go` and `lib/go-toolchain.sh`.
 - When the commit generates the schema docs: any Go file, any file that `gc`
   embeds (one that is deleted too), and the generated files. A full commit with a
-  Go file does, and a light one with the supervisor schema.
+  Go file does, and a light one with the supervisor schema. When Go cannot read
+  these programs, because an embedded file is missing for example, such a commit
+  is refused before it waits.
 - When a full commit has a Go file, also `scripts/gen-client.sh`, the dashboard's
   sources and its `dist`.
 - When a full commit with a Go file builds the dashboard, also the dashboard's
@@ -1264,20 +1266,26 @@ holds by then. `make check-range` is refused when `HEAD` or any file changed
 during its wait, or when something that it needs is gone, such as `bazel`. Its
 result is the line that begins with `check-range: result=`: the hook's last line,
 after all that the tool says, also when the tool ends before the checks began.
-After a run that failed Make adds a line of its own.
+Make can add lines of its own after it, and does so after every run that failed.
 
 The tool keeps a place for the command that the hook gives it. A hook that gives
 another one does not find it again. That happened once: a place that the hook of
 before 2026-12-28 has asked for stays behind when the checkout gets the present
-one. The tool then says that the place is kept for another job, and the run stands
-at the end of the line. Stop it, and take the old place over by hand, with the
-whole commit or `make check-range BASE=<sha>` as the command:
+one. The tool then says that the place is kept for another job, and gives the run a
+new place, without the time that the old one had stood in line. Stop that run, and
+take the old place over by hand. `ID` is the ticket under which the queue shows it.
+For a commit and for a whole run:
 
 ```bash
-heavy-slot.py run --same --ticket ID --minutes 60 -- git commit
+"$(git config --path --get gascity.heavySlotTool)" run --same --ticket ID --lane "$(id -un)" --minutes 60 -- git commit
+"$(git config --path --get gascity.heavySlotTool)" run --same --ticket ID --lane "$(id -un)" --minutes 60 -- make check-range BASE=<sha>
 ```
 
-Such a commit begins when it has its slot, and takes what is staged by then.
+`--same` takes the oldest place that is kept for the ticket, also when another job
+of it had asked for that one. The tool's `queue` lists the kept places with their
+commands. `--lane` is the name that the queue shows: a shell that belongs to no
+lane has to give one, and the tool runs nothing without it. Such a commit begins
+when it has its slot, and takes what is staged by then.
 
 A whole run typed by hand (`go test ./...`, `go vet ./...`, a test binary made
 with `go test -c`) goes through the tool too:

@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -105,6 +106,9 @@ case "$name $*" in *"${PLANT_AT:-no such call}"*) eval "$PLANT_DO" ;; esac
 	f.write(t, "internal/supervisor/config.go", "package supervisor\n")
 	// What the generators' programs are built from: the hook asks Go for it.
 	f.write(t, "cmd/gc/main.go", "package main\n\nimport _ \"example.com/fixture/internal/supervisor\"\n\nfunc main() {}\n")
+	for _, program := range []string{"genschema", "genspec", "gen-client"} {
+		f.write(t, "cmd/"+program+"/main.go", "package main\n\nfunc main() {}\n")
+	}
 	f.write(t, "internal/supervisor/units.go", "package supervisor\n\nimport \"embed\"\n\n//go:embed *.tmpl notice.txt\nvar units embed.FS\n")
 	for _, path := range []string{"unit.tmpl", "socket.tmpl", "notice.txt"} {
 		f.write(t, "internal/supervisor/"+path, "baseline\n")
@@ -231,6 +235,89 @@ func TestPreCommitWithoutSwitchRunsEveryStep(t *testing.T) {
 		"make lint-changed LINT_CHANGED_SCOPE=staged LINT_FLAGS=--new-from-rev=HEAD --whole-files",
 		callCGO, callSpec, callClient, callSchema, callVet, callDocs,
 		"npm ci --silent", "npm run generate:client", callDashboard)
+}
+
+// requireWrittenOver wants one line that names these generated files, or none.
+func requireWrittenOver(t *testing.T, out string, files ...string) {
+	t.Helper()
+	const says = "pre-commit: the generators wrote over these files: "
+	var want []string
+	if len(files) > 0 {
+		want = []string{says + strings.Join(files, " ")}
+	}
+	var said []string
+	for line := range strings.Lines(out) {
+		if strings.HasPrefix(line, says) {
+			said = append(said, strings.TrimSuffix(line, "\n"))
+		}
+	}
+	if !slices.Equal(said, want) {
+		t.Errorf("says %q, want %q\n%s", said, want, out)
+	}
+}
+
+// A commit runs the generators over files that the lane may have in hand. The
+// committer hears which of them got other content, also when the hook refuses
+// the commit afterwards, and nothing of a file that was only written again.
+func TestPreCommitNamesTheGeneratedFilesItWroteOver(t *testing.T) {
+	t.Parallel()
+	const (
+		client = "internal/api/dashboardspa/web/shared/src/generated/gc-supervisor-client/client.ts"
+		events = "docs/reference/schema/events.json"
+	)
+	light := []string{"GC_PRECOMMIT=light"}
+	for name, tc := range map[string]struct {
+		files   []string // What the commit holds.
+		env     []string
+		plant   string // What a call named by $name and $* does.
+		refused bool
+		names   []string
+	}{
+		// The generator takes the lane's edit back, so the commit does not show it.
+		"an edit in the folder, and a new file": {
+			files: []string{"alpha/alpha.go"}, names: []string{"docs/reference/cli.md", events},
+			plant: `"go run ./cmd/genschema") git show HEAD:docs/reference/cli.md > docs/reference/cli.md; echo baseline > docs/reference/config.md ;; "go run ./cmd/genspec") echo new > ` + events + ` ;;`,
+		},
+		"a check fails afterwards": {
+			files: []string{"alpha/alpha.go"}, names: []string{hookModeSpec}, refused: true,
+			plant: `"go run ./cmd/genspec") echo new > ` + hookModeSpec + ` ;; "make vet") exit 1 ;;`,
+		},
+		"a generator fails halfway": {
+			files: []string{"alpha/alpha.go"}, names: []string{"docs/reference/cli.md", "docs/reference/schema/city-schema.json"}, refused: true,
+			plant: `"go run ./cmd/genschema") echo new > docs/reference/schema/city-schema.json; git checkout -q -- docs/reference/cli.md; exit 1 ;;`,
+		},
+		"light, with a file for a Mac": {
+			files: []string{"internal/supervisor/config.go", "alpha/spawn_darwin.go"}, env: light, names: []string{"docs/reference/cli.md"},
+			plant: `"go run ./cmd/genschema") git checkout -q -- docs/reference/cli.md ;;`,
+		},
+		"the dashboard alone": {
+			files: []string{hookModeSpec}, names: []string{"internal/api/dashboardspa/dist/app.js", client},
+			plant: `"npm run generate:client") echo new > shared/src/generated/gc-supervisor-client/client.ts ;; "` + callDashboard + `") rm internal/api/dashboardspa/dist/app.js ;;`,
+		},
+		"only written again": {
+			files: []string{"alpha/alpha.go"},
+			plant: `"go run ./cmd/genschema") echo baseline > docs/reference/config.md ;;`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newHookModeFixture(t)
+			for _, path := range tc.files {
+				f.write(t, path, askedFor(path))
+			}
+			f.git(t, "add", "-A")
+			f.write(t, "docs/reference/cli.md", "the lane's own edit\n")
+			scratch := t.TempDir()
+			out, err := f.try(append(tc.env, "TMPDIR="+scratch, "PLANT_AT= ", `PLANT_DO=case "$name $*" in `+tc.plant+` esac`), "git", "commit", "-qm", "change")
+			if (err != nil) != tc.refused || (f.git(t, "rev-parse", "HEAD") == f.base) != tc.refused {
+				t.Errorf("%v, want refused %v\n%s", err, tc.refused, out)
+			}
+			requireWrittenOver(t, out, tc.names...)
+			if left, err := os.ReadDir(scratch); err != nil || len(left) != 0 {
+				t.Errorf("left behind: %v, %v", left, err)
+			}
+		})
+	}
 }
 
 func TestPreCommitRefusesUnknownMode(t *testing.T) {
@@ -791,18 +878,34 @@ func TestCheckRangeTargetRunsTheHookOverTheRange(t *testing.T) {
 
 	// Where the contract stands it says how to find the result, and it holds for
 	// this command: a run that is refused before it begins has none, as above, and
-	// after one that failed the last line is Make's own.
-	const rule, none = "the line that begins with `check-range: result=`", "A run that is refused before it begins has no such line"
-	for path, wants := range map[string][]string{"CONTRIBUTING.md": {rule, none}, "TESTING.md": {rule}, ".claude/skills/verify/SKILL.md": {rule}} {
-		body, err := os.ReadFile(filepath.Join(repoRoot(t), path))
-		if err != nil {
-			t.Fatal(err)
+	// Make can write after it, whether the run passed or not.
+	const rule, none, after = "the line that begins with `check-range: result=`", "A run that is refused before it begins has no such line", "Make can add lines of its own after it"
+	const help = "make help"
+	for path, wants := range map[string][]string{"CONTRIBUTING.md": {rule, none, after}, "TESTING.md": {rule, after}, ".claude/skills/verify/SKILL.md": {rule, after}, help: {rule, after}} {
+		var body []byte
+		if path == help {
+			cmd := makeCommand("--no-print-directory", "SYS_USR_CGO_FALLBACK=0", "help")
+			cmd.Dir = repoRoot(t)
+			body, err = cmd.Output()
+		} else {
+			body, err = os.ReadFile(filepath.Join(repoRoot(t), path))
 		}
+		if err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		text := strings.Join(strings.Fields(string(body)), " ")
 		for _, want := range wants {
-			if !strings.Contains(strings.Join(strings.Fields(string(body)), " "), want) {
+			if !strings.Contains(text, want) {
 				t.Errorf("%s does not say: %s", path, want)
 			}
 		}
+		if promise := regexp.MustCompile(`(?i)[^.]*\blast line (gives|of a run that passed)[^.]*`).FindString(text); promise != "" {
+			t.Errorf("%s promises the result by its place:%s", path, promise)
+		}
+	}
+	docs = `[ -z "${MAKEFLAGS-}" ]`
+	if out, err := run("BASE="+f.base, "help"); err != nil || !regexp.MustCompile(`(?m)^check-range: result=passed .*\n(.*\n)*build `).MatchString(out) {
+		t.Errorf("err %v, want the result and then what the next goal says\n%s", err, out)
 	}
 	for result, plant := range map[string]string{"passed": docs, "failed": "exit 1"} {
 		docs = plant
