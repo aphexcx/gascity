@@ -82,6 +82,15 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
 
 ### Fixed
 
+- **`gc-mail-relay` leaves a dead connection to the relay at once.** All
+  requests share one HTTP/2 connection. When it went dead without closing,
+  every read and every publish ran into its limit on that same connection for
+  about a quarter of an hour, and no mail came or went. The program now asks a
+  silent connection with a ping after 10 seconds and closes it when no answer
+  comes within 5, and it opens a new one after any request that ran out of
+  time. The log says so: `relay-connection given-up reason=...`, then
+  `relay-connection opened`.
+
 - **A repair of the managed Dolt server no longer ends the healthy server it has
   just started.** gc took a warning of the dolt client for a part of its answer.
   The client writes one for each folder below its working directory that it may
@@ -162,6 +171,18 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   `[[named_session]]` says so, and names the agent's sessions if it has any,
   instead of `unknown recipient`.
 
+- **The local Dolt backup no longer grows without end.** A sync only adds to
+  `<city>/.dolt-backup/<db>`, so the folder kept everything the store had
+  dropped, and Dolt's own prune does not remove it. The `mol-dog-backup` order
+  now replaces a backup that has reached four times the size of its store (and
+  1 GiB) with a fresh one, after a restore has proved it. The old one stays for
+  three days (`GC_DOLT_BACKUP_RENEW_KEEP_DAYS`), and the first sync that works
+  after that removes it. `GC_DOLT_BACKUP_RENEW_FACTOR=0` turns this off. The
+  order no longer runs or previews Dolt's prune, so it writes no `dolt` lines for
+  `GC_RETENTION_APPLY` and `GC_RETENTION_RECEIPTS`; both still steer the JSONL
+  archive and the reconciler trace. The order's timeout is now 3900s, and an
+  offsite publication sends new pieces before the manifests that name them.
+
 - **`[mail] You have mail from …` reminders no longer echo after the mail
   is read.** A `gc mail send --notify` reminder was keyed on the send event
   only: nothing on the queued-delivery path asked whether the mail it
@@ -211,6 +232,11 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   status, and the size of the store from one count inside bd.
   The first note still shows while a ticket waits for another by a link other
   than `blocks`, and until the cache's next refresh after such a link is gone.
+
+- **A blocked ticket set to open through the API becomes open.** On a city whose
+  store gc reads through bd, a bead update with nothing but `status: open`
+  answered "updated" for a ticket that bd held as blocked or hooked, and never
+  reached bd: gc's cache shows such a ticket as open already.
 
 ## [Unreleased]
 

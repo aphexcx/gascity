@@ -773,7 +773,8 @@ func TestCmdMailSendFromControllerCreatesMessage(t *testing.T) {
 }
 
 // TestCmdMailSendInAnOrderNamesTheOrder pins the sender of a mail that an exec
-// order's script sends without --from. The environment is the one the order
+// order's script sends without --from, and that gc mail sent lists that mail and
+// not one of the session whose environment the order inherited. The environment is the one the order
 // runner builds, and the order's name wins over a session identity the
 // controller itself inherited, for the mail is not that session's.
 func TestCmdMailSendInAnOrderNamesTheOrder(t *testing.T) {
@@ -811,6 +812,9 @@ func TestCmdMailSendInAnOrderNamesTheOrder(t *testing.T) {
 				}
 			}
 
+			if _, err := beadmail.New(openMailTestStore(t, cityPath)).Send("mayor", "worker", "Not the order's", "Body"); err != nil {
+				t.Fatal(err)
+			}
 			var stdout, stderr bytes.Buffer
 			if code := cmdMailSendJSON([]string{"human"}, false, false, "", "", "Subject", "Body", "", true, &stdout, &stderr); code != 0 {
 				t.Fatalf("cmdMailSendJSON() = %d; stderr=%s", code, stderr.String())
@@ -823,6 +827,20 @@ func TestCmdMailSendInAnOrderNamesTheOrder(t *testing.T) {
 			}
 			if got.Message.From != tc.want {
 				t.Fatalf("sender = %q, want %q", got.Message.From, tc.want)
+			}
+
+			stdout.Reset()
+			if code := cmdMailSentWithJSON(false, "", true, &stdout, &stderr); code != 0 {
+				t.Fatalf("cmdMailSentWithJSON() = %d; stderr=%s", code, stderr.String())
+			}
+			var sent struct {
+				Messages []mailStatusResult `json:"messages"`
+			}
+			if err := json.Unmarshal(stdout.Bytes(), &sent); err != nil {
+				t.Fatalf("stdout is not JSON: %v\n%s", err, stdout.String())
+			}
+			if len(sent.Messages) != 1 || sent.Messages[0].ID != got.Message.ID {
+				t.Fatalf("gc mail sent = %+v, want %s alone", sent.Messages, got.Message.ID)
 			}
 		})
 	}
@@ -2578,6 +2596,48 @@ exec "${0%/*}/mail-exec" "$@"
 		t.Fatal(err)
 	}
 	return script
+}
+
+// TestCmdMailReplyToAnOrderWithoutGet pins the refusal for a mail script that
+// cannot fetch the original. Its thread names the sender, and then nothing is
+// handed to the script; when that is not listed either, the stored reply shows
+// whom it is for, and the command does not report it as delivered.
+func TestCmdMailReplyToAnOrderWithoutGet(t *testing.T) {
+	const reason = "the mail is from order:reaper, an order, which has no mailbox to reply to"
+	for _, tc := range []struct {
+		name, thread, want string
+		stored             bool
+	}{
+		{"the thread names the sender", `printf '[{"id":"gc-0","from":"alice"},{"id":"gc-1","from":"order:reaper"}]'`, "gc mail reply: " + reason, false},
+		{"no thread", "exit 2", "gc mail reply: stored as exec-reply-1, but nobody will read it: " + reason, true},
+		{"the thread fails", "echo broken >&2; exit 1", "gc mail reply: stored as exec-reply-1, but nobody will read it: " + reason, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearRemoteMailIdentityEnv(t)
+			t.Setenv("GC_BEADS", "file")
+			seedLocalCity(t)
+			dir := t.TempDir()
+			script := filepath.Join(dir, "mail-exec")
+			data := `#!/bin/sh
+case "$1" in
+  thread) ` + tc.thread + ` ;;
+  reply) : >"${0%/*}/called"; printf '{"id":"exec-reply-1","from":"human","to":"order:reaper","subject":"RE: Hello"}' ;;
+  *) exit 2 ;;
+esac
+`
+			if err := os.WriteFile(script, []byte(data), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("GC_MAIL", "exec:"+script)
+			var out, stderr bytes.Buffer
+			if rc := cmdMailReply([]string{"gc-1", "answer"}, "", "", false, &out, &stderr); rc != 1 || strings.TrimSpace(stderr.String()) != tc.want || out.Len() != 0 {
+				t.Errorf("reply = %d, stdout %q, stderr %q; want exit 1 and %q", rc, &out, &stderr, tc.want)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "called")); (err == nil) != tc.stored {
+				t.Errorf("reply handed to the script = %t, want %t", err == nil, tc.stored)
+			}
+		})
+	}
 }
 
 func TestCmdMailReplyExecProviderGetFailure(t *testing.T) {

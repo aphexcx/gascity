@@ -138,6 +138,10 @@ type Message struct {
 	// ToSessionID is the stable local recipient route when the provider
 	// stores one separately from the display address.
 	ToSessionID string `json:"-"`
+	// Closed reports that the message is in no mailbox any more although Get
+	// still returns it: the retention sweep closes read mail and keeps it
+	// addressable. An archived message is not found at all.
+	Closed bool `json:"-"`
 }
 
 // ReplySubject derives a non-empty reply subject from the original or the body.
