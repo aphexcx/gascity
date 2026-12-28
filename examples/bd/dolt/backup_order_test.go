@@ -35,6 +35,9 @@ import (
 //	FAKE_SYNC_FIRST_STDERR   overrides FAKE_SYNC_STDERR on a database's first sync
 //	FAKE_SYNC_STARTED/FAKE_SYNC_RELEASE  block sync until the release file exists
 //	FAKE_MAIL_EXIT           exit status of every gc mail call (default 0)
+//	FAKE_MAILBOX             folder that keeps every mail, unread, in a file with its
+//	                         dedup key as the first line; as in gc, one that is there
+//	                         holds the next one with its key back
 //	FAKE_LOCAL_BACKUP        artifact dir every database is registered in
 //	FAKE_DATABASE_BYTES      store size in backup status, as bd reports for a store it owns
 type backupFakeGC struct {
@@ -58,7 +61,27 @@ if [ "${1:-}" = "rig" ] && [ "${2:-}" = "list" ]; then
   exit 0
 fi
 if [ "${1:-}" = "mail" ]; then
-  exit "${FAKE_MAIL_EXIT:-0}"
+  [ -n "${FAKE_MAILBOX:-}" ] || exit "${FAKE_MAIL_EXIT:-0}"
+  key='' prev='' standing=''
+  for arg in "$@"; do
+    [ "$prev" != --dedup ] || key=$arg
+    prev=$arg
+  done
+  for mail in "$FAKE_MAILBOX"/*; do
+    if [ -f "$mail" ] && [ "$(head -n 1 "$mail")" = "$key" ]; then standing=${mail##*/}; fi
+  done
+  case "$2:$standing" in
+    send:)
+      id="mail-$(($(ls "$FAKE_MAILBOX" | wc -l) + 1))"
+      printf '%%s\n%%s\n\n%%s\n' "$key" "$5" "$7" > "$FAKE_MAILBOX/$id"
+      printf 'Sent message %%s to %%s\n' "$id" "$3"
+      ;;
+    send:*) printf 'Suppressed duplicate of %%s to %%s (dedup key "%%s")\n' "$standing" "$3" "$key" ;;
+    # escalate.sh asks which mails of the key are unread. It may archive none of them.
+    archive:?*) printf '{"count":1,"ids":["%%s"]}\n' "$standing" ;;
+    *) printf 'fake gc: a call for no unread mail: %%s\n' "$*" >&2; exit 1 ;;
+  esac
+  exit 0
 fi
 if [ "${1:-}" != "bd" ]; then
   exit 0
@@ -528,6 +551,249 @@ func TestBackupOrderKeepsTheOldBackupForThreeDays(t *testing.T) {
 				t.Errorf("the mail about the failed sync names the old backup: %v, want %v\n%s", got, tc.mailed, gc.log(t))
 			}
 		})
+	}
+}
+
+// oldBackupLog is where the order writes down what it says of old backups.
+func oldBackupLog(cityPath string) string {
+	return filepath.Join(cityPath, ".gc", "runtime", "packs", "dolt", "old-backups.log")
+}
+
+// readOldBackupLog returns the whole log, or nothing while there is none.
+func readOldBackupLog(t *testing.T, cityPath string) string {
+	t.Helper()
+	body, err := os.ReadFile(oldBackupLog(cityPath))
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	return string(body)
+}
+
+// leftToRead is all that a person finds after the runs: the mails, and what the
+// order keeps in the city. The order's output is not in it, because the
+// controller drops that when a run ends with 0.
+func leftToRead(t *testing.T, cityPath, mailbox string) string {
+	t.Helper()
+	var all strings.Builder
+	for _, dir := range []string{mailbox, filepath.Join(cityPath, ".gc")} {
+		err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
+			if err != nil || entry.IsDir() {
+				return err
+			}
+			body, err := os.ReadFile(path)
+			fmt.Fprintf(&all, "== %s\n%s\n", path, body)
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return all.String()
+}
+
+// checkWordIsLeft fails the test unless something that is left to read says of
+// the database's old backup, put aside at the time swapped, where it lies, how
+// big it is and until when it stays.
+func checkWordIsLeft(t *testing.T, when, cityPath, mailbox, db, swapped string) {
+	t.Helper()
+	at, err := strconv.ParseInt(strings.TrimSpace(swapped), 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	word := regexp.MustCompile(regexp.QuoteMeta(db+": the old backup is at "+filepath.Join(cityPath, ".dolt-backup", ".renew", "old-"+db)) +
+		` \(\d+ KB\)\. The backup job keeps it until ` + time.Unix(at, 0).Add(72*time.Hour).UTC().Format(time.RFC3339) + `, `)
+	if left := leftToRead(t, cityPath, mailbox); !word.MatchString(left) {
+		t.Errorf("%s: nothing that is left to read has %q:\n%s", when, word, left)
+	}
+}
+
+// TestBackupOrderNamesAnOldBackupBehindAnUnreadAlarm: a mail about a failed sync
+// that nobody has read holds the next ones back. What they say of an old backup
+// must be left to read all the same, also when that backup has gone and the next
+// one lies in its place.
+func TestBackupOrderNamesAnOldBackupBehindAnUnreadAlarm(t *testing.T) {
+	cityPath, binDir, mailbox := resolvedTempDir(t), t.TempDir(), t.TempDir()
+	artifactDir := filepath.Join(cityPath, ".dolt-backup")
+	writeGrownBackup(t, cityPath, 1000, 4200)
+	writeBackupFakeGC(t, binDir)
+	writeRenewingDolt(t, binDir)
+	run := func(env ...string) string {
+		t.Helper()
+		return mustRunBackupOrder(t, binDir, cityPath, append(env, "FAKE_MAILBOX="+mailbox, "FAKE_LOCAL_BACKUP="+artifactDir,
+			"GC_DOLT_PORT=23306", "GC_DOLT_BACKUP_RENEW_FLOOR_BYTES=1", "GC_DOLT_BACKUP_SYNC_ATTEMPTS=1")...)
+	}
+	renewed := map[string]string{
+		"prod/manifest": "fresh\n", ".renew/old-prod/manifest": "manifest", ".renew/old-prod/table": "<big>", ".renew/swapped-prod": "<time>",
+	}
+
+	// 1. A sync fails. There is no old backup yet, and nobody reads the mail.
+	out := run(syncAlwaysFails)
+	alarm, err := os.ReadFile(filepath.Join(mailbox, "mail-1"))
+	if err != nil || strings.Contains(string(alarm), "the old backup is at") {
+		t.Fatalf("want a mail that names no old backup, got %v\n%s\n%s", err, alarm, out)
+	}
+	if !strings.Contains(string(alarm), oldBackupLog(cityPath)) {
+		t.Errorf("the mail that holds the next ones back does not say where their word on an old backup is kept:\n%s", alarm)
+	}
+
+	// 2. A later sync works, and the same run renews the backup.
+	out = run()
+	checkBackups(t, artifactDir, renewed, out)
+	first := swappedAgo(time.Hour)
+	writeFiles(t, artifactDir, map[string]string{".renew/swapped-prod": first})
+
+	// 3. A sync fails again while the old backup is there.
+	out = run(syncAlwaysFails)
+	if !strings.Contains(out, "escalate: incident dolt-backup:required-sync not mailed: its mail mail-1 to human is still unread") {
+		t.Fatalf("the second mail was not held back:\n%s", out)
+	}
+	checkWordIsLeft(t, "a mail was held back", cityPath, mailbox, "prod", first)
+
+	// 4. Three days after the swap, the first sync that works removes it.
+	writeFiles(t, artifactDir, map[string]string{".renew/swapped-prod": swappedAgo(72 * time.Hour)})
+	out = run()
+	checkBackups(t, artifactDir, map[string]string{"prod/manifest": "fresh\n"}, out)
+	checkWordIsLeft(t, "the old backup has gone", cityPath, mailbox, "prod", first)
+
+	// 5. The backup outgrows its store once more. Mail 1 is still unread.
+	writeGrownBackup(t, cityPath, 1000, 4200)
+	out = run()
+	checkBackups(t, artifactDir, renewed, out)
+	second, err := os.ReadFile(filepath.Join(artifactDir, ".renew", "swapped-prod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkWordIsLeft(t, "the next one is there", cityPath, mailbox, "prod", first)
+	checkWordIsLeft(t, "the next one is there", cityPath, mailbox, "prod", string(second))
+}
+
+// TestBackupOrderNamesOldBackupsWhileAnotherDatabaseFails: the alarm about a
+// database that fails in every run stays unread, and meanwhile the backups of two
+// others are replaced, one after the other.
+func TestBackupOrderNamesOldBackupsWhileAnotherDatabaseFails(t *testing.T) {
+	cityPath, binDir, mailbox := resolvedTempDir(t), t.TempDir(), t.TempDir()
+	artifactDir := filepath.Join(cityPath, ".dolt-backup")
+	writeBackupFakeGC(t, binDir)
+	run := func() string {
+		t.Helper()
+		return mustRunBackupOrder(t, binDir, cityPath, "FAKE_MAILBOX="+mailbox, "FAKE_LOCAL_BACKUP="+artifactDir,
+			`FAKE_RIG_LIST_JSON={"rigs":[{"name":"api","hq":false},{"name":"ops","hq":false}]}`,
+			"FAKE_SCOPE_DBS=city=prod rig:api=apidb", "FAKE_UNREACHABLE_SCOPES=rig:ops")
+	}
+	prod, apidb := swappedAgo(2*time.Hour), swappedAgo(time.Hour)
+
+	run()
+	writeReplacedBackup(t, artifactDir, "prod", prod)
+	run()
+	checkWordIsLeft(t, "one old backup", cityPath, mailbox, "prod", prod)
+	writeReplacedBackup(t, artifactDir, "apidb", apidb)
+	out := run()
+	checkWordIsLeft(t, "two old backups", cityPath, mailbox, "prod", prod)
+	checkWordIsLeft(t, "two old backups", cityPath, mailbox, "apidb", apidb)
+
+	// The same two once more add nothing.
+	both := readOldBackupLog(t, cityPath)
+	out += run()
+	if again := readOldBackupLog(t, cityPath); again != both {
+		t.Errorf("a run with nothing new changed the log from\n%s\nto\n%s", both, again)
+	}
+	// When one of them has gone, the last entry names the other one alone.
+	writeFiles(t, artifactDir, map[string]string{".renew/swapped-apidb": swappedAgo(72 * time.Hour)})
+	out += run()
+	if left := readOldBackupLog(t, cityPath); !regexp.MustCompile(`\nIf the disk is full, .*\n.*Z\nprod: .*\nIf the disk is full, .*\n$`).MatchString(left) {
+		t.Errorf("one old backup has gone, and the log does not end with the other one alone:\n%s", left)
+	}
+	if mails, err := os.ReadDir(mailbox); err != nil || len(mails) != 1 {
+		t.Errorf("want the one unread mail, got %v, %v\n%s", mails, err, out)
+	}
+}
+
+// TestBackupOrderWritesDownEachChangeOnce: the log grows when the order has
+// something new to say and not with every run, and no run takes anything away.
+func TestBackupOrderWritesDownEachChangeOnce(t *testing.T) {
+	cityPath, binDir := resolvedTempDir(t), t.TempDir()
+	artifactDir := filepath.Join(cityPath, ".dolt-backup")
+	writeBackupFakeGC(t, binDir)
+	const (
+		keeps = "The backup job keeps it until "
+		stuck = "The backup job does not delete it, because "
+		over  = "Its time ended on "
+	)
+	timeFile := filepath.Join(artifactDir, ".renew", "swapped-prod")
+	swapped := swappedAgo(time.Hour)
+	before := ""
+	for _, step := range []struct {
+		name string
+		lay  func() error
+		adds string // what the run adds to the log; empty when it adds nothing
+	}{
+		{"no old backup", func() error { return nil }, ""},
+		{"an old backup", func() error { writeReplacedBackup(t, artifactDir, "prod", swapped); return nil }, keeps},
+		{"nothing new", func() error { return nil }, ""},
+		{"its time is gone", func() error { return os.Remove(timeFile) }, stuck},
+		{"still gone", func() error { return nil }, ""},
+		{"its time is back", func() error { return os.WriteFile(timeFile, []byte(swapped), 0o600) }, keeps},
+		// The run writes before its syncs, and the one that works removes the backup.
+		{"its days are over", func() error { return os.WriteFile(timeFile, []byte(swappedAgo(72*time.Hour)), 0o600) }, over},
+		{"it has gone", func() error { return nil }, ""},
+	} {
+		if err := step.lay(); err != nil {
+			t.Fatal(err)
+		}
+		// With the lock elsewhere, nothing else makes the folder of the log.
+		out := mustRunBackupOrder(t, binDir, cityPath, "FAKE_LOCAL_BACKUP="+artifactDir, "GC_DOLT_BACKUP_LOCK_FILE="+filepath.Join(binDir, "lock"))
+		log := readOldBackupLog(t, cityPath)
+		adds := "^$"
+		if step.adds != "" {
+			adds = `^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\nprod: the old backup is at .* KB\)\. ` + step.adds +
+				`.*\nIf the disk is full, write to the people who run this city for you before you delete it; never delete the other folder\.\n$`
+		}
+		added, kept := strings.CutPrefix(log, before)
+		if !kept || !regexp.MustCompile(adds).MatchString(added) {
+			t.Fatalf("%s: the run added %q to the log and kept the rest: %v; want %q\n%s", step.name, added, kept, adds, out)
+		}
+		before = log
+	}
+	checkNothingAside(t, artifactDir, before)
+}
+
+// TestBackupOrderRunsOnWithoutItsLog: what the order does with the backups does
+// not depend on whether it can write its word down.
+func TestBackupOrderRunsOnWithoutItsLog(t *testing.T) {
+	cityPath, binDir := resolvedTempDir(t), t.TempDir()
+	artifactDir := filepath.Join(cityPath, ".dolt-backup")
+	writeReplacedBackup(t, artifactDir, "prod", swappedAgo(72*time.Hour))
+	writeBackupFakeGC(t, binDir)
+	if err := os.MkdirAll(oldBackupLog(cityPath), 0o755); err != nil { // a folder has its name
+		t.Fatal(err)
+	}
+
+	out := mustRunBackupOrder(t, binDir, cityPath, "FAKE_LOCAL_BACKUP="+artifactDir)
+	checkBackups(t, artifactDir, map[string]string{"prod/manifest": "fresh"}, out)
+	checkNothingAside(t, artifactDir, out)
+	if !strings.Contains(out, "backup: cannot write to "+oldBackupLog(cityPath)) || !strings.Contains(out, "synced: 1/1") {
+		t.Errorf("the order does not name the log, or it did not go on:\n%s", out)
+	}
+}
+
+// TestBackupOrderSyncsBeforeItLooksBehindALink: an old backup that was moved
+// away may lie on a disk that does not answer. That must not hold up the syncs.
+func TestBackupOrderSyncsBeforeItLooksBehindALink(t *testing.T) {
+	cityPath, binDir := resolvedTempDir(t), t.TempDir()
+	artifactDir := filepath.Join(cityPath, ".dolt-backup")
+	writeFiles(t, artifactDir, map[string]string{"prod/manifest": "fresh", "kept/manifest": "old", ".renew/swapped-prod": swappedAgo(time.Hour)})
+	if err := os.Symlink("../kept", filepath.Join(artifactDir, ".renew", "old-prod")); err != nil {
+		t.Fatal(err)
+	}
+	gc := writeBackupFakeGC(t, binDir)
+	writeExecutable(t, filepath.Join(binDir, "du"), "#!/bin/sh\necho du >> "+shellQuote(gc.logPath)+"\nexec /usr/bin/du \"$@\"\n")
+
+	out := mustRunBackupOrder(t, binDir, cityPath, "FAKE_LOCAL_BACKUP="+artifactDir)
+	if before, _, synced := strings.Cut(gc.log(t), " backup sync "); !synced || strings.Contains(before, "du\n") {
+		t.Errorf("the order looked at the old backup before its sync:\n%s", gc.log(t))
+	}
+	if log := readOldBackupLog(t, cityPath); !strings.Contains(log, "The backup job does not delete it, because of the link at ") {
+		t.Errorf("the log lacks the word on the old backup:\n%s\n%s", log, out)
 	}
 }
 

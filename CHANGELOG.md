@@ -173,6 +173,9 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   `GC_RETENTION_APPLY` and `GC_RETENTION_RECEIPTS`; both still steer the JSONL
   archive and the reconciler trace. The order's timeout is now 3900s, and an
   offsite publication sends new pieces before the manifests that name them.
+  `<city>/.gc/runtime/packs/dolt/old-backups.log` says where each old backup lies,
+  how big it is and until when it stays. The mail about a failed sync says it too,
+  but an unread one holds back the next.
 
 - **`[mail] You have mail from …` reminders no longer echo after the mail
   is read.** A `gc mail send --notify` reminder was keyed on the send event
