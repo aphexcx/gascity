@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
 	"time"
 
@@ -20,21 +21,28 @@ var errNudgeSessionAtWork = errors.New("the session is at work")
 // at instead, once per poll.
 type inputRests struct {
 	mu sync.Mutex
-	// since has, by city and session, the first of the looks in a row that
-	// found the input line at rest. A pass without such a look ends the row.
-	since map[string]time.Time
+	// since has the first of the looks in a row that found the input line at
+	// rest. A pass without such a look ends the row.
+	since map[inputRestKey]time.Time
 }
 
-var nudgeInputRests = inputRests{since: make(map[string]time.Time)}
+type inputRestKey struct{ cityPath, sessionName string }
 
-func inputRestKey(target nudgeTarget) string { return target.cityPath + "\x00" + target.sessionName }
+var nudgeInputRests = inputRests{since: make(map[inputRestKey]time.Time)}
 
 // forget ends the row of looks: a pass had nothing due for the session, or it
 // was idle by its last activity.
 func (r *inputRests) forget(target nudgeTarget) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	delete(r.since, inputRestKey(target))
+	delete(r.since, inputRestKey{target.cityPath, target.sessionName})
+}
+
+// forgetCity ends every row of a city: a pass had nothing due for anybody.
+func (r *inputRests) forgetCity(cityPath string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	maps.DeleteFunc(r.since, func(key inputRestKey, _ time.Time) bool { return key.cityPath == cityPath })
 }
 
 // wait takes one look at a session that is not idle by its last activity. It
@@ -51,17 +59,18 @@ func (r *inputRests) wait(target nudgeTarget, sp runtime.Provider, quiescence ti
 	}
 	rest, err := looker.InputAtRest(target.sessionName)
 	now := nudgePollNow()
-	key := inputRestKey(target)
+	key := inputRestKey{target.cityPath, target.sessionName}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if err != nil || !rest {
+		delete(r.since, key)
+	}
 	switch {
 	case errors.Is(err, runtime.ErrInteractionUnsupported):
 		return fmt.Errorf("%w: %s", errNudgeSessionAtWork, active)
 	case err != nil:
-		delete(r.since, key)
 		return fmt.Errorf("%w: %s, and its input line could not be read: %w", errNudgeSessionAtWork, active, err)
 	case !rest:
-		delete(r.since, key)
 		return fmt.Errorf("%w: %s, and its input line is not at rest", errNudgeSessionAtWork, active)
 	}
 	since, seen := r.since[key]

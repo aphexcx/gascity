@@ -141,6 +141,7 @@ func dispatchAllQueuedNudges(cityPath string, cfg *config.City, store, sessStore
 		return 0, fmt.Errorf("loading nudge queue: %w", err)
 	}
 	if len(state.Pending) == 0 && len(state.InFlight) == 0 {
+		nudgeInputRests.forgetCity(cityPath)
 		return 0, nil
 	}
 	pendingAgents := make(map[string]bool, len(state.Pending))
@@ -166,6 +167,7 @@ func dispatchAllQueuedNudges(cityPath string, cfg *config.City, store, sessStore
 		pendingAgents[item.Agent] = true
 	}
 	if len(pendingAgents) == 0 {
+		nudgeInputRests.forgetCity(cityPath)
 		return 0, nil
 	}
 

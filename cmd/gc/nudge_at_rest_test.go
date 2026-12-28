@@ -86,7 +86,7 @@ func TestPollerReachesSessionAtRestBehindAMovingScreen(t *testing.T) {
 				if _, err := poll(); err != nil && !errors.Is(err, tmux.ErrNudgeDraftDeferred) && !errors.Is(err, errNudgeSessionAtWork) {
 					t.Fatalf("poll after %s: %v", time.Since(start), err)
 				}
-				time.Sleep(defaultNudgePollInterval)
+				<-time.After(defaultNudgePollInterval)
 			}
 			return time.Since(start)
 		}
@@ -146,7 +146,7 @@ func TestPollerWaitsUntilTheInputLineHasRested(t *testing.T) {
 						got = i + 1
 						break
 					}
-					time.Sleep(defaultNudgePollInterval)
+					<-time.After(defaultNudgePollInterval)
 				}
 				if got != tc.want {
 					t.Fatalf("delivered at poll %d, want %d", got, tc.want)
@@ -160,6 +160,20 @@ func TestPollerWaitsUntilTheInputLineHasRested(t *testing.T) {
 // activity ends the row, and so does a pass with nothing due: the first look
 // after it may meet the moment between two tool calls.
 func TestARowOfLooksEndsWithoutALook(t *testing.T) {
+	settle := func(t *testing.T, target nudgeTarget, end func(ids []string) error) {
+		t.Helper()
+		pending, _, _, err := listQueuedNudgesForTarget(target.cityPath, target, time.Now())
+		if err := errors.Join(err, end(queuedNudgeIDs(pending))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dispatch := func(t *testing.T, target nudgeTarget, sp *movingScreen) {
+		t.Helper()
+		cfg := &config.City{Daemon: config.DaemonConfig{NudgeDispatcher: "supervisor"}}
+		if _, err := dispatchAllQueuedNudges(target.cityPath, cfg, nil, nil, sp, newSessionBeadSnapshot(nil), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for name, between := range map[string]func(t *testing.T, target nudgeTarget, sp *movingScreen){
 		"a delivery by last activity": func(t *testing.T, target nudgeTarget, sp *movingScreen) {
 			quiet := time.Now().Add(-time.Minute)
@@ -167,7 +181,16 @@ func TestARowOfLooksEndsWithoutALook(t *testing.T) {
 				t.Fatalf("delivered = %t, %v, want the quiet session reached", delivered, err)
 			}
 		},
-		"nothing due": func(_ *testing.T, target nudgeTarget, _ *movingScreen) { nudgeInputRests.forget(target) },
+		"a dispatcher's pass over an empty queue": func(t *testing.T, target nudgeTarget, sp *movingScreen) {
+			settle(t, target, func(ids []string) error { return ackQueuedNudges(target.cityPath, ids) })
+			dispatch(t, target, sp)
+		},
+		"a dispatcher's pass with nothing due yet": func(t *testing.T, target nudgeTarget, sp *movingScreen) {
+			settle(t, target, func(ids []string) error {
+				return recordQueuedNudgeFailure(target.cityPath, ids, tmux.ErrNudgePromptHookPhase, time.Now())
+			})
+			dispatch(t, target, sp)
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -177,7 +200,7 @@ func TestARowOfLooksEndsWithoutALook(t *testing.T) {
 					t.Fatalf("the first look: delivered = %t, %v", delivered, err)
 				}
 				between(t, target, sp)
-				time.Sleep(10 * time.Minute)
+				<-time.After(10 * time.Minute)
 				queueForMovingScreen(t, target, "a later message")
 				if delivered, err := poll(); delivered || !errors.Is(err, errNudgeSessionAtWork) {
 					t.Fatalf("one look after ten minutes: delivered = %t, %v, want a new row of looks", delivered, err)
