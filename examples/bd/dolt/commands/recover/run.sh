@@ -40,7 +40,12 @@ check_read_only() {
   host="${GC_DOLT_HOST:-127.0.0.1}"
   args="--host $host --port $GC_DOLT_PORT --user $GC_DOLT_USER --no-tls"
   export DOLT_CLI_PASSWORD="${GC_DOLT_PASSWORD:-}"
-  result=$(run_bounded 10 dolt $args sql -q "CREATE TABLE __gc_ro_check (id INT); DROP TABLE __gc_ro_check;" 2>&1) || true
+  if result=$(run_bounded 10 dolt $args sql -q "CREATE TABLE __gc_ro_check (id INT); DROP TABLE __gc_ro_check;" 2>&1); then
+    return 1 # it wrote
+  fi
+  # The client's own log lines can name any folder of the caller's. Only the
+  # server's words count.
+  result=$(printf '%s\n' "$result" | sed '/^time="[^"]*" level=/d')
   case "$result" in
     *read*only*|*read-only*|*readonly*) return 0 ;; # read-only detected
   esac

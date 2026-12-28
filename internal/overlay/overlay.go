@@ -47,7 +47,7 @@ func CopyFileOrDir(src, dst string, stderr io.Writer) error {
 // If srcDir does not exist, returns nil (no-op).
 // Individual file copy failures are logged to stderr but don't abort.
 func CopyDir(srcDir, dstDir string, stderr io.Writer) error {
-	return copyDir(srcDir, dstDir, stderr, nil, nil, stageFiles("", stderr))
+	return copyDir(srcDir, dstDir, stderr, nil, nil, NewStaging("").copyFile(stderr))
 }
 
 type preserveExistingFunc func(relPath string) bool
@@ -157,9 +157,7 @@ type SkipFunc func(relPath string, isDir bool) bool
 // Unlike CopyDir, this function does not silently ignore errors on individual
 // files — it returns on the first error encountered.
 func CopyDirWithSkip(srcDir, dstDir string, skip SkipFunc, _ io.Writer) error {
-	return copyDirWithSkip(srcDir, dstDir, skip, func(src, dst, relPath string) error {
-		return copyOrMergeFile(src, dst, relPath, "")
-	})
+	return copyDirWithSkip(srcDir, dstDir, skip, copyOrMergeFile)
 }
 
 func copyDirWithSkip(srcDir, dstDir string, skip SkipFunc, copyOne copyFileFunc) error {
@@ -195,7 +193,8 @@ func copyDirWithSkipRecursive(srcBase, dstBase, rel string, skip SkipFunc, copyO
 			entryRel = filepath.Join(rel, entry.Name())
 		}
 
-		if skip != nil && skip(entryRel, entry.IsDir()) {
+		// A record of what gc staged into srcBase says nothing of dstBase.
+		if entry.Name() == stagedDir || skip != nil && skip(entryRel, entry.IsDir()) {
 			continue
 		}
 
@@ -278,7 +277,7 @@ func CopyDirForProvider(srcDir, dstDir, providerName string, stderr io.Writer) e
 	}
 
 	// Step 1: copy universal files (skip per-provider/ and the runtime mirror).
-	copyOne := stageFiles("", stderr)
+	copyOne := NewStaging("").copyFile(stderr)
 	if err := copyDirWithSkip(srcDir, dstDir, universalOverlaySkip(nil), copyOne); err != nil {
 		return err
 	}
@@ -326,13 +325,11 @@ func CopyDirForProviders(srcDir, dstDir string, providers []string, stderr io.Wr
 // persistent agent, session-start staging writes the same paths via the
 // nil-skip path, so a hybrid can reappear until the next tick converges it.
 func CopyDirForProvidersWithSkip(srcDir, dstDir string, providers []string, skip SkipFunc, stderr io.Writer) error {
-	return StageDirForProviders(srcDir, dstDir, "", providers, skip, stderr)
+	return NewStaging("").CopyDirForProviders(srcDir, dstDir, providers, skip, stderr)
 }
 
-// StageDirForProviders is CopyDirForProvidersWithSkip for the start of a session of
-// city, or of an unknown one for "". An install writes the city into gc's own calls in a
-// hook file, and by it the staging knows them again.
-func StageDirForProviders(srcDir, dstDir, city string, providers []string, skip SkipFunc, stderr io.Writer) error {
+// CopyDirForProviders is CopyDirForProvidersWithSkip for the next layer of the staging.
+func (s *Staging) CopyDirForProviders(srcDir, dstDir string, providers []string, skip SkipFunc, stderr io.Writer) error {
 	info, err := os.Stat(srcDir)
 	if os.IsNotExist(err) {
 		return nil
@@ -346,7 +343,7 @@ func StageDirForProviders(srcDir, dstDir, city string, providers []string, skip 
 
 	// Step 1: copy universal files (skip per-provider/, the runtime mirror, and
 	// caller-skipped paths).
-	copyOne := stageFiles(city, stderr)
+	copyOne := s.copyFile(stderr)
 	if err := copyDirWithSkip(srcDir, dstDir, universalOverlaySkip(skip), copyOne); err != nil {
 		return err
 	}
@@ -379,15 +376,18 @@ func providerPreserveExisting(providerName string) preserveExistingFunc {
 	}
 }
 
-// stageFiles copies or merges the files of a layer that gc stages into a work folder for
-// a session of city, and notes which hooks of a settings file are gc's from now on, so
-// that the next staging can take them out again.
-func stageFiles(city string, stderr io.Writer) copyFileFunc {
+// copyFile copies or merges a file of a layer into the work folder, and notes which hooks
+// of a settings file are gc's from now on, so that the next staging can take them out.
+func (s *Staging) copyFile(stderr io.Writer) copyFileFunc {
 	return func(src, dst, relPath string) error {
-		if err := copyOrMergeFile(src, dst, relPath, city); err != nil || !IsMergeablePath(relPath) {
+		if !IsMergeablePath(relPath) {
+			return copyFile(src, dst)
+		}
+		record := s.recordOf(dst, relPath)
+		if err := mergeSettingsFile(src, dst, record); err != nil {
 			return err
 		}
-		if err := noteStagedHooks(src, dst, relPath, city); err != nil {
+		if err := record.write(fsys.OSFS{}, dst); err != nil {
 			// No reason to refuse a start: what the record does not name stays.
 			fmt.Fprintf(stderr, "%s%q: cannot note which hooks are gc's, so a later start leaves them in: %v\n", PreserveExistingWarningPrefix, dst, err) //nolint:errcheck
 		}
@@ -395,54 +395,52 @@ func stageFiles(city string, stderr io.Writer) copyFileFunc {
 	}
 }
 
-// noteStagedHooks notes the hooks of the layer's file src in the record of dst.
-func noteStagedHooks(src, dst, relPath, city string) error {
-	layer, err := os.ReadFile(src)
-	if err != nil {
-		return err
-	}
-	now, err := os.ReadFile(dst)
-	if err != nil {
-		return err
-	}
-	return readStagedRecord(fsys.OSFS{}, dst, city, WrapsBareHooks(relPath)).note(fsys.OSFS{}, dst, layer, now)
-}
-
-// copyOrMergeFile copies src to dst, merging JSON if relPath is a mergeable
-// path and dst already exists. For a path that wraps bare hooks (Claude
-// settings), bare hook entries in the result are normalized into wrapped form,
-// both when merging and when creating the file fresh. Under a matcher that src
-// has too, a hook of dst goes only if it is gc's: see stagedRecord.merge. Falls
-// back to plain copy on any merge error.
-func copyOrMergeFile(src, dst, relPath, city string) error {
+// copyOrMergeFile copies src to dst, merging JSON if relPath is a mergeable path. What a
+// record beside dst says of its hooks holds here too, but none is written: the hooks of
+// src are nobody's.
+func copyOrMergeFile(src, dst, relPath string) error {
 	if !IsMergeablePath(relPath) {
 		return copyFile(src, dst)
 	}
-	wrapBareHooks := WrapsBareHooks(relPath)
-	// Only merge if destination already exists.
+	return mergeSettingsFile(src, dst, NewStaging("").recordOf(dst, relPath))
+}
+
+// mergeSettingsFile merges the settings file src into dst if dst already exists, and
+// brings record, the one of dst, to the result. For a file that wraps bare hooks (Claude
+// settings), bare hook entries in the result are normalized into wrapped form, both when
+// merging and when creating the file fresh. A hook of dst goes only if it is gc's: see
+// stagedRecord.merge. Falls back to plain copy on any merge error.
+func mergeSettingsFile(src, dst string, record *stagedRecord) error {
+	create := func(write func() error) error {
+		if err := write(); err != nil {
+			return err
+		}
+		record.takeAll(fsys.OSFS{}, dst)
+		return nil
+	}
+	// Destination doesn't exist or can't be read — canonicalize (and normalize
+	// hook shape for wrap-style files) the source before creating it.
+	fresh := func() error { return createCanonicalSettingsFile(src, dst, record.wrapBareHooks) }
 	dstInfo, dstErr := os.Stat(dst)
 	if dstErr != nil {
-		// Destination doesn't exist or can't be stat'd — canonicalize (and
-		// normalize hook shape for wrap-style files) the source before
-		// creating it.
-		return createCanonicalSettingsFile(src, dst, wrapBareHooks)
+		return create(fresh)
 	}
 	dstData, err := os.ReadFile(dst)
 	if err != nil {
-		return createCanonicalSettingsFile(src, dst, wrapBareHooks)
+		return create(fresh)
 	}
 	srcData, err := os.ReadFile(src)
 	if err != nil {
-		return createCanonicalSettingsFile(src, dst, wrapBareHooks)
+		return create(fresh)
 	}
-	opts := []MergeOption{withStagedRecord(readStagedRecord(fsys.OSFS{}, dst, city, wrapBareHooks))}
-	if wrapBareHooks {
+	opts := []MergeOption{withStagedRecord(record)}
+	if record.wrapBareHooks {
 		opts = append(opts, WithWrapBareHooks())
 	}
 	merged, err := MergeSettingsJSON(dstData, srcData, opts...)
 	if err != nil {
 		// Merge failed — fall back to overwrite.
-		return copyFile(src, dst)
+		return create(func() error { return copyFile(src, dst) })
 	}
 	// Ensure parent directory exists.
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {

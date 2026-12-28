@@ -36,10 +36,10 @@ var configFS embed.FS
 var supported = []string{"claude", "codex", "gemini", "antigravity", "kiro", "opencode", "mimocode", "groq", "cerebras", "copilot", "cursor", "pi", "omp", "kimi"}
 
 const (
-	managedPiHookVersion       = 9
-	managedOpenCodeHookVersion = 6
-	managedMimoCodeHookVersion = 2
-	managedOmpHookVersion      = 2
+	managedPiHookVersion       = 10
+	managedOpenCodeHookVersion = 7
+	managedMimoCodeHookVersion = 3
+	managedOmpHookVersion      = 3
 )
 
 var (
@@ -205,6 +205,13 @@ func installOverlayManaged(fs fsys.FS, cityDir, workDir, provider string) error 
 			if normalized, normErr := overlay.CanonicalJSON(data); normErr == nil {
 				data = normalized
 			}
+			// Entries known by their text would keep an older line of gc's for
+			// good. A file that cannot be read or parsed is a person's and stays.
+			if installed, err := fs.ReadFile(dst); err == nil {
+				if guarded, changed, err := overlay.GuardInstalledLines(installed, data); err == nil && changed {
+					return writeManagedData(fs, dst, guarded)
+				}
+			}
 		}
 		return writeEmbeddedManaged(fs, dst, data, overlayManagedNeedsUpgrade(provider, rel, data))
 	})
@@ -287,8 +294,12 @@ func cursorHookLegacyVariants(desired []byte) [][]byte {
 	// GC_BIN-aware commands are introduced by this change, so no released
 	// document carries them and no unreleased intermediate shape needs its
 	// own variant. Pre-#3457 released documents are out of scope here by
-	// choice, not because they do not exist.
-	legacy := bytes.ReplaceAll(desired, []byte(workspacePath), []byte(oldPath+` && `))
+	// choice, not because they do not exist. A document with today's lines but
+	// without their GC_BIN guard needs no variant: installOverlayManaged gives
+	// each such line its guard.
+	guard := strings.ReplaceAll(overlay.GCBinGuard, `"`, `\"`)
+	legacy := bytes.ReplaceAll(desired, []byte(guard), nil)
+	legacy = bytes.ReplaceAll(legacy, []byte(workspacePath), []byte(oldPath+` && `))
 	legacy = bytes.ReplaceAll(legacy, []byte(gcAware), []byte(gcBare))
 	if !bytes.Equal(legacy, desired) {
 		variants = append(variants, legacy)
@@ -346,8 +357,8 @@ func opencodeHookNeedsUpgrade(existing []byte) bool {
 		return false
 	}
 	if opencodeHookVersion(content) < managedOpenCodeHookVersion ||
-		!strings.Contains(content, `process.env.GC_BIN || "gc"`) ||
-		!strings.Contains(content, `/opt/homebrew/bin:/usr/local/bin:${process.env.HOME}/go/bin:${process.env.HOME}/.local/bin:`) ||
+		!strings.Contains(content, `const gc = env.GC_BIN || "gc";`) ||
+		!strings.Contains(content, `PATH: [process.env.PATH, PATH_SUFFIX].filter(Boolean).join(":"),`) ||
 		!strings.Contains(content, `"experimental.session.compacting"`) ||
 		!strings.Contains(content, `runWithWarning(directory, "handoff", "--auto", "context cycle")`) ||
 		!strings.Contains(content, "output.context.push(handoff)") ||
@@ -463,7 +474,7 @@ func installClaude(fs fsys.FS, cityDir string) error {
 	if err != nil {
 		return err
 	}
-	data, sourceKind, err := desiredClaudeSettings(files)
+	data, sourceKind, err := desiredClaudeSettings(cityDir, files)
 	if err != nil {
 		return err
 	}
@@ -594,7 +605,7 @@ const (
 	claudeSettingsSourceLegacyRuntime
 )
 
-func desiredClaudeSettings(files claudeSettingsFiles) ([]byte, claudeSettingsSourceKind, error) {
+func desiredClaudeSettings(cityDir string, files claudeSettingsFiles) ([]byte, claudeSettingsSourceKind, error) {
 	base, err := readEmbedded("config/claude.json")
 	if err != nil {
 		return nil, claudeSettingsSourceNone, err
@@ -647,11 +658,11 @@ func desiredClaudeSettings(files claudeSettingsFiles) ([]byte, claudeSettingsSou
 		return nil, claudeSettingsSourceNone, fmt.Errorf("upgrading Claude settings from %s: %w", overridePath, upgradeErr)
 	}
 
-	upgradedOverride, err = withEachClaudeCallOnce(upgradedOverride, overrideData, base, sourceKind == claudeSettingsSourceCityDotClaude)
+	upgradedOverride, err = withEachClaudeCallOnce(cityDir, upgradedOverride, overrideData, base, sourceKind == claudeSettingsSourceCityDotClaude)
 	if err != nil {
 		return nil, claudeSettingsSourceNone, fmt.Errorf("merging Claude settings from %s: %w", overridePath, err)
 	}
-	base, err = withoutClaudeLinesOf(upgradedOverride, base)
+	base, err = withoutClaudeLinesOf(cityDir, upgradedOverride, base)
 	if err != nil {
 		return nil, claudeSettingsSourceNone, fmt.Errorf("merging Claude settings from %s: %w", overridePath, err)
 	}
@@ -670,7 +681,12 @@ func desiredClaudeSettings(files claudeSettingsFiles) ([]byte, claudeSettingsSou
 // matchers that leave nothing out count as one. source is the file as it was read, and
 // settings what the upgrade made of it, entry for entry; project says that it is the
 // project's file.
-func withEachClaudeCallOnce(settings, source, template []byte, project bool) ([]byte, error) {
+//
+// Of two texts in the project's file the one that stays has the words it has there, if
+// they make the same call: a session in the city's root runs both of them, and a third
+// would be one more. An entry that repeats another whole goes too, bare or wrapped: the
+// next install would take it out.
+func withEachClaudeCallOnce(cityDir string, settings, source, template []byte, project bool) ([]byte, error) {
 	var doc, read, base any
 	if err := errors.Join(json.Unmarshal(settings, &doc), json.Unmarshal(source, &read), json.Unmarshal(template, &base)); err != nil {
 		return nil, fmt.Errorf("parsing Claude settings: %w", err)
@@ -678,22 +694,33 @@ func withEachClaudeCallOnce(settings, source, template []byte, project bool) ([]
 	type scope struct{ matcher, arguments string }
 	events, changed := claudeHookEvents(doc), false
 	for event := range events {
-		entries, _ := events[event].([]any)
+		entries, ok := events[event].([]any)
+		if !ok {
+			continue
+		}
 		readEntries, _ := claudeHookEvents(read)[event].([]any)
 		stays := make(map[scope]claudeCall)
 		second := make(map[int][]int) // entry → its hooks that go
-		for _, call := range claudeCallsOf(entries, readEntries, claudeHookEvents(base)[event], project) {
+		for _, call := range claudeCallsOf(cityDir, event, entries, readEntries, claudeHookEvents(base)[event], project) {
 			at := scope{call.matcher, call.arguments}
 			if other, ok := stays[at]; ok {
 				if call.rank >= other.rank {
 					call, other = other, call
 				}
 				second[other.entry] = append(second[other.entry], other.hook)
+				if project && call.sameAsRead {
+					hooks, _ := claudeEntryHooks(jsonObject(entries[call.entry]))
+					jsonObject(hooks[call.hook])["command"] = call.read
+				}
 			}
 			stays[at] = call
 		}
 		if len(second) > 0 {
 			events[event], changed = withoutHooks(entries, second), true
+			entries, _ = events[event].([]any)
+		}
+		if once := withoutRepeatedEntries(entries); len(once) < len(entries) {
+			events[event], changed = once, true
 		}
 	}
 	if !changed {
@@ -707,23 +734,25 @@ func withEachClaudeCallOnce(settings, source, template []byte, project bool) ([]
 type claudeCall struct {
 	entry, hook        int // where it stands
 	matcher, arguments string
-	rank               int // of two texts of one call the lower stays, or the first
+	rank               int    // of two texts of one call the lower stays, or the first
+	read               string // the command as the file has it
+	sameAsRead         bool   // the upgrade has not made another call of it
 }
 
 // claudeCallsOf returns the hooks of entries that make a call the template has under the
-// event. In doubt a hook is none: a call with a --city of its own is another call, and
-// so is one with something before or after it.
+// event. In doubt a hook is none: a call for another city is another call, and so is one
+// with something before or after it.
 //
 // The text with a field of the city's own, a timeout for one, ranks first, then the
 // template's. gc never writes the project's file, and a session in the city's root reads
 // it beside gc's. So a text there that only the upgrade made ranks last, or that session
-// would run it as one more, and a call whose --city the upgrade took off is still none.
-func claudeCallsOf(entries, readEntries []any, template any, project bool) []claudeCall {
+// would run it as one more.
+func claudeCallsOf(cityDir, event string, entries, readEntries []any, template any, project bool) []claudeCall {
 	lines := make(map[string]string) // arguments → the template's line
 	for _, entry := range jsonObjects(template) {
 		for _, hook := range jsonObjects(entry["hooks"]) {
 			line, _ := hook["command"].(string)
-			if arguments, ok := overlay.GCCall(line, ""); ok {
+			if arguments, ok := overlay.GCCall(event, line, cityDir); ok {
 				lines[arguments] = line
 			}
 		}
@@ -740,15 +769,15 @@ func claudeCallsOf(entries, readEntries []any, template any, project bool) []cla
 		for j := range hooks {
 			hook := jsonObject(hooks[j])
 			command, _ := hook["command"].(string)
-			arguments, isCall := overlay.GCCall(command, "")
+			read, _ := jsonObject(readHooks[j])["command"].(string)
+			arguments, isCall := overlay.GCCall(event, command, cityDir)
+			readArguments, _ := overlay.GCCall(event, read, cityDir)
 			line, ofTemplate := lines[arguments]
-			readCommand, _ := jsonObject(readHooks[j])["command"].(string)
-			readArguments, _ := overlay.GCCall(readCommand, "")
-			if !isCall || !ofTemplate || project && strings.HasPrefix(readArguments, "--city") || hook["type"] != "command" {
+			if !isCall || !ofTemplate || hook["type"] != "command" {
 				continue
 			}
-			call := claudeCall{entry: i, hook: j, matcher: matcher, arguments: arguments}
-			if project && readCommand != command {
+			call := claudeCall{entry: i, hook: j, matcher: matcher, arguments: arguments, read: read, sameAsRead: arguments == readArguments}
+			if project && read != command {
 				call.rank += 4
 			}
 			if !hasOwnFields(entry) && !hasOwnFields(hook) {
@@ -797,6 +826,28 @@ func withoutHooks(entries []any, gone map[int][]int) []any {
 	return rest
 }
 
+// withoutRepeatedEntries returns the entries without each that says the same as one before
+// it, whether it wraps its hook or is a bare one.
+func withoutRepeatedEntries(entries []any) []any {
+	var once []any
+	seen := make(map[string]bool)
+	for _, entry := range entries {
+		whole := entry
+		if object := jsonObject(entry); object != nil {
+			if _, bare := claudeEntryHooks(object); bare {
+				whole = map[string]any{"matcher": "", "hooks": []any{entry}}
+			}
+		}
+		// This cannot fail for what was parsed from JSON.
+		text, _ := overlay.MarshalCanonicalJSON(whole)
+		if !seen[string(text)] {
+			once = append(once, entry)
+		}
+		seen[string(text)] = true
+	}
+	return once
+}
+
 // claudeHookEvents returns the events of a parsed settings file, or none.
 func claudeHookEvents(settings any) map[string]any {
 	events, _ := jsonObject(settings)["hooks"].(map[string]any)
@@ -818,7 +869,7 @@ func claudeMatcher(entry map[string]any) (string, bool) {
 // holds itself, in today's text or an older one, in an entry that runs every time: a
 // bare one, one without a matcher or one whose matcher leaves nothing out. The merge
 // tells entries apart by their matcher and would let the template's stand beside it.
-func withoutClaudeLinesOf(city, template []byte) ([]byte, error) {
+func withoutClaudeLinesOf(cityDir string, city, template []byte) ([]byte, error) {
 	var base map[string]any
 	if err := json.Unmarshal(template, &base); err != nil {
 		return nil, fmt.Errorf("parsing the Claude template: %w", err)
@@ -846,7 +897,7 @@ func withoutClaudeLinesOf(city, template []byte) ([]byte, error) {
 			for _, hook := range jsonObjects(hooks) {
 				if command, ok := hook["command"].(string); ok {
 					held = append(held, command)
-					if arguments, ok := overlay.GCCall(command, ""); ok && hook["type"] == "command" {
+					if arguments, ok := overlay.GCCall(event, command, cityDir); ok && hook["type"] == "command" {
 						calls[arguments] = true
 					}
 				}
@@ -856,7 +907,7 @@ func withoutClaudeLinesOf(city, template []byte) ([]byte, error) {
 		for _, entry := range jsonObjects(entries) {
 			hooks := slices.DeleteFunc(jsonObjects(entry["hooks"]), func(hook map[string]any) bool {
 				line, _ := hook["command"].(string)
-				if arguments, ok := overlay.GCCall(line, ""); ok && calls[arguments] {
+				if arguments, ok := overlay.GCCall(event, line, cityDir); ok && calls[arguments] {
 					return true
 				}
 				return slices.ContainsFunc(held, func(command string) bool {
@@ -943,36 +994,37 @@ func writeCodexHooksManaged(fs fsys.FS, cityDir, dst string, data []byte) error 
 	if normalized, _, err := normalizeCodexHookCommands(data, cityDir); err == nil {
 		data = normalized
 	}
-	if existing, err := fs.ReadFile(dst); err == nil {
-		upgraded, changed, upgradeErr := upgradeCodexHooks(existing, data, cityDir)
-		if upgradeErr != nil || !changed {
+	// The next session start has to know gc's own hooks again, by the words and the matcher
+	// they get here. That this cannot be noted is no reason to fail an install that has done
+	// its work: the start then leaves them in beside the pack's, until the next install.
+	var root any
+	existing, err := fs.ReadFile(dst)
+	if err != nil {
+		if _, statErr := fs.Stat(dst); statErr == nil {
 			return nil
 		}
-		if err := writeManagedData(fs, dst, upgraded); err != nil {
+		noteStaged := overlay.FollowStagedHooks(fs, dst, cityDir, nil)
+		if err := writeManagedData(fs, dst, data); err != nil {
 			return err
 		}
-		renameStagedCodexHooks(fs, cityDir, dst, existing)
-		return nil
-	} else if _, statErr := fs.Stat(dst); statErr == nil {
+		if json.Unmarshal(data, &root) == nil {
+			_ = noteStaged(root)
+		}
 		return nil
 	}
-	return writeManagedData(fs, dst, data)
-}
-
-// renameStagedCodexHooks tells the record of the Codex hook file which words the upgrade
-// has given the hooks that a session start put into it.
-//
-// An error is no reason to fail an install that has done its work: the next start then
-// leaves those hooks in beside the pack's, until the next install.
-func renameStagedCodexHooks(fs fsys.FS, cityDir, dst string, existing []byte) {
-	var root any
 	if json.Unmarshal(existing, &root) != nil {
-		return
+		return nil
 	}
-	upgradeCodexHookValue(root, "", cityDir)
-	if renamed, err := overlay.MarshalCanonicalJSON(root); err == nil {
-		_ = overlay.RenameStagedHooks(fs, dst, cityDir, existing, renamed)
+	noteStaged := overlay.FollowStagedHooks(fs, dst, cityDir, root)
+	upgraded, changed, err := upgradeCodexHookDoc(root, existing, data, cityDir)
+	if err != nil || !changed {
+		return nil
 	}
+	if err := writeManagedData(fs, dst, upgraded); err != nil {
+		return err
+	}
+	_ = noteStaged(root)
+	return nil
 }
 
 func writeManagedData(fs fsys.FS, dst string, data []byte) error {
@@ -991,6 +1043,12 @@ func upgradeCodexHooks(existing, desired []byte, cityDir string) ([]byte, bool, 
 	if err := json.Unmarshal(existing, &root); err != nil {
 		return nil, false, err
 	}
+	return upgradeCodexHookDoc(root, existing, desired, cityDir)
+}
+
+// upgradeCodexHookDoc is upgradeCodexHooks for root, the parsed file existing, which it
+// changes in place.
+func upgradeCodexHookDoc(root any, existing, desired []byte, cityDir string) ([]byte, bool, error) {
 	hasManagedCommand := codexHookValueHasManagedCommand(root, "")
 	needsPreCompact := codexHookDocCanAddPreCompact(root)
 	changed := upgradeCodexHookValue(root, "", cityDir)
@@ -1094,6 +1152,41 @@ func codexHookValueHasManagedCommand(v any, event string) bool {
 }
 
 func upgradeCodexHookValue(v any, event, cityDir string) bool {
+	return rewriteCodexHookCommands(v, event, func(event, command string) (string, bool) {
+		return upgradeCodexHookCommand(event, command, cityDir)
+	})
+}
+
+// CodexHooksWithoutGCBinGuard returns a Codex hooks document with
+// overlay.GCBinGuard taken out of every command line of gc's own, in canonical
+// form, and whether there was a guard to take out. It shows what the file was
+// before gc guarded it. A command that is not gc's keeps its text.
+func CodexHooksWithoutGCBinGuard(data []byte) ([]byte, bool, error) {
+	var root any
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(&root); err != nil {
+		return nil, false, fmt.Errorf("reading Codex hooks: %w", err)
+	}
+	guarded := rewriteCodexHookCommands(root, "", func(event, command string) (string, bool) {
+		if !codexHookCommandLooksManaged(event, command) {
+			return "", false
+		}
+		prefix := managedPathPrefix(command)
+		body, found := strings.CutPrefix(strings.TrimPrefix(command, prefix), overlay.GCBinGuard)
+		return prefix + body, found
+	})
+	plain, err := overlay.MarshalCanonicalJSON(root)
+	if err != nil {
+		return nil, false, fmt.Errorf("writing Codex hooks: %w", err)
+	}
+	return plain, guarded, nil
+}
+
+// rewriteCodexHookCommands hands every command below v to rewrite, with the
+// event it belongs to, and stores the text it returns with true. It reports
+// whether a command changed.
+func rewriteCodexHookCommands(v any, event string, rewrite func(event, command string) (string, bool)) bool {
 	switch node := v.(type) {
 	case map[string]any:
 		changed := false
@@ -1101,7 +1194,7 @@ func upgradeCodexHookValue(v any, event, cityDir string) bool {
 			if key == "hooks" {
 				if hooksMap, ok := val.(map[string]any); ok {
 					for eventName, eventVal := range hooksMap {
-						if upgradeCodexHookValue(eventVal, eventName, cityDir) {
+						if rewriteCodexHookCommands(eventVal, eventName, rewrite) {
 							changed = true
 						}
 					}
@@ -1110,14 +1203,14 @@ func upgradeCodexHookValue(v any, event, cityDir string) bool {
 			}
 			if key == "command" {
 				if command, ok := val.(string); ok {
-					if upgraded, didUpgrade := upgradeCodexHookCommand(event, command, cityDir); didUpgrade {
-						node[key] = upgraded
+					if rewritten, did := rewrite(event, command); did {
+						node[key] = rewritten
 						changed = true
 					}
 				}
 				continue
 			}
-			if upgradeCodexHookValue(val, event, cityDir) {
+			if rewriteCodexHookCommands(val, event, rewrite) {
 				changed = true
 			}
 		}
@@ -1125,7 +1218,7 @@ func upgradeCodexHookValue(v any, event, cityDir string) bool {
 	case []any:
 		changed := false
 		for _, elem := range node {
-			if upgradeCodexHookValue(elem, event, cityDir) {
+			if rewriteCodexHookCommands(elem, event, rewrite) {
 				changed = true
 			}
 		}
@@ -1153,12 +1246,10 @@ func normalizeCodexManagedHookEntries(root any) bool {
 		normalized := entries[:0]
 		seenManaged := map[string]bool{}
 		for _, entry := range entries {
-			if event == "SessionStart" {
-				if normalizeCodexManagedSessionStartEntry(entry) {
+			if codexGeneratedHookEntry(entry, event) {
+				if event == "SessionStart" && normalizeCodexManagedSessionStartEntry(entry) {
 					changed = true
 				}
-			}
-			if codexHookValueHasManagedCommand(entry, event) {
 				keyData, err := overlay.MarshalCanonicalJSON(entry)
 				if err == nil {
 					key := string(keyData)
@@ -1178,9 +1269,48 @@ func normalizeCodexManagedHookEntries(root any) bool {
 	return changed
 }
 
+// codexGeneratedHookEntry reports whether entry is a group as gc writes it: a
+// matcher gc gives the event and nothing but gc's own command lines. A person
+// who picked another matcher, or put a command, a field or a variable of their
+// own into the group, chose when these commands run, so the group is theirs.
+func codexGeneratedHookEntry(entry any, event string) bool {
+	group, ok := entry.(map[string]any)
+	if !ok {
+		return false
+	}
+	for key := range group {
+		if key != "matcher" && key != "hooks" {
+			return false
+		}
+	}
+	if matcher, present := group["matcher"]; present && matcher != "" &&
+		(event != "SessionStart" || matcher != "startup") {
+		return false
+	}
+	lines, ok := group["hooks"].([]any)
+	if !ok || len(lines) == 0 {
+		return false
+	}
+	for _, line := range lines {
+		hook, ok := line.(map[string]any)
+		if !ok || len(hook) != 2 || hook["type"] != "command" {
+			return false
+		}
+		command, ok := hook["command"].(string)
+		if !ok || !codexHookCommandLooksManaged(event, command) {
+			return false
+		}
+		prefix, _, _, _, _ := parseManagedGCCommand(command)
+		if strings.TrimSuffix(prefix, overlay.GCBinGuard) != managedPathPrefix(command) {
+			return false // a variable of a person's stands in front of the call
+		}
+	}
+	return true
+}
+
 func normalizeCodexManagedSessionStartEntry(entry any) bool {
 	entryMap, ok := entry.(map[string]any)
-	if !ok || !codexHookValueHasManagedCommand(entryMap, "SessionStart") {
+	if !ok {
 		return false
 	}
 	if matcher, ok := entryMap["matcher"].(string); !ok || matcher != "startup" {
@@ -1192,7 +1322,7 @@ func normalizeCodexManagedSessionStartEntry(entry any) bool {
 
 func codexHookCommandLooksManaged(event, command string) bool {
 	_, _, env, args, ok := parseManagedGCCommand(command)
-	if !ok {
+	if !ok || markedByAPerson(event, env) {
 		return false
 	}
 	switch event {
@@ -1210,9 +1340,18 @@ func codexHookCommandLooksManaged(event, command string) bool {
 	}
 }
 
+// markedByAPerson reports whether the variables before a call of gc under one of these two
+// events name an event. gc marks only its start line, and the upgrade would take the mark
+// off.
+func markedByAPerson(event string, env map[string]string) bool {
+	_, marked := env["GC_HOOK_EVENT_NAME"]
+	return marked && (event == "PreCompact" || event == "UserPromptSubmit")
+}
+
 func upgradeCodexHookCommand(event, command, cityDir string) (string, bool) {
-	prefix, gcToken, env, args, ok := parseManagedGCCommand(command)
-	if !ok {
+	guarded := guardGCBinCall(command)
+	prefix, gcToken, env, args, ok := parseManagedGCCommand(guarded)
+	if !ok || markedByAPerson(event, env) {
 		return "", false
 	}
 	switch event {
@@ -1229,9 +1368,10 @@ func upgradeCodexHookCommand(event, command, cityDir string) (string, bool) {
 		desired := preCompactCurrentFormBody(cityDir, gcToken)
 		return prefix + desired, strings.TrimPrefix(command, prefix) != desired
 	case "UserPromptSubmit":
-		return upgradeManagedPromptHookCommand(command, "codex", cityDir)
+		upgraded, _ := upgradeManagedPromptHookCommand(guarded, "codex", cityDir)
+		return upgraded, upgraded != "" && upgraded != command
 	default:
-		if upgraded, ok := upgradeManagedPromptHookCommand(command, "codex", cityDir); ok {
+		if upgraded, _ := upgradeManagedPromptHookCommand(guarded, "codex", cityDir); upgraded != "" && upgraded != command {
 			return upgraded, true
 		}
 		if codexSessionStartArgsMatch(env, args) || codexLegacySessionStartRunArgsMatch(args) {
@@ -1244,6 +1384,32 @@ func upgradeCodexHookCommand(event, command, cityDir string) (string, bool) {
 		}
 		return "", false
 	}
+}
+
+// guardGCBinCall puts overlay.GCBinGuard behind the PATH export of a managed
+// command that calls gc by GC_BIN and does not have the guard yet. Any other
+// command comes back as it is.
+func guardGCBinCall(command string) string {
+	_, gcToken, _, _, ok := parseManagedGCCommand(command)
+	if !ok || gcToken != managedGCBinInvocation {
+		return command
+	}
+	prefix := managedPathPrefix(command)
+	body := strings.TrimPrefix(command, prefix)
+	if strings.HasPrefix(body, overlay.GCBinGuard) {
+		return command
+	}
+	return prefix + overlay.GCBinGuard + body
+}
+
+// managedPathPrefix returns the PATH export gc put in front of command, or "".
+func managedPathPrefix(command string) string {
+	for _, prefix := range []string{canonicalGCPathPrefix, canonicalGCPathPrefixAppend} {
+		if strings.HasPrefix(command, prefix) {
+			return prefix
+		}
+	}
+	return ""
 }
 
 func managedPromptHookRunPrefix(cityDir, gcToken string) string {
@@ -1389,16 +1555,16 @@ func isManagedGCCommandEnvKey(key string) bool {
 	}
 }
 
+// parseManagedGCCommand cuts a hook command that gc wrote into the text in front
+// of the managed environment (PATH export, GC_BIN guard, extra environment), the
+// gc token, the environment and gc's arguments without --city.
 func parseManagedGCCommand(command string) (string, string, map[string]string, []string, bool) {
-	prefix := ""
-	body := command
-	switch {
-	case strings.HasPrefix(body, canonicalGCPathPrefix):
-		prefix = canonicalGCPathPrefix
-		body = strings.TrimPrefix(body, canonicalGCPathPrefix)
-	case strings.HasPrefix(body, canonicalGCPathPrefixAppend):
-		prefix = canonicalGCPathPrefixAppend
-		body = strings.TrimPrefix(body, canonicalGCPathPrefixAppend)
+	pathPrefix := managedPathPrefix(command)
+	prefix := pathPrefix
+	body := strings.TrimPrefix(command, pathPrefix)
+	if rest, guarded := strings.CutPrefix(body, overlay.GCBinGuard); guarded {
+		prefix += overlay.GCBinGuard
+		body = rest
 	}
 	tokens := shellquote.Split(body)
 	if len(tokens) == 0 {
@@ -1432,7 +1598,7 @@ func parseManagedGCCommand(command string) (string, string, map[string]string, [
 	default:
 		return "", "", nil, nil, false
 	}
-	if len(envTokens) > 0 && prefix == "" && !hasManagedEnv {
+	if len(envTokens) > 0 && pathPrefix == "" && !hasManagedEnv {
 		return "", "", nil, nil, false
 	}
 	if len(extraEnvTokens) > 0 {
@@ -1531,7 +1697,7 @@ func addCodexPreCompactHook(root any, desired []byte, cityDir string) bool {
 		return false
 	}
 	if prefix, gcToken, ok := findCodexManagedCommandShape(root); ok {
-		rewriteCodexCommands(preCompact, prefix+preCompactCurrentFormBody(cityDir, gcToken))
+		rewriteCodexCommands(preCompact, guardGCBinCall(prefix+preCompactCurrentFormBody(cityDir, gcToken)))
 	}
 	hooksMap["PreCompact"] = preCompact
 	return true
@@ -1570,14 +1736,7 @@ func findCodexManagedCommandShape(v any) (string, string, bool) {
 				}
 				if key == "command" {
 					if command, ok := val.(string); ok && codexHookCommandLooksManaged(event, command) {
-						switch {
-						case strings.HasPrefix(command, canonicalGCPathPrefixAppend):
-							prefix = canonicalGCPathPrefixAppend
-						case strings.HasPrefix(command, canonicalGCPathPrefix):
-							prefix = canonicalGCPathPrefix
-						default:
-							prefix = ""
-						}
+						prefix = managedPathPrefix(command)
 						if _, token, _, _, ok := parseManagedGCCommand(command); ok {
 							gcToken = token
 							found = true
@@ -1961,7 +2120,12 @@ func commandBodyAfterCanonicalPrefix(command string) string {
 // All recognition paths require exact-body match — gc has only ever
 // emitted these tokens as the complete command body, never with
 // trailing args.
+//
+// What only a person writes into such a call makes it theirs too, see hasOwnTarget.
 func isLegacyGCManagedCommand(event, command string) bool {
+	if hasOwnTarget(event, command) {
+		return false
+	}
 	body := commandBodyAfterCanonicalPrefix(command)
 	switch event {
 	case "PreCompact":
@@ -1978,6 +2142,23 @@ func isLegacyGCManagedCommand(event, command string) bool {
 		return equalsLegacyCommandBody(body, `gc nudge drain --inject`) ||
 			equalsLegacyCommandBody(body, `gc mail check --inject`) ||
 			codexManagedPromptTarget(body, "")
+	}
+	return false
+}
+
+// hasOwnTarget reports whether a hook command calls gc for a city it names, or with the
+// mark of an event. gc has never written a city into Claude's settings, and marks only
+// the start of a session.
+func hasOwnTarget(event, command string) bool {
+	words := shellquote.Split(command)
+	for i, word := range words {
+		if marked, ok := strings.CutPrefix(word, "GC_HOOK_EVENT_NAME="); ok && (marked != event || event != "SessionStart") {
+			return true
+		}
+		program := i > 0 && (words[i-1] == "gc" || words[i-1] == managedGCBinToken)
+		if program && (word == "--city" || strings.HasPrefix(word, "--city=")) {
+			return true
+		}
 	}
 	return false
 }
@@ -2058,6 +2239,11 @@ func upgradeClaudeHookCommand(event, command string) (string, bool) {
 			return prefix + sessionStartCurrentFormBody("", "gc"), true
 		}
 	case "UserPromptSubmit":
+		// A guarded line is the current form, whatever a person added to it. One with a
+		// target of its own is a person's, and would lose that here.
+		if strings.Contains(command, overlay.GCBinGuard) || hasOwnTarget(event, command) {
+			return "", false
+		}
 		return upgradeManagedPromptHookCommand(command, "", "")
 	}
 	return "", false

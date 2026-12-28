@@ -930,7 +930,7 @@ func newMailProviderNamedWithSessionStore(cityPath, v string, msgStore, sessStor
 // configured (both resolvers are identity at the single-store bd backend).
 func openCityMailProvider(stderr io.Writer, cmdName string) (mail.Provider, int) {
 	cityPath, err := resolveCity()
-	mailbox, code := openResolvedCityMail(cityPath, err, stderr, cmdName)
+	mailbox, code := openCityMail(cityPath, err, false, stderr, cmdName)
 	return mailbox.provider, code
 }
 
@@ -940,7 +940,13 @@ type commandMailbox struct {
 	sessionStore beads.Store
 }
 
+// openResolvedCityMail opens the city's mail for a command that reads one
+// mailbox and ends (see sessionListingStore).
 func openResolvedCityMail(cityPath string, cityErr error, stderr io.Writer, cmdName string) (commandMailbox, int) {
+	return openCityMail(cityPath, cityErr, true, stderr, cmdName)
+}
+
+func openCityMail(cityPath string, cityErr error, readsOneMailbox bool, stderr io.Writer, cmdName string) (commandMailbox, int) {
 	v := os.Getenv("GC_MAIL")
 	var cfg *config.City
 	if cityErr == nil && !isStorelessMailProviderName(v) {
@@ -962,6 +968,9 @@ func openResolvedCityMail(cityPath string, cityErr error, stderr io.Writer, cmdN
 	}
 	msgStore := resolveMailMessagesStore(cliStorageRoutes(cityPath), store, cfg, cityPath, nil)
 	sessStore := cliSessionStore(store, cfg, cityPath)
+	if readsOneMailbox {
+		sessStore = &sessionListingStore{Store: sessStore}
+	}
 	return commandMailbox{
 		provider:     newMailProviderNamedWithSessionStore(cityPath, v, msgStore, sessStore, true),
 		cfg:          cfg,

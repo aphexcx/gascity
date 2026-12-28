@@ -549,8 +549,8 @@ func TestInstallClaudeKeepsLineCityDotClaudeSettingsHolds(t *testing.T) {
 // TestInstallClaudeKeepsEveryCommandOfTheCity holds what one event looks like after
 // two installs and after four, in each file they write: every command the city wrote
 // is there with its fields and in its order, and gc's own line stands beside them
-// once. One more install writes nothing. The city's file has the same entries in each
-// of the three places an install takes them from.
+// once. From the third install on none writes anything. The city's file has the same
+// entries in each of the three places an install takes them from.
 func TestInstallClaudeKeepsEveryCommandOfTheCity(t *testing.T) {
 	const (
 		projectPath = "/city/.claude/settings.json"
@@ -586,7 +586,12 @@ func TestInstallClaudeKeepsEveryCommandOfTheCity(t *testing.T) {
 	const (
 		plainHandoff   = `gc handoff --auto "context cycle"`
 		programHandoff = `"${GC_BIN:-gc}" handoff --auto "context cycle"`
+		limit          = canonicalGCPathPrefixAppend
 	)
+	// guardedFor returns a line of the template with another city in it.
+	guardedFor := func(city, line string) string {
+		return strings.Replace(line, `"${GC_BIN:-gc}" `, `"${GC_BIN:-gc}" --city `+city+` `, 1)
+	}
 
 	type hook = map[string]any
 	bare := func(command string) hook { return hook{"type": "command", "command": command} }
@@ -765,12 +770,89 @@ func TestInstallClaudeKeepsEveryCommandOfTheCity(t *testing.T) {
 			want:    []string{`"": ` + handoff, `"": gc --city /elsewhere handoff --auto "context cycle"`},
 		},
 		{
-			// The older rewrite of the prompt lines takes the --city off, which leaves gc's own
-			// call. Only the project file still says that it was another.
 			name: "gc's prompt call for another city beside gc's lines", event: "UserPromptSubmit",
-			entries:     []hook{wrapped("", bare(`gc --city /elsewhere nudge drain --inject`)), wrapped("", bare(nudge), bare(mail))},
+			entries: []hook{wrapped("", bare(`gc --city /elsewhere nudge drain --inject`)), wrapped("", bare(nudge), bare(mail))},
+			want:    []string{`"": gc --city /elsewhere nudge drain --inject`, `"": ` + nudge, `"": ` + mail},
+		},
+		{
+			name: "gc's prompt calls for another city in the entry of gc's lines", event: "UserPromptSubmit",
+			entries: []hook{wrapped("", bare(nudge), bare(limit+`gc --city=/elsewhere nudge drain --inject`), bare(mail), bare(guardedFor("/elsewhere", mail)))},
+			want: []string{
+				`"": ` + nudge, `"": ` + limit + `gc --city=/elsewhere nudge drain --inject`,
+				`"": ` + mail, `"": ` + guardedFor("/elsewhere", mail),
+			},
+		},
+		{
+			name: "gc's prompt call marked for another event beside gc's lines", event: "UserPromptSubmit",
+			entries: []hook{wrapped("", bare(`GC_HOOK_EVENT_NAME=SessionStart gc nudge drain --inject`), bare(nudge), bare(mail))},
+			want:    []string{`"": GC_HOOK_EVENT_NAME=SessionStart gc nudge drain --inject`, `"": ` + nudge, `"": ` + mail},
+		},
+		{
+			name: "gc's prompt call marked for another event alone, bare", event: "UserPromptSubmit",
+			entries: []hook{bare(`GC_HOOK_EVENT_NAME=SessionStart gc nudge drain --inject`)},
+			want:    []string{`"": ` + nudge, `"": ` + mail, `"": GC_HOOK_EVENT_NAME=SessionStart gc nudge drain --inject`},
+		},
+		{
+			name: "gc's prompt call for another city alone, bare", event: "UserPromptSubmit",
+			entries: []hook{bare(`gc --city /elsewhere nudge drain --inject`)},
+			want:    []string{`"": ` + nudge, `"": ` + mail, `"": gc --city /elsewhere nudge drain --inject`},
+		},
+		{
+			name: "gc's handoff for another city alone, bare", event: "PreCompact",
+			entries: []hook{bare(`gc --city /elsewhere handoff --auto "context cycle"`)},
+			want:    []string{`"": ` + handoff, `"": gc --city /elsewhere handoff --auto "context cycle"`},
+		},
+		{
+			name: "gc's start line for another city, for every start", event: "SessionStart",
+			entries: []hook{wrapped("", bare(`gc --city /elsewhere prime --hook`))},
+			want:    []string{`"startup": ` + prime, `"compact|clear": ` + reset, `"": gc --city /elsewhere prime --hook`},
+		},
+		{
+			name: "gc's prompt line in two texts that the upgrade changes both", event: "UserPromptSubmit",
+			entries:     []hook{wrapped("", bare(`gc nudge drain --inject`)), wrapped("", bare(canonicalGCPathPrefix+`gc nudge drain --inject`), bare(mail))},
 			want:        []string{`"": ` + nudge, `"": ` + mail},
-			wantProject: []string{`"": gc hook run --timeout 15s --timeout-exit-code 0 -- nudge drain --inject`, `"": ` + nudge, `"": ` + mail},
+			wantProject: []string{`"": gc nudge drain --inject`, `"": ` + mail},
+		},
+		{
+			name: "gc's restarting handoff in two texts", event: "PreCompact",
+			entries:     []hook{wrapped("", bare(`gc handoff "context cycle"`)), wrapped("", bare(canonicalGCPathPrefix+`gc handoff "context cycle"`))},
+			want:        []string{`"": ` + handoff},
+			wantProject: []string{`"": ` + plainHandoff}, // neither text of the file: each ends the session
+		},
+		{
+			name: "gc's line in other quotes and other blanks beside gc's line", event: "PreCompact",
+			entries: []hook{wrapped("", bare(handoff)), wrapped("", bare(`gc handoff --auto 'context cycle'`)), wrapped("", bare(`gc  handoff "--auto"  "context cycle"`))},
+			want:    []string{`"": ` + handoff},
+		},
+		{
+			name: "gc's line for this very city beside gc's line", event: "PreCompact",
+			entries: []hook{wrapped("", bare(handoff)), wrapped("", bare(`gc --city '/city' handoff --auto "context cycle"`)), wrapped("", bare(`gc --city=/city handoff --auto "context cycle"`))},
+			want:    []string{`"": ` + handoff},
+		},
+		{
+			name: "gc's line in a time limit of the city's own beside gc's line", event: "PreCompact",
+			entries: []hook{wrapped("", bare(handoff), bare(`gc hook run --timeout 15s --timeout-exit-code 0 -- handoff --auto "context cycle"`))},
+			want:    []string{`"": ` + handoff, `"": gc hook run --timeout 15s --timeout-exit-code 0 -- handoff --auto "context cycle"`},
+		},
+		{
+			name: "gc's start line marked for another event, without a matcher", event: "SessionStart",
+			entries: []hook{unmatched(bare(`GC_HOOK_EVENT_NAME=PreCompact gc prime --hook --hook-format codex`))},
+			want:    []string{`"startup": ` + prime, `"compact|clear": ` + reset, `"": GC_HOOK_EVENT_NAME=PreCompact gc prime --hook --hook-format codex`},
+		},
+		{
+			name: "gc's start line in two entries around commands of the city's own", event: "SessionStart",
+			entries: []hook{wrapped("startup", bare(`gc prime --hook`)), wrapped("", bare("first")), wrapped("startup", bare(prime), bare("second"))},
+			want:    []string{`"": first`, `"compact|clear": ` + reset, `"startup": ` + prime, `"startup": second`},
+		},
+		{
+			name: "two commands in an order the template does not have", event: "SessionStart",
+			entries: []hook{wrapped("", bare("first")), wrapped("startup", bare(prime), bare("second"))},
+			want:    []string{`"": first`, `"compact|clear": ` + reset, `"startup": ` + prime, `"startup": second`},
+		},
+		{
+			name: "a command beside gc's second text and once more by itself, bare", event: "PreCompact",
+			entries: []hook{wrapped("", bare(handoff)), wrapped("", bare(plainHandoff), bare("first")), bare("first")},
+			want:    []string{`"": ` + handoff, `"": first`},
 		},
 		{
 			name: "a command of the city's own around gc's call beside gc's line", event: "PreCompact",
@@ -851,7 +933,7 @@ func TestInstallClaudeKeepsEveryCommandOfTheCity(t *testing.T) {
 						t.Fatalf("install %d: %v", n, err)
 					}
 					for _, call := range fs.Calls {
-						if n == 5 && (call.Method == "WriteFile" || call.Method == "Rename") {
+						if n > 2 && (call.Method == "WriteFile" || call.Method == "Rename") {
 							t.Errorf("install %d: %s %s, want no write", n, call.Method, call.Path)
 						}
 					}
@@ -942,6 +1024,9 @@ func TestStagingKnowsCodexHooksOfInstall(t *testing.T) {
 		// the city into them. Only the record can say then that the hook is gc's.
 		older bool
 		want  map[string][]string // a word of each hook
+		// unknown is what stands there without a record, if it differs: a command of the
+		// pack's is then of unknown hand and stays where it is.
+		unknown map[string][]string
 	}{
 		{
 			name:   "the hooks gc ships",
@@ -952,7 +1037,8 @@ func TestStagingKnowsCodexHooksOfInstall(t *testing.T) {
 		{
 			name:   "gc's call beside another command of the pack",
 			folder: under("PreCompact", "", own), pack: under("PreCompact", "", hook(call, ""), hook("pack-tool", "")),
-			want: map[string][]string{"PreCompact": {"own", "handoff", "pack-tool"}},
+			want:    map[string][]string{"PreCompact": {"own", "handoff", "pack-tool"}},
+			unknown: map[string][]string{"PreCompact": {"own", "pack-tool", "handoff"}},
 		},
 		{
 			name:   "gc's call with a timeout of the pack",
@@ -963,6 +1049,16 @@ func TestStagingKnowsCodexHooksOfInstall(t *testing.T) {
 			name:   "a variable of a person's before gc's call",
 			folder: under("PreCompact", "", hook(canonicalGCPathPrefixAppend+"FOO=1 "+call, "")), pack: string(shipped),
 			want: map[string][]string{"PreCompact": {"FOO=1", "handoff"}},
+		},
+		{
+			name:   "a handoff that a person has marked for another event",
+			folder: under("PreCompact", "", hook("GC_HOOK_EVENT_NAME=SessionStart "+call, "")), pack: string(shipped),
+			want: map[string][]string{"PreCompact": {"GC_HOOK_EVENT_NAME=SessionStart gc handoff", "handoff"}},
+		},
+		{
+			name:   "a prompt line that a person has marked for another event",
+			folder: under("UserPromptSubmit", "", hook("GC_HOOK_EVENT_NAME=SessionStart gc nudge drain --inject --hook-format codex", "")), pack: string(shipped),
+			want: map[string][]string{"UserPromptSubmit": {"GC_HOOK_EVENT_NAME=SessionStart gc nudge drain", "nudge drain", "mail check"}},
 		},
 		{
 			name:   "an older prompt line of the agent's, with a timeout and beside another command",
@@ -1003,6 +1099,9 @@ func TestStagingKnowsCodexHooksOfInstall(t *testing.T) {
 					}
 				}
 				for n := 1; n <= 4; n++ {
+					if n == 2 && !record && tc.unknown != nil {
+						tc.want = tc.unknown
+					}
 					if err := runtime.StageSessionWorkDir(runtime.Config{
 						WorkDir: work, ProviderName: "codex", PackOverlayDirs: []string{pack}, OverlayDir: agent,
 						Env: map[string]string{"GC_CITY_PATH": city},
@@ -1034,6 +1133,165 @@ func TestStagingKnowsCodexHooksOfInstall(t *testing.T) {
 					}
 				}
 			})
+		}
+	}
+}
+
+// TestStagingFollowsCodexHooksThroughInstall holds that a layer's Codex hook takes the
+// place of gc's own that an install has bound to the city, moved under another matcher or
+// written itself, and that a person's stays.
+func TestStagingFollowsCodexHooksThroughInstall(t *testing.T) {
+	const (
+		city = "/a city/of ours"
+		file = "per-provider/codex/.codex/hooks.json"
+		own  = `{"matcher":"startup","hooks":[{"type":"command","command":"own"}]}`
+		next = `{"matcher":"startup","hooks":[{"type":"command","command":"c"}]}`
+	)
+	shipped, err := core.PackFS.ReadFile("overlay/" + file)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	starts := func(entries ...string) string {
+		return `{"hooks":{"SessionStart":[` + strings.Join(entries, ",") + `]}}`
+	}
+	for _, tc := range []struct {
+		name   string
+		folder string // the hook file before gc came, if there is one
+		steps  string // what comes before the layer has another start line: s(taging) or i(nstall)
+		want   []string
+	}{
+		{"staged, then installed", "", "si", []string{"startup c"}},
+		{"installed, then staged", "", "is", []string{"startup c"}},
+		{"installed alone", "", "i", []string{"startup c"}},
+		{"several starts and installs", "", "sisisi", []string{"startup c"}},
+		{"beside a person's hook", starts(own), "sisi", []string{"startup own", "startup c"}},
+		{"beside a person's hook for every start", starts(strings.Replace(own, "startup", "", 1)), "sisi", []string{" own", "startup c"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pack, work := t.TempDir(), t.TempDir()
+			path := filepath.Join(work, ".codex", "hooks.json")
+			write := func(name, data string) {
+				t.Helper()
+				if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+					t.Fatalf("MkdirAll: %v", err)
+				}
+				if err := os.WriteFile(name, []byte(data), 0o644); err != nil {
+					t.Fatalf("WriteFile: %v", err)
+				}
+			}
+			stage := func() {
+				t.Helper()
+				if err := runtime.StageSessionWorkDir(runtime.Config{
+					WorkDir: work, ProviderName: "codex", PackOverlayDirs: []string{pack}, Env: map[string]string{"GC_CITY_PATH": city},
+				}); err != nil {
+					t.Fatalf("StageSessionWorkDir: %v", err)
+				}
+			}
+			if tc.folder != "" {
+				write(path, tc.folder)
+			}
+			write(filepath.Join(pack, file), string(shipped))
+			for _, step := range tc.steps {
+				if step == 's' {
+					stage()
+				} else if err := Install(fsys.OSFS{}, city, work, []string{"codex"}); err != nil {
+					t.Fatalf("Install: %v", err)
+				}
+			}
+			want := tc.want
+			if strings.HasSuffix(tc.steps, "s") {
+				// The staging after the install has put the pack's line for every start beside it.
+				want = append([]string{" prime"}, want...)
+			}
+			for n := 1; n <= 3; n++ {
+				write(filepath.Join(pack, file), starts(next))
+				stage()
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatalf("ReadFile: %v", err)
+				}
+				var got []string
+				for _, entry := range claudeHookEntries(t, data, "SessionStart") {
+					for _, hook := range entry.Hooks {
+						word := hook.Command
+						if strings.Contains(word, "prime --hook") {
+							word = "prime"
+						}
+						got = append(got, entry.Matcher+" "+word)
+					}
+				}
+				slices.Sort(got)
+				slices.Sort(want)
+				if !slices.Equal(got, want) {
+					t.Errorf("after staging %d of the new start line under SessionStart stand %q, want %q", n, got, want)
+				}
+			}
+		})
+	}
+}
+
+// TestStagingAndInstallKeepOneLineOfAPersons holds for the hook files whose lines stand
+// bare that gc's line with a person's time limit gets its guard and stays the only one,
+// whichever of a session start and an install comes first.
+func TestStagingAndInstallKeepOneLineOfAPersons(t *testing.T) {
+	const guard = `{ [ -x "${GC_BIN:-}" ] || unset GC_BIN; } && `
+	for _, provider := range []struct{ name, file, event, field, limit string }{
+		{"copilot", ".github/hooks/gascity.json", "preCompact", "bash", "timeoutSec"},
+		{"cursor", ".cursor/hooks.json", "preCompact", "command", "timeout"},
+	} {
+		shipped, err := core.PackFS.ReadFile("overlay/per-provider/" + provider.name + "/" + provider.file)
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		line := func(data []byte) map[string]any {
+			t.Helper()
+			var doc struct{ Hooks map[string][]map[string]any }
+			if err := json.Unmarshal(data, &doc); err != nil {
+				t.Fatalf("parsing hooks: %v", err)
+			}
+			if lines := doc.Hooks[provider.event]; len(lines) != 1 {
+				t.Fatalf("%d lines under %s, want one:\n%s", len(lines), provider.event, data)
+			}
+			return doc.Hooks[provider.event][0]
+		}
+		today := line(shipped)[provider.field].(string)
+		for _, steps := range []string{"sisi", "isis"} {
+			for _, text := range []string{today, strings.Replace(today, guard, "", 1)} {
+				t.Run(fmt.Sprintf("%s/%s/guarded %t", provider.name, steps, text == today), func(t *testing.T) {
+					pack, work := t.TempDir(), t.TempDir()
+					person := map[string]any{provider.field: text, provider.limit: 99}
+					folder, err := json.Marshal(map[string]any{"hooks": map[string]any{provider.event: []any{person}}})
+					if err != nil {
+						t.Fatalf("marshaling hooks: %v", err)
+					}
+					path := filepath.Join(work, provider.file)
+					for name, data := range map[string][]byte{path: folder, filepath.Join(pack, "per-provider", provider.name, provider.file): shipped} {
+						if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+							t.Fatalf("MkdirAll: %v", err)
+						}
+						if err := os.WriteFile(name, data, 0o644); err != nil {
+							t.Fatalf("WriteFile: %v", err)
+						}
+					}
+					for n, step := range steps {
+						if step == 's' {
+							err = runtime.StageSessionWorkDir(runtime.Config{WorkDir: work, ProviderName: provider.name, PackOverlayDirs: []string{pack}})
+						} else {
+							err = Install(fsys.OSFS{}, t.TempDir(), work, []string{provider.name})
+						}
+						if err != nil {
+							t.Fatalf("step %d of %s: %v", n+1, steps, err)
+						}
+						data, err := os.ReadFile(path)
+						if err != nil {
+							t.Fatalf("ReadFile: %v", err)
+						}
+						if got := line(data); got[provider.field] != today || got[provider.limit] != 99.0 {
+							t.Errorf("after step %d of %s the line is %v, want today's with the person's limit", n+1, steps, got)
+						}
+					}
+				})
+			}
 		}
 	}
 }
@@ -1156,12 +1414,7 @@ func assertNoManagedClaudeLineTwice(t *testing.T, settings []byte) {
 	t.Helper()
 	seen := map[string]string{}
 	for _, line := range claudeHookLines(t, settings) {
-		command := line.Command
-		// parseManagedGCCommand does not read the template's GC_BIN guard.
-		if rest, guarded := strings.CutPrefix(command, claudeHookPrefix); guarded {
-			command = canonicalGCPathPrefixAppend + rest
-		}
-		_, _, _, args, ok := parseManagedGCCommand(command)
+		_, _, _, args, ok := parseManagedGCCommand(line.Command)
 		if !ok {
 			continue
 		}
@@ -1813,7 +2066,7 @@ func TestUpgradeCodexHooksPreservesLegacyShapeWhenAddingPreCompact(t *testing.T)
 		{
 			name:            "current append and GC_BIN",
 			sessionStart:    canonicalGCPathPrefixAppend + managedGCBinInvocation + ` prime --hook --hook-format codex`,
-			wantPrefix:      canonicalGCPathPrefixAppend,
+			wantPrefix:      canonicalGCPathPrefixAppend + overlay.GCBinGuard,
 			wantGCToken:     managedGCBinInvocation,
 			forbidSubstring: canonicalGCPathPrefix,
 		},
@@ -3072,8 +3325,8 @@ func TestInstallOverlayManagedProviders(t *testing.T) {
 	}
 	geminiHooks := string(fs.Files["/work/.gemini/settings.json"])
 	for _, want := range []string{
-		`gc hook run --timeout 15s --timeout-exit-code 0 -- nudge drain --inject --hook-format gemini`,
-		`gc hook run --timeout 15s --timeout-exit-code 0 -- mail check --inject --hook-format gemini`,
+		`\"${GC_BIN-gc}\" hook run --timeout 15s --timeout-exit-code 0 -- nudge drain --inject --hook-format gemini`,
+		`\"${GC_BIN-gc}\" hook run --timeout 15s --timeout-exit-code 0 -- mail check --inject --hook-format gemini`,
 	} {
 		if !strings.Contains(geminiHooks, want) {
 			t.Errorf("gemini prompt hooks missing bounded command %q:\n%s", want, geminiHooks)
@@ -3089,8 +3342,8 @@ func TestInstallOverlayManagedProviders(t *testing.T) {
 			`hook run --timeout 15s --timeout-exit-code 0 -- mail check --inject`,
 		},
 		"/work/.kiro/agents/gascity.json": {
-			`gc hook run --timeout 15s --timeout-exit-code 0 -- nudge drain --inject`,
-			`gc hook run --timeout 15s --timeout-exit-code 0 -- mail check --inject`,
+			`\"${GC_BIN:-gc}\" hook run --timeout 15s --timeout-exit-code 0 -- nudge drain --inject`,
+			`\"${GC_BIN:-gc}\" hook run --timeout 15s --timeout-exit-code 0 -- mail check --inject`,
 		},
 	} {
 		data := string(fs.Files[path])
@@ -3145,10 +3398,10 @@ func TestInstallOverlayManagedProviders(t *testing.T) {
 	}
 	opencodeHooks := string(fs.Files["/work/.opencode/plugins/gascity.js"])
 	for _, want := range []string{
-		"const GC_OPENCODE_HOOK_VERSION = 6",
+		"const GC_OPENCODE_HOOK_VERSION = 7",
 		"pending.child.stdin?.end();",
-		`process.env.GC_BIN || "gc"`,
-		`/opt/homebrew/bin:/usr/local/bin:${process.env.HOME}/go/bin:${process.env.HOME}/.local/bin:`,
+		`const gc = env.GC_BIN || "gc";`,
+		`PATH: [process.env.PATH, PATH_SUFFIX].filter(Boolean).join(":"),`,
 		`"experimental.session.compacting"`,
 		`runWithWarning(directory, "handoff", "--auto", "context cycle")`,
 		"output.context.push(handoff)",
@@ -3175,8 +3428,8 @@ func TestInstallOverlayManagedProviders(t *testing.T) {
 	mimocodeHooks := string(fs.Files["/work/.mimocode/plugin/gascity.js"])
 	for _, want := range []string{
 		"Gas City hooks for MiMo Code.",
-		"const GC_MIMOCODE_HOOK_VERSION = 2",
-		`process.env.GC_BIN || "gc"`,
+		"const GC_MIMOCODE_HOOK_VERSION = 3",
+		`const gc = env.GC_BIN || "gc";`,
 		"process.env.GC_MIMOCODE_TRANSCRIPT_DIR || defaultTranscriptDir()",
 		`path.join(home, ".local", "share", "gascity", "mimocode-transcripts")`,
 		`"experimental.session.compacting"`,
@@ -3207,7 +3460,8 @@ func TestInstallOverlayManagedProviders(t *testing.T) {
 		"/work/.omp/hooks/gc-hook.ts",
 		"/work/.agents/hooks.json",
 	} {
-		if strings.Contains(string(fs.Files[rel]), "gc hook --inject") {
+		data := strings.NewReplacer(`\"${GC_BIN:-gc}\"`, "gc", `\"${GC_BIN-gc}\"`, "gc").Replace(string(fs.Files[rel]))
+		if strings.Contains(data, "gc hook --inject") {
 			t.Errorf("fresh overlay-managed provider file %s should not install no-op gc hook --inject", rel)
 		}
 	}
@@ -3273,7 +3527,7 @@ func TestInstallOverlayManagedProviders(t *testing.T) {
 			t.Errorf("Kiro agent config uses undocumented hook trigger %q", trigger)
 		}
 	}
-	if strings.Contains(string(fs.Files["/work/.kiro/agents/gascity.json"]), "gc handoff") {
+	if strings.Contains(string(fs.Files["/work/.kiro/agents/gascity.json"]), "handoff") {
 		t.Error("Kiro agent config should not install unsupported compaction handoff hooks")
 	}
 }
@@ -3343,7 +3597,7 @@ func TestInstallPiHookUsesCurrentExtensionAPI(t *testing.T) {
 		`pi.on("session_start"`,
 		`pi.on("session_compact"`,
 		`pi.on("before_agent_start"`,
-		"const GC_PI_HOOK_VERSION = 9",
+		"const GC_PI_HOOK_VERSION = 10",
 		"gc hook --inject",
 		`run(["prime", "--hook"], ctx.cwd, hookEnv(ctx, "SessionStart"))`,
 		`run(["prime", "--hook"], ctx.cwd, hookEnv(ctx, "PreCompact"))`,
@@ -3409,7 +3663,7 @@ func TestPiHookNeedsUpgradeComparesParsedVersion(t *testing.T) {
 // gc prime --hook
 // gc hook --inject
 // gc handoff --auto
-const GC_PI_HOOK_VERSION = 9;
+const GC_PI_HOOK_VERSION = 10;
 pendingPrimeContext = run(["prime", "--hook"], ctx.cwd, hookEnv(ctx, "SessionStart"));
 run(["hook", "--inject"], ctx.cwd);
 run(["handoff", "--auto", "context cycle"], ctx.cwd);
@@ -3421,8 +3675,8 @@ GC_HOOK_EVENT_NAME;
 stdio: ["ignore", "pipe", "inherit"];
 function providerSessionEnv(ctx) {}
 `)
-	stale := bytes.Replace(current, []byte("GC_PI_HOOK_VERSION = 9"), []byte("GC_PI_HOOK_VERSION = 8"), 1)
-	future := bytes.Replace(current, []byte("GC_PI_HOOK_VERSION = 9"), []byte("GC_PI_HOOK_VERSION = 10"), 1)
+	stale := bytes.Replace(current, []byte("GC_PI_HOOK_VERSION = 10"), []byte("GC_PI_HOOK_VERSION = 9"), 1)
+	future := bytes.Replace(current, []byte("GC_PI_HOOK_VERSION = 10"), []byte("GC_PI_HOOK_VERSION = 11"), 1)
 	missingStderrForward := bytes.Replace(current, []byte(`stdio: ["ignore", "pipe", "inherit"];
 `), nil, 1)
 	missingManagedHookMarkers := bytes.Replace(current, []byte(`GC_MANAGED_SESSION_HOOK;
@@ -3474,7 +3728,7 @@ export default {
 		t.Fatal("legacy OMP object-export hook was preserved; expected managed upgrade")
 	}
 	for _, want := range []string{
-		"const GC_OMP_HOOK_VERSION = 2",
+		"const GC_OMP_HOOK_VERSION = 3",
 		`export default function gascityOmpExtension(pi: ExtensionAPI)`,
 		`pi.on("session_start"`,
 		`pi.on("session_compact"`,
@@ -3496,7 +3750,7 @@ export default {
 
 func TestOMPHookNeedsUpgradeComparesParsedVersion(t *testing.T) {
 	current := []byte(`// Gas City hooks for Oh My Pi (OMP).
-const GC_OMP_HOOK_VERSION = 2;
+const GC_OMP_HOOK_VERSION = 3;
 function logRunFailure(args: string[], cwd: string | undefined, err: unknown) {}
 function providerSessionEnv(ctx: { sessionManager?: { getSessionId?: () => string } }): Record<string, string> {}
 export default function gascityOmpExtension(pi: ExtensionAPI) {
@@ -3508,8 +3762,8 @@ GC_PROVIDER_SESSION_ID;
 GC_PROVIDER_SESSION_ID_REQUIRED;
 stdio: ["ignore", "pipe", "inherit"];
 `)
-	stale := bytes.Replace(current, []byte("GC_OMP_HOOK_VERSION = 2"), []byte("GC_OMP_HOOK_VERSION = 1"), 1)
-	future := bytes.Replace(current, []byte("GC_OMP_HOOK_VERSION = 2"), []byte("GC_OMP_HOOK_VERSION = 3"), 1)
+	stale := bytes.Replace(current, []byte("GC_OMP_HOOK_VERSION = 3"), []byte("GC_OMP_HOOK_VERSION = 2"), 1)
+	future := bytes.Replace(current, []byte("GC_OMP_HOOK_VERSION = 3"), []byte("GC_OMP_HOOK_VERSION = 4"), 1)
 	missingRequiredProvider := bytes.Replace(current, []byte("GC_PROVIDER_SESSION_ID_REQUIRED;\n"), nil, 1)
 
 	if !ompHookNeedsUpgrade(stale) {
@@ -3567,10 +3821,10 @@ export default async function gascityPlugin() {
 		t.Fatal("stale OpenCode managed plugin was preserved; expected managed upgrade")
 	}
 	for _, want := range []string{
-		"const GC_OPENCODE_HOOK_VERSION = 6",
+		"const GC_OPENCODE_HOOK_VERSION = 7",
 		"pending.child.stdin?.end();",
-		`process.env.GC_BIN || "gc"`,
-		`/opt/homebrew/bin:/usr/local/bin:${process.env.HOME}/go/bin:${process.env.HOME}/.local/bin:`,
+		`const gc = env.GC_BIN || "gc";`,
+		`PATH: [process.env.PATH, PATH_SUFFIX].filter(Boolean).join(":"),`,
 		`"experimental.session.compacting"`,
 		`runWithWarning(directory, "handoff", "--auto", "context cycle")`,
 		"logRunFailure",
@@ -3590,10 +3844,9 @@ export default async function gascityPlugin() {
 
 func TestOpenCodeHookNeedsUpgradeComparesParsedVersion(t *testing.T) {
 	current := []byte(`// Gas City hooks for OpenCode.
-const GC_OPENCODE_HOOK_VERSION = 6;
-const GC_BIN = process.env.GC_BIN || "gc";
-const PATH_PREFIX =
-  "/opt/homebrew/bin:/usr/local/bin:${process.env.HOME}/go/bin:${process.env.HOME}/.local/bin:";
+const GC_OPENCODE_HOOK_VERSION = 7;
+const gc = env.GC_BIN || "gc";
+PATH: [process.env.PATH, PATH_SUFFIX].filter(Boolean).join(":"),
 function logRunFailure(args, directory, err) {}
 function logRunStderr(stderr) {}
 async function runWithWarning(directory, ...args) {}
@@ -3606,8 +3859,8 @@ GC_PROVIDER_SESSION_ID;
 GC_PROVIDER_SESSION_ID_REQUIRED;
 pending.child.stdin?.end();
 `)
-	stale := bytes.Replace(current, []byte("GC_OPENCODE_HOOK_VERSION = 6"), []byte("GC_OPENCODE_HOOK_VERSION = 5"), 1)
-	future := bytes.Replace(current, []byte("GC_OPENCODE_HOOK_VERSION = 6"), []byte("GC_OPENCODE_HOOK_VERSION = 7"), 1)
+	stale := bytes.Replace(current, []byte("GC_OPENCODE_HOOK_VERSION = 7"), []byte("GC_OPENCODE_HOOK_VERSION = 6"), 1)
+	future := bytes.Replace(current, []byte("GC_OPENCODE_HOOK_VERSION = 7"), []byte("GC_OPENCODE_HOOK_VERSION = 8"), 1)
 	missingStderrLog := bytes.Replace(current, []byte("logRunStderr(stderr);\n"), nil, 1)
 	openStdin := bytes.Replace(current, []byte("pending.child.stdin?.end();\n"), nil, 1)
 
@@ -3648,14 +3901,14 @@ func TestInstallOpenCodeHookPreservesUserAuthoredPlugin(t *testing.T) {
 
 func TestMimoCodeHookNeedsUpgradeComparesParsedVersion(t *testing.T) {
 	current := []byte(`// Gas City hooks for MiMo Code.
-const GC_MIMOCODE_HOOK_VERSION = 2;
-const GC_BIN = process.env.GC_BIN || "gc";
+const GC_MIMOCODE_HOOK_VERSION = 3;
+const gc = env.GC_BIN || "gc";
 `)
 	versionless := []byte(`// Gas City hooks for MiMo Code.
-const GC_BIN = process.env.GC_BIN || "gc";
+const gc = env.GC_BIN || "gc";
 `)
-	stale := bytes.Replace(current, []byte("GC_MIMOCODE_HOOK_VERSION = 2"), []byte("GC_MIMOCODE_HOOK_VERSION = 1"), 1)
-	future := bytes.Replace(current, []byte("GC_MIMOCODE_HOOK_VERSION = 2"), []byte("GC_MIMOCODE_HOOK_VERSION = 3"), 1)
+	stale := bytes.Replace(current, []byte("GC_MIMOCODE_HOOK_VERSION = 3"), []byte("GC_MIMOCODE_HOOK_VERSION = 2"), 1)
+	future := bytes.Replace(current, []byte("GC_MIMOCODE_HOOK_VERSION = 3"), []byte("GC_MIMOCODE_HOOK_VERSION = 4"), 1)
 
 	if !mimocodeHookNeedsUpgrade(versionless) {
 		t.Fatal("versionless managed MiMo Code hook did not request upgrade")
@@ -3688,7 +3941,7 @@ export default async function gascityPlugin() {
 	if data == string(legacy) {
 		t.Fatal("stale MiMo Code managed plugin was preserved; expected managed upgrade")
 	}
-	if !strings.Contains(data, "const GC_MIMOCODE_HOOK_VERSION = 2") {
+	if !strings.Contains(data, "const GC_MIMOCODE_HOOK_VERSION = 3") {
 		t.Errorf("upgraded MiMo Code plugin missing version marker:\n%s", data)
 	}
 	backup := string(fs.Files["/work/.mimocode/plugin/gascity.js.bak"])

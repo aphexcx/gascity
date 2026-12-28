@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -855,5 +856,40 @@ func TestMergeSettingsJSON_NoWrap_LeavesBareEntries(t *testing.T) {
 	}
 	if _, wrapped := arr[0].(map[string]any)["hooks"]; wrapped {
 		t.Errorf("bare entry was wrapped without WithWrapBareHooks: %v", arr[0])
+	}
+}
+
+// A managed line that gained the GC_BIN guard takes the place of the same line
+// without it, in the files whose entries are known by their text.
+func TestMergeSettingsJSON_GuardedLineReplacesTheUnguardedOne(t *testing.T) {
+	const old = `export X=1 && \"${GC_BIN:-gc}\" prime`
+	const now = `export X=1 && { [ -x \"${GC_BIN:-}\" ] || unset GC_BIN; } && \"${GC_BIN:-gc}\" prime`
+	for _, key := range []string{"command", "bash"} {
+		entry := func(text string) string { return `{"` + key + `":"` + text + `"}` }
+		doc := func(entries ...string) string {
+			return `{"hooks":{"start":[` + strings.Join(entries, ",") + `]}}`
+		}
+		for _, tc := range []struct{ name, base, over, want string }{
+			{"in its place", doc(entry("before"), entry(old), entry("after")), doc(entry(now)), doc(entry("before"), entry(now), entry("after"))},
+			{"once when both are there", doc(entry(now), entry("mine"), entry(old)), doc(entry(now)), doc(entry(now), entry("mine"))},
+			{"once when the old one comes first", doc(entry(old), entry("mine"), entry(now)), doc(entry(now)), doc(entry("mine"), entry(now))},
+			{"a longer line stays", doc(entry(old + " || true")), doc(entry(now)), doc(entry(old+" || true"), entry(now))},
+			{"another event stays", `{"hooks":{"stop":[` + entry(old) + `]}}`, doc(entry(now)), `{"hooks":{"start":[` + entry(now) + `],"stop":[` + entry(old) + `]}}`},
+			{"lines that never had a guard", doc(entry("plain")), doc(entry("other")), doc(entry("plain"), entry("other"))},
+		} {
+			t.Run(key+"/"+tc.name, func(t *testing.T) {
+				got, err := MergeSettingsJSON([]byte(tc.base), []byte(tc.over))
+				if err != nil {
+					t.Fatalf("MergeSettingsJSON: %v", err)
+				}
+				want, err := CanonicalJSON([]byte(tc.want))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(got, want) {
+					t.Errorf("the merged file\n got:  %s\n want: %s", got, want)
+				}
+			})
+		}
 	}
 }
