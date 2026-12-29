@@ -37,19 +37,20 @@ func TestAssignedInProgressTierFederatesOnSplitTopology(t *testing.T) {
 	}
 }
 
-// TestAssignedInProgressTierIsByteIdenticalOnSingleStore is the zero-risk
-// control: every city that relocates nothing runs character-identical bytes.
+// TestAssignedInProgressTierKeepsItsReadOnSingleStore is the control: every city
+// that relocates nothing runs the same read, and notes the tier when bd fails so
+// that an unread tier does not pass for an empty one.
 //
 // This is the whole reason the swap is topology-keyed rather than unconditional.
 // The crash-recovery tier is on the hot path of every worker in every deployed
 // city, and a change to its shell that was not required by the bug is a change
 // that can only lose.
-func TestAssignedInProgressTierIsByteIdenticalOnSingleStore(t *testing.T) {
+func TestAssignedInProgressTierKeepsItsReadOnSingleStore(t *testing.T) {
 	for _, shellVar := range []string{"id", "cand"} {
 		got := assignedInProgressTierCommand(shellVar, QueryTopology{})
-		want := `r=$(bd list --status in_progress --assignee="$` + shellVar + `" --json --limit=1 2>/dev/null); `
+		want := `r=$(bd list --status in_progress --assignee="$` + shellVar + `" --json --limit=1 2>/dev/null) || gc_note_unread in-progress; `
 		if got != want {
-			t.Errorf("single-store tier-0 for $%s =\n  %q\nwant the pre-swap bytes\n  %q", shellVar, got, want)
+			t.Errorf("single-store tier-0 for $%s =\n  %q\nwant\n  %q", shellVar, got, want)
 		}
 	}
 	// The single-store enrichment must not grow the presence key either: its
