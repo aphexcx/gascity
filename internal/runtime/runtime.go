@@ -56,6 +56,26 @@ func PreStartFailed(err error) error {
 	return &preStartFailure{err: err}
 }
 
+// ErrNotLaunched reports that a start failed while it made ready or created the
+// session, so the agent never ran. Only failures that are sure of it carry the
+// mark: an error without it can come from a running agent.
+var ErrNotLaunched = errors.New("the agent was not launched")
+
+// notLaunchedFailure adds ErrNotLaunched to an error and keeps its text.
+type notLaunchedFailure struct{ err error }
+
+func (f *notLaunchedFailure) Error() string   { return f.err.Error() }
+func (f *notLaunchedFailure) Unwrap() []error { return []error{ErrNotLaunched, f.err} }
+
+// NotLaunched marks err as ErrNotLaunched. The text stays as it is, and nil stays
+// nil.
+func NotLaunched(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &notLaunchedFailure{err: err}
+}
+
 // PreStartCommandError classifies a local pre_start error after the provider
 // has ruled out its own timeouts: it is ErrPreStartFailed, and ErrPreStartPending
 // too when the command asked for more time. A shell trap can exit 75 on

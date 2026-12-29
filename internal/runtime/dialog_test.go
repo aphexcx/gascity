@@ -1712,6 +1712,37 @@ func TestContainsProviderRateLimitScreen(t *testing.T) {
 	}
 }
 
+func TestContainsConversationRefusal(t *testing.T) {
+	t.Parallel()
+	const key = "22222222-3333-4333-8444-666666666661"
+	tests := []struct {
+		name    string
+		content string
+		want    bool
+	}{
+		{name: "claude", content: "No conversation found with session ID: " + key, want: true},
+		{name: "codex", content: "ERROR: No saved session found with ID " + key + ". Run `codex resume` without an ID to choose from existing sessions.", want: true},
+		{name: "broken by a narrow pane", content: "No conversation found with sess\nion ID: 22222222-3333-4333-84\n44-666666666661\n", want: true},
+		{name: "in color", content: "\x1b[31mERROR:\x1b[0m No saved session found with ID \x1b[1m" + key + "\x1b[0m.", want: true},
+		{name: "claude in a start error", content: "session died during startup: session \"worker\"; last pane output:\nNo conversation found with session ID: <redacted>\n", want: true},
+		{name: "codex in a start error", content: "last pane output:\nERROR: No saved session found with ID <redacted>. Run `codex resume` without an ID", want: true},
+		{name: "another conversation", content: "No conversation found with session ID: 99999999-3333-4333-8444-999999999999", want: false},
+		{name: "a talk about it", content: "The log says \"No conversation found with session ID\", what is that? My ID is " + key, want: false},
+		{name: "another failure", content: "Error: ENOSPC: no space left on device, write", want: false},
+		{name: "no words", content: "", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := ContainsConversationRefusal(tt.content, key); got != tt.want {
+				t.Errorf("ContainsConversationRefusal(%q) = %v, want %v", tt.content, got, tt.want)
+			}
+		})
+	}
+	if ContainsConversationRefusal("No conversation found with session ID: ", " ") {
+		t.Error("a refusal without a key to compare counts")
+	}
+}
+
 func TestProviderTerminalErrorReason(t *testing.T) {
 	t.Parallel()
 	tests := []struct {

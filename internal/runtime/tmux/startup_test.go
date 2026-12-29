@@ -2281,10 +2281,48 @@ func checkPreStartFailureEndsBeforeTheLaunch(t *testing.T) {
 	}
 }
 
+// A start that fails while its files or its session are made says that nothing was
+// launched. Once the session is there the agent can have run, so a later failure
+// does not say so.
+func checkStartThatNeverLaunchedSaysSo(t *testing.T) {
+	workDir, overlay := t.TempDir(), t.TempDir()
+	if err := errors.Join(os.WriteFile(filepath.Join(workDir, "f"), nil, 0o600), os.Mkdir(filepath.Join(overlay, "f"), 0o700), os.WriteFile(filepath.Join(overlay, "f", "x"), nil, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	plain := runtime.Config{Command: "claude", WorkDir: workDir}
+	for _, tc := range []struct {
+		name string
+		cfg  runtime.Config
+		fail string // the tmux command that fails
+		want bool
+	}{
+		{name: "its files are refused", cfg: runtime.Config{Command: "claude", WorkDir: workDir, OverlayDir: filepath.Join(workDir, "f", "o")}, want: true},
+		{name: "a file cannot be staged", cfg: runtime.Config{Command: "claude", WorkDir: workDir, OverlayDir: overlay}, want: true},
+		{name: "a prompt has no folder", cfg: runtime.Config{Command: "claude", WorkDir: filepath.Join(workDir, "gone"), PromptSuffix: strings.Repeat("x", 1<<17)}, want: true},
+		{name: "tmux creates no session", cfg: plain, fail: "source-file", want: true},
+		{name: "the session is there", cfg: runtime.Config{Command: "claude", WorkDir: workDir, Nudge: "hello"}, fail: "has-session"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := NewProviderWithConfig(DefaultConfig())
+			p.tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+				if tc.fail != "" && strings.Contains(strings.Join(args, " "), tc.fail) {
+					return "", errors.New("no space left on device")
+				}
+				return "", nil
+			}}
+			err := p.Start(t.Context(), "s", tc.cfg)
+			if err == nil || errors.Is(err, runtime.ErrNotLaunched) != tc.want {
+				t.Fatalf("Start = %v, want ErrNotLaunched: %v", err, tc.want)
+			}
+		})
+	}
+}
+
 func TestDoStartSession_PreStartFailureIsFatal(t *testing.T) {
 	t.Run("pending", checkPreStartPending)
 	t.Run("deadline", checkPreStartDeadlineIsNeverPending)
 	t.Run("before the launch", checkPreStartFailureEndsBeforeTheLaunch)
+	t.Run("never launched", checkStartThatNeverLaunchedSaysSo)
 
 	ops := &fakeStartOps{
 		runSetupCommandErr: errors.New("context canceled"),

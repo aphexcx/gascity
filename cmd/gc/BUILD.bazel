@@ -1596,6 +1596,7 @@ go_test(
         "session_drainack_info_equiv_test.go",
         "session_event_pump_live_test.go",
         "session_event_pump_test.go",
+        "session_failed_start_conversation_test.go",
         "session_generated_hooks_test.go",
         "session_host_restart_conversation_test.go",
         "session_identity_test.go",
