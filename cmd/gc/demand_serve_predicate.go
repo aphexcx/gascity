@@ -200,7 +200,8 @@ const (
 // which asks bd through a separate `bd sql`/`bd blocked` door at cache-prime
 // time), so it is visible only on non-live cached reads — and both of this
 // predicate's callers read off that path: the drain-ack finders force live=true
-// and the divergence consumer uses a fresh BdStore.Get. Absence is therefore what
+// and the divergence consumer uses a fresh BdStore.GetWithBlockers, which can say
+// "blocked" but never "not blocked". Absence is therefore what
 // production actually hands this function, and classifying it as
 // demandRowBlockednessUnproven is what keeps the blocked half reachable on every
 // store class instead of inert.

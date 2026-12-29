@@ -5788,6 +5788,11 @@ var ErrNudgePromptHookPhase = fmt.Errorf("%w: the pane shows a prompt's UserProm
 // harmless; the pane does not tell the two apart.
 const claudePromptHookPhase = "(running UserPromptSubmit hook"
 
+// claudeStopHookPhase is what the spinner shows while a turn's Stop hooks run:
+// "(running Stop hook · 22s · ↓ 3 tokens)" for one hook, "(running Stop hooks…
+// 0/2 · 1m 15s · ↓ 700 tokens)" for two.
+const claudeStopHookPhase = "(running Stop hook"
+
 // claudeStatusRows bounds how far above the composer the status row is read:
 // the spinner, a tip under it and the effort hint.
 const claudeStatusRows = 3
@@ -5825,11 +5830,10 @@ func paneShowsRunningTurn(lines []string) bool {
 	return paneContainsBusyIndicator(footer) || claudeSpinnerRe.MatchString(status)
 }
 
-// claudeLiveRows returns the spinner row just above the composer of a Claude
-// Code pane, if there is one, and the footer rows under it. Both are empty when
-// the composer's frame is not on screen.
-func claudeLiveRows(lines []string) (status string, footer []string) {
-	top, bottom := -1, -1
+// claudeInputFrame returns the two rows that frame the composer of a Claude Code
+// pane, the last two on screen. top is -1 when the frame is not on screen.
+func claudeInputFrame(lines []string) (top, bottom int) {
+	top, bottom = -1, -1
 	for i := len(lines) - 1; i >= 0 && top < 0; i-- {
 		if !composerFrameBoundary(lines[i]) {
 			continue
@@ -5840,6 +5844,14 @@ func claudeLiveRows(lines []string) (status string, footer []string) {
 			top = i
 		}
 	}
+	return top, bottom
+}
+
+// claudeLiveRows returns the spinner row just above the composer of a Claude
+// Code pane, if there is one, and the footer rows under it. Both are empty when
+// the composer's frame is not on screen.
+func claudeLiveRows(lines []string) (status string, footer []string) {
+	top, bottom := claudeInputFrame(lines)
 	if top < 0 {
 		return "", nil
 	}
