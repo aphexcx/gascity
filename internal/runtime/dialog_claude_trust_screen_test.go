@@ -121,6 +121,8 @@ func TestWorkspaceTrustConfirmKeysLeavesAQuotedScreenAlone(t *testing.T) {
 		"printed by a tool with yes chosen, at a request": chooseClaudeTrustRow(printed) + approval,
 		"printed by a tool, at a request":                 printed + approval,
 		"alone with yes chosen, at a request":             chooseClaudeTrustRow(readClaudeTrustScreen(t, "folder-80")) + approval,
+		"above a list with no rule and no question":       chooseClaudeTrustRow(readClaudeTrustScreen(t, "folder-80")) + "\n Pick one\n ❯ 1. This\n   2. That",
+		"above a question whose list has another cursor":  chooseClaudeTrustRow(readClaudeTrustScreen(t, "folder-80")) + "\n Do you want to proceed?\n › 1. Yes\n   2. No",
 		"older screen with yes chosen, at a request":      chooseClaudeTrustRow(older) + approval,
 		"in the prompt, at work":                          quote + "\n\n────\n❯ \n────",
 		"in the prompt, at a request":                     quote + "\n" + approval,
@@ -138,6 +140,17 @@ func TestWorkspaceTrustConfirmKeysLeavesAQuotedScreenAlone(t *testing.T) {
 			})
 		if err != nil {
 			t.Errorf("%s: AcceptStartupDialogsWithTimeout() error = %v", name, err)
+		}
+	}
+}
+
+func TestContainsWorkspaceTrustDialogIgnoresAQuotedRepositoryScreen(t *testing.T) {
+	for name, content := range map[string]string{
+		"inside a line": `gc misses "Trust this repository?" with "Yes, I trust this repository" below.`,
+		"above the input box of the session that printed it": readClaudeTrustScreen(t, "repository-80") + "\n❯ \n",
+	} {
+		if containsWorkspaceTrustDialog(content) {
+			t.Errorf("%s: containsWorkspaceTrustDialog() = true, want false", name)
 		}
 	}
 }
