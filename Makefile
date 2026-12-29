@@ -427,7 +427,8 @@ lint-new: $(GOLANGCI_LINT)
 
 ## check-range: run every pre-commit check over the committed change BASE..HEAD (BASE: a full commit sha)
 ## This is .githooks/pre-commit itself, aimed at commits instead of at the index.
-## The last line gives the result with the commit and tree it is about.
+## The result, with the commit and tree it is about, is the line that begins with
+## `check-range: result=`. Make can add lines of its own after it.
 check-range:
 	@.githooks/pre-commit --range '$(subst ','"'"',$(value BASE))'
 
@@ -436,8 +437,19 @@ check-range:
 lint-fix:
 	$(MAKE) lint-changed LINT_CHANGED_SCOPE=staged LINT_FLAGS="$(LINT_FLAGS) --fix"
 
+# The scope alone. GNUmakefile asks for it before the goal waits.
+.PHONY: check-lint-changed
+check-lint-changed:
+	@case "$(LINT_CHANGED_SCOPE)" in \
+		staged|tracked|worktree) ;; \
+		*) \
+			echo "unknown LINT_CHANGED_SCOPE=$(LINT_CHANGED_SCOPE); expected staged, tracked, or worktree" >&2; \
+			exit 2; \
+			;; \
+	esac
+
 ## lint-changed: run golangci-lint only for packages touched by changed Go files
-lint-changed: $(GOLANGCI_LINT)
+lint-changed: check-lint-changed $(GOLANGCI_LINT)
 	@export GOFLAGS="$(QUALITY_GATE_GOFLAGS)"; \
 	export GOMEMLIMIT="$(LINT_GOMEMLIMIT)"; \
 	files= dirs=; \
@@ -458,10 +470,6 @@ lint-changed: $(GOLANGCI_LINT)
 				git diff --cached --name-only --diff-filter=ACMRT -- '*.go'; \
 				git ls-files --others --exclude-standard -- '*.go'; \
 			)"; \
-			;; \
-		*) \
-			echo "unknown LINT_CHANGED_SCOPE=$(LINT_CHANGED_SCOPE); expected staged, tracked, or worktree" >&2; \
-			exit 2; \
 			;; \
 	esac; \
 	if [ -n "$$files" ]; then \
@@ -536,6 +544,10 @@ vet:
 ## city-wide (ga-w2kh1r). Do not add them. For a bare `go test` that bypasses
 ## this wrapper, internal/testenv scrubs these vars at test-binary init in every
 ## covered package (enforced by TestRequiresDedicatedTestenvImportFile).
+##
+## GC_HEAVY_SLOT is always set below this line. A whole run has its heavy slot
+## by now (GNUmakefile), and a short one needs none. A Make target or a hook
+## that a test starts must not ask for another: scripts/lib/heavy-slot.sh.
 GOPATH_VAL    := $(shell $(GO_TOOLCHAIN_ENV) go env GOPATH)
 GOCACHE_VAL   := $(shell $(GO_TOOLCHAIN_ENV) go env GOCACHE)
 GOMODCACHE_VAL := $(shell $(GO_TOOLCHAIN_ENV) go env GOMODCACHE)
@@ -553,6 +565,7 @@ TEST_ENV = env -i \
 	OBSERVABLE_TEST_LOG="$${OBSERVABLE_TEST_LOG-}" \
 	OBSERVABLE_FAILURE_LINES="$${OBSERVABLE_FAILURE_LINES-}" \
 	GC_TEST_NO_SLICE="$${GC_TEST_NO_SLICE-}" \
+	GC_HEAVY_SLOT="$${GC_HEAVY_SLOT:-none}" \
 	GC_TEST_BD="$${GC_TEST_BD-}" \
 	XDG_RUNTIME_DIR="$$XDG_RUNTIME_DIR" \
 	GOPATH="$(GOPATH_VAL)" \
@@ -673,10 +686,22 @@ CORE_SHARD_TOTAL ?=
 # TMPDIR keeps its caller value so the runner can select its platform default.
 # The sibling *-parallel targets run without env -i and inherit overrides.
 GO_TEST_TIMEOUT ?=
+PARALLEL_REQUEST = CORE_SHARD_TOTAL=$(CORE_SHARD_TOTAL) LOCAL_TEST_JOBS=$(LOCAL_TEST_JOBS) CMD_GC_PROCESS_TOTAL=$(CMD_GC_PROCESS_TOTAL) GO_TEST_TIMEOUT=$(GO_TEST_TIMEOUT)
 
 ## test-fast-parallel: run the default fast suite with core packages and cmd/gc sharded locally
-test-fast-parallel:
-	$(TEST_ENV) $(ICU_CHECK_ENV) TMPDIR="$${TMPDIR-}" GC_TEST_INNER_P="$${GC_TEST_INNER_P-}" LOCAL_TEST_LOG_DIR="$${LOCAL_TEST_LOG_DIR-}" GC_PUSH_GATE_NO_CAP="$${GC_PUSH_GATE_NO_CAP-}" PUSH_GATE_MAX_CONCURRENT="$${PUSH_GATE_MAX_CONCURRENT-}" PUSH_GATE_MAX_WAIT_SECONDS="$${PUSH_GATE_MAX_WAIT_SECONDS-}" PUSH_GATE_POLL_SECONDS="$${PUSH_GATE_POLL_SECONDS-}" CORE_SHARD_TOTAL=$(CORE_SHARD_TOTAL) LOCAL_TEST_JOBS=$(LOCAL_TEST_JOBS) CMD_GC_PROCESS_TOTAL=$(CMD_GC_PROCESS_TOTAL) GO_TEST_TIMEOUT=$(GO_TEST_TIMEOUT) ./scripts/test-local-parallel fast
+test-fast-parallel: check-test-fast-parallel
+	$(TEST_ENV) $(ICU_CHECK_ENV) TMPDIR="$${TMPDIR-}" GC_TEST_INNER_P="$${GC_TEST_INNER_P-}" LOCAL_TEST_LOG_DIR="$${LOCAL_TEST_LOG_DIR-}" GC_PUSH_GATE_NO_CAP="$${GC_PUSH_GATE_NO_CAP-}" PUSH_GATE_MAX_CONCURRENT="$${PUSH_GATE_MAX_CONCURRENT-}" PUSH_GATE_MAX_WAIT_SECONDS="$${PUSH_GATE_MAX_WAIT_SECONDS-}" PUSH_GATE_POLL_SECONDS="$${PUSH_GATE_POLL_SECONDS-}" $(PARALLEL_REQUEST) ./scripts/test-local-parallel fast
+
+# The request alone, the same for each of the four. GNUmakefile asks for it
+# before the goal waits, and each goal before its recipe. The runner reads it from
+# the environment, where Make puts what the caller set, as it is. So a recipe
+# gives a shell only what has passed here: numbers and a duration.
+.PHONY: check-test-fast-parallel check-test-cmd-gc-process-parallel check-test-integration-shards-parallel check-test-local-full-parallel
+check-test-fast-parallel:
+	@./scripts/test-local-parallel --check-only fast
+check-test-cmd-gc-process-parallel: check-test-fast-parallel
+check-test-integration-shards-parallel: check-test-fast-parallel
+check-test-local-full-parallel: check-test-fast-parallel
 
 ## test-fsys-darwin-compile: cross-compile internal/fsys for macOS so
 ## unix.Stat_t field-type regressions fail in the default fast test path.
@@ -731,8 +756,15 @@ CMD_GC_COVER_SHARD ?= 1
 test-cmd-gc-process-shard:
 	$(TEST_ENV) GC_FAST_UNIT=0 GO_TEST_COUNT=1 GO_TEST_TIMEOUT=20m ./scripts/test-go-test-shard ./cmd/gc $(CMD_GC_PROCESS_SHARD) $(CMD_GC_PROCESS_TOTAL)
 
+# The shard number alone. GNUmakefile asks for it before the goal waits.
+.PHONY: check-test-cmd-gc-process-shard check-test-cover-cmdgc-shard
+check-test-cmd-gc-process-shard:
+	@./scripts/test-go-test-shard --check-only ./cmd/gc $(CMD_GC_PROCESS_SHARD) $(CMD_GC_PROCESS_TOTAL)
+check-test-cover-cmdgc-shard:
+	@./scripts/test-go-test-shard --check-only ./cmd/gc $(CMD_GC_COVER_SHARD) $(CMD_GC_COVER_TOTAL)
+
 ## test-cmd-gc-process-parallel: run all cmd/gc process shards concurrently
-test-cmd-gc-process-parallel:
+test-cmd-gc-process-parallel: check-test-cmd-gc-process-parallel
 	LOCAL_TEST_JOBS=$(LOCAL_TEST_JOBS) CMD_GC_PROCESS_TOTAL=$(CMD_GC_PROCESS_TOTAL) ./scripts/test-local-parallel cmd-gc-process
 
 ## test-worker-core: run deterministic worker transcript and continuation conformance
@@ -910,11 +942,11 @@ test-integration-huma:
 test-integration-shards: test-integration-packages test-integration-review-formulas test-integration-bdstore test-integration-rest-smoke test-integration-rest-full
 
 ## test-integration-shards-parallel: run the CI integration shards concurrently
-test-integration-shards-parallel:
+test-integration-shards-parallel: check-test-integration-shards-parallel
 	LOCAL_TEST_JOBS=$(LOCAL_TEST_JOBS) ./scripts/test-local-parallel integration
 
 ## test-local-full-parallel: run fast unit, cmd/gc process, and integration shards concurrently
-test-local-full-parallel:
+test-local-full-parallel: check-test-local-full-parallel
 	CORE_SHARD_TOTAL=$(CORE_SHARD_TOTAL) LOCAL_TEST_JOBS=$(LOCAL_TEST_JOBS) CMD_GC_PROCESS_TOTAL=$(CMD_GC_PROCESS_TOTAL) ./scripts/test-local-parallel full
 
 ## test-integration-shards-cover: run the CI integration coverage shards sequentially
@@ -1318,7 +1350,7 @@ k8s-secret:
 
 ## help: show this help
 help:
-	@grep -E '^## ' $(MAKEFILE_LIST) | sed 's/## //' | column -t -s ':'
+	@tab="$$(printf '\t')"; grep -hE '^## ' $(MAKEFILE_LIST) | sed -E "s/^## (([a-z0-9-]+): )?/\2$$tab/; s/^$$tab//" | column -t -s "$$tab"
 
 ## check-inventories: check BUILD generation, integration shard routing, and the resource census without running test shards
 .PHONY: check-inventories

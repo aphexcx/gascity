@@ -34,6 +34,9 @@ const (
 // comment on the ticket has not been shown to it. The refusal prints those
 // comments and records them as shown, so the next close passes.
 //
+// A close that completes a molecule closes its root too, so the same is asked
+// about the root.
+//
 // The comments are read live, so the guard leans on neither the notice nor the
 // periodic check. Any other close passes as before: one by a session that does
 // not hold the ticket or by a person, a forced one, one of a ticket nobody
@@ -57,9 +60,10 @@ func (l *commentLedger) guardClose(bdArgs, env []string, stderr io.Writer) ([]st
 		return withEnvValue(env, bdLastTouchedFallbackEnv, "0"), false
 	}
 	l.prefetch(closing.ids)
-	caller := commentCaller{cityPath: l.cityPath, cfg: l.cfg, id: callerID}
+	caller := commentCaller{cityPath: l.cityPath, cfg: l.cfg, city: l.city, id: callerID}
 	defer caller.close()
 	refused := false
+	closed := map[string]beads.Bead{}
 	for _, id := range closing.ids {
 		ticket, err := l.ticket(id)
 		var short *beads.IDCollisionError
@@ -80,10 +84,14 @@ func (l *commentLedger) guardClose(bdArgs, env []string, stderr io.Writer) ([]st
 			refused = true
 			continue
 		}
+		closed[ticket.ID] = ticket.Bead
 		read := func() ([]bdComment, error) { return l.comments(ticket.ID) }
 		if caller.refuseUnseen(ticket, read, closeAgainOrForce, stderr) {
 			refused = true
 		}
+	}
+	if l.refuseCompletedRoots(closed, closing.byClose, &caller, stderr) {
+		refused = true
 	}
 	return env, refused
 }
@@ -128,16 +136,16 @@ func (c *commentCaller) refuseUnseen(ticket commentTicket, read func() ([]bdComm
 // refuses a comment on an ID of the class's own namespace that the binding
 // holds, so the close of one never waits for the work ledger.
 func refuseClassOwnedClose(door bdByIDClassDoor, bdArgs []string, row beads.Bead, stderr io.Writer) bool {
+	cfg := door.Config
+	if !commentNoticeConfirmEnabled(cfg) {
+		return false
+	}
 	closing, ok := parseGuardedClose(bdArgs, nil)
 	callerID := commentCallerSessionID(door.CityPath)
 	if !ok || len(closing.ids) == 0 || callerID == "" {
 		return false
 	}
 	if bdIDIsClassReserved(row.ID) { // residency:allow — the door has resolved the row; this only skips a read
-		return false
-	}
-	cfg, err := loadCityConfigAdvisory(door.CityPath)
-	if err != nil || !commentNoticeConfirmEnabled(cfg) {
 		return false
 	}
 	caller := commentCaller{cityPath: door.CityPath, cfg: cfg, id: callerID}
@@ -168,6 +176,7 @@ func workLedgerOfClassTicket(cityPath string, cfg *config.City, ticketID string)
 // guardedClose is a bd invocation that closes tickets, as bd would run it.
 type guardedClose struct {
 	ids        []string
+	byClose    bool // `bd close`, and not another verb that closes
 	ifStatus   *string
 	ifAssignee *string
 	ifRevision *string
@@ -209,6 +218,7 @@ func parseGuardedClose(bdArgs []string, env map[string]string) (closing guardedC
 	closing.ids = slices.DeleteFunc(ids, func(id string) bool { return id == "" })
 	switch verb {
 	case "close", "done":
+		closing.byClose = true
 	case "update":
 		if !strings.EqualFold(strings.TrimSpace(status), "closed") {
 			return guardedClose{}, false

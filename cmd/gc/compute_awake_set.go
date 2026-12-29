@@ -73,6 +73,7 @@ type AwakeSessionBead struct {
 	ManualSession             bool
 	PendingCreate             bool      // controller claimed this bead for initial start
 	ExplicitWake              bool      // explicit durable wake request is pending
+	ExplicitWakeUnserved      bool      // the request asks for a session that nobody has got yet
 	DependencyOnly            bool      // only wakeable via dependency gate
 	NamedIdentity             string    // non-empty for named session beads
 	Alias                     string    // stable alias the session claims work under; "" for a rebinding pool slot
@@ -116,6 +117,10 @@ type AwakeDecision struct {
 	ShouldWake      bool
 	Reason          string // human-readable reason for debugging
 	HasAssignedWork bool   // underlying assigned-work demand before wake reason overrides
+	// ExplicitWake is true when an explicit wake that is not served yet may
+	// start this session, whatever Reason says: another reason can take its
+	// place there. A suspended agent, rig or city admits no explicit wake.
+	ExplicitWake bool
 	// DeferredTrigger blocks automatic starts, including heartbeat recovery.
 	DeferredTrigger bool
 	// AssignedWorkBeadID identifies the work bead that anchored the
@@ -185,12 +190,14 @@ func ComputeAwakeSet(input AwakeInput) map[string]AwakeDecision {
 		}
 		desired[bead.SessionName] = "pending-create"
 	}
+	admittedWakes := make(map[string]bool) // session ID → an unserved explicit wake may start it
 	for _, bead := range input.SessionBeads {
 		if !bead.ExplicitWake || bead.State == "closed" || bead.DependencyOnly {
 			continue
 		}
 		if agent, ok := agentsByName[bead.Template]; ok && !agent.Suspended {
 			desired[bead.SessionName] = "explicit-wake"
+			admittedWakes[bead.ID] = bead.ExplicitWakeUnserved
 		}
 	}
 	// Named sessions
@@ -477,6 +484,7 @@ func ComputeAwakeSet(input AwakeInput) map[string]AwakeDecision {
 		anchor, hasAssignedWork := assignedAnchor[name]
 		decision := AwakeDecision{
 			HasAssignedWork: hasAssignedWork,
+			ExplicitWake:    admittedWakes[bead.ID],
 			DeferredTrigger: input.deferredSession(bead),
 		}
 		if hasAssignedWork {

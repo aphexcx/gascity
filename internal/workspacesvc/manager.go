@@ -31,7 +31,8 @@ var errManagerClosed = errors.New("manager is closed")
 
 // Manager owns the lifecycle and status projection for workspace services.
 type Manager struct {
-	rt RuntimeContext
+	rt  RuntimeContext
+	log *log.Logger
 	// startProxyProcess builds a proxy_process service's instance.
 	startProxyProcess func(context.Context, RuntimeContext, config.Service, Status) (Instance, error)
 
@@ -47,6 +48,7 @@ type Manager struct {
 	// a call: a service may call back through the manager before it answers.
 	mu                   sync.RWMutex
 	entries              map[string]*entry
+	outages              map[string]*outage
 	closed               bool
 	havePublicationCache bool
 	lastPublicationRefs  publicationRefs
@@ -120,10 +122,30 @@ func NewManager(rt RuntimeContext) *Manager {
 	stopWait, cancelStopWait := context.WithCancel(context.Background())
 	return &Manager{
 		rt:                rt,
+		log:               newServiceLog(rt),
 		stopWait:          stopWait,
 		cancelStopWait:    cancelStopWait,
 		startProxyProcess: newProxyProcessInstance,
 		entries:           make(map[string]*entry),
+		outages:           make(map[string]*outage),
+	}
+}
+
+// newServiceLog returns the logger of rt's services.
+func newServiceLog(rt RuntimeContext) *log.Logger {
+	if w := rt.LogWriter(); w != nil {
+		return log.New(w, "", log.LstdFlags)
+	}
+	return log.Default()
+}
+
+// publish makes status the entry's state. The caller holds mu. A service that is
+// ready ends its outage here and not at the next pass: a new failure before that
+// pass is an outage of its own.
+func (m *Manager) publish(e *entry, status Status, now time.Time) {
+	e.status = status
+	if status.LocalState == "ready" {
+		m.endOutage(e.spec.Name, now)
 	}
 }
 
@@ -197,7 +219,7 @@ func (m *Manager) reload() ([]*ending, error) {
 				if existing.restart == nil {
 					status := mergeStatus(base, existing.inst.Status())
 					m.mu.Lock()
-					existing.status = status
+					m.publish(existing, status, now)
 					m.mu.Unlock()
 				}
 				next[svc.Name] = existing
@@ -208,7 +230,7 @@ func (m *Manager) reload() ([]*ending, error) {
 			// child process sees updated GC_SERVICE_PUBLIC_URL metadata.
 			restarted, err := m.startProxyProcess(context.Background(), m.rt, svc, base)
 			if err != nil {
-				log.Printf("workspacesvc: refresh proxy process %s on reload: %v", svc.Name, err)
+				m.log.Printf("workspacesvc: refresh proxy process %s on reload: %v", svc.Name, err)
 				next[svc.Name] = existing
 				reused[svc.Name] = true
 				continue
@@ -257,6 +279,9 @@ func (m *Manager) reload() ([]*ending, error) {
 	}
 	m.mu.Lock()
 	m.entries = next
+	for _, e := range next {
+		m.publish(e, e.status, now)
+	}
 	m.mu.Unlock()
 
 	var endings []*ending
@@ -274,25 +299,29 @@ func (m *Manager) reload() ([]*ending, error) {
 	return endings, nil
 }
 
-// Tick runs one service reconciliation pass. It returns when the instances it
-// replaced are closed, or go on ending in the background.
+// Tick runs one service reconciliation pass and raises the alarms that are due.
+// It returns when the instances it replaced are closed, or go on ending in the
+// background.
 func (m *Manager) Tick(ctx context.Context, now time.Time) {
-	for _, end := range m.tick(ctx, now) {
+	endings, alarms := m.tick(ctx, now)
+	m.tell(alarms)
+	for _, end := range endings {
 		if err := end.waitInPlace(); err != nil {
-			log.Printf("workspacesvc: close proxy process %s after restart: %v", end.target.name, err)
+			m.log.Printf("workspacesvc: close proxy process %s after restart: %v", end.target.name, err)
 		}
 	}
 }
 
-// tick runs the pass and returns the endings of the instances it replaced.
-func (m *Manager) tick(ctx context.Context, now time.Time) []*ending {
+// tick runs the pass and returns the endings of the instances it replaced, and
+// the alarms that are due.
+func (m *Manager) tick(ctx context.Context, now time.Time) ([]*ending, []Alarm) {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 
 	m.mu.RLock()
 	if m.closed {
 		m.mu.RUnlock()
-		return nil
+		return nil, nil
 	}
 	entries := make([]*entry, 0, len(m.entries))
 	for _, e := range m.entries {
@@ -336,7 +365,7 @@ func (m *Manager) tick(ctx context.Context, now time.Time) []*ending {
 			cur, ok := m.entries[e.spec.Name]
 			if ok && cur.inst == nil {
 				cur.setInstance(inst)
-				cur.status = mergeStatus(base, inst.Status())
+				m.publish(cur, mergeStatus(base, inst.Status()), now)
 				cur.nextConstructionRetry = time.Time{}
 			}
 			m.mu.Unlock()
@@ -345,7 +374,7 @@ func (m *Manager) tick(ctx context.Context, now time.Time) []*ending {
 				// Tick installed an inst first. Close the orphan we just
 				// constructed so it doesn't leak.
 				if err := inst.Close(); err != nil {
-					log.Printf("workspacesvc: close orphan proxy process %s after retry race: %v", e.spec.Name, err)
+					m.log.Printf("workspacesvc: close orphan proxy process %s after retry race: %v", e.spec.Name, err)
 				}
 			}
 			continue
@@ -354,7 +383,7 @@ func (m *Manager) tick(ctx context.Context, now time.Time) []*ending {
 		if proxyProcessPublicationContextChanged(e.status, base) {
 			restarted, err := m.startProxyProcess(ctx, m.rt, e.spec, base)
 			if err != nil {
-				log.Printf("workspacesvc: refresh proxy process %s on tick: %v", e.spec.Name, err)
+				m.log.Printf("workspacesvc: refresh proxy process %s on tick: %v", e.spec.Name, err)
 				continue
 			}
 			old := e.closeTarget()
@@ -362,13 +391,13 @@ func (m *Manager) tick(ctx context.Context, now time.Time) []*ending {
 			m.mu.Lock()
 			if cur, ok := m.entries[e.spec.Name]; ok && cur.inst == old.inst {
 				cur.setInstance(restarted)
-				cur.status = mergeStatus(base, restarted.Status())
+				m.publish(cur, mergeStatus(base, restarted.Status()), now)
 				swapped = true
 			}
 			m.mu.Unlock()
 			if !swapped {
 				if err := restarted.Close(); err != nil {
-					log.Printf("workspacesvc: close unreused proxy process %s on tick: %v", e.spec.Name, err)
+					m.log.Printf("workspacesvc: close unreused proxy process %s on tick: %v", e.spec.Name, err)
 				}
 				continue
 			}
@@ -379,7 +408,7 @@ func (m *Manager) tick(ctx context.Context, now time.Time) []*ending {
 		status := mergeStatus(base, e.inst.Status())
 		m.mu.Lock()
 		if cur, ok := m.entries[e.spec.Name]; ok {
-			cur.status = status
+			m.publish(cur, status, now)
 		}
 		m.mu.Unlock()
 	}
@@ -388,7 +417,7 @@ func (m *Manager) tick(ctx context.Context, now time.Time) []*ending {
 	for _, target := range replaced {
 		endings = append(endings, m.startEnding(target))
 	}
-	return endings
+	return endings, m.observeOutages(now)
 }
 
 // Close closes all runtime service instances, those that a Reload, a Tick, or a
@@ -458,7 +487,7 @@ func (m *Manager) List() []Status {
 
 	out := make([]Status, 0, len(m.entries))
 	for _, e := range m.entries {
-		out = append(out, e.status)
+		out = append(out, m.shownStatus(e))
 	}
 	sort.Slice(out, func(i, j int) bool {
 		return out[i].ServiceName < out[j].ServiceName
@@ -475,7 +504,7 @@ func (m *Manager) Get(name string) (Status, bool) {
 	if !ok {
 		return Status{}, false
 	}
-	return e.status, true
+	return m.shownStatus(e), true
 }
 
 // Restart closes and recreates a single service instance by name. The calls
@@ -596,7 +625,7 @@ func (m *Manager) finishRestart(name string, e *entry) error {
 	base = mergeStatus(base, newInst.Status())
 	m.mu.Lock()
 	e.setInstance(newInst)
-	e.status = base
+	m.publish(e, base, now)
 	m.mu.Unlock()
 	return nil
 }
@@ -842,7 +871,7 @@ func (m *Manager) logPublicationRefsError(refs publicationRefs) {
 		return
 	}
 	m.lastPublicationError = msg
-	log.Printf("workspacesvc: load publication refs for %s from %s: %v", m.rt.CityPath(), m.rt.PublicationStorePath(), refs.err)
+	m.log.Printf("workspacesvc: load publication refs for %s from %s: %v", m.rt.CityPath(), m.rt.PublicationStorePath(), refs.err)
 }
 
 func (m *Manager) currentPublicationRefs() publicationRefs {

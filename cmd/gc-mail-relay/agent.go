@@ -97,7 +97,7 @@ With --notify, an older receiving agent files neither the mail nor its files.`,
 			if from == "" {
 				from = defaultSender(getenv)
 			}
-			id, err := send(cmd.Context(), s, agent.Deps{}, agent.Outgoing{
+			id, err := send(cmd.Context(), s, agent.Deps{Log: cmd.ErrOrStderr()}, agent.Outgoing{
 				To: args[0], From: from, Subject: subject, Body: message, Notify: notify, Files: files,
 			})
 			if err != nil {

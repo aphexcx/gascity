@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/agentutil"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/config"
@@ -353,98 +354,19 @@ func computeWorkSet(cfg *config.City, runner ScaleCheckRunner, cityName, cityDir
 	return work
 }
 
-// findAgentByTemplate looks up a config agent by template name. Exact
-// identity matches (canonical qualified name or V1 dir+name form, via
-// config.AgentMatchesIdentity) win over all fallbacks; when nothing matches
-// exactly, migration fallbacks resolve legacy bound forms ("dir/binding.name")
-// to the current unbound agent "dir/name", and legacy unbound forms ("dir/name")
-// to the current imported binding agent "dir/binding.name". This keeps sessions
-// and work persisted across binding changes attributed. Callers that need strict
-// exact-match lookup (e.g. uniqueness validation) must not use this resolver.
-// Returns nil if not found.
+// findAgentByTemplate is agentutil.FindAgentByTemplate.
 func findAgentByTemplate(cfg *config.City, template string) *config.Agent {
-	template = strings.TrimSpace(template)
-	if cfg == nil || template == "" {
-		return nil
-	}
-	for i := range cfg.Agents {
-		if config.AgentMatchesIdentity(&cfg.Agents[i], template) {
-			return &cfg.Agents[i]
-		}
-	}
-	for i := range cfg.Agents {
-		if legacyBoundTemplateMatchesUnboundAgent(&cfg.Agents[i], template) {
-			return &cfg.Agents[i]
-		}
-	}
-	var legacyUnboundMatch *config.Agent
-	for i := range cfg.Agents {
-		if legacyUnboundTemplateMatchesBoundAgent(&cfg.Agents[i], template) {
-			if legacyUnboundMatch != nil {
-				return nil
-			}
-			legacyUnboundMatch = &cfg.Agents[i]
-		}
-	}
-	return legacyUnboundMatch
+	return agentutil.FindAgentByTemplate(cfg, template)
 }
 
-func legacyBoundTemplateMatchesUnboundAgent(agent *config.Agent, template string) bool {
-	if agent == nil || strings.TrimSpace(agent.BindingName) != "" {
-		return false
-	}
-	dir, local := config.ParseQualifiedName(strings.TrimSpace(template))
-	if strings.TrimSpace(dir) != strings.TrimSpace(agent.Dir) {
-		return false
-	}
-	binding, unbound, ok := strings.Cut(local, ".")
-	if !ok || strings.TrimSpace(binding) == "" {
-		return false
-	}
-	return strings.TrimSpace(unbound) == strings.TrimSpace(agent.Name)
-}
-
-func legacyUnboundTemplateMatchesBoundAgent(agent *config.Agent, template string) bool {
-	if agent == nil || strings.TrimSpace(agent.BindingName) == "" {
-		return false
-	}
-	dir, local := config.ParseQualifiedName(strings.TrimSpace(template))
-	if strings.TrimSpace(dir) != strings.TrimSpace(agent.Dir) {
-		return false
-	}
-	return strings.TrimSpace(local) == strings.TrimSpace(agent.Name)
-}
-
-// normalizeAgentTemplateIdentity maps a persisted template identity to the
-// matching agent's current canonical qualified name. It resolves through
-// findAgentByTemplate, so migration-era bound/unbound identity forms normalize
-// to the matching agent's current canonical name.
-// Identities that resolve to no configured agent pass through unchanged.
+// normalizeAgentTemplateIdentity is agentutil.NormalizeTemplateIdentity.
 func normalizeAgentTemplateIdentity(cfg *config.City, template string) string {
-	template = strings.TrimSpace(template)
-	if template == "" {
-		return ""
-	}
-	if agent := findAgentByTemplate(cfg, template); agent != nil {
-		return agent.QualifiedName()
-	}
-	return template
+	return agentutil.NormalizeTemplateIdentity(cfg, template)
 }
 
-// agentTemplateIdentitiesEquivalent reports whether two template identities
-// name the same configured agent after normalization. Distinct configured
-// agents stay distinct: each exact identity normalizes to itself, so a bound
-// agent and a same-named unbound agent never merge while both exist.
+// agentTemplateIdentitiesEquivalent is agentutil.SameTemplateIdentity.
 func agentTemplateIdentitiesEquivalent(cfg *config.City, a, b string) bool {
-	a = strings.TrimSpace(a)
-	b = strings.TrimSpace(b)
-	if a == "" || b == "" {
-		return false
-	}
-	if a == b {
-		return true
-	}
-	return normalizeAgentTemplateIdentity(cfg, a) == normalizeAgentTemplateIdentity(cfg, b)
+	return agentutil.SameTemplateIdentity(cfg, a, b)
 }
 
 // healExpiredTimersInfo is the fold form of the Phase-0 timer heal: it clears expired
@@ -716,6 +638,60 @@ func recordWakeFailure(info sessionpkg.Info, sessFront *sessionpkg.Store, clk cl
 	if pending {
 		return info
 	}
+	return accrueWakeFailure(info, sessFront, clk, agentIdentity)
+}
+
+// failedResumes returns how many starts in a row ended at once on the
+// conversation the session has now.
+func failedResumes(info sessionpkg.Info) int {
+	count, found := strings.CutPrefix(info.FailedResumes, info.SessionKey+":")
+	if !found || info.SessionKey == "" {
+		return 0
+	}
+	n, _ := strconv.Atoi(count)
+	return n
+}
+
+// startCameUp reports whether the session's last wake brought its provider up. A
+// start that failed before its launch says nothing about the conversation.
+func startCameUp(info sessionpkg.Info) bool {
+	woke, wokeErr := time.Parse(time.RFC3339, info.LastWokeAt)
+	came, cameErr := time.Parse(time.RFC3339, info.CreationCompleteAt)
+	return wokeErr == nil && cameErr == nil && !came.Before(woke)
+}
+
+// countFailedResume counts a start that brought the provider of a configured
+// named session up on its stored conversation and saw it end at once. At the
+// maxFailedResumes-th in a row it drops the conversation, although its file lies
+// on disk: the session would try it for good, through every quarantine. The same
+// write adds the old key to given_up_conversations. The caller has recorded the
+// failure with recordWakeFailure, which leaves a key only where the file is.
+func countFailedResume(info sessionpkg.Info, sessFront *sessionpkg.Store, name string, clk clock.Clock, stderr io.Writer) sessionpkg.Info {
+	if !isNamedSessionInfo(info) || info.SessionKey == "" {
+		return info
+	}
+	failed := failedResumes(info) + 1
+	patch := sessionpkg.MetadataPatch{sessionpkg.FailedResumesMetadataKey: info.SessionKey + ":" + strconv.Itoa(failed)}
+	if failed >= maxFailedResumes {
+		patch = sessionpkg.ConversationResetPatch(true)
+		patch[sessionpkg.FailedResumesMetadataKey] = ""
+		line := fmt.Sprintf("%s session_key=%q started_config_hash=%q", clk.Now().UTC().Format(time.RFC3339), info.SessionKey, info.StartedConfigHash)
+		patch[sessionpkg.GivenUpConversationsMetadataKey] = strings.TrimPrefix(info.GivenUpConversations+"\n"+line, "\n")
+	}
+	next, err := sessFront.UpdateMetadataInfo(info, patch)
+	if err != nil {
+		fmt.Fprintf(stderr, "session reconciler: counting a failed start of the conversation of %s: %v\n", name, err) //nolint:errcheck
+		return info
+	}
+	if failed >= maxFailedResumes {
+		fmt.Fprintf(stderr, "session reconciler: gave up the conversation of %s after %d failed starts in a row; the next start makes a new one (old=%s)\n", name, failed, info.SessionKey) //nolint:errcheck
+	}
+	return next
+}
+
+// accrueWakeFailure counts one failed wake and quarantines the session when it
+// reaches the threshold. It returns the snapshot Info advanced by its write.
+func accrueWakeFailure(info sessionpkg.Info, sessFront *sessionpkg.Store, clk clock.Clock, agentIdentity string) sessionpkg.Info {
 	// Parse the raw mirror to preserve Atoi's clamped value on range errors.
 	attempts, _ := strconv.Atoi(info.WakeAttemptsMetadata)
 	accrual := sessionpkg.WakeFailureAccrualPatch(attempts, defaultMaxWakeAttempts, clk.Now().Add(defaultQuarantineDuration))
@@ -732,12 +708,12 @@ func recordWakeFailure(info sessionpkg.Info, sessFront *sessionpkg.Store, clk cl
 	return info
 }
 
-// clearWakeFailures resets crash counter and quarantine for a stable session. It
-// returns the snapshot Info advanced by the clear (write-returns-Info, front-door
-// migration Step 6d), or the input Info unchanged when there is nothing to clear
-// (both fields already absent/zero) or the persist failed.
+// clearWakeFailures resets the crash counters and quarantine for a stable session.
+// It returns the snapshot Info advanced by the clear (write-returns-Info,
+// front-door migration Step 6d), or the input Info unchanged when there is nothing
+// to clear (all fields already absent/zero) or the persist failed.
 func clearWakeFailures(info sessionpkg.Info, sessFront *sessionpkg.Store) sessionpkg.Info {
-	batch := make(map[string]string, 2)
+	batch := make(map[string]string, 3)
 	// WakeAttemptsMetadata (the raw string mirror), not the parsed WakeAttempts int:
 	// the != "0" distinction distinguishes an absent counter from a persisted "0".
 	if info.WakeAttemptsMetadata != "" && info.WakeAttemptsMetadata != "0" {
@@ -745,6 +721,9 @@ func clearWakeFailures(info sessionpkg.Info, sessFront *sessionpkg.Store) sessio
 	}
 	if info.QuarantinedUntil != "" {
 		batch["quarantined_until"] = ""
+	}
+	if info.FailedResumes != "" {
+		batch[sessionpkg.FailedResumesMetadataKey] = ""
 	}
 	if len(batch) == 0 {
 		return info
@@ -940,6 +919,7 @@ func healStatePatchWithRollbackInfo(info sessionpkg.Info, alive bool, observed b
 		}
 	}
 	stalePendingCreateRollback := false
+	resetContinuation := view.ResetContinuation && !startLaunchedNothingInfo(info)
 	if !alive && strings.TrimSpace(info.MetadataState) == "failed-create" {
 		if info.PendingCreateClaim && pendingCreateLeaseActiveInfo(info, clk, 0) {
 			return nil
@@ -980,7 +960,7 @@ func healStatePatchWithRollbackInfo(info sessionpkg.Info, alive bool, observed b
 	}
 	if info.MetadataState != target {
 		batch["state"] = target
-		if target == string(sessionpkg.StateAsleep) && (view.ResetContinuation || stalePendingCreateRollback) && strings.TrimSpace(info.SleepReason) == "" {
+		if target == string(sessionpkg.StateAsleep) && (resetContinuation || stalePendingCreateRollback) && strings.TrimSpace(info.SleepReason) == "" {
 			batch["sleep_reason"] = string(sessionpkg.SleepReasonRuntimeMissing)
 		}
 	}
@@ -988,7 +968,7 @@ func healStatePatchWithRollbackInfo(info sessionpkg.Info, alive bool, observed b
 		if strings.TrimSpace(info.SleepReason) == "" && strings.TrimSpace(info.MetadataState) == "failed-create" {
 			batch["sleep_reason"] = string(sessionpkg.SleepReasonFailedCreate)
 		}
-		if view.ResetContinuation || stalePendingCreateRollback {
+		if resetContinuation || stalePendingCreateRollback {
 			if !isNamedSessionInfo(info) || namedSessionModeInfo(info) != "always" {
 				batch["session_key"] = ""
 				batch["started_config_hash"] = ""
@@ -1002,6 +982,20 @@ func healStatePatchWithRollbackInfo(info sessionpkg.Info, alive bool, observed b
 		}
 	}
 	return emptyNil(batch)
+}
+
+// unlaunchedStartReason is the state_reason of a row in creating whose start
+// ended before its launch. It names the start by its generation: every wake
+// counts it up, so the mark never speaks for the next start.
+func unlaunchedStartReason(generation string) string {
+	return "pre-start-failed:" + strings.TrimSpace(generation)
+}
+
+// startLaunchedNothingInfo reports whether the start that left the row in
+// creating ended before its launch.
+func startLaunchedNothingInfo(info sessionpkg.Info) bool {
+	return strings.TrimSpace(info.MetadataState) == string(sessionpkg.StateCreating) &&
+		info.StateReason == unlaunchedStartReason(info.Generation)
 }
 
 // healStateWithRollbackInfo computes and persists an advisory-state heal.

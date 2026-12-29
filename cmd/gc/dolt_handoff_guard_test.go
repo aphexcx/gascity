@@ -59,7 +59,7 @@ func TestRecoverManagedDoltRefusesPendingHandoffBeforeLifecycleWork(t *testing.T
 	}
 	called := false
 	_, err := recoverManagedDoltProcessWithOps(city, "127.0.0.1", "3307", "root", "warning", time.Second, managedDoltRecoveryOps{
-		queryProbe: func(string, string, string) error { called = true; return nil },
+		queryProbe: func(string, string, string, time.Duration) error { called = true; return nil },
 	})
 	if err == nil || !strings.Contains(err.Error(), "ownership handoff journal") {
 		t.Fatalf("recover error = %v, want handoff refusal", err)

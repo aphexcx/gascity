@@ -33,7 +33,7 @@ Before either formatting or lint, check the cached linter for the toolchain Make
 )
 ```
 
-The pre-commit hook runs these checks on each staged change. A branch with several commits can use light commits (`GC_PRECOMMIT=light`) and then run every hook check once over the committed change with `make check-range`, giving the full sha of the base commit as BASE (31 minutes for a 20-file change on a busy Mac, less with a warm cache). It leaves repairs unstaged and stops. Copy its last line, with the result, commit and tree, into the READY. A light commit alone passes nothing, and a commit made after the run needs a new run.
+The pre-commit hook runs these checks on each staged change. A branch with several commits can use light commits (`GC_PRECOMMIT=light`) and then run every hook check once over the committed change with `make check-range`, giving the full sha of the base commit as BASE (31 minutes for a 20-file change on a busy Mac, less with a warm cache). It leaves repairs unstaged and stops. Copy the line that begins with `check-range: result=`, with the result, commit and tree, into the READY. Make can add lines of its own after it. A light commit alone passes nothing, and a commit made after the run needs a new run.
 
 Check formatting (3 minutes), then lint (9 minutes). Formatting prints the diff. Lint populates analysis caches.
 
@@ -98,7 +98,7 @@ The fork's pre-push hook checks inventories. On Go changes it checks formatting,
 
 On pull requests, **CI / required** gates the **Local harness self-tests** job and the applicable Integration package and cmd/gc process shards. For tagged tests, use the hosted coverage table below to identify the owning job and verify that it ran on the PR's head. Record the CI rows in the READY.
 
-To report a local fast-suite result, run the command below directly (13 minutes in a measured run). The runner writes per-shard logs and uses Go caches. Before starting tests it sweeps the invoking user's stale processes across the machine. Once they reach the package timeout age, it kills orphaned Go test binaries and holders of abandoned test tmux sockets, and removes those sockets' parent directories. With slot locking available it waits up to 600 seconds by default for a slot under the enclosing city, or under the Git common directory outside a city. A runner exit of 75 before tests start means slot contention (Make can report this as Error 75 and exit 2). Wait for a free slot, retry once and report both attempts in the READY.
+To report a local fast-suite result, run the command below directly (13 minutes in a measured run). The runner writes per-shard logs and uses Go caches. Before starting tests it sweeps the invoking user's stale processes across the machine. Once they reach the package timeout age, it kills orphaned Go test binaries and holders of abandoned test tmux sockets, and removes those sockets' parent directories. On a Mac with a heavy-slot tool, this and every other whole run (lint, vet, build, both hooks on a Go change) waits its turn there without a time limit. Elsewhere, with slot locking available, it waits up to 600 seconds by default for a slot under the enclosing city, or under the Git common directory outside a city. A runner exit of 75 before tests start means slot contention (Make can report this as Error 75 and exit 2). Wait for a free slot, retry once and report both attempts in the READY.
 
 ```sh
 make test-fast-parallel
@@ -164,6 +164,7 @@ The fenced Make targets above are the commands of record. An agent on a machine 
 | Harmless | `lint-full`, `lint-new`, `lint-changed`, `lint-affected`, `fmt-check-changed` | Alternate scopes of the formatting and lint checks, with the same linter prerequisite. |
 | Harmless | `check-release-dist-ignore`, `check-routed-test-rows`, `check-split-topology-rows`, `check-inventories`, `check-residency-boundary` | Check repository inventories and boundaries. |
 | Harmless | `test-ci-policy`, `check-gomod-replace`, `check-native-dependency-surface`, `check-eventexport-isolation`, `check-core-boundary`, `check-private-values`, `test-native-doltlite-beads` | Additional CI policy, dependency, native-store and private-value checks. |
+| Harmless | `check-test-cmd-gc-process-shard`, `check-test-cover-cmdgc-shard`, `check-test-fast-parallel`, `check-test-cmd-gc-process-parallel`, `check-test-integration-shards-parallel`, `check-test-local-full-parallel`, `check-lint-changed` | Check what the target of the same name was asked for, and run no test and no lint. |
 | Harmless | `check-bd`, `check-docker`, `check-dolt`, `check-version-tag`, `print-cgo-env`, `check-icu`, `help` | Inspect local tool availability, environment or metadata. |
 | Harmless | `complexity`, `complexity-diff`, `complexity-check` | Inspect complexity. |
 | Harmless | `test-worker-core`, `test-worker-core-phase2` | Run deterministic transcript and continuation tests. |

@@ -25,13 +25,14 @@ import (
 // here — never silently unwitnessed.
 //
 // The reasons matter as much as the names. An exemption is normally a promise that
-// a copy which changed this field is still a faithful copy, and two of these five
+// a copy which changed this field is still a faithful copy, and two of these six
 // are only true because something else witnesses the same state.
-// IndefinitelyDeferred is the one exemption that does not carry that promise: the
-// destination cannot hold it, so the deferral genuinely does not cross. It is
-// exempt because comparing it would refuse every copy of a deferred infra row
-// without preserving anything — not because the copy stays faithful. Do not cite
-// it as precedent for exempting a field the destination could hold.
+// IndefinitelyDeferred and CollapsedStatus are the two exemptions that do not
+// carry that promise: the destination cannot hold them, so the deferral or the
+// hold genuinely does not cross. They are exempt because comparing them would
+// refuse every copy of such an infra row without preserving anything — not
+// because the copy stays faithful. Do not cite them as precedent for exempting a
+// field the destination could hold.
 var beadCopyExemptFields = map[string]string{
 	"Revision": "store-internal optimistic-concurrency token. Each store mints and bumps its own; the destination's row is a fresh create, so its revision is unrelated to the source's by construction.",
 	"ClaimFence": "store-internal ownership fence, maintained per store like Revision. " +
@@ -47,6 +48,8 @@ var beadCopyExemptFields = map[string]string{
 		"bead_json — so it is structurally absent from the destination and comparing it would refuse EVERY copy of a " +
 		"deferred infra row, identically on each retry. What does not cross is the deferral itself: the binding reads such " +
 		"a row as plainly open.",
+	"CollapsedStatus": "the same case as IndefinitelyDeferred for bd's other statuses (blocked, hooked, pinned, a ledger's own): " +
+		"made while reading a bd-backed source, json:\"-\", and held by no destination. The three-state Status it stands beside is compared.",
 }
 
 // infraEqualityFixture is a source row with every durable field populated to a
@@ -85,6 +88,7 @@ func infraEqualityFixture() beads.Bead {
 		// happens — a source row carrying the marker against a destination that
 		// cannot hold it — rather than the destination inventing one.
 		IndefinitelyDeferred: true,
+		CollapsedStatus:      "blocked",
 	}
 }
 
@@ -142,6 +146,7 @@ func beadCopyExemptMutations() map[string]func(beads.Bead) beads.Bead {
 		// a destination that cannot hold what the source read produced. This is
 		// the mutation that must NOT be refused, or the migration wedges.
 		"IndefinitelyDeferred": func(b beads.Bead) beads.Bead { b.IndefinitelyDeferred = false; return b },
+		"CollapsedStatus":      func(b beads.Bead) beads.Bead { b.CollapsedStatus = ""; return b },
 	}
 }
 

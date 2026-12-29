@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -28,6 +29,7 @@ const (
 	proxyProcessReadyTimeout   = 5 * time.Second
 	proxyProcessRestartBackoff = 1 * time.Second
 	proxyProcessShutdownWait   = 2 * time.Second
+	proxyErrorLogInterval      = time.Minute
 	proxyNotForwardedHeader    = "X-GC-Proxy-Not-Forwarded"
 )
 
@@ -54,6 +56,7 @@ var extraHelperEnv []string
 
 type proxyProcessInstance struct {
 	rt           RuntimeContext
+	log          *log.Logger
 	svc          config.Service
 	publication  Status
 	absStateRoot string
@@ -67,6 +70,8 @@ type proxyProcessInstance struct {
 	nextRestart time.Time
 	closed      bool
 	status      Status
+	// quietUntil is when the next failure to reach the process goes in the log.
+	quietUntil time.Time
 }
 
 func newProxyProcessInstance(ctx context.Context, rt RuntimeContext, svc config.Service, publication Status) (Instance, error) {
@@ -78,14 +83,9 @@ func newProxyProcessInstance(ctx context.Context, rt RuntimeContext, svc config.
 	if err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(filepath.Dir(socketPath), 0o750); err != nil {
-		if cleanupErr := cleanupProxyProcessSocketPath(socketPath); cleanupErr != nil {
-			return nil, fmt.Errorf("create socket dir: %w; %w", err, cleanupErr)
-		}
-		return nil, fmt.Errorf("create socket dir: %w", err)
-	}
 	inst := &proxyProcessInstance{
 		rt:           rt,
+		log:          newServiceLog(rt),
 		svc:          svc,
 		publication:  publication,
 		absStateRoot: absRoot,
@@ -122,16 +122,23 @@ func (p *proxyProcessInstance) Status() Status {
 	return out
 }
 
+// HandleHTTP forwards the call to the process. Whoever may call the service may
+// not know this host, and a failure can name its paths. So the caller of a
+// service that does not answer hears only that, or one of gc's own words. The
+// failure itself is in the service's status or in the log.
 func (p *proxyProcessInstance) HandleHTTP(w http.ResponseWriter, r *http.Request, subpath string) bool {
 	p.mu.Lock()
-	ready := !p.closed && p.cmd != nil && p.status.LocalState == "ready"
-	reason := p.status.Reason
+	closed := p.closed
+	ready := !closed && p.cmd != nil && p.status.LocalState == "ready"
 	transport := p.transport
 	p.mu.Unlock()
 
 	if !ready {
-		w.Header().Set(proxyNotForwardedHeader, "true")
-		http.Error(w, serviceUnavailableMessage(reason), http.StatusServiceUnavailable)
+		reason := ""
+		if closed {
+			reason = "service_closed"
+		}
+		refuseUnforwarded(w, reason)
 		return true
 	}
 
@@ -151,7 +158,13 @@ func (p *proxyProcessInstance) HandleHTTP(w http.ResponseWriter, r *http.Request
 			if errors.As(err, &op) && op.Op == "dial" {
 				w.Header().Set(proxyNotForwardedHeader, "true")
 			}
-			http.Error(w, fmt.Sprintf("service unavailable: %v", err), http.StatusBadGateway)
+			reason := ""
+			if errors.Is(err, errServiceEnded) {
+				reason = errServiceEnded.Error()
+			} else {
+				p.logProxyError(err)
+			}
+			http.Error(w, serviceUnavailableMessage(reason), http.StatusBadGateway)
 		},
 		Rewrite: func(req *httputil.ProxyRequest) {
 			req.SetURL(target)
@@ -162,6 +175,25 @@ func (p *proxyProcessInstance) HandleHTTP(w http.ResponseWriter, r *http.Request
 	}
 	proxy.ServeHTTP(w, r)
 	return true
+}
+
+// logProxyError puts a failure to reach the process in the log, at most one in
+// each proxyErrorLogInterval: callers can cause as many as they like. A caller
+// that went away is no failure of the service.
+func (p *proxyProcessInstance) logProxyError(err error) {
+	if errors.Is(err, context.Canceled) {
+		return
+	}
+	now := time.Now()
+	p.mu.Lock()
+	quiet := now.Before(p.quietUntil)
+	if !quiet {
+		p.quietUntil = now.Add(proxyErrorLogInterval)
+	}
+	p.mu.Unlock()
+	if !quiet {
+		p.log.Printf("workspacesvc: service %s did not answer a call: %v", p.svc.Name, err)
+	}
 }
 
 func (p *proxyProcessInstance) Tick(ctx context.Context, now time.Time) {
@@ -229,8 +261,13 @@ func (p *proxyProcessInstance) start(ctx context.Context, now time.Time) error {
 	// to init; spawning next to them accumulates duplicates (ga-mukg0s).
 	// Best-effort sweep before every spawn, scoped to this instance's state
 	// root so sibling cities' orphans are untouched; see orphan_reap.go.
-	reapOrphanedServiceProcesses(newOrphanIdentity(p.svc.Name, p.absStateRoot, p.svc.Process.Command))
+	reapOrphanedServiceProcesses(p.log, newOrphanIdentity(p.svc.Name, p.absStateRoot, p.svc.Process.Command))
 
+	// The directory may be gone since the last start: it lies under the temp
+	// root, and more than this process may remove it.
+	if err := holdSocketDir(p.socketPath); err != nil {
+		return err
+	}
 	logFile, err := os.OpenFile(filepath.Join(p.absStateRoot, "logs", "service.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o640)
 	if err != nil {
 		return fmt.Errorf("open service log: %w", err)
@@ -299,6 +336,10 @@ func (p *proxyProcessInstance) start(ctx context.Context, now time.Time) error {
 	if err := p.waitReady(now.Add(proxyProcessReadyTimeout)); err != nil {
 		if !errors.Is(err, errProxyProcessExitedEarly) {
 			_ = stopProcessGroup(cmd)
+		}
+		dir := filepath.Dir(p.socketPath)
+		if _, statErr := os.Stat(dir); errors.Is(statErr, os.ErrNotExist) {
+			return fmt.Errorf("socket directory %s is missing: %w", dir, err)
 		}
 		return err
 	}
@@ -403,62 +444,82 @@ func (p *proxyProcessInstance) commandDir() string {
 	return p.rt.CityPath()
 }
 
-// socketDirs holds the socket paths in use, by directory. An instance can end
-// while another one is starting, whose process has not bound its socket yet:
-// the directory looks empty then, but must stay.
-var socketDirs = struct {
-	sync.Mutex
-	inUse map[string]map[string]bool
-}{inUse: make(map[string]map[string]bool)}
+// socketHoldSuffix names the file that holds a socket's directory. The sockets
+// of one city share a directory, and every process that serves the city removes
+// it when it is empty. A child that has not bound its socket yet has no other
+// file there.
+const socketHoldSuffix = ".hold"
 
+// socketDirTries bounds how often a socket's directory is made again when
+// another process removes it before the hold is in it.
+const socketDirTries = 3
+
+// allocateProxyProcessSocketPath returns a socket path that no other service
+// uses, with its hold in place.
 func allocateProxyProcessSocketPath(cityPath, serviceName string) (string, error) {
-	socketDirs.Lock()
-	defer socketDirs.Unlock()
 	sum := sha256.Sum256([]byte(cityPath))
 	dir := filepath.Join(os.TempDir(), fmt.Sprintf("gcsvc-%d", os.Getuid()), hex.EncodeToString(sum[:4]))
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return "", fmt.Errorf("create socket dir: %w", err)
-	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		return "", fmt.Errorf("chmod socket dir: %w", err)
-	}
 	prefix := config.NormalizePublicationLabel(serviceName, "svc")
 	if len(prefix) > 16 {
 		prefix = prefix[:16]
 	}
-	tmp, err := os.CreateTemp(dir, prefix+"-*.sock")
+	var hold string
+	err := inSocketDir(dir, func() error {
+		file, err := os.CreateTemp(dir, prefix+"-*.sock"+socketHoldSuffix)
+		if err != nil {
+			return err
+		}
+		hold = file.Name()
+		return file.Close()
+	})
 	if err != nil {
-		return "", fmt.Errorf("allocate socket path: %w", err)
+		return "", err
 	}
-	path := tmp.Name()
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(path)
-		return "", fmt.Errorf("close socket path placeholder: %w", err)
-	}
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		return "", fmt.Errorf("remove socket path placeholder: %w", err)
-	}
-	if socketDirs.inUse[dir] == nil {
-		socketDirs.inUse[dir] = make(map[string]bool)
-	}
-	socketDirs.inUse[dir][path] = true
-	return path, nil
+	return strings.TrimSuffix(hold, socketHoldSuffix), nil
 }
 
-// cleanupProxyProcessSocketPath removes the socket, and its directory with the
-// last socket in use there.
+// holdSocketDir makes the socket's directory again if it is gone, and puts the
+// socket's hold back into it.
+func holdSocketDir(socketPath string) error {
+	return inSocketDir(filepath.Dir(socketPath), func() error {
+		file, err := os.OpenFile(socketPath+socketHoldSuffix, os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			return err
+		}
+		return file.Close()
+	})
+}
+
+// inSocketDir makes the directory, for its owner only, and runs hold, which
+// creates a file in it.
+func inSocketDir(dir string, hold func() error) error {
+	var err error
+	for range socketDirTries {
+		if err = os.MkdirAll(dir, 0o750); err == nil {
+			err = os.Chmod(dir, 0o700)
+		}
+		if err == nil {
+			err = hold()
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			break
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("make socket directory %s: %w", dir, err)
+	}
+	return nil
+}
+
+// cleanupProxyProcessSocketPath removes the socket and its hold, and their
+// directory with the last hold in it.
 func cleanupProxyProcessSocketPath(path string) error {
-	socketDirs.Lock()
-	defer socketDirs.Unlock()
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("remove socket path: %w", err)
+	for _, file := range []string{path, path + socketHoldSuffix} {
+		if err := os.Remove(file); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove socket path: %w", err)
+		}
 	}
 	dir := filepath.Dir(path)
-	delete(socketDirs.inUse[dir], path)
-	if len(socketDirs.inUse[dir]) > 0 {
-		return nil
-	}
-	delete(socketDirs.inUse, dir)
 	root := filepath.Join(os.TempDir(), fmt.Sprintf("gcsvc-%d", os.Getuid()))
 	if filepath.Dir(dir) != root {
 		return nil

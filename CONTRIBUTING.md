@@ -15,14 +15,21 @@ contributors. Before making changes, read:
 2. Clone your fork.
 3. Install prerequisites from
    [docs/getting-started/installation.md](docs/getting-started/installation.md).
-4. Set up tooling and hooks: `make setup`
+4. Set up tooling and hooks: `make setup`. On a Mac, look whether it has said
+   where its queue for heavy runs is: `git config --get gascity.heavySlotTool`.
+   A value that this prints stays as it is: every clone of your account uses it.
+   Only when it prints nothing, and this Mac has no such queue, say so once:
+   `git config --global gascity.heavySlotTool none`
+   ([TESTING.md](TESTING.md), "Heavy slots").
 5. Build and run the fast quality gates: `make build && make check`
 
 `make setup` installs a pre-commit hook at `.githooks/pre-commit` that
 auto-formats staged Go files and, when any Go file is staged,
 regenerates `internal/api/openapi.json` and `docs/reference/schema/openapi.json`
 from the live supervisor. The hook stages both spec copies so the
-committed spec never drifts from what the server actually serves. It also
+committed spec never drifts from what the server actually serves. When a
+generator changed a generated file in your folder, an edit of yours included,
+the hook names it in one line at its end. It also
 runs the fast CI-equivalent gates for local changes: `make lint-changed` and
 `make vet` for Go changes, `make check-inventories` when a Go file, a build
 file or a test list changed, and `make check-docs` for Markdown/docs/spec
@@ -49,12 +56,18 @@ Mac-only file.
 change that calls for `make check-inventories` where `bazel` is missing, a
 dashboard or spec change where `npm` is missing, and a Mac-only file off a Mac.
 It formats and regenerates first. If that changes a file, it stops there and
-leaves the edits unstaged for you to read and commit. Its last line gives the
-result:
+leaves the edits unstaged for you to read and commit. The result is the line that
+begins with `check-range: result=`:
 
 ```text
 check-range: result=passed head=<sha> tree=<sha> base=<sha>
 ```
+
+Look for these first words and not for the last line. Make can add lines of its own
+after it: always when the run failed (`make: *** ... Error 1`), and also when it
+passed, for another goal or a folder that it leaves. A run that is refused before
+it begins has no such line: `BASE` is not the full sha of an ancestor, or the tree
+is not clean.
 
 The result is about that one commit. A later commit needs a new run. A light
 commit is not a pass for a push either: the push hook runs its own checks.

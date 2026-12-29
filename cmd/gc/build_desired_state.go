@@ -181,6 +181,7 @@ type DesiredStateResult struct {
 	ControlDispatcherScopeGaps []ControlDispatcherScopeGap
 	poolSlotAlerts             []poolSlotAlert
 	refusedPoolCreates         refusedPoolCreates
+	poolPlacesWanted           poolPlaces
 }
 
 // ControlDispatcherScopeGap names one scope — the city, or one rig — that owns
@@ -1394,6 +1395,7 @@ func buildDesiredStateWithSessionBeadsAt(
 		ControlDispatcherScopeGaps:         controlDispatcherScopeGaps,
 		poolSlotAlerts:                     bp.poolSlotAlerts,
 		refusedPoolCreates:                 bp.refusedPoolCreates,
+		poolPlacesWanted:                   bp.poolPlacesWanted,
 	}
 }
 
@@ -3634,6 +3636,12 @@ func realizePoolDesiredSessionsAt(
 					// debug-level: fires every tick during a red episode; not operator noise
 					fmt.Fprintf(stderr, "buildDesiredState: pool %q request: %v (provider red, fresh create blocked)\n", qualifiedName, err) //nolint:errcheck
 				case errors.Is(err, errPoolSessionNameUnavailable):
+					if !request.FloorGuarantee { // the pool's minimum is no ticket
+						if bp.poolPlacesWanted == nil {
+							bp.poolPlacesWanted = make(poolPlaces)
+						}
+						bp.poolPlacesWanted[qualifiedName]++
+					}
 					if route, ok := bp.canonicalPoolRoute(cfgAgent, request); ok {
 						for _, occupant := range freshPoolOccupancyInfos(bp) {
 							if !isFailedCreateSessionInfo(occupant) && infoIdentifiesAsCanonical(occupant, qualifiedName) {
@@ -5986,7 +5994,7 @@ func collectOpenUnassignedRoutedWork(cityPath string, cfg *config.City, store be
 			// that ride on it do not depend on its outcome.
 			if b.Metadata[beadmeta.WorkOutcomeMetadataKey] == beadmeta.WorkOutcomeShipped && refusals.shouldLog(now, key, demandSkipShipped) {
 				routedTo := strings.TrimSpace(b.Metadata[beadmeta.RoutedToMetadataKey])
-				fmt.Fprintf(stderr, "pool demand: %s is open and routed to %s but not counted: its %s is %s from an earlier round; gc sling --reassign %s %s clears it\n", //nolint:errcheck
+				fmt.Fprintf(stderr, "pool demand: %s is open and routed to %s but not counted: its %s is %s from an earlier round; close it if that work is done, or gc sling --reassign %s %s to have it done again\n", //nolint:errcheck
 					b.ID, routedTo, beadmeta.WorkOutcomeMetadataKey, beadmeta.WorkOutcomeShipped, routedTo, b.ID)
 			}
 			workBeads = append(workBeads, b)

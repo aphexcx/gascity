@@ -110,6 +110,7 @@ export type AgentPatch = {
     SessionSetup: Array<string> | null;
     SessionSetupAppend: Array<string> | null;
     SessionSetupScript: string | null;
+    SetupTimeout: string | null;
     Skills: Array<string> | null;
     SkillsAppend: Array<string> | null;
     SleepAfterIdle: string | null;
@@ -4769,7 +4770,7 @@ export type SlingInputBody = {
      */
     owned?: boolean;
     /**
-     * Clear any existing human assignee on the bead before routing, so a bead claimed via bd update --claim is handed to the target's pool.
+     * Release the bead before routing: clear its assignee, a park and an ended run's record. The old assignee and the record's old values stay in gc.reassign_log on the bead. A bead in progress is refused; its holder releases it first.
      */
     reassign?: boolean;
     /**
@@ -15370,6 +15371,10 @@ export type ReplyMailData = {
 };
 
 export type ReplyMailErrors = {
+    /**
+     * Bad Request
+     */
+    400: ErrorModel;
     /**
      * Unauthorized
      */

@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -476,6 +477,50 @@ func TestChangesFilterErrorsAreDeterministic(t *testing.T) {
 		err := validateChangesJob(docs.ci)
 		if err == nil || !strings.Contains(err.Error(), `changes filter "beads"`) {
 			t.Fatalf("attempt %d error = %v, want lexicographically first broken filter", attempt, err)
+		}
+	}
+}
+
+// Make reads GNUmakefile before the Makefile, so a change of either one alone
+// has to select the same hosted jobs.
+func TestBothMakefilesSelectTheSameJobs(t *testing.T) {
+	workflows, err := filepath.Glob(filepath.Join("..", "..", ".github", "workflows", "*.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lists := 0
+	var look func(where string, value any)
+	look = func(where string, value any) {
+		switch value := value.(type) {
+		case map[string]any:
+			for key, child := range value {
+				if source, ok := child.(string); ok && key == "filters" {
+					child = decodeYAMLMap(t, source)
+				}
+				look(where+"."+key, child)
+			}
+		case []any:
+			makefile, gnu := slices.Contains(value, any("Makefile")), slices.Contains(value, any("GNUmakefile"))
+			if makefile {
+				lists++
+			}
+			if makefile != gnu {
+				t.Errorf("%s: names Makefile: %v, GNUmakefile: %v", where, makefile, gnu)
+			}
+			for _, child := range value {
+				look(where, child)
+			}
+		}
+	}
+	for _, path := range workflows {
+		look(filepath.Base(path), readYAMLMap(t, path))
+	}
+	if lists < 6 {
+		t.Errorf("found the Makefile in %d path lists of the workflows, want 6 or more", lists)
+	}
+	for filter, paths := range requiredFilterPaths {
+		if slices.Contains(paths, "Makefile") != slices.Contains(paths, "GNUmakefile") {
+			t.Errorf("the required paths of %q name one of the two Makefiles", filter)
 		}
 	}
 }

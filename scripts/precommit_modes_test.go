@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -18,7 +19,17 @@ type hookModeFixture struct {
 	base           string
 }
 
-const hookModeSpec = "internal/api/openapi.json"
+const (
+	hookModeSpec        = "internal/api/openapi.json"
+	hookModeWebSettings = "internal/api/dashboardspa/web/frontend/.env" // Ignored, as in the repository.
+)
+
+// hookModeDocuments are tracked files that no generator reads, one below each
+// folder that also has what a generator reads.
+var hookModeDocuments = []string{
+	"scripts/coordstore-soak/README.md", "cmd/gc/README.md", "examples/bd/README.md", "internal/supervisor/README.md",
+	"internal/api/dashboardspa/web/README.md", "pkg/eventexport/README.md", "schemas/README.md", "docs/reference/schema/index.md",
+}
 
 func newHookModeFixture(t *testing.T) *hookModeFixture {
 	t.Helper()
@@ -49,7 +60,7 @@ func newHookModeFixture(t *testing.T) *hookModeFixture {
 		"HOME="+filepath.Join(dir, "home"), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
 		"GIT_AUTHOR_NAME=test", "GIT_AUTHOR_EMAIL=test@example.invalid",
 		"GIT_COMMITTER_NAME=test", "GIT_COMMITTER_EMAIL=test@example.invalid",
-		"CALLS="+f.log, "REAL_GO="+realGo, "UNAME=Darwin",
+		"CALLS="+f.log, "REAL_GO="+realGo, "UNAME=Darwin", "GC_HEAVY_SLOT=none",
 		// The fixture's go.mod names a language version, not a toolchain.
 		"GOTOOLCHAIN=local",
 	)
@@ -77,6 +88,7 @@ case "$name $*" in *"${PLANT_AT:-no such call}"*) eval "$PLANT_DO" ;; esac
 		}
 		writeExecutable(t, filepath.Join(f.repo, path), string(body))
 	}
+	copyHeavySlotFiles(t, f.repo)
 	f.write(t, "scripts/lib/go-toolchain.sh", "gc_go_toolchain() { :; }\n")
 	f.write(t, "go.mod", "module example.com/fixture\n\ngo 1.23\n")
 	for _, path := range []string{
@@ -92,12 +104,29 @@ case "$name $*" in *"${PLANT_AT:-no such call}"*) eval "$PLANT_DO" ;; esac
 	}
 	f.write(t, "internal/api/genclient/client_gen.go", "package genclient\n")
 	f.write(t, "internal/supervisor/config.go", "package supervisor\n")
+	// What the generators' programs are built from: the hook asks Go for it.
+	f.write(t, "cmd/gc/main.go", "package main\n\nimport _ \"example.com/fixture/internal/supervisor\"\n\nfunc main() {}\n")
+	for _, program := range []string{"genschema", "genspec", "gen-client"} {
+		f.write(t, "cmd/"+program+"/main.go", "package main\n\nfunc main() {}\n")
+	}
+	f.write(t, "internal/supervisor/units.go", "package supervisor\n\nimport \"embed\"\n\n//go:embed *.tmpl notice.txt\nvar units embed.FS\n")
+	for _, path := range []string{"unit.tmpl", "socket.tmpl", "notice.txt"} {
+		f.write(t, "internal/supervisor/"+path, "baseline\n")
+	}
+	for _, path := range hookModeDocuments {
+		f.write(t, path, "baseline\n")
+	}
+	f.write(t, ".gitignore", ".env\n*.local.tmpl\n")
+	f.write(t, hookModeWebSettings, "VITE_GC_SUPERVISOR_URL=before\n")
 	f.write(t, "alpha/alpha.go", "package alpha\n")
 	f.write(t, "alpha/spawn_darwin.go", "package alpha\n\nfunc spawn() {}\n")
 	f.git(t, "init", "-q", "-b", "main")
 	f.git(t, "add", "-A")
 	f.git(t, "commit", "-qm", "baseline")
 	f.git(t, "config", "core.hooksPath", ".githooks")
+	// Git's upkeep goes on in the background after a commit, and would still
+	// write into the repository while the test removes it.
+	f.git(t, "config", "maintenance.auto", "false")
 	f.base = f.git(t, "rev-parse", "HEAD")
 	return f
 }
@@ -208,6 +237,93 @@ func TestPreCommitWithoutSwitchRunsEveryStep(t *testing.T) {
 		"npm ci --silent", "npm run generate:client", callDashboard)
 }
 
+// requireWrittenOver wants one line that names these generated files, or none.
+func requireWrittenOver(t *testing.T, out string, files ...string) {
+	t.Helper()
+	const says = "pre-commit: the generators wrote over these files: "
+	var want []string
+	if len(files) > 0 {
+		want = []string{says + strings.Join(files, " ")}
+	}
+	var said []string
+	for line := range strings.Lines(out) {
+		if strings.HasPrefix(line, says) {
+			said = append(said, strings.TrimSuffix(line, "\n"))
+		}
+	}
+	if !slices.Equal(said, want) {
+		t.Errorf("says %q, want %q\n%s", said, want, out)
+	}
+}
+
+// A commit runs the generators over files that the lane may have in hand. The
+// committer hears which of them got other content, also when the hook refuses
+// the commit afterwards, and nothing of a file that was only written again.
+func TestPreCommitNamesTheGeneratedFilesItWroteOver(t *testing.T) {
+	t.Parallel()
+	const (
+		client = "internal/api/dashboardspa/web/shared/src/generated/gc-supervisor-client/client.ts"
+		events = "docs/reference/schema/events.json"
+	)
+	light := []string{"GC_PRECOMMIT=light"}
+	for name, tc := range map[string]struct {
+		files   []string // What the commit holds.
+		env     []string
+		plant   string // What a call named by $name and $* does.
+		refused bool
+		names   []string
+	}{
+		// The generator takes the lane's edit back, so the commit does not show it.
+		"an edit in the folder, and a new file": {
+			files: []string{"alpha/alpha.go"}, names: []string{"docs/reference/cli.md", events},
+			plant: `"go run ./cmd/genschema") git show HEAD:docs/reference/cli.md > docs/reference/cli.md; echo baseline > docs/reference/config.md ;; "go run ./cmd/genspec") echo new > ` + events + ` ;;`,
+		},
+		"a check fails afterwards": {
+			files: []string{"alpha/alpha.go"}, names: []string{hookModeSpec}, refused: true,
+			plant: `"go run ./cmd/genspec") echo new > ` + hookModeSpec + ` ;; "make vet") exit 1 ;;`,
+		},
+		"a generator fails halfway": {
+			files: []string{"alpha/alpha.go"}, names: []string{"docs/reference/cli.md", "docs/reference/schema/city-schema.json"}, refused: true,
+			plant: `"go run ./cmd/genschema") echo new > docs/reference/schema/city-schema.json; git checkout -q -- docs/reference/cli.md; exit 1 ;;`,
+		},
+		"light, with a file for a Mac": {
+			files: []string{"internal/supervisor/config.go", "alpha/spawn_darwin.go"}, env: light, names: []string{"docs/reference/cli.md"},
+			plant: `"go run ./cmd/genschema") git checkout -q -- docs/reference/cli.md ;;`,
+		},
+		"the dashboard alone": {
+			files: []string{hookModeSpec}, names: []string{"internal/api/dashboardspa/dist/app.js", client},
+			plant: `"npm run generate:client") echo new > shared/src/generated/gc-supervisor-client/client.ts ;; "` + callDashboard + `") rm internal/api/dashboardspa/dist/app.js ;;`,
+		},
+		"an edit that the lane saves in a later check": {
+			files: []string{"alpha/alpha.go"}, names: []string{"docs/reference/schema/city-schema.json"},
+			plant: `"go run ./cmd/genschema") echo new > docs/reference/schema/city-schema.json ;; "make vet") echo later > docs/reference/config.md ;;`,
+		},
+		"only written again": {
+			files: []string{"alpha/alpha.go"},
+			plant: `"go run ./cmd/genschema") echo baseline > docs/reference/config.md ;;`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newHookModeFixture(t)
+			for _, path := range tc.files {
+				f.write(t, path, askedFor(path))
+			}
+			f.git(t, "add", "-A")
+			f.write(t, "docs/reference/cli.md", "the lane's own edit\n")
+			scratch := t.TempDir()
+			out, err := f.try(append(tc.env, "TMPDIR="+scratch, "PLANT_AT= ", `PLANT_DO=case "$name $*" in `+tc.plant+` esac`), "git", "commit", "-qm", "change")
+			if (err != nil) != tc.refused || (f.git(t, "rev-parse", "HEAD") == f.base) != tc.refused {
+				t.Errorf("%v, want refused %v\n%s", err, tc.refused, out)
+			}
+			requireWrittenOver(t, out, tc.names...)
+			if left, err := os.ReadDir(scratch); err != nil || len(left) != 0 {
+				t.Errorf("left behind: %v, %v", left, err)
+			}
+		})
+	}
+}
+
 func TestPreCommitRefusesUnknownMode(t *testing.T) {
 	t.Parallel()
 	f := newHookModeFixture(t)
@@ -241,6 +357,32 @@ func TestLightCommitFormatsAndNamesTheWholeRun(t *testing.T) {
 		if !strings.Contains(last, want) {
 			t.Errorf("last line %q does not name %q", last, want)
 		}
+	}
+}
+
+// The formatter can take a staged change back to what HEAD has. What is left of
+// the commit then needs none of the checks that the change asked for.
+func TestLightCommitJudgesTheFormattedChange(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct{ system, file string }{
+		"a file for a Mac, on Linux": {"Linux", "alpha/spawn_darwin.go"},
+		"a file for a Mac, on a Mac": {"Darwin", "alpha/spawn_darwin.go"},
+		"a schema's source":          {"Darwin", "internal/supervisor/config.go"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newHookModeFixture(t)
+			f.write(t, "README.md", "changed\n")
+			f.write(t, tc.file, f.git(t, "show", "HEAD:"+tc.file)+"\n\n\n")
+			out, err := f.commit(t, "GC_PRECOMMIT=light", "UNAME="+tc.system, "PLANT_AT=fmt-staged-go", "PLANT_DO=git show HEAD:"+tc.file+" > "+tc.file)
+			if err != nil {
+				t.Fatalf("light commit refused: %v\n%s", err, out)
+			}
+			f.requireCalls(t, callBeads, callFormat)
+			if got := f.git(t, "diff", "--name-only", f.base, "HEAD"); got != "README.md" {
+				t.Errorf("the commit holds %q, want README.md", got)
+			}
+		})
 	}
 }
 
@@ -718,10 +860,11 @@ func TestCheckRangeTargetRunsTheHookOverTheRange(t *testing.T) {
 	if err != nil || goroot == "" {
 		t.Fatalf("go env GOROOT: %v: %q", err, goroot)
 	}
+	docs := `[ -z "${MAKEFLAGS-}" ]` // What the docs check does.
 	run := func(args ...string) (string, error) {
 		f.reset(t)
 		cmd := makeCommand(append([]string{"--no-print-directory", "-f", filepath.Join(repoRoot(t), "Makefile"), "SYS_USR_CGO_FALLBACK=0", "check-range"}, args...)...)
-		cmd.Dir, cmd.Env = f.repo, append(slices.Clone(f.env), "GOROOT="+goroot, "PLANT_AT=check-docs", `PLANT_DO=[ -z "${MAKEFLAGS-}" ]`)
+		cmd.Dir, cmd.Env = f.repo, append(slices.Clone(f.env), "GOROOT="+goroot, "PLANT_AT=check-docs", "PLANT_DO="+docs)
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
@@ -730,9 +873,55 @@ func TestCheckRangeTargetRunsTheHookOverTheRange(t *testing.T) {
 		t.Errorf("err %v, output %s", err, out)
 	}
 	f.requireCalls(t, callBeads, callDocs)
+	const receipt = "check-range: result="
 	for _, args := range [][]string{nil, {"BASE=x'; echo injected #"}} {
-		if out, err := run(args...); err == nil || !strings.Contains(out, "40-hex") || strings.Contains(out, "\ninjected") {
+		if out, err := run(args...); err == nil || !strings.Contains(out, "40-hex") || strings.Contains(out, "\ninjected") || strings.Contains(out, receipt) {
 			t.Errorf("%v: err %v, output %s", args, err, out)
+		}
+	}
+
+	// Where the contract stands it says how to find the result, and it holds for
+	// this command: a run that is refused before it begins has none, as above, and
+	// Make can write after it, whether the run passed or not.
+	const rule, none, after = "the line that begins with `check-range: result=`", "A run that is refused before it begins has no such line", "Make can add lines of its own after it"
+	const help = "make help"
+	for path, wants := range map[string][]string{"CONTRIBUTING.md": {rule, none, after}, "TESTING.md": {rule, after}, ".claude/skills/verify/SKILL.md": {rule, after}, help: {rule, after}} {
+		var body []byte
+		if path == help {
+			cmd := makeCommand("--no-print-directory", "SYS_USR_CGO_FALLBACK=0", "help")
+			cmd.Dir = repoRoot(t)
+			body, err = cmd.Output()
+		} else {
+			body, err = os.ReadFile(filepath.Join(repoRoot(t), path))
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		text := strings.Join(strings.Fields(string(body)), " ")
+		for _, want := range wants {
+			if !strings.Contains(text, want) {
+				t.Errorf("%s does not say: %s", path, want)
+			}
+		}
+		for _, sentence := range regexp.MustCompile(`(?i)[^.]*\blast line\b[^.]*`).FindAllString(text, -1) {
+			if !strings.Contains(sentence, "not for the last line") {
+				t.Errorf("%s speaks of the result by its place:%s", path, sentence)
+			}
+		}
+	}
+	if out, err := run("BASE="+f.base, "help"); err != nil || !regexp.MustCompile(`(?m)^check-range: result=passed .*\n(.*\n)*build `).MatchString(out) {
+		t.Errorf("err %v, want the result and then what the next goal says\n%s", err, out)
+	}
+	for result, plant := range map[string]string{"passed": docs, "failed": "exit 1"} {
+		docs = plant
+		out, err := run("BASE=" + f.base)
+		lines := strings.Split(strings.TrimSpace(out), "\n")
+		at := slices.IndexFunc(lines, func(line string) bool { return strings.HasPrefix(line, receipt) })
+		if (err == nil) != (result == "passed") || at < 0 || !strings.HasPrefix(lines[at], receipt+result+" ") || strings.Count(out, receipt) != 1 {
+			t.Fatalf("err %v, want one line with %s\n%s", err, receipt+result, out)
+		}
+		if after := lines[at+1:]; (result == "passed") != (len(after) == 0) || slices.ContainsFunc(after, func(line string) bool { return !strings.HasPrefix(line, "make: ***") }) {
+			t.Errorf("%s: after the result comes %q, want only Make's own line, and only after a failed run", result, after)
 		}
 	}
 }

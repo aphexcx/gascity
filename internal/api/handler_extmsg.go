@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/extmsg"
 	"github.com/gastownhall/gascity/internal/nudgequeue"
@@ -281,7 +283,9 @@ func (s *Server) extmsgNotifyMembers(ctx context.Context, b extmsgNotifyBroadcas
 		}
 		sendCtx, cancel := context.WithTimeout(ctx, extmsgNotifyTimeout)
 		defer cancel()
-		result, err := s.sendBackgroundMessageToSession(sendCtx, store, resolvedID, nudge)
+		// A tool hook records the line as delivered when it hands it over.
+		result, err := s.sendBackgroundMessageToSession(sendCtx, store, resolvedID, nudge,
+			runtime.ToolBoundary{Source: item.Source, Key: item.Key, CreatedAt: b.InboundAt})
 		// One decision point. Every fact the send path produced goes in —
 		// the error, the runtime's delivered flag, its byte count, its submit
 		// verdict, its downgrade reason — and the status comes out of
@@ -291,10 +295,11 @@ func (s *Server) extmsgNotifyMembers(ctx context.Context, b extmsgNotifyBroadcas
 		// 0 bytes for a payload that had landed whole, and the consumer's
 		// clean re-post turned one founder message into six (gp-2io).
 		verdict := extmsg.ClassifyInboundMember(extmsg.InboundMemberEvidence{
-			NudgeDelivery: runtime.NudgeDelivery{Queued: result.Queued, Delivered: result.Delivered, Bytes: result.Bytes, Submit: result.Submit, Held: result.Held},
+			NudgeDelivery: runtime.NudgeDelivery{Queued: result.Queued, AtToolCall: result.AtToolCall, Delivered: result.Delivered, Bytes: result.Bytes, Submit: result.Submit, Held: result.Held},
 			ExpectedBytes: len(nudge),
 			Err:           err,
 			Undelivered:   string(result.Undelivered),
+			Suspended:     result.Queued && !result.AtToolCall && s.sessionAgentSuspended(store, resolvedID),
 		})
 		observed := time.Now().UTC()
 		if result.Queued {
@@ -355,11 +360,18 @@ func (s *Server) extmsgNotifyMembers(ctx context.Context, b extmsgNotifyBroadcas
 			}
 			preexistingID, preErr := s.resolveSessionTargetIDWithContext(ctx, store, sessionSelector, apiSessionResolveOptions{})
 			if preErr == nil && preexistingID != "" {
-				if excludedResolvedID != "" && preexistingID == excludedResolvedID {
+				seat := ""
+				if preexistingID == sessionSelector {
+					seat = s.configuredSeatOfEndedSession(store, preexistingID)
+				}
+				if seat == "" {
+					if excludedResolvedID != "" && preexistingID == excludedResolvedID {
+						return
+					}
+					targets[i] = preexistingID
 					return
 				}
-				targets[i] = preexistingID
-				return
+				sessionSelector = seat
 			}
 			resolvedID, err := s.resolveSessionIDMaterializingNamedWithContext(ctx, store, sessionSelector)
 			if err != nil {
@@ -422,6 +434,45 @@ func (s *Server) extmsgNotifyMembers(ctx context.Context, b extmsgNotifyBroadcas
 		return outcomes[i].SessionID < outcomes[j].SessionID
 	})
 	return outcomes, nil
+}
+
+// sessionAgentSuspended reports whether the agent of a session is suspended, by
+// itself or with its rig or city. The controller then starts no session of it for
+// a message, so one in the queue waits for the resume.
+func (s *Server) sessionAgentSuspended(store beads.Store, id string) bool {
+	state, ok := s.state.(interface{ AgentSuspended(template string) bool })
+	if !ok {
+		return false
+	}
+	info, err := session.NewStore(beads.SessionStore{Store: store}).Get(id)
+	if err != nil {
+		log.Printf("extmsg: reading session %s for its suspension: %v", id, err)
+		return false
+	}
+	return state.AgentSuspended(info.Template)
+}
+
+// configuredSeatOfEndedSession returns the configured named-session identity an
+// ended session belonged to, or "" for a live session and for one whose exact
+// identity is not configured. The rooms of a configured name outlive its session,
+// so until the reaper moves them to the next session their member is the id of the
+// ended one. The fan-out then addresses the seat, as a room bound to the name
+// does: the line reaches the next session, which is made if there is none yet.
+func (s *Server) configuredSeatOfEndedSession(store beads.Store, id string) string {
+	cfg := s.state.Config()
+	if cfg == nil {
+		return ""
+	}
+	info, err := session.NewStore(beads.SessionStore{Store: store}).Get(id)
+	if err != nil || !info.Closed || !session.IsNamedSessionInfo(info) {
+		return ""
+	}
+	identity := session.NamedSessionIdentityInfo(info)
+	// FindNamedSession also answers to a shorthand, which can be another seat.
+	if named := config.FindNamedSession(cfg, identity); named == nil || named.QualifiedName() != identity {
+		return ""
+	}
+	return identity
 }
 
 // extmsgReminderOptionsForConversation reads both options from one adapter

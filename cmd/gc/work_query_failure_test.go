@@ -4,8 +4,34 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 )
+
+// Only the generated query's own line makes its exit status a drainable failure. A
+// custom work_query that ends with the same status keeps its seat, as before.
+func TestShellWorkQueryTellsUnreadTiersFromACustomExit(t *testing.T) {
+	for _, tt := range []struct {
+		name, command, tiers string
+	}{
+		{"generated line", "echo '" + config.WorkQueryUnreadPrefix + "in-progress, routed' >&2; exit 75", "in-progress, routed"},
+		{"generated line behind another", "echo 'sh: slow' >&2; echo '" + config.WorkQueryUnreadPrefix + "routed' >&2; exit 75", "routed"},
+		{"custom exit with text", "echo 'try later' >&2; exit 75", ""},
+		{"custom exit without text", "exit 75", ""},
+		{"generated line with another status", "echo '" + config.WorkQueryUnreadPrefix + "routed' >&2; exit 1", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := shellWorkQueryWithEnv(tt.command, t.TempDir(), nil)
+			if err == nil {
+				t.Fatal("shellWorkQueryWithEnv() error = nil, want the query's failure")
+			}
+			var unread *unreadTiersError
+			if got := errors.As(err, &unread); got != (tt.tiers != "") || got && unread.tiers != tt.tiers {
+				t.Errorf("unread tiers of %v = %+v, want %q", err, unread, tt.tiers)
+			}
+		})
+	}
+}
 
 func TestClassifyWorkQueryKill(t *testing.T) {
 	cases := []struct {

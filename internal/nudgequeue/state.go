@@ -31,6 +31,32 @@ type Reference struct {
 	ID   string `json:"id"`
 }
 
+// Refusal is the fixed word on record for what kept a nudge from its session.
+// Every user of the machine can read the queue file, and a runtime's error may
+// quote the screen, such as the command that a permission prompt asks about. So
+// an error's text never goes on record as a refusal, only one of these words.
+type Refusal string
+
+// The words of a [Refusal].
+const (
+	RefusedPermissionPrompt Refusal = "a permission prompt waits for an answer"
+	RefusedDialog           Refusal = "a dialog waits for an answer"
+	RefusedPromptHooks      Refusal = "a prompt's hooks run"
+	RefusedTurn             Refusal = "a turn runs"
+	RefusedStopHooks        Refusal = "a turn's stop hooks run"
+	RefusedInput            Refusal = "the input line is not free"
+	RefusedNoInput          Refusal = "no input line is on the screen"
+	RefusedRestTooShort     Refusal = "the input line has only just come to rest"
+	RefusedActive           Refusal = "the session is active"
+	RefusedLookFailed       Refusal = "the look at the screen failed"
+	RefusedSessionGone      Refusal = "the session is gone"
+	RefusedNoReason         Refusal = "the runtime gave no reason"
+	RefusedUnfinished       Refusal = "gc could not finish the try"
+)
+
+// Error makes a refusal a cause that a caller can wrap and find again.
+func (r Refusal) Error() string { return string(r) }
+
 // Item is a persisted deferred nudge.
 type Item struct {
 	ID                string     `json:"id"`
@@ -60,6 +86,19 @@ type Item struct {
 	ClaimedAt         time.Time  `json:"claimed_at,omitempty"`
 	LeaseUntil        time.Time  `json:"lease_until,omitempty"`
 	DeadAt            time.Time  `json:"dead_at,omitempty"`
+	// RefusedTries counts the tries that ended without a delivery and were no
+	// failure of the item. Mostly the session turned them away: a prompt's hooks
+	// ran, its input line held something else, a permission prompt stood. The
+	// dead letter does not count them.
+	RefusedTries int `json:"refused_tries,omitempty"`
+	// LastRefusedAt and LastRefusal are of the newest of them, or of a later look
+	// that found the session at work and tried nothing.
+	LastRefusedAt time.Time `json:"last_refused_at,omitzero"`
+	LastRefusal   Refusal   `json:"last_refusal,omitempty"`
+	// PossibleRepeat marks an item whose claim ran out with no outcome
+	// recorded. Its text may have reached the session, so the next delivery
+	// says that it may be a repeat.
+	PossibleRepeat bool `json:"possible_repeat,omitempty"`
 	// ShadowSettled records that a maintenance pass has seen this dead letter's
 	// shadow bead closed, or gone. A closed shadow stays closed, so later passes
 	// do not read it again.
@@ -108,6 +147,21 @@ type Tombstone struct {
 	DeletedAt      time.Time  `json:"deleted_at"`
 	RepairPending  bool       `json:"repair_pending"`
 	RepairedAt     time.Time  `json:"repaired_at,omitempty"`
+}
+
+// DeliveredShadow is a delivered nudge whose shadow bead still has to be closed.
+// The queue records it in the transaction that takes the nudge off the queue, so
+// the delivery stands whatever becomes of the bead write, and a later pass can
+// close the bead with the delivery's own outcome. A Tombstone cannot say this:
+// a wait reads one as the failure of its reminder.
+type DeliveredShadow struct {
+	ID             string    `json:"id"`
+	BeadID         string    `json:"bead_id,omitempty"`
+	LastAttemptAt  time.Time `json:"last_attempt_at,omitzero"`
+	LastError      string    `json:"last_error,omitempty"`
+	Outcome        string    `json:"outcome"`
+	CommitBoundary string    `json:"commit_boundary,omitempty"`
+	DeliveredAt    time.Time `json:"delivered_at"`
 }
 
 // DraftHold records the current preserved-input episode for a session. The
@@ -169,9 +223,11 @@ type BacklogNotice struct {
 	Sent      bool      `json:"sent,omitempty"`
 }
 
-// State combines the queue and its separately persisted session holds.
+// State combines the queue with its separately persisted session holds and
+// delivered shadows.
 type State struct {
 	holdState             `json:"-"`
+	DeliveredShadows      []DeliveredShadow        `json:"-"`
 	BacklogNotices        map[string]BacklogNotice `json:"backlog_notices,omitempty"`
 	DraftHolds            map[string]DraftHold     `json:"draft_holds,omitempty"`
 	Pending               []Item                   `json:"pending,omitempty"`
@@ -284,6 +340,28 @@ func (state *State) Tombstone(id string) (Tombstone, bool) {
 		}
 	}
 	return Tombstone{}, false
+}
+
+// OweDeliveredShadows adds delivered nudges whose beads are to be closed. A
+// nudge recorded before keeps one record, the latest.
+func (state *State) OweDeliveredShadows(owed []DeliveredShadow) {
+	for _, shadow := range owed {
+		state.DeliveredShadows = slices.DeleteFunc(state.DeliveredShadows, func(known DeliveredShadow) bool { return known.ID == shadow.ID })
+		state.DeliveredShadows = append(state.DeliveredShadows, shadow)
+	}
+}
+
+// DeliveredShadow returns the record of a delivered nudge whose bead is not
+// closed yet.
+func (state *State) DeliveredShadow(id string) (DeliveredShadow, bool) {
+	if state != nil {
+		for _, shadow := range state.DeliveredShadows {
+			if shadow.ID == id {
+				return shadow, true
+			}
+		}
+	}
+	return DeliveredShadow{}, false
 }
 
 // SortState orders items deterministically inside each queue bucket.
@@ -535,6 +613,7 @@ func withStateBounded(cityPath string, waitTimeout time.Duration, clk clock.Cloc
 	if err != nil {
 		return err
 	}
+	previousShadows := slices.Clone(state.DeliveredShadows)
 	previous := append(append([]Item(nil), state.Pending...), state.InFlight...)
 	receipts := len(state.Deliveries)
 	if err := fn(&state); err != nil {
@@ -576,6 +655,13 @@ func withStateBounded(cityPath string, waitTimeout time.Duration, clk clock.Cloc
 			}
 			hold.Items = slices.DeleteFunc(slices.Clone(hold.Items), func(id string) bool { return !queued[id] })
 			state.DraftHolds[key] = hold
+		}
+	}
+	// A delivery is a fact whatever becomes of the queue's own file, so it is
+	// saved first: a nudge is never off the queue with its bead forgotten.
+	if !slices.Equal(state.DeliveredShadows, previousShadows) {
+		if err := saveDeliveredShadows(cityPath, state.DeliveredShadows); err != nil {
+			return err
 		}
 	}
 	data, err := json.Marshal(state)
@@ -639,7 +725,7 @@ func (state *State) archiveReceipts(dir string) error {
 	return nil
 }
 
-// LoadState reads both snapshots without taking the writer lock.
+// LoadState reads all snapshots without taking the writer lock.
 func LoadState(cityPath string) (State, error) {
 	state, _, _, err := loadState(cityPath)
 	return state, err
@@ -662,7 +748,43 @@ func loadState(cityPath string) (State, []byte, []byte, error) {
 	if err != nil {
 		return State{}, nil, nil, err
 	}
+	if state.DeliveredShadows, err = loadDeliveredShadows(cityPath); err != nil {
+		return State{}, nil, nil, err
+	}
 	return state, queueData, holdData, nil
+}
+
+// deliveredPath is a file of its own for the reason holdPath is one. A writer
+// that does not know the delivered shadows would drop them from state.json, and
+// a wait would then queue a reminder again that it has already got.
+func deliveredPath(cityPath string) string {
+	return citylayout.RuntimePath(cityPath, "nudges", "delivered.json")
+}
+
+func loadDeliveredShadows(cityPath string) ([]DeliveredShadow, error) {
+	data, err := os.ReadFile(deliveredPath(cityPath))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read delivered nudges: %w", err)
+	}
+	var shadows []DeliveredShadow
+	if err := json.Unmarshal(data, &shadows); err != nil {
+		return nil, fmt.Errorf("parse delivered nudges: %w", err)
+	}
+	return shadows, nil
+}
+
+func saveDeliveredShadows(cityPath string, shadows []DeliveredShadow) error {
+	data, err := json.Marshal(shadows)
+	if err != nil {
+		return fmt.Errorf("marshal delivered nudges: %w", err)
+	}
+	if err := fsys.WriteFileAtomic(fsys.OSFS{}, deliveredPath(cityPath), data, 0o600); err != nil {
+		return fmt.Errorf("write delivered nudges: %w", err)
+	}
+	return nil
 }
 
 func loadQueue(cityPath string) (State, []byte, error) {

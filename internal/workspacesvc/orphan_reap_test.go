@@ -2,6 +2,7 @@ package workspacesvc
 
 import (
 	"fmt"
+	"log"
 	"net"
 	"os"
 	"os/exec"
@@ -121,7 +122,7 @@ func TestReapOrphanedServiceProcessesKillsPPID1CommandMatch(t *testing.T) {
 		"GC_SERVICE_STATE_ROOT=" + stateRoot,
 	})
 
-	reapOrphanedServiceProcesses(newOrphanIdentity("orphan-reap-test", stateRoot, command))
+	reapOrphanedServiceProcesses(log.Default(), newOrphanIdentity("orphan-reap-test", stateRoot, command))
 
 	if !waitProcessGoneForTest(t, pid, 3*time.Second) {
 		t.Fatalf("orphan %d still alive after reap", pid)
@@ -171,7 +172,7 @@ func TestReapOrphanedServiceProcessesSkipsNonMatches(t *testing.T) {
 		"GC_SERVICE_STATE_ROOT=" + stateRoot,
 	})
 
-	reapOrphanedServiceProcesses(newOrphanIdentity("orphan-reap-test", stateRoot, command))
+	reapOrphanedServiceProcesses(log.Default(), newOrphanIdentity("orphan-reap-test", stateRoot, command))
 
 	// Give any wrongly-issued SIGTERM time to land before asserting.
 	time.Sleep(200 * time.Millisecond)
@@ -205,7 +206,7 @@ func TestReapOrphanedServiceProcessesMatchesWhitespaceOnlyCommandArgs(t *testing
 		"GC_SERVICE_STATE_ROOT=" + stateRoot,
 	})
 
-	reapOrphanedServiceProcesses(newOrphanIdentity("orphan-reap-test", stateRoot, command))
+	reapOrphanedServiceProcesses(log.Default(), newOrphanIdentity("orphan-reap-test", stateRoot, command))
 
 	if !waitProcessGoneForTest(t, pid, 3*time.Second) {
 		t.Fatalf("orphan %d with whitespace-only command argument survived reap", pid)

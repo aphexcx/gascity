@@ -7,7 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -98,4 +100,87 @@ func TestNewTmuxStartOpsHasOneProductionCallSite(t *testing.T) {
 	if sites[0].fn != "startOps" {
 		t.Fatalf("newTmuxStartOps is called from %s (%s), want startOps", sites[0].fn, sites[0].file)
 	}
+}
+
+func TestDefaultConfigSetupTimeout(t *testing.T) {
+	if got := DefaultConfig().SetupTimeout; got != 35*time.Second {
+		t.Fatalf("DefaultConfig().SetupTimeout = %v, want 35s", got)
+	}
+	p := NewProviderWithConfig(Config{})
+	ops := p.startOps(runtime.Config{}, true)
+	if ops.setupTimeout != 35*time.Second {
+		t.Fatalf("zero-config startOps.setupTimeout = %v, want 35s", ops.setupTimeout)
+	}
+	if ops.setupTimeoutSetting != citySetupTimeoutSetting {
+		t.Fatalf("zero-config startOps.setupTimeoutSetting = %q, want %q", ops.setupTimeoutSetting, citySetupTimeoutSetting)
+	}
+}
+
+func TestProviderSetSetupTimeoutsAppliesToFutureStartOps(t *testing.T) {
+	sp := NewSeamBackedWithConfig(Config{SetupTimeout: 12 * time.Second})
+	updater, ok := sp.(interface {
+		SetSetupTimeouts(setupTimeout, setupMaxTimeout time.Duration)
+	})
+	if !ok {
+		t.Fatalf("%T does not implement SetSetupTimeouts", sp)
+	}
+	sbp, ok := sp.(*seamBackedProvider)
+	if !ok {
+		t.Fatalf("unexpected seam provider type %T", sp)
+	}
+
+	before := sbp.startOps(runtime.Config{}, true)
+	if before.setupTimeout != 12*time.Second || before.setupMaxTimeout != 0 {
+		t.Fatalf("before update: timeout=%v max=%v, want 12s/0", before.setupTimeout, before.setupMaxTimeout)
+	}
+
+	updater.SetSetupTimeouts(45*time.Second, 5*time.Minute)
+
+	// City-wide update reaches future starts without altering earlier snapshots.
+	if before.setupTimeout != 12*time.Second {
+		t.Fatalf("earlier startOps snapshot mutated to %v", before.setupTimeout)
+	}
+	afterCity := sbp.startOps(runtime.Config{}, true)
+	if afterCity.setupTimeout != 45*time.Second || afterCity.setupMaxTimeout != 5*time.Minute {
+		t.Fatalf("after city update: timeout=%v max=%v, want 45s/5m", afterCity.setupTimeout, afterCity.setupMaxTimeout)
+	}
+	if afterCity.setupTimeoutSetting != citySetupTimeoutSetting {
+		t.Fatalf("after city update setting = %q, want %q", afterCity.setupTimeoutSetting, citySetupTimeoutSetting)
+	}
+
+	// Per-agent override takes precedence over city setting and names [[agent]] setup_timeout.
+	afterAgent := sbp.startOps(runtime.Config{SetupTimeout: 25 * time.Second}, true)
+	if afterAgent.setupTimeout != 25*time.Second || afterAgent.setupMaxTimeout != 5*time.Minute {
+		t.Fatalf("after agent override: timeout=%v max=%v, want 25s/5m", afterAgent.setupTimeout, afterAgent.setupMaxTimeout)
+	}
+	if afterAgent.setupTimeoutSetting != agentSetupTimeoutSetting {
+		t.Fatalf("after agent override setting = %q, want %q", afterAgent.setupTimeoutSetting, agentSetupTimeoutSetting)
+	}
+
+	// Non-positive city timeout falls back to the 35s default.
+	updater.SetSetupTimeouts(0, -time.Second)
+	reset := sbp.startOps(runtime.Config{}, true)
+	if reset.setupTimeout != DefaultConfig().SetupTimeout || reset.setupMaxTimeout != 0 {
+		t.Fatalf("after non-positive update: timeout=%v max=%v, want %v/0", reset.setupTimeout, reset.setupMaxTimeout, DefaultConfig().SetupTimeout)
+	}
+
+	// Concurrent updates and startOps reads must be race-free.
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 1; i <= 50; i++ {
+			updater.SetSetupTimeouts(time.Duration(i)*time.Second, time.Duration(i)*time.Minute)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			got := sbp.startOps(runtime.Config{}, true)
+			if got.setupTimeout <= 0 {
+				t.Errorf("observed non-positive setupTimeout %v", got.setupTimeout)
+			}
+		}
+	}()
+	wg.Wait()
 }

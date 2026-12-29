@@ -40,7 +40,6 @@ go_library(
         "agents/dog/prompt.template.md",
         "assets/scripts/_notify.sh",
         "assets/scripts/advisory_state.sh",
-        "assets/scripts/backup-retention.py",
         "assets/scripts/compact-gain-drift-proof.sh",
         "assets/scripts/latency.sh",
         "assets/scripts/mol-dog-backup.sh",
@@ -100,6 +99,7 @@ go_test(
     name = "dolt_test",
     srcs = [
         "agent_workdir_test.go",
+        "alarm_key_test.go",
         "backup_order_test.go",
         "cleanup_test.go",
         "compact_backup_remotes_test.go",

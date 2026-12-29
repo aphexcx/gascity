@@ -539,6 +539,9 @@ type ArchiveFilter struct {
 	From            string
 	SubjectPrefix   string
 	SubjectContains string
+	// DedupKey selects only messages sent under this key
+	// ([Provider.SendDeduped]) and reads no other mail.
+	DedupKey        string
 	EmptyBody       bool
 	IncludeRead     bool
 	CaseInsensitive bool
@@ -576,7 +579,13 @@ func (p *Provider) Archive(id string) error {
 // them.
 func (p *Provider) ArchiveCandidates(filter ArchiveFilter) ([]mail.Message, error) {
 	routes := p.recipientRoutesForAll(filter.Recipients)
-	candidates, err := p.messageCandidatesForRoutes(routes)
+	var candidates []beads.Bead
+	var err error
+	if key := strings.TrimSpace(filter.DedupKey); key != "" {
+		candidates, err = p.messagesWithKey(mail.DedupKeyMetadataKey, key, false)
+	} else {
+		candidates, err = p.messageCandidatesForRoutes(routes)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("beadmail archive matching: %w", err)
 	}
@@ -900,13 +909,14 @@ func (p *Provider) CheckAutoHandoffs(recipients []string) ([]mail.Message, error
 
 // Reply creates a reply to an existing message. Inherits ThreadID from the
 // original, sets ReplyTo to the original's ID. Reply is addressed to the
-// original sender.
+// original sender, and refused when that is an order ([mail.CheckReplyTo]).
 func (p *Provider) Reply(id, from, subject, body string) (mail.Message, error) {
 	return p.reply(id, from, "", subject, body)
 }
 
 // ReplyTo implements the optional [mail.RedirectedReplier] capability: it is
-// Reply addressed to to instead of the original sender.
+// Reply addressed to to instead of the original sender. It is refused when to is
+// an order, whoever sent the original.
 func (p *Provider) ReplyTo(id, from, to, subject, body string) (mail.Message, error) {
 	if to == "" {
 		return mail.Message{}, fmt.Errorf("beadmail reply: recipient is required")
@@ -937,8 +947,13 @@ func (p *Provider) reply(id, from, redirect, subject, body string) (mail.Message
 		toDisplay = strings.TrimSpace(original.From)
 	}
 	if redirect != "" {
+		if mail.IsOrderSender(redirect) {
+			return mail.Message{}, fmt.Errorf("beadmail reply: %s is an order, which has no mailbox to reply to", redirect)
+		}
 		// The route and the name of the original sender are not the recipient's.
 		to, toSessionID, toDisplay = redirect, "", ""
+	} else if err := mail.CheckReplyTo(to); err != nil {
+		return mail.Message{}, fmt.Errorf("beadmail reply: %w", err)
 	}
 	from, metadata, err := p.resolveSenderRoute(from)
 	if err != nil {
@@ -1604,6 +1619,7 @@ func beadToMessage(b beads.Bead) mail.Message {
 		Body:           b.Description,
 		CreatedAt:      b.CreatedAt,
 		Read:           IsRead(b),
+		Closed:         b.Status == "closed",
 		ThreadID:       extractLabel(b.Labels, "thread:"),
 		ReplyTo:        extractLabel(b.Labels, "reply-to:"),
 		Priority:       extractPriority(b.Labels),
