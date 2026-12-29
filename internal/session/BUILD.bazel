@@ -104,6 +104,7 @@ go_test(
         "entry_launch_migration_probe_test.go",
         "get_persisted_response_test.go",
         "hangbudget_test.go",
+        "hook_installs_test.go",
         "info_apply_patch_test.go",
         "info_codec_test.go",
         "info_store_test.go",

@@ -93,6 +93,9 @@ func buildWorkerEntryLaunch(cityPath string, cfg *config.City, store beads.Store
 	if err != nil {
 		return nil, err
 	}
+	if launch.InstallAgentHooks == nil {
+		launch.InstallAgentHooks = []string{} // resolved, and none is selected
+	}
 	overrides, optionErr := session.ParseTemplateOverrides(metadata)
 	provider := tp.ResolvedProvider
 	if optionErr == nil && len(overrides) > 0 && len(provider.OptionsSchema) > 0 {

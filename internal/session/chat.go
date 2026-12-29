@@ -649,6 +649,13 @@ func (m *Manager) ensureRunning(ctx context.Context, id string, b beads.Bead, se
 	} else {
 		started = true
 	}
+	if started {
+		// Before the wait below, which a caller may cut short. The session runs
+		// either way, so a failed record does not fail the start.
+		if err := m.recordHookInstalls(id, cfg); err != nil {
+			log.Printf("session: %q was started, but its hook installs could not be recorded: %v", id, err)
+		}
+	}
 
 	// Stale session key detection: if we just started a session with a
 	// resume flag but it died immediately, the session key is likely
@@ -813,6 +820,48 @@ func (m *Manager) ensureRunningRuntimeOnly(ctx context.Context, id string, b bea
 		}
 	}
 	return started, nil
+}
+
+// recordHookInstalls records which hook installs a start without the controller
+// was made with, for a session whose stored fingerprint does not say it yet. It
+// reads the row anew and swaps the value it read, for the controller may move the
+// fingerprint while the runtime comes up. A store without a compare-and-set gets a
+// plain write. Hints that never resolved the setting record nothing.
+func (m *Manager) recordHookInstalls(id string, cfg runtime.Config) error {
+	if cfg.InstallAgentHooks == nil {
+		return nil
+	}
+	const key = "core_hash_breakdown"
+	for range 3 {
+		b, err := m.store.Get(id)
+		if err != nil {
+			return fmt.Errorf("reading its fingerprint: %w", err)
+		}
+		if b.Metadata["started_config_hash"] == "" {
+			return nil
+		}
+		breakdown, changed, err := runtime.BreakdownWithHookInstalls(b.Metadata[key], cfg)
+		if err != nil || !changed {
+			return err
+		}
+		if writer, ok := beads.MetadataCASWriterFor(m.store); ok {
+			swapped, err := writer.CompareAndSetMetadataKey(id, key, b.Metadata[key], breakdown)
+			if err == nil && swapped {
+				return nil
+			}
+			if err == nil {
+				continue
+			}
+			if !errors.Is(err, beads.ErrConditionalWriteUnsupported) {
+				return fmt.Errorf("writing its fingerprint's breakdown: %w", err)
+			}
+		}
+		if err := m.store.SetMetadata(id, key, breakdown); err != nil {
+			return fmt.Errorf("writing its fingerprint's breakdown: %w", err)
+		}
+		return nil
+	}
+	return errors.New("its fingerprint kept changing")
 }
 
 func (m *Manager) confirmLiveSessionState(id string, b *beads.Bead) error {

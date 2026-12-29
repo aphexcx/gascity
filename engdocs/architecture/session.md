@@ -248,12 +248,33 @@ holds something else is drift as before: hooks of a person's own, or a line that
 the install does not bring up to date. A running session may have loaded the old
 file and stays on the drift path.
 
+The comparison writes only the changed hook files, into a temporary folder. When it
+fails, nobody can say whose the change is. The session then stays asleep for up to
+two minutes and each pass tries again. The first failure is a `session.updated`
+event that gives the cause, and `config_drift_deferred_at` on the session's row
+holds its time. When the two minutes pass without an answer, the reconciler accepts
+the change uncompared, so a wanted wake goes ahead and `session_key` is kept.
+
 Switching `install_agent_hooks` on or off can leave such a file too, and the hash
 does not show it when the only name that comes or goes is the session's own
-provider. So a start also records the selected installs in
-`core_hash_breakdown`, as `install_agent_hooks`, and the change is accepted only
-when they are still the same. A repair carries the record on. A session whose
-start did not record them is judged without it until its next start.
+provider. So `core_hash_breakdown` also records the selected installs, as
+`install_agent_hooks`, and the change is accepted only when they are still the
+same. The record goes with the stored hashes, so it is not always the selection of
+the last start:
+
+- A start by the controller stores new hashes and its own selection.
+- A start without the controller (`gc session attach`, a message to a session that
+  is down) leaves the stored hashes alone. Where they have a record, it stays. Where
+  they have none, the start fills in its own selection: which one the hashes stand
+  for is unknown, and this is the last one the session ran with.
+- A repair of generated hook files carries the record on, also a missing one.
+- What accepts the present configuration as the baseline without a start stores the
+  present selection, also for a session that sleeps: a soft reload that finds a
+  difference, the rebaseline after a change of `runtime.FingerprintVersion`, and
+  the rebaseline after a change of a pool session's alias.
+
+A session that an earlier gc started has no record. It is judged without one until
+one of these, other than a repair, writes it.
 
 ### Drift of a Named Session at Rest
 

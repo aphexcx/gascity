@@ -2279,6 +2279,16 @@ func checkPreStartFailureEndsBeforeTheLaunch(t *testing.T) {
 			}
 		})
 	}
+	t.Run("the overlay could not be copied", func(t *testing.T) {
+		overlay := filepath.Join(t.TempDir(), "overlay")
+		if err := os.WriteFile(overlay, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		err := NewProvider().Start(t.Context(), "test", runtime.Config{WorkDir: t.TempDir(), PackOverlayDirs: []string{overlay}})
+		if !errors.Is(err, runtime.ErrPreStartFailed) {
+			t.Fatalf("Start = %v, want ErrPreStartFailed", err)
+		}
+	})
 }
 
 func TestDoStartSession_PreStartFailureIsFatal(t *testing.T) {

@@ -1,12 +1,15 @@
 package tmux
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/runtime"
 )
 
 // TestNewSessionKeepsSecretEnvOutOfArgv is the unit guard: a value that is not
@@ -76,6 +79,9 @@ func TestNewSessionFailsClosedWhenFileUnwritable(t *testing.T) {
 	err := tm.NewSessionWithCommandAndEnv("gc-test-nofile", "/work", "claude", env)
 	if err == nil {
 		t.Fatal("session creation must fail when the command file cannot be staged")
+	}
+	if !errors.Is(err, runtime.ErrPreStartFailed) {
+		t.Errorf("%v does not say that nothing was launched", err)
 	}
 	if len(fake.calls) != 0 {
 		t.Errorf("no tmux command may run once staging failed: %v", fake.calls)
@@ -303,8 +309,12 @@ func TestSetEnvironmentFailsClosedWhenFileUnwritable(t *testing.T) {
 	tm := NewTmux()
 	tm.exec = fake
 
-	if err := tm.SetEnvironment("gc-test-meta", "OPENAI_API_KEY", "sk-test"); err == nil {
+	err := tm.SetEnvironment("gc-test-meta", "OPENAI_API_KEY", "sk-test")
+	if err == nil {
 		t.Fatal("SetEnvironment must fail when the command file cannot be staged")
+	}
+	if errors.Is(err, runtime.ErrPreStartFailed) {
+		t.Errorf("%v speaks of a start, but the session runs already", err)
 	}
 	if len(fake.calls) != 0 {
 		t.Errorf("no tmux command may run once staging failed: %v", fake.calls)

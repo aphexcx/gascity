@@ -105,7 +105,7 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 	}
 
 	if err := stageStartFiles(cfg, os.Stderr); err != nil {
-		return err
+		return runtime.PreStartFailed(err)
 	}
 
 	err = doStartSession(ctx, p.startOps(cfg, true), name, cfg, p.cfg.SetupTimeout)

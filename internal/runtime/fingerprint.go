@@ -529,6 +529,24 @@ func CoreFingerprintBreakdown(cfg Config) BreakdownV1 {
 	}
 }
 
+// BreakdownWithHookInstalls returns storedJSON, a stored core_hash_breakdown, with
+// the hook installs of a start on cfg recorded, and whether that changed it. It
+// only fills in what is missing: a recorded selection belongs to the fingerprint
+// it is stored with, and such a start leaves that one in place. A breakdown of
+// another version, or none, holds no fingerprint the selection could belong to.
+func BreakdownWithHookInstalls(storedJSON string, cfg Config) (string, bool, error) {
+	var stored BreakdownV1
+	if json.Unmarshal([]byte(storedJSON), &stored) != nil || stored.Version != FingerprintVersion || stored.InstallAgentHooks != nil {
+		return storedJSON, false, nil
+	}
+	stored.InstallAgentHooks = HookInstallSelection(cfg)
+	data, err := json.Marshal(stored)
+	if err != nil {
+		return storedJSON, false, fmt.Errorf("recording hook installs: %w", err)
+	}
+	return string(data), true, nil
+}
+
 // HookInstallSelection returns the hook installs cfg selects, each name once and
 // in sorted order. It is never nil, so that a breakdown without any can be told
 // from one that does not record them.
