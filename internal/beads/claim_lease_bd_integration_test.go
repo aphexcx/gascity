@@ -29,13 +29,7 @@ func TestBdStoreClaimLeasesAgainstRealBd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	runner := beads.ExecCommandRunnerWithEnv(map[string]string{
-		"BEADS_DIR":              filepath.Join(dir, ".beads"),
-		"BEADS_DOLT_AUTO_START":  "0",
-		"BEADS_DOLT_SERVER_HOST": "",
-		"BEADS_DOLT_SERVER_PORT": "",
-		"BD_DIRECTORY_LABELS":    string(labels),
-	})
+	runner := newConditionalIntegrationRunnerWith(t, dir, map[string]string{"BD_DIRECTORY_LABELS": string(labels)})
 	store := beads.NewBdStore(dir, runner)
 	bd := func(args ...string) []byte {
 		t.Helper()
@@ -171,14 +165,14 @@ func TestBdStoreClaimLeasesAgainstRealBd(t *testing.T) {
 	}
 }
 
-// TestBdStoreRenewClaimLeaseLeavesPendingEditsAlone holds a renewal on a proxied ledger,
-// gc's own default kind, to the lease row. Somebody who edits in batch mode leaves the
-// edits uncommitted until they commit them: a renewal in between makes no version of the
-// ledger, or it would take those edits into it.
-func TestBdStoreRenewClaimLeaseLeavesPendingEditsAlone(t *testing.T) {
-	ctx, dir := context.Background(), t.TempDir()
-	runner := newConditionalIntegrationRunner(dir)
-	bd := func(args ...string) []byte {
+// newProxiedLedger makes a ledger of the test's own that bd reaches through its proxy.
+// It returns the ledger's folder, gc's runner of bd there, and the same with a failure
+// of bd made fatal.
+func newProxiedLedger(t *testing.T) (dir string, runner beads.CommandRunner, bd func(...string) []byte) {
+	t.Helper()
+	dir = t.TempDir()
+	runner = newConditionalIntegrationRunner(t, dir)
+	bd = func(args ...string) []byte {
 		t.Helper()
 		out, err := runner(dir, "bd", args...)
 		if err != nil {
@@ -188,6 +182,28 @@ func TestBdStoreRenewClaimLeaseLeavesPendingEditsAlone(t *testing.T) {
 	}
 	bd("init", "-p", "tst", "--proxied-server", "--proxied-server-idle-timeout", "30s", "--skip-hooks", "--skip-agents")
 	t.Cleanup(func() { bd("dolt", "stop") })
+	return dir, runner, bd
+}
+
+// The ledgers of these tests stay their own in a shell that is set up for another one.
+func TestProxiedLedgerIsTheTestsOwn(t *testing.T) {
+	used := beads.SetForeignLedgerEnvForIntegration(t)
+	t.Run("open", func(t *testing.T) {
+		_, _, bd := newProxiedLedger(t)
+		bd("create", "in its own ledger", "-t", "task")
+	})
+	if got := used(); len(got) != 0 {
+		t.Fatalf("of another ledger the test used %q", got)
+	}
+}
+
+// TestBdStoreRenewClaimLeaseLeavesPendingEditsAlone holds a renewal on a proxied ledger,
+// gc's own default kind, to the lease row. Somebody who edits in batch mode leaves the
+// edits uncommitted until they commit them: a renewal in between makes no version of the
+// ledger, or it would take those edits into it.
+func TestBdStoreRenewClaimLeaseLeavesPendingEditsAlone(t *testing.T) {
+	ctx := context.Background()
+	dir, runner, bd := newProxiedLedger(t)
 	create := func(title string) string {
 		t.Helper()
 		var row struct {

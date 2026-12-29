@@ -46,25 +46,45 @@ type leasesThroughBd struct {
 	beads.ClaimLeaseRenewer
 }
 
+// standInBd has the test's calls of bd answered by script.
+func standInBd(t *testing.T, script string) {
+	t.Helper()
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "bd"), []byte(script), 0o755); err != nil { //nolint:gosec // a stand-in program
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("BD_BIN", filepath.Join(bin, "bd"))
+}
+
+// A shell can name the bd that gc runs, and gc goes by that before PATH.
+func TestStandInBdAnswersInAShellWithABdOfItsOwn(t *testing.T) {
+	theirs := filepath.Join(t.TempDir(), "bd")
+	if err := os.WriteFile(theirs, []byte("#!/bin/sh\necho theirs\n"), 0o755); err != nil { //nolint:gosec // a stand-in program
+		t.Fatal(err)
+	}
+	t.Setenv("BD_BIN", theirs)
+	standInBd(t, "#!/bin/sh\necho ours\n")
+	out, err := beads.ExecCommandRunner()(t.TempDir(), "bd", "list")
+	if got := strings.TrimSpace(string(out)); err != nil || got != "ours" {
+		t.Fatalf("bd is %q, %v; want ours", got, err)
+	}
+}
+
 // What bd prints can leave this machine by the telemetry log, and its configuration can
 // hold keys. So a round asks bd for the leases, moves the lease that runs low, and asks
 // for nothing else.
 func TestClaimLeaseRoundAsksBdForLeasesAlone(t *testing.T) {
 	const secret = "a-marker-and-no-key"
-	bin := t.TempDir()
-	script := `#!/bin/sh
+	standInBd(t, `#!/bin/sh
 case " $* " in
-*" config "*) echo '[{"key":"ado.pat","value":"` + secret + `"},{"key":"node_id","value":"mini"}]' ;;
-*" list "*) echo '[{"id":"gc-1","status":"in_progress","assignee":"overseer","lease_expires_at":"2026-01-02T03:04:05Z","lease_granted_node":"mini",` +
+*" config "*) echo '[{"key":"ado.pat","value":"`+secret+`"},{"key":"node_id","value":"mini"}]' ;;
+*" list "*) echo '[{"id":"gc-1","status":"in_progress","assignee":"overseer","lease_expires_at":"2026-01-02T03:04:05Z","lease_granted_node":"mini",`+
 		`"metadata":{"gc.session_id":"gc-s1","gc.claimed_at":"2026-01-02T03:00:00Z"}}]' ;;
 *" sql "*) echo '{"rows_affected":1}' ;;
 *) exit 1 ;;
 esac
-`
-	if err := os.WriteFile(filepath.Join(bin, "bd"), []byte(script), 0o755); err != nil { //nolint:gosec // a stand-in program
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+`)
 	t.Setenv("GC_LOG_BD_OUTPUT", "true")
 
 	calls := &bdCallLog{}

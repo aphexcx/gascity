@@ -6,20 +6,100 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
 
 	beadslib "github.com/steveyegge/beads"
 )
 
-// TestNativeDoltStoreClaimLeasesAgainstRealDolt keeps the capability honest
-// against bd's own lease table: a claim set by a plain update has no lease and is
-// not listed, a renewal of a leased claim moves the lease and changes no bead, and
-// a holder whose claim is gone is refused in the form callers tell apart from a
-// failed write.
-func TestNativeDoltStoreClaimLeasesAgainstRealDolt(t *testing.T) {
+// SetForeignLedgerEnvForIntegration gives the test the environment of a shell that is
+// set up for another ledger: the variables that decide, before a workspace's own files,
+// where bd and its library find a ledger and how they sign in to it. What they name are
+// empty stand-ins. The function that it returns says which of those were used.
+func SetForeignLedgerEnvForIntegration(t *testing.T) (used func() []string) {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "led") // t.TempDir is too long for a socket's path
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	var mu sync.Mutex
+	var calls []string
+	listen := func(network, address string) net.Addr {
+		listener, err := net.Listen(network, address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = listener.Close() })
+		go func() {
+			for {
+				conn, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				_ = conn.Close()
+				mu.Lock()
+				calls = append(calls, "its server by "+network)
+				mu.Unlock()
+			}
+		}()
+		return listener.Addr()
+	}
+	folder, root, signedIn := filepath.Join(dir, "ledger"), filepath.Join(dir, "root"), filepath.Join(dir, "signed-in")
+	signIn := filepath.Join(dir, "sign-in")
+	if err := os.WriteFile(signIn, []byte("#!/bin/sh\ntouch '"+signedIn+"'\necho nobody\n"), 0o755); err != nil { //nolint:gosec // a stand-in program
+		t.Fatal(err)
+	}
+	port := strconv.Itoa(listen("tcp", "127.0.0.1:0").(*net.TCPAddr).Port)
+	for key, value := range map[string]string{
+		"BEADS_DIR":                      folder,
+		"BEADS_DOLT_SERVER_SOCKET":       listen("unix", filepath.Join(dir, "sock")).String(),
+		"BEADS_DOLT_SERVER_HOST":         "127.0.0.1",
+		"BEADS_DOLT_SERVER_PORT":         port,
+		"BEADS_DOLT_PORT":                port,
+		"BEADS_DOLT_CREDENTIAL_COMMAND":  signIn,
+		"BEADS_PROXIED_SERVER_ROOT_PATH": root,
+	} {
+		t.Setenv(key, value)
+	}
+	return func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		all := slices.Clone(calls)
+		for path, what := range map[string]string{folder: "its folder", root: "its proxy's folder", signedIn: "its command to sign in"} {
+			if _, err := os.Stat(path); err == nil {
+				all = append(all, what)
+			}
+		}
+		slices.Sort(all)
+		return slices.Compact(all)
+	}
+}
+
+// A focused run of these tests has the environment of the shell that it is typed in,
+// which can be set up for a ledger that matters.
+func TestClaimLeaseLedgerIsTheTestsOwn(t *testing.T) {
+	used := SetForeignLedgerEnvForIntegration(t)
+	t.Run("open", func(t *testing.T) {
+		store, _ := claimLeaseLedger(t)
+		if _, err := store.Create(Bead{Title: "in its own ledger", Type: "task"}); err != nil {
+			t.Errorf("Create: %v", err)
+		}
+	})
+	if got := used(); len(got) != 0 {
+		t.Fatalf("of another ledger the test used %q", got)
+	}
+}
+
+// claimLeaseLedger opens a ledger of the test's own, on a Dolt server of its own.
+func claimLeaseLedger(t *testing.T) (*NativeDoltStore, beadslib.Storage) {
+	t.Helper()
 	ctx := context.Background()
 	// gc opens the library on a server alone, and only there does it show its SQL handle.
 	beadsDir := filepath.Join(t.TempDir(), ".beads")
@@ -30,7 +110,8 @@ func TestNativeDoltStoreClaimLeasesAgainstRealDolt(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(beadsDir, "metadata.json"), []byte(metadata), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	storage, err := beadslib.OpenBestAvailable(ctx, beadsDir)
+	t.Setenv("HOME", t.TempDir()) // the library looks for defaults and passwords there too
+	storage, _, err := openNativeStorageWithoutAmbientEnvWithCredentialCommand(ctx, filepath.Dir(beadsDir), "", false)
 	if err != nil {
 		t.Fatalf("opening the ledger: %v", err)
 	}
@@ -42,7 +123,17 @@ func TestNativeDoltStoreClaimLeasesAgainstRealDolt(t *testing.T) {
 	if err := storage.SetConfig(ctx, "issue_prefix", "gc"); err != nil {
 		t.Fatalf("SetConfig: %v", err)
 	}
-	store := newNativeDoltStoreWithStorageAndPrefix(storage, "controller", "gc")
+	return newNativeDoltStoreWithStorageAndPrefix(storage, "controller", "gc"), storage
+}
+
+// TestNativeDoltStoreClaimLeasesAgainstRealDolt keeps the capability honest
+// against bd's own lease table: a claim set by a plain update has no lease and is
+// not listed, a renewal of a leased claim moves the lease and changes no bead, and
+// a holder whose claim is gone is refused in the form callers tell apart from a
+// failed write.
+func TestNativeDoltStoreClaimLeasesAgainstRealDolt(t *testing.T) {
+	ctx := context.Background()
+	store, storage := claimLeaseLedger(t)
 	create := func(title string) string {
 		t.Helper()
 		bead, err := store.Create(Bead{Title: title, Type: "task", Labels: []string{"owner:here"}})
