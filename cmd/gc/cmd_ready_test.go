@@ -256,14 +256,14 @@ func TestReadyUnknownStatusIsRejected(t *testing.T) {
 //
 // The branch passed q.Limit into EVERY leg and then re-limited the merge, so
 // each store truncated in its own read order before the merged order was known.
-// The seeded city store returns rows in insertion order, and the highest-value
-// bead is inserted last, so a pushed-down limit=2 drops it at the store and no
-// amount of re-sorting afterwards can bring it back.
+// The leg here answers in creation order, and the highest-value beads are
+// created last, so a pushed-down limit=2 drops one at the store and no amount of
+// re-sorting afterwards can bring it back.
 //
 // Masked in production only because no caller sets --limit yet; the pool-demand
 // work_query this command is a drop-in for sets --limit 20.
 func TestReadyLimitCutsTheMergedTopN(t *testing.T) {
-	store := splittest.NewWorkStore(t, "gc")
+	store := readyCreationOrderLegStore{Store: splittest.NewWorkStore(t, "gc")}
 	// Insertion order is created_at order, and it is deliberately NOT the
 	// canonical ready order: the low-priority bead is created first.
 	low := mustCreateReadyBead(t, store, beads.Bead{Title: "low priority", Type: "task", Priority: readyPriority(2)})
@@ -282,6 +282,24 @@ func TestReadyLimitCutsTheMergedTopN(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("--limit 2 returned %v, want %v — %s is lower priority than both and must not survive a bounded read (limit pushed into the leg?)", got, want, low.ID)
 	}
+}
+
+// readyCreationOrderLegStore models a leg whose own order is not the canonical
+// one: its ready read comes back oldest first and is cut in that order.
+type readyCreationOrderLegStore struct {
+	beads.Store
+}
+
+func (s readyCreationOrderLegStore) Ready(query ...beads.ReadyQuery) ([]beads.Bead, error) {
+	rows, err := s.Store.Ready()
+	if err != nil {
+		return nil, err
+	}
+	slices.SortStableFunc(rows, func(a, b beads.Bead) int { return a.CreatedAt.Compare(b.CreatedAt) })
+	if len(query) > 0 && query[0].Limit > 0 && len(rows) > query[0].Limit {
+		rows = rows[:query[0].Limit]
+	}
+	return rows, nil
 }
 
 // TestReadyLimitIsAppliedAfterTheRequestedSort pins the same rule for the
@@ -315,8 +333,8 @@ func TestReadyLimitIsAppliedAfterTheRequestedSort(t *testing.T) {
 // readyCanonicalLegStore models the production work leg: its ready read comes
 // back in canonical (priority, created_at, id) order and honors the query's own
 // LIMIT against that order, which is what a caching-wrapped bd/Dolt or SQLite
-// store does. The in-memory kit leaf answers in insertion order instead, which
-// would hide a bound pushed into the leg.
+// store does. The wrapper makes the canonical order and the bounded cut explicit,
+// whatever leaf it wraps, so a bound pushed into the leg shows.
 type readyCanonicalLegStore struct {
 	beads.Store
 }
