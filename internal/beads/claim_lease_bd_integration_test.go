@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -165,14 +166,12 @@ func TestBdStoreClaimLeasesAgainstRealBd(t *testing.T) {
 	}
 }
 
-// newProxiedLedger makes a ledger of the test's own that bd reaches through its proxy.
-// It returns the ledger's folder, gc's runner of bd there, and the same with a failure
-// of bd made fatal.
-func newProxiedLedger(t *testing.T) (dir string, runner beads.CommandRunner, bd func(...string) []byte) {
+// bdIn returns gc's runner of bd for a folder, and the same with a failure of bd made
+// fatal.
+func bdIn(t *testing.T, dir string) (beads.CommandRunner, func(...string) []byte) {
 	t.Helper()
-	dir = t.TempDir()
-	runner = newConditionalIntegrationRunner(t, dir)
-	bd = func(args ...string) []byte {
+	runner := newConditionalIntegrationRunner(t, dir)
+	return runner, func(args ...string) []byte {
 		t.Helper()
 		out, err := runner(dir, "bd", args...)
 		if err != nil {
@@ -180,9 +179,44 @@ func newProxiedLedger(t *testing.T) (dir string, runner beads.CommandRunner, bd 
 		}
 		return out
 	}
-	bd("init", "-p", "tst", "--proxied-server", "--proxied-server-idle-timeout", "30s", "--skip-hooks", "--skip-agents")
+}
+
+// newProxiedLedger makes a ledger of the test's own that bd reaches through its proxy,
+// on a server of the proxy's unless flags name another.
+func newProxiedLedger(t *testing.T, flags ...string) (dir string, runner beads.CommandRunner, bd func(...string) []byte) {
+	t.Helper()
+	dir = t.TempDir()
+	runner, bd = bdIn(t, dir)
+	bd(append([]string{"init", "-p", "tst", "--proxied-server", "--proxied-server-idle-timeout", "30s", "--skip-hooks", "--skip-agents"}, flags...)...)
 	t.Cleanup(func() { bd("dolt", "stop") })
 	return dir, runner, bd
+}
+
+// newDirectWorkspace makes a second workspace on the ledger of dir, whose bd reaches the
+// server at port without a proxy.
+func newDirectWorkspace(t *testing.T, dir string, port int) (bd func(...string) []byte) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, ".beads", "metadata.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	metadata := map[string]any{}
+	if err := json.Unmarshal(data, &metadata); err != nil {
+		t.Fatal(err)
+	}
+	metadata["dolt_mode"], metadata["dolt_server_host"], metadata["dolt_server_port"] = "server", "127.0.0.1", port
+	if data, err = json.Marshal(metadata); err != nil {
+		t.Fatal(err)
+	}
+	direct := t.TempDir()
+	if err := os.Mkdir(filepath.Join(direct, ".beads"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(direct, ".beads", "metadata.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, bd = bdIn(t, direct)
+	return bd
 }
 
 // The ledgers of these tests stay their own in a shell that is set up for another one.
@@ -200,10 +234,14 @@ func TestProxiedLedgerIsTheTestsOwn(t *testing.T) {
 // TestBdStoreRenewClaimLeaseLeavesPendingEditsAlone holds a renewal on a proxied ledger,
 // gc's own default kind, to the lease row. Somebody who edits in batch mode leaves the
 // edits uncommitted until they commit them: a renewal in between makes no version of the
-// ledger, or it would take those edits into it.
+// ledger, or it would take those edits into it. A bd that cannot do without one does not
+// renew at all.
 func TestBdStoreRenewClaimLeaseLeavesPendingEditsAlone(t *testing.T) {
 	ctx := context.Background()
-	dir, runner, bd := newProxiedLedger(t)
+	port := beads.StartDoltServerForIntegration(t)
+	dir, runner, bd := newProxiedLedger(t, "--proxied-server-external-host", "127.0.0.1", "--proxied-server-external-port", strconv.Itoa(port))
+	// Every bd keeps an edit back that is made without the proxy; an old one, none made through it.
+	direct := newDirectWorkspace(t, dir, port)
 	create := func(title string) string {
 		t.Helper()
 		var row struct {
@@ -221,10 +259,10 @@ func TestBdStoreRenewClaimLeaseLeavesPendingEditsAlone(t *testing.T) {
 	const holder = "worker-1"
 	held, edited := create("held"), create("edited")
 	bd("update", held, "--claim", "--actor", holder)
-	bd("--dolt-auto-commit", "batch", "update", edited, "--title", "edited, not committed")
+	direct("--dolt-auto-commit", "batch", "update", edited, "--priority", "1")
 	version, pending := ledger()
-	if strings.TrimSpace(pending) == "[]" {
-		t.Log("this bd commits an edit in batch mode at once: nothing is pending, and only the version is checked")
+	if !strings.Contains(pending, "issues") {
+		t.Fatalf("pending = %s, want the edit, or the rest proves nothing", pending)
 	}
 
 	store := beads.NewBdStore(dir, runner)
@@ -237,21 +275,31 @@ func TestBdStoreRenewClaimLeaseLeavesPendingEditsAlone(t *testing.T) {
 		return leases[0].ExpiresAt
 	}
 	granted := expires()
-	for deadline := time.Now().Add(30 * time.Second); ; {
-		err := store.RenewClaimLease(ctx, held, holder, time.Time{})
-		if err == nil {
+	var err error
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); {
+		// Within the second of the claim there is nothing to move.
+		if err = store.RenewClaimLease(ctx, held, holder, time.Time{}); !errors.Is(err, beads.ErrClaimLeaseNotHeld) {
 			break
 		}
-		// Within the second of the claim there is nothing to move.
-		if !errors.Is(err, beads.ErrClaimLeaseNotHeld) || time.Now().After(deadline) {
-			t.Fatalf("RenewClaimLease: %v", err)
-		}
-	}
-	if renewed := expires(); !renewed.After(granted) {
-		t.Fatalf("a renewal left the lease at %v, it was %v", renewed, granted)
 	}
 	if v, p := ledger(); v != version || p != pending {
 		t.Fatalf("a renewal changed the ledger's version or what is pending:\nbefore %s%s\nafter %s%s", version, pending, v, p)
+	}
+	bdVersion, versionErr := store.BDVersion()
+	if versionErr != nil {
+		t.Fatal(versionErr)
+	}
+	if strings.HasPrefix(bdVersion, "1.3.0") {
+		if !errors.Is(err, beads.ErrClaimLeaseUnsupported) || !expires().Equal(granted) {
+			t.Fatalf("RenewClaimLease through bd %s: %v, lease until %v; want ErrClaimLeaseUnsupported and %v", bdVersion, err, expires(), granted)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("RenewClaimLease: %v", err)
+	}
+	if renewed := expires(); !renewed.After(granted) {
+		t.Fatalf("a renewal left the lease at %v, it was %v", renewed, granted)
 	}
 	checkLaterClaim(t, bd, store, held, holder)
 }

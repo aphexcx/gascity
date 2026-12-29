@@ -6,8 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
+
+	"golang.org/x/mod/semver"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	beadslib "github.com/steveyegge/beads"
@@ -20,7 +24,8 @@ import (
 // leases. Nothing was renewed and nothing needs repair.
 var ErrClaimLeaseNotHeld = errors.New("claim lease not held")
 
-// ErrClaimLeaseUnsupported reports a store whose claims carry no lease.
+// ErrClaimLeaseUnsupported reports a store whose claims carry no lease, or one in which
+// a lease cannot be renewed without changing more than the lease.
 var ErrClaimLeaseUnsupported = errors.New("claim leases unsupported by this store")
 
 // ClaimLease is a claim that carries a lease.
@@ -100,6 +105,7 @@ func (s *BdStore) ClaimLeases(ctx context.Context) ([]ClaimLease, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	s.leaseUpdateJudged.Store(false)
 	// One try, here and in the renewal: the caller comes back in a minute, and a
 	// second try of a bd that hangs would hold a city stop up as long again.
 	out, err := s.runner(s.dir, "bd", bdClaimLeaseListArgs...)
@@ -193,6 +199,9 @@ func (s *BdStore) RenewClaimLease(ctx context.Context, id, holder string, claime
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := s.leaseUpdateIsAllItCommits(); err != nil {
+		return fmt.Errorf("renewing claim lease of %q: %w", id, err)
+	}
 	granted := ""
 	if !claimedAt.IsZero() {
 		granted = " AND granted_at <= " + bdSQLStringLiteral(latestGrant(claimedAt).Format(time.DateTime))
@@ -212,12 +221,47 @@ func (s *BdStore) RenewClaimLease(ctx context.Context, id, holder string, claime
 	return nil
 }
 
+// bdProxyLeavesVersionOut is the first bd whose bd sql ends a write through the proxy
+// without a version commit when the auto-commit is off. An older one takes no notice.
+const bdProxyLeavesVersionOut = "v1.3.1"
+
+// leaseUpdateIsAllItCommits reports ErrClaimLeaseUnsupported when an update of the lease
+// table would commit what others have left uncommitted in the ledger, even one that
+// matches no lease. A good answer holds until the next listing of the leases: bd can be
+// replaced under a controller that runs on.
+func (s *BdStore) leaseUpdateIsAllItCommits() error {
+	if s.leaseUpdateJudged.Load() {
+		return nil
+	}
+	proxied, err := s.persistsProxiedServerMode()
+	if err != nil {
+		return err
+	}
+	// With a redirect bd goes by what stands in another folder, whatever stands here.
+	_, elsewhere := os.Stat(filepath.Join(s.dir, ".beads", "redirect"))
+	if !proxied && errors.Is(elsewhere, os.ErrNotExist) {
+		s.leaseUpdateJudged.Store(true)
+		return nil
+	}
+	version, err := s.BDVersion()
+	if err != nil {
+		return err
+	}
+	if semver.Compare("v"+strings.TrimPrefix(version, "v"), bdProxyLeavesVersionOut) < 0 {
+		return fmt.Errorf("%w: through a proxy, bd sql of bd %s also commits what others have left uncommitted; that of bd %s does not",
+			ErrClaimLeaseUnsupported, version, strings.TrimPrefix(bdProxyLeavesVersionOut, "v"))
+	}
+	s.leaseUpdateJudged.Store(true)
+	return nil
+}
+
 // updateClaimLease runs one update of the lease table and returns how many rows it
 // matched. bd sql refuses an embedded database, which dolt sql reaches in its folder.
 //
 // On a proxied ledger bd sql ends a write with a version commit of its own, which takes
 // in whatever anybody has left uncommitted there. With the auto-commit off it ends with
-// the plain SQL COMMIT that bd heartbeat ends with, and the lease table has no versions.
+// the plain SQL COMMIT that bd heartbeat ends with, and the lease table has no versions:
+// see leaseUpdateIsAllItCommits for the bd that does not.
 func (s *BdStore) updateClaimLease(update string) (int, error) {
 	out, err := s.runner(s.dir, "bd", "--dolt-auto-commit", "off", "sql", "--json", update)
 	if isBdSQLUnsupportedInEmbeddedMode(err) {

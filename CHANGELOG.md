@@ -41,7 +41,9 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   can have a session of that name. The hook writes that time only once, so neither
   is a ticket that was released and claimed again through the hook under a name,
   unless `gc sling --reassign` released it; such a worker still has to run
-  `gc bd heartbeat`. The log says so once.
+  `gc bd heartbeat`. The log says so once. Nothing is renewed through the proxy of a
+  bd older than 1.3.1, which would commit other people's uncommitted edits with it:
+  there every worker still has to run `gc bd heartbeat`.
 
 - Agents can set `mail_wake_from` to request reminders for local mail from
   selected senders. Set `mail_wake_start` to let those reminders start an

@@ -253,6 +253,7 @@ func (l *claimLeaseLane) renewStore(ctx context.Context, city claimLeaseCity, sc
 	holders := make(map[string]*leaseHolder)
 	// Finding a holder reads the store, so each lease is renewed before the next holder
 	// is looked for: a round that ends early has then renewed the most urgent ones.
+tickets:
 	for i, lease := range low {
 		if ctx.Err() != nil {
 			report("%s: %d of %d leases that run low were not looked at: %v", scope, len(low)-i, len(low), ctx.Err())
@@ -296,6 +297,7 @@ func (l *claimLeaseLane) renewStore(ctx context.Context, city claimLeaseCity, sc
 		case err == nil:
 			renewed++
 			delete(said, ticket)
+			delete(said, withheldStore)
 		case errors.Is(err, beads.ErrClaimLeaseNotHeld) && (proof == claimUnderItsID || said[ticket] == ""):
 			said[ticket] = claimSeemsOver
 		case errors.Is(err, beads.ErrClaimLeaseNotHeld):
@@ -303,6 +305,7 @@ func (l *claimLeaseLane) renewStore(ctx context.Context, city claimLeaseCity, sc
 				lease.BeadID, lease.Holder, lease.ClaimedAt.Format(time.RFC3339), session.ID)
 		case errors.Is(err, beads.ErrClaimLeaseUnsupported):
 			withhold(withheldStore, "unsupported", "%s: its leases cannot be renewed from here: %v", scope, err)
+			break tickets
 		default:
 			failed++
 			if firstErr == nil {

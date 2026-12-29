@@ -82,6 +82,12 @@ func SetForeignLedgerEnvForIntegration(t *testing.T) (used func() []string) {
 	}
 }
 
+// StartDoltServerForIntegration starts a Dolt server of the test's own and returns its port.
+func StartDoltServerForIntegration(t *testing.T) int {
+	t.Helper()
+	return startTestDoltServer(t)
+}
+
 // A focused run of these tests has the environment of the shell that it is typed in,
 // which can be set up for a ledger that matters.
 func TestClaimLeaseLedgerIsTheTestsOwn(t *testing.T) {

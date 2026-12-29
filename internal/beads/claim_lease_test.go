@@ -70,6 +70,101 @@ func TestBdStoreRenewClaimLeaseWritesTheLeaseAlone(t *testing.T) {
 	}
 }
 
+// Through a proxy, a bd before 1.3.1 ends every write with a version commit that takes in
+// what others have not committed yet, whatever the auto-commit is set to. No renewal is
+// worth that, not even one that would match no lease.
+func TestBdStoreRenewClaimLeaseIsWithheldFromABdThatCommitsMore(t *testing.T) {
+	const renewal = "--dolt-auto-commit"
+	for name, tc := range map[string]struct {
+		mode, version string
+		want          []string // what bd is asked for, by its first word
+		unsupported   bool
+		redirected    bool // the folder sends bd on to another
+	}{
+		"an old bd and a proxy":               {"proxied-server", "bd version 1.3.0 (185dc447a)", []string{"version"}, true, false},
+		"a candidate of the next":             {"Proxied-Server ", "bd version 1.3.1-rc.1 (abc)", []string{"version"}, true, false},
+		"an old bd and a ledger elsewhere":    {"server", "bd version 1.3.0 (185dc447a)", []string{"version"}, true, true},
+		"a later bd and a ledger elsewhere":   {"server", "bd version 1.4.0 (f6ea30e90)", []string{"version", renewal}, false, true},
+		"the first bd that leaves it out":     {"proxied-server", "bd version 1.3.1 (43ba1e2eb)", []string{"version", renewal}, false, false},
+		"a later bd":                          {"proxied-server", "bd version 1.4.0 (f6ea30e90)", []string{"version", renewal}, false, false},
+		"a bd that does not say which it is":  {"proxied-server", "bd", []string{"version"}, false, false},
+		"an old bd that reaches the server":   {"server", "bd version 1.3.0 (185dc447a)", []string{renewal}, false, false},
+		"an old bd and a ledger without mode": {"", "bd version 1.3.0 (185dc447a)", []string{renewal}, false, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.Mkdir(filepath.Join(dir, ".beads"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			metadata := fmt.Sprintf(`{"backend":"dolt","dolt_mode":%q,"dolt_database":"tst"}`, tc.mode)
+			if err := os.WriteFile(filepath.Join(dir, ".beads", "metadata.json"), []byte(metadata), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.redirected {
+				if err := os.WriteFile(filepath.Join(dir, ".beads", "redirect"), []byte("/elsewhere/.beads\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var asked []string
+			s := NewBdStore(dir, func(_, _ string, args ...string) ([]byte, error) {
+				asked = append(asked, args[0])
+				if args[0] == "version" {
+					return []byte(tc.version), nil
+				}
+				return []byte(`{"rows_affected":1}`), nil
+			})
+			err := s.RenewClaimLease(context.Background(), "bd-42", "worker-1", time.Time{})
+			if !slices.Equal(asked, tc.want) {
+				t.Errorf("bd was asked for %q, want %q", asked, tc.want)
+			}
+			if renewed := slices.Contains(tc.want, renewal); (err == nil) != renewed {
+				t.Errorf("RenewClaimLease: %v, want a renewal: %v", err, renewed)
+			}
+			if got := errors.Is(err, ErrClaimLeaseUnsupported); got != tc.unsupported {
+				t.Errorf("errors.Is(%v, ErrClaimLeaseUnsupported) = %v, want %v", err, got, tc.unsupported)
+			}
+		})
+	}
+}
+
+// A round renews many leases after one listing, and bd can be replaced between two rounds.
+func TestBdStoreRenewClaimLeaseAsksForTheVersionOnceAListing(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, ".beads"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".beads", "metadata.json"), []byte(`{"backend":"dolt","dolt_mode":"proxied-server"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	version, asked := "1.3.1", 0
+	s := NewBdStore(dir, func(_, _ string, args ...string) ([]byte, error) {
+		switch args[0] {
+		case "version":
+			asked++
+			return []byte("bd version " + version), nil
+		case "list":
+			return []byte(`[]`), nil
+		}
+		return []byte(`{"rows_affected":1}`), nil
+	})
+	renewTwice := func() (err error) {
+		if _, err := s.ClaimLeases(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			err = s.RenewClaimLease(context.Background(), "bd-42", "worker-1", time.Time{})
+		}
+		return err
+	}
+	if err := renewTwice(); err != nil || asked != 1 {
+		t.Fatalf("RenewClaimLease: %v, bd's version asked for %d times; want renewals after one", err, asked)
+	}
+	version = "1.3.0"
+	if err := renewTwice(); !errors.Is(err, ErrClaimLeaseUnsupported) {
+		t.Fatalf("RenewClaimLease with an older bd since the last listing: %v, want ErrClaimLeaseUnsupported", err)
+	}
+}
+
 // bd sql refuses an embedded database, and dolt sql on its folder is the way there.
 func TestBdStoreRenewClaimLeaseReachesAnEmbeddedDatabase(t *testing.T) {
 	refused := errors.New("exit status 1: Error: 'bd sql' is not yet supported in embedded mode")

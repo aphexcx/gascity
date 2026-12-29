@@ -34,6 +34,7 @@ type leasedStore struct {
 	granted map[string]time.Time // bead -> when it was granted, if a later claim did
 	ttl     time.Duration
 	renewed []string
+	tried   int // renewals asked for, those refused as well
 	refuse  map[string]error
 	onRenew func()
 	readErr error
@@ -94,6 +95,7 @@ func (s *leasedStore) List(q beads.ListQuery) ([]beads.Bead, error) {
 func (s *leasedStore) RenewClaimLease(_ context.Context, id, holder string, claimedAt time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.tried++
 	if !claimedAt.IsZero() && s.granted[id].After(claimedAt) {
 		return beads.ErrClaimLeaseNotHeld
 	}
@@ -507,6 +509,7 @@ func TestClaimLeaseRoundGoesOnPastARefusal(t *testing.T) {
 	}
 
 	f.log.Reset()
+	f.store.tried = 0
 	for _, id := range []string{lost, broken, broken2, good} {
 		f.store.refuse[id] = beads.ErrClaimLeaseUnsupported
 	}
@@ -514,6 +517,18 @@ func TestClaimLeaseRoundGoesOnPastARefusal(t *testing.T) {
 	f.wantRound("it still has none")
 	if got := f.log.String(); strings.Count(got, "\n") != 1 || !strings.Contains(got, "unsupported") {
 		t.Fatalf("log = %q, want one line for the store", got)
+	}
+	if f.store.tried != 2 {
+		t.Fatalf("%d renewals tried in two rounds, want one in each: the answer holds for the whole store", f.store.tried)
+	}
+
+	// The store's bd can be replaced, and replaced again.
+	clear(f.store.refuse)
+	f.wantRound("the store has a way", broken+" by "+f.name, broken2+" by "+f.name, good+" by "+f.name)
+	f.store.refuse[broken] = beads.ErrClaimLeaseUnsupported
+	f.wantRound("the store has none again")
+	if got := f.log.String(); strings.Count(got, "\n") != 2 {
+		t.Fatalf("log = %q, want one more line", got)
 	}
 }
 

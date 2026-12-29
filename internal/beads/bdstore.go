@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -468,6 +469,10 @@ type BdStore struct {
 	// fallback for the rest of the process (bdstore_conditional_release.go).
 	condReleaseMu                 sync.Mutex
 	condReleaseLatchedUnsupported bool
+
+	// leaseUpdateJudged records that an update of the lease table was found to commit
+	// nothing else since the leases were last listed (claim_lease.go).
+	leaseUpdateJudged atomic.Bool
 
 	// Conditional-write (ConditionalWriter) capability state, populated lazily on
 	// the first conditional write (bdstore_conditional.go). condWriteProbed/

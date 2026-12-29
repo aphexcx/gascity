@@ -24,6 +24,7 @@ go_library(
         "@com_github_steveyegge_beads//:beads",
         "@com_github_steveyegge_beads//issueops",
         "@com_github_steveyegge_beads//schema",
+        "@org_golang_x_mod//semver",
         "@org_modernc_sqlite//:sqlite",
     ] + select({
         "@rules_go//go/platform:android": [

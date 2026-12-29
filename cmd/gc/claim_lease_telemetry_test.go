@@ -72,8 +72,8 @@ func TestStandInBdAnswersInAShellWithABdOfItsOwn(t *testing.T) {
 }
 
 // What bd prints can leave this machine by the telemetry log, and its configuration can
-// hold keys. So a round asks bd for the leases, moves the lease that runs low, and asks
-// for nothing else.
+// hold keys. So a round asks bd for the leases and, before it moves the lease that runs
+// low, for its version, and asks for nothing else.
 func TestClaimLeaseRoundAsksBdForLeasesAlone(t *testing.T) {
 	const secret = "a-marker-and-no-key"
 	standInBd(t, `#!/bin/sh
@@ -81,6 +81,7 @@ case " $* " in
 *" config "*) echo '[{"key":"ado.pat","value":"`+secret+`"},{"key":"node_id","value":"mini"}]' ;;
 *" list "*) echo '[{"id":"gc-1","status":"in_progress","assignee":"overseer","lease_expires_at":"2026-01-02T03:04:05Z","lease_granted_node":"mini",`+
 		`"metadata":{"gc.session_id":"gc-s1","gc.claimed_at":"2026-01-02T03:00:00Z"}}]' ;;
+*" version "*) echo 'bd version 1.3.1 (a stand-in)' ;;
 *" sql "*) echo '{"rows_affected":1}' ;;
 *) exit 1 ;;
 esac
@@ -104,7 +105,7 @@ esac
 	if strings.Contains(calls.text.String(), secret) {
 		t.Errorf("the telemetry log was given bd's configuration:\n%s", calls.text.String())
 	}
-	if want := []string{"list", "sql"}; !slices.Equal(calls.verbs, want) {
+	if want := []string{"list", "version", "sql"}; !slices.Equal(calls.verbs, want) {
 		t.Errorf("bd was asked for %q, want %q; log:\n%s", calls.verbs, want, w.log.String())
 	}
 }
