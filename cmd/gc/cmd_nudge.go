@@ -604,8 +604,8 @@ func cmdNudgeStatus(args []string, jsonOutput bool, stdout, stderr io.Writer) in
 }
 
 // draftHoldReason is what the last refused delivery of the held nudges said: what
-// the hold waits for, and until when if it ends by itself. While a delivery of
-// all of them is on its way there is none to show.
+// the hold waits for, and until when if it ends by itself. There is none to show
+// while a delivery of all of them runs, or once they have left the queue.
 func draftHoldReason(hold nudgequeue.DraftHold, pending []queuedNudge) string {
 	var last queuedNudge
 	for _, item := range pending {
@@ -614,7 +614,7 @@ func draftHoldReason(hold nudgequeue.DraftHold, pending []queuedNudge) string {
 		}
 	}
 	if last.LastError == "" {
-		return "a delivery is on its way"
+		return "the next delivery will say what it waits for"
 	}
 	return strings.Join(strings.Fields(last.LastError), " ")
 }

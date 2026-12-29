@@ -138,6 +138,8 @@ func nudgeRefusalOf(cause error) nudgequeue.Refusal {
 		return nudgequeue.RefusedSessionGone
 	case errors.Is(cause, tmux.ErrNudgePromptHookPhase):
 		return nudgequeue.RefusedPromptHooks
+	case errors.Is(cause, runtime.ErrNudgePasteUnseen):
+		return nudgequeue.RefusedUnseenPaste
 	case errors.Is(cause, tmux.ErrNudgeDraftDeferred):
 		return nudgequeue.RefusedInput
 	default:

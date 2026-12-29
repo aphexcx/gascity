@@ -2758,6 +2758,14 @@ func TestCmdNudgeStatusSurfacesDispatchSkips(t *testing.T) {
 	if !strings.HasSuffix(held, "the client draws nothing; the hold ends at 2026-12-28T12:00:00Z") {
 		t.Fatalf("text status does not say why the session's queue is held, and until when: %s", textOut.String())
 	}
+	if !strings.Contains(textOut.String(), `reason="an earlier paste is not on the screen"`) || strings.Contains(textOut.String(), "the input line is not free") {
+		t.Fatalf("text status takes the empty input line for one that is not free: %s", textOut.String())
+	}
+
+	// The nudge that met the hold can leave the queue while others wait behind it.
+	if got := draftHoldReason(nudgequeue.DraftHold{Items: []string{item.ID}}, []queuedNudge{{ID: "behind it"}}); got != "the next delivery will say what it waits for" {
+		t.Fatalf("a hold without a reason on record says %q", got)
+	}
 }
 
 func TestTryDeliverQueuedNudgesByPollerDeliversAndAcks(t *testing.T) {

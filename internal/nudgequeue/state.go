@@ -45,6 +45,7 @@ const (
 	RefusedTurn             Refusal = "a turn runs"
 	RefusedStopHooks        Refusal = "a turn's stop hooks run"
 	RefusedInput            Refusal = "the input line is not free"
+	RefusedUnseenPaste      Refusal = "an earlier paste is not on the screen"
 	RefusedNoInput          Refusal = "no input line is on the screen"
 	RefusedRestTooShort     Refusal = "the input line has only just come to rest"
 	RefusedActive           Refusal = "the session is active"

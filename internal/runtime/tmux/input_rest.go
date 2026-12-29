@@ -37,11 +37,10 @@ func (t *Tmux) InputState(session string) (runtime.InputState, error) {
 		return runtime.InputNotShown, nil
 	}
 	input := readComposerLines(lines[top:bottom+1], DefaultReadyPromptPrefix, true, -1)
-	above, _ := claudeFrameRows(lines)
 	switch {
 	case !input.observed:
 		return runtime.InputNotShown, nil
-	case paneShowsRunningTurn(lines) && strings.Contains(claudeStatusRow(above), claudeStopHookPhase):
+	case paneShowsRunningTurn(lines) && strings.Contains(claudeStatusRow(lines[:top]), claudeStopHookPhase):
 		return runtime.InputStopHooksRun, nil
 	case paneShowsRunningTurn(lines):
 		return runtime.InputTurnRuns, nil
