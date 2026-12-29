@@ -197,19 +197,28 @@ func TestUndeclaredCapabilitiesSkip(t *testing.T) {
 	}
 }
 
+// The city is the one the caller names: neither the environment nor the current
+// folder leads to it. The refusal comes before the runtime is started once.
 func TestDirtyConfigurationCannotBecomeSkippedCapabilities(t *testing.T) {
 	cacheexec.Reset()
 	t.Cleanup(cacheexec.Reset)
 	city, cached := t.TempDir(), t.TempDir()
-	t.Setenv("GC_CITY_PATH", city)
+	t.Setenv("GC_CITY", "")
+	t.Setenv("GC_CITY_PATH", "")
 	dirty := errors.New("dirty configured provider")
 	cacheexec.Register(cached, func(context.Context) error { return dirty })
 	cacheexec.PublishScope(city, []string{cached})
-	cfg := goldenConfig()
-	cfg.caps = nil
-	report := runForCity(t, writeRef(t, cfg), city, dirty)
+	started := filepath.Join(t.TempDir(), "started")
+	runtime := filepath.Join(t.TempDir(), "gc-runtime")
+	if err := os.WriteFile(runtime, []byte(fmt.Sprintf("#!/bin/sh\nprintf started > %q\nexit 2\n", started)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	report := runForCity(t, runtime, city, dirty)
 	if len(report.Results) != 0 {
 		t.Fatalf("integrity refusal produced a capability report: %+v", report.Summary)
+	}
+	if _, err := os.Stat(started); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the runtime of a refused city was started: %v", err)
 	}
 }
 

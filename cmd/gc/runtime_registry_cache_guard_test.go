@@ -4,12 +4,9 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/config"
@@ -18,6 +15,9 @@ import (
 
 // Walk the registrations, so a new provider needs an explicit construction
 // fixture or an explained exemption before it can enter the runtime catalog.
+// Every backend is a program that leaves a mark when it is started. For
+// Kubernetes that is the kubeconfig's credential plugin, which the client runs
+// before it sends a request to an https server, so no server has to listen.
 func TestRuntimeRegistryLaunchGuard(t *testing.T) {
 	r, err := runtimeRegistryForCity(&config.City{Runtimes: map[string]config.DiscoveredRuntime{
 		"pack-runtime": {Name: "pack-runtime", Command: "provider-fixture", PackName: "guard-fixture"},
@@ -56,19 +56,32 @@ func TestRuntimeRegistryLaunchGuard(t *testing.T) {
 				t.Setenv("GC_CITY_PATH", "")
 				backendMarker := filepath.Join(t.TempDir(), "backend-called")
 				bin := filepath.Join(filepath.Dir(f.gitLog), "bin")
-				for _, executable := range []string{"ssh", "tmux", "herdr", "provider-fixture"} {
+				for _, executable := range []string{"ssh", "tmux", "herdr", "provider-fixture", "kube-credential"} {
 					if err := os.WriteFile(filepath.Join(bin, executable), []byte(fmt.Sprintf("#!/bin/sh\nprintf called > %q\nexit 1\n", backendMarker)), 0o755); err != nil {
 						t.Fatal(err)
 					}
 				}
-				var backendRequests atomic.Int32
-				backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-					backendRequests.Add(1)
-					http.Error(w, "unexpected backend access", http.StatusForbidden)
-				}))
-				t.Cleanup(backend.Close)
 				kubeconfig := filepath.Join(t.TempDir(), "config")
-				if err := os.WriteFile(kubeconfig, []byte("apiVersion: v1\nkind: Config\nclusters:\n- name: guard\n  cluster:\n    server: "+backend.URL+"\ncontexts:\n- name: guard\n  context:\n    cluster: guard\n    user: guard\ncurrent-context: guard\nusers:\n- name: guard\n  user: {}\n"), 0o600); err != nil {
+				if err := os.WriteFile(kubeconfig, []byte(fmt.Sprintf(`apiVersion: v1
+kind: Config
+clusters:
+- name: guard
+  cluster:
+    server: https://guard.invalid
+contexts:
+- name: guard
+  context:
+    cluster: guard
+    user: guard
+current-context: guard
+users:
+- name: guard
+  user:
+    exec:
+      apiVersion: client.authentication.k8s.io/v1
+      command: %q
+      interactiveMode: Never
+`, filepath.Join(bin, "kube-credential"))), 0o600); err != nil {
 					t.Fatal(err)
 				}
 				t.Setenv("KUBECONFIG", kubeconfig)
@@ -87,9 +100,6 @@ func TestRuntimeRegistryLaunchGuard(t *testing.T) {
 					}
 					if _, err := os.Stat(backendMarker); !os.IsNotExist(err) {
 						t.Errorf("%s touched backend before validation: %v", operation, err)
-					}
-					if calls := backendRequests.Load(); calls != 0 {
-						t.Errorf("%s touched HTTP backend before validation: %d requests", operation, calls)
 					}
 				}
 				for _, sessionName := range []string{"guard-local", "guard-remote"} {
