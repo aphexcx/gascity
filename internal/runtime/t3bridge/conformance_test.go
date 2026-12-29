@@ -1,8 +1,12 @@
 package t3bridge
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -55,7 +59,7 @@ func t3BridgeConformanceSessionNameForSeq(t *testing.T, seq int64) string {
 
 // t3BridgeConformanceConfig points t3bridge.NewSeamBackedForCity at the stateful
 // t3BridgeTestServer shared by every factory call of t (see
-// t3BridgeConformanceServerFor) via a hand-built StartupEnvelope
+// t3BridgeConformanceUseServer) via a hand-built StartupEnvelope
 // supplied through GC_STARTUP_ENVELOPE.
 //
 // Assignment.BeadID is populated (so gc.bead metadata is non-empty and
@@ -67,7 +71,7 @@ func t3BridgeConformanceSessionNameForSeq(t *testing.T, seq int64) string {
 // intentional durable-reconnect design.
 func t3BridgeConformanceConfig(t *testing.T, name string) runtime.Config {
 	t.Helper()
-	t3BridgeConformanceServerFor(t)
+	t3BridgeConformanceUseServer(t)
 
 	workDir := t.TempDir()
 	envelope := StartupEnvelope{
@@ -96,19 +100,20 @@ func t3BridgeConformanceConfig(t *testing.T, name string) runtime.Config {
 	}
 }
 
-// t3BridgeConformanceServers holds the stateful fake server of each
-// *testing.T that has called t3BridgeConformanceConfig, so every session a
-// single conformance subtest creates lives on the same server and discovery
-// subtests observe all of them through the server snapshot.
-var t3BridgeConformanceServers sync.Map // *testing.T -> *t3BridgeTestServer
+// t3BridgeConformanceServed names each *testing.T whose stateful fake server
+// is up, so every session a single conformance subtest creates lives on the
+// same server and discovery subtests observe all of them through the server
+// snapshot.
+var t3BridgeConformanceServed sync.Map // *testing.T -> struct{}
 
-// t3BridgeConformanceServerFor returns t's stateful fake server, starting it
-// and pointing the T3 bridge environment at it on t's first call.
-func t3BridgeConformanceServerFor(t *testing.T) *t3BridgeTestServer {
+// t3BridgeConformanceUseServer starts t's stateful fake server and points the
+// T3 bridge environment at it. Every call after t's first does nothing.
+func t3BridgeConformanceUseServer(t *testing.T) {
 	t.Helper()
-	if existing, ok := t3BridgeConformanceServers.Load(t); ok {
-		return existing.(*t3BridgeTestServer)
+	if _, served := t3BridgeConformanceServed.LoadOrStore(t, struct{}{}); served {
+		return
 	}
+	t.Cleanup(func() { t3BridgeConformanceServed.Delete(t) })
 	resetBridgeAuthCacheForTest(t)
 	oldDefaults := defaultWSURLCandidates
 	defaultWSURLCandidates = nil
@@ -122,18 +127,74 @@ func t3BridgeConformanceServerFor(t *testing.T) *t3BridgeTestServer {
 	t.Setenv("T3_HOME", t.TempDir())
 	t.Setenv("T3_WS_URL", server.wsURL())
 	t.Setenv("GC_T3BRIDGE_STATE_DIR", t.TempDir())
+}
 
-	t3BridgeConformanceServers.Store(t, server)
-	t.Cleanup(func() { t3BridgeConformanceServers.Delete(t) })
-	return server
+// t3BridgeConformanceCity returns the city directory for the constructor call,
+// after t's fake server and environment are in place. Go evaluates the
+// constructor before the config beside it in the factory's return statement,
+// and the constructor clears HOME/.t3/gc-bridge unless GC_EXEC_STATE_DIR is
+// set, so its own argument has to bring the isolation.
+func t3BridgeConformanceCity(t *testing.T) string {
+	t.Helper()
+	t3BridgeConformanceUseServer(t)
+	return t.TempDir()
 }
 
 func TestT3Bridge_RunProviderConformance(t *testing.T) {
 	runtimetest.RunProviderTestsWithOptions(t, func(caseT *testing.T) (runtime.Provider, runtime.Config, string) {
-		return NewSeamBackedForCity(caseT.TempDir()),
+		return NewSeamBackedForCity(t3BridgeConformanceCity(caseT)),
 			t3BridgeConformanceConfig(caseT, t3BridgeConformanceNextSessionName(caseT)),
 			t3BridgeConformanceCurrentSessionName(caseT)
 	}, runtimetest.Options{
 		DuplicateStartReconnects: true,
 	})
+}
+
+// TestT3BridgeConformanceKeepsLegacyStateDir pins that the proof leaves the
+// user's home alone. NewSeamBackedForCity clears HOME/.t3/gc-bridge unless
+// GC_EXEC_STATE_DIR is set, so the proof has to set it before the constructor
+// runs.
+func TestT3BridgeConformanceKeepsLegacyStateDir(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("GC_EXEC_STATE_DIR", "")
+	planted := filepath.Join(home, ".t3", "gc-bridge", "planted")
+	if err := os.MkdirAll(filepath.Dir(planted), 0o700); err != nil {
+		t.Fatalf("create legacy state dir: %v", err)
+	}
+	if err := os.WriteFile(planted, []byte("keep"), 0o600); err != nil {
+		t.Fatalf("plant legacy state file: %v", err)
+	}
+
+	t.Run("proof", TestT3Bridge_RunProviderConformance)
+
+	if _, err := os.Stat(planted); err != nil {
+		t.Errorf("legacy state file after the proof: %v, want it kept", err)
+	}
+	entries, err := os.ReadDir(filepath.Join(home, ".t3"))
+	if err != nil {
+		t.Fatalf("read the T3 folder after the proof: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Errorf("T3 folder after the proof = %v, want gc-bridge alone", entries)
+	}
+}
+
+// TestStart_LeavesCallerEnvAlone pins that Start works on its own copy of the
+// environment map. A caller may start a session twice with one configuration
+// while the event watcher of the first start still reads that map.
+func TestStart_LeavesCallerEnvAlone(t *testing.T) {
+	provider := NewSeamBackedForCity(t3BridgeConformanceCity(t))
+	name := t3BridgeConformanceNextSessionName(t)
+	cfg := t3BridgeConformanceConfig(t, name)
+	before := maps.Clone(cfg.Env)
+
+	if err := provider.Start(context.Background(), name, cfg); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = provider.Stop(name) })
+
+	if !maps.Equal(cfg.Env, before) {
+		t.Errorf("caller's environment after Start = %v, want it unchanged: %v", cfg.Env, before)
+	}
 }

@@ -683,7 +683,7 @@ func TestCatalogBindsExecCompositionToSeamBackedContract(t *testing.T) {
 	if t3Proof.File != "internal/runtime/t3bridge/conformance_test.go" || t3Proof.Test != "TestT3Bridge_RunProviderConformance" {
 		t.Errorf("legacy T3 exec-prefix proof = %s#%s, want T3 bridge conformance entrypoint", t3Proof.File, t3Proof.Test)
 	}
-	if got, want := renderSymbolRefs(t3Proof.AllowedCalls), "internal/runtime/t3bridge.t3BridgeConformanceConfig, internal/runtime/t3bridge.t3BridgeConformanceCurrentSessionName, internal/runtime/t3bridge.t3BridgeConformanceNextSessionName"; got != want {
+	if got, want := renderSymbolRefs(t3Proof.AllowedCalls), "internal/runtime/t3bridge.t3BridgeConformanceCity, internal/runtime/t3bridge.t3BridgeConformanceConfig, internal/runtime/t3bridge.t3BridgeConformanceCurrentSessionName, internal/runtime/t3bridge.t3BridgeConformanceNextSessionName"; got != want {
 		t.Errorf("legacy T3 exec-prefix allowed calls = %q, want %q", got, want)
 	}
 	if t3Proof.Options == nil || !t3Proof.Options.DuplicateStartReconnects {
