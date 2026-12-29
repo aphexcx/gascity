@@ -364,6 +364,14 @@ type Info struct {
 	// reads it BOTH via strconv.Atoi (numeric threshold) AND as == "" / == "0"
 	// (clear/first-increment gates), so the mirror keeps the raw string.
 	ChurnCount string // churn_count (raw)
+	// FailedResumes is the RAW failed_resumes metadata: a session_key, a colon and
+	// how many starts in a row brought the provider up on that conversation and saw
+	// it end at once. The key makes the count void with the conversation.
+	FailedResumes string // failed_resumes (raw)
+	// GivenUpConversations is the RAW given_up_conversations metadata: one line for
+	// each conversation gc gave up after failed starts, with the time, the
+	// session_key and the started_config_hash that were cleared.
+	GivenUpConversations string // given_up_conversations (raw)
 	// WakeMode is the RAW wake_mode metadata. The wake and drain-finalize paths
 	// branch on an exact == "fresh" compare.
 	WakeMode string // wake_mode (raw)

@@ -75,7 +75,8 @@ func newMailSentCmd(stdout, stderr io.Writer) *cobra.Command {
 		Short: "List messages sent by the current identity and their delivery states",
 		Long: `List messages sent by the current identity (or --from) with their
 delivery and acknowledgement state. Use --unacked to show only messages still
-waiting for acknowledgement.
+waiting for acknowledgement. In an order's script the current identity is the
+order, "order:<name>".
 
 Read-only. Changes no store state.`,
 		Example: `  gc mail sent --unacked
@@ -114,9 +115,14 @@ func runMailStatus(opts dispatchScanOptions, msgID string, jsonOut bool, stdout,
 		fmt.Fprintf(stderr, "gc mail status: %v\n", err) //nolint:errcheck
 		return 1
 	}
-	var sessions []sessionpkg.Info
-	if opts.SessionStore != nil {
-		sessions, _ = sessionFrontDoor(opts.SessionStore).List("all", "")
+	if b.Type != "message" {
+		fmt.Fprintf(stderr, "gc mail status: %s is no mail (its type is %s)\n", b.ID, b.Type) //nolint:errcheck
+		return 1
+	}
+	sessions, err := listMailStatusSessions(opts)
+	if err != nil {
+		fmt.Fprintf(stderr, "gc mail status: %v\n", err) //nolint:errcheck
+		return 1
 	}
 	now := opts.Now.UTC()
 	if now.IsZero() {
@@ -134,6 +140,20 @@ func runMailStatus(opts dispatchScanOptions, msgID string, jsonOut bool, stdout,
 	return 0
 }
 
+// listMailStatusSessions reads the sessions a mail's delivery state is judged by.
+// Without them an acknowledged mail would read as overdue, so a failure ends the
+// command.
+func listMailStatusSessions(opts dispatchScanOptions) ([]sessionpkg.Info, error) {
+	if opts.SessionStore == nil {
+		return nil, nil
+	}
+	sessions, err := sessionFrontDoor(opts.SessionStore).List("all", "")
+	if err != nil {
+		return nil, fmt.Errorf("listing sessions: %w", err)
+	}
+	return sessions, nil
+}
+
 func cmdMailSentWithJSON(unacked bool, from string, jsonOut bool, stdout, stderr io.Writer) int {
 	opts, cleanup, code := loadDispatchCLIOptions("gc mail sent", false, stderr)
 	if code != 0 {
@@ -148,11 +168,12 @@ func runMailSent(opts dispatchScanOptions, unacked bool, from string, jsonOut bo
 		fmt.Fprintln(stderr, "gc mail sent: mail store unavailable") //nolint:errcheck
 		return 1
 	}
-	var sessions []sessionpkg.Info
-	if opts.SessionStore != nil {
-		sessions, _ = sessionFrontDoor(opts.SessionStore).List("all", "")
+	sessions, err := listMailStatusSessions(opts)
+	if err != nil {
+		fmt.Fprintf(stderr, "gc mail sent: %v\n", err) //nolint:errcheck
+		return 1
 	}
-	senderAddrs := resolveSentSenderFilter(opts, from)
+	senderAddrs := resolveSentSenderFilter(opts, from, stderr)
 
 	// Mail is stored in the ephemeral tier, which a query has to name: only the
 	// city's own store widens one that does not.
@@ -221,7 +242,10 @@ func runMailSent(opts dispatchScanOptions, unacked bool, from string, jsonOut bo
 	return 0
 }
 
-func resolveSentSenderFilter(opts dispatchScanOptions, explicitFrom string) map[string]bool {
+// resolveSentSenderFilter returns the addresses whose mail `gc mail sent` lists:
+// those of explicitFrom, else the name an unaddressed `gc mail send` would send
+// as here, which inside an exec order is the order's.
+func resolveSentSenderFilter(opts dispatchScanOptions, explicitFrom string, stderr io.Writer) map[string]bool {
 	filter := make(map[string]bool)
 	add := func(s string) {
 		s = normalizeNamedSessionTarget(s)
@@ -239,6 +263,10 @@ func resolveSentSenderFilter(opts dispatchScanOptions, explicitFrom string) map[
 				}
 			}
 		}
+		return filter
+	}
+	if order := orderMailSender(opts.CityPath, opts.Cfg, stderr); order != "" {
+		add(order)
 		return filter
 	}
 	if opts.SessionStore != nil {

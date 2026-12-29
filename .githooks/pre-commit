@@ -10,6 +10,20 @@ set -euo pipefail
 
 repo_root="$(git rev-parse --show-toplevel)"
 
+# A run that waits for its heavy slot starts a second time inside it, with the
+# text that it has now and not with the hook that the checkout has by then. The
+# second start knows what stood when the first one asked: take_heavy_slot.
+asked_on=
+tell_result=
+if [ "${1-}" = --in-slot ]; then
+  shift
+  asked_on=${GC_PRECOMMIT_ASKED_ON:?only the hook itself starts it with --in-slot}
+  tell_result=${GC_PRECOMMIT_TELL_RESULT-}
+  unset GC_PRECOMMIT_ASKED_ON GC_PRECOMMIT_TELL_RESULT GC_PRECOMMIT_TEXT
+else
+  hook_text=$(<"$0")
+fi
+
 mode=full
 base=
 if [ "${1-}" = --range ]; then
@@ -39,10 +53,307 @@ elif [ "$mode" = range ]; then
   present=(--no-renames)
 fi
 
+# Which generators this commit runs, whose output is staged: no, schema (the
+# schema docs alone) or all.
+generates=no
+
+# Set once a light commit has formatted its Go files and staged them. That can
+# bring it to its first check that needs a slot.
+formatted=
+did_format="the hook formatted this commit's Go files and staged them"
+
+# The files that give the dashboard's build its settings, and which of them
+# changed while this commit waited. They count only when it builds the dashboard.
+dashboard_settings=(internal/api/dashboardspa/web/frontend/.env{,.local,.production,.production.local})
+changed_settings=
+
+# What the generators and the dashboard's build write, a tree of it as the folder
+# had it before those that run now, and the names of what they wrote over.
+generated=(
+  'docs/reference/schema/*.json' 'docs/reference/schema/*.txt' docs/reference/cli.md docs/reference/config.md
+  internal/api/openapi.json internal/api/genclient/client_gen.go
+  internal/api/dashboardspa/web/shared/src/generated internal/api/dashboardspa/dist
+)
+generated_before=
+written_over=
+
+# A light commit's list of packages to lint: a temporary file.
+package_dirs=
+
 run_beads_chain() {
   # .githooks owns core.hooksPath, so this call is the only thing keeping
   # beads' own pre-commit alive.
   "$repo_root/.githooks/lib/beads-chain.sh" pre-commit ${1+"$@"}
+}
+
+# The Go part of a run takes one of this Mac's heavy slots, once, and keeps it
+# to the end. Where a slot is needed this starts the hook again inside it, and
+# does not return. Call it before the first step that is slow or changes a file.
+# What the run saw until then goes with it, so that the second start can tell
+# what changed during the wait.
+take_heavy_slot() {
+  local again
+  if [ -n "$asked_on" ]; then
+    return
+  fi
+  # shellcheck source=../scripts/lib/heavy-slot.sh disable=SC1091
+  source "$repo_root/scripts/lib/heavy-slot.sh"
+  # Where this Mac has no setting, or this run no ticket, that ends the script with
+  # "nothing ran". (A whole run has a trap of its own, and nothing formatted here.)
+  if [ -n "$formatted" ]; then
+    trap 'echo "pre-commit: before that $did_format" >&2' EXIT
+  fi
+  gc_heavy_slot_find 60
+  if [ -n "$formatted" ]; then trap - EXIT; fi
+  # shellcheck disable=SC2154 # gc_heavy_slot_find sets it.
+  if [ "${#gc_heavy_slot_ask[@]}" -eq 0 ]; then
+    return
+  fi
+  # The tool knows a run by its command and keeps the place for the same one. So
+  # what is of this run alone goes by the environment.
+  # shellcheck disable=SC2016 # The second start expands it.
+  again=("${gc_heavy_slot_ask[@]}" bash -c 'eval "$GC_PRECOMMIT_TEXT"' "$repo_root/.githooks/pre-commit" --in-slot)
+  export GC_PRECOMMIT_TEXT=$hook_text
+  if [ "$mode" = range ]; then
+    export GC_PRECOMMIT_ASKED_ON="$head $tree"
+    follow_range "${again[@]}" --range "$base"
+  fi
+  # Both looks and the generators ask one Go, also where the caller's GOROOT is gone.
+  if [ "$generates" != no ]; then
+    use_go_toolchain
+  fi
+  GC_PRECOMMIT_ASKED_ON=$(commit_state)
+  export GC_PRECOMMIT_ASKED_ON="$GC_PRECOMMIT_ASKED_ON $generates $formatted"
+  # The hook becomes the tool, whose parent then is Git: with Git gone it ends the
+  # wait, and nothing is staged for a commit that nobody makes. Only the tool's
+  # own words go through say_wait. The second start takes the lane's stderr back
+  # from 9.
+  exec "${again[@]}" 9>&2 2> >(say_wait)
+}
+
+# Pass on what the tool says. When it says that the run has to wait, say first
+# what that means for the lane whose command this is, ahead of all that the tool
+# said before. So its first lines are held until one says whether there is a wait.
+# The tool has more to say after a signal, so this lives until it ends.
+say_wait() {
+  local line place held='' decided='' so_far='Nothing is formatted or staged yet'
+  if [ -n "$formatted" ]; then
+    so_far="Before this wait $did_format"
+  fi
+  trap '' HUP INT TERM
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [ -z "$decided" ]; then
+      place=$(gc_heavy_slot_place "$line")
+      if [ -z "$place" ]; then
+        held=$held$line$'\n'
+        continue
+      fi
+      decided=1
+      if [ "$place" -gt 0 ]; then
+        echo "pre-commit: this commit has to wait for a heavy slot: it is number $place in the queue, and its place is kept for an hour. A command run in the foreground is cut at its limit, so run this commit again in the background and it will finish by itself. $so_far. Leave its files and all code as they are until the commit is made: a change during the wait to anything that it takes in refuses it (TESTING.md, Heavy slots)"
+      fi
+      printf '%s' "$held"
+    fi
+    printf '%s\n' "$line"
+  done >&2
+  if [ -z "$decided" ]; then
+    printf '%s' "$held" >&2
+  fi
+}
+
+# Run the rest of a whole run in its slot, and stay to say how it ended. The tool
+# speaks after the checks too, and the result comes after all of that. The tool
+# ends when its parent is gone, and that is this shell now, so this one looks for
+# its own. (Not when it was started to outlive it, by nohup.) A number alone does
+# not name a process: one that has ended keeps it until somebody asks for its
+# result, and then another process can have it. So this looks who its parent is
+# now, and asks Bash whether the tool still runs. Ends the script, with the run's
+# own exit code.
+follow_range() {
+  local tool signal parent code=0 ended='' at='' caller=''
+  GC_PRECOMMIT_TELL_RESULT=$(mktemp "${TMPDIR:-/var/tmp}/gc-check-range.XXXXXX")
+  export GC_PRECOMMIT_TELL_RESULT
+  # A process below nohup survives a hangup. (Bash 3.2 does not tell that a signal
+  # was ignored from the start.)
+  # shellcheck disable=SC2016 # Its own number, not this shell's.
+  if [ -z "$(exec 2>/dev/null; sh -c 'kill -HUP $$; echo survived')" ]; then
+    caller=$(parent_now) || caller=
+    # 1 is the parent of a run that was started to go on alone.
+    if [ "$caller" = 1 ]; then caller=; fi
+  fi
+  # In a group of its own the tool outlives a kill of this one's, and then ends
+  # the checks and gives the slot back.
+  set -m
+  "$@" </dev/null &
+  tool=$!
+  set +m
+  for signal in HUP INT TERM; do
+    # shellcheck disable=SC2064 # The signal of now.
+    trap "tell_tool $signal" "$signal"
+  done
+  while tool_runs; do
+    if [ -n "$caller" ] && parent=$(parent_now) && [ "$parent" != "$caller" ]; then
+      tell_tool TERM
+      caller=
+    fi
+    # Ctrl-C reaches this sleep too. The run is over when the tool has ended.
+    sleep 1 || true
+  done
+  wait "$tool" || code=$?
+
+  read -r ended at <"$GC_PRECOMMIT_TELL_RESULT" || true
+  rm -f "$GC_PRECOMMIT_TELL_RESULT"
+  case "$code:$ended" in
+    0:passed) result=passed ;;
+    0:*) code=1 ;; # The tool is content, and no check has said that it passed.
+    *:failed) current_step=$at ;;
+  esac
+  exit "$code"
+}
+
+# PPID says who started this shell. When that one ends, the shell has another.
+parent_now() {
+  ps -o ppid= -p "$$" | tr -d ' '
+}
+
+# The tool is the only job that follow_range starts.
+tool_runs() {
+  [ -n "$(jobs -r)" ]
+}
+
+tell_tool() {
+  if tool_runs; then
+    kill "-$1" "$tool" 2>/dev/null || true
+  fi
+}
+
+# What this commit is made of: HEAD, the tree of the index, the tree that the
+# index would have with every file that the commit can still take in as the folder
+# has it now, a tree of what the generators' programs are built from, and one of
+# the dashboard's settings alone. Trees, because two of them name the files that
+# differ. Git writes them from a copy, and the index stays as it is. No content is
+# stored: a file that Git ignores can hold a password. The second look gives the
+# first one's trees of the folder and of the programs. The files of the programs
+# count whether Go still names them or not: it is silent about one that is gone.
+commit_state() (
+  set -e
+  scratch=$(mktemp -d "${TMPDIR:-/var/tmp}/gc-precommit-state.XXXXXX")
+  trap 'rm -f "$scratch/index" "$scratch/index.lock"; rmdir "$scratch"' EXIT
+  # -p: by the time of the index Git knows a file that was saved right after it.
+  cp -p "$(git rev-parse --git-path index)" "$scratch/index"
+  export GIT_INDEX_FILE="$scratch/index"
+  # The commit goes to the branch that HEAD names, if it names one.
+  head=$(git rev-parse --quiet --verify HEAD || echo none):$(git symbolic-ref --quiet HEAD || true)
+  index=$(git write-tree)
+  folder_files | git update-index -z --info-only --replace --add --remove --stdin
+  folder=$(git write-tree --missing-ok)
+  git read-tree --empty
+  if [ "$generates" != no ]; then
+    {
+      # Another go.mod refuses the commit by itself, and Go may not answer by it.
+      if [ -z "$(git diff-tree -r --name-only "${1:-$folder}" "$folder" -- go.mod)" ]; then
+        program_files ${1:+-e}
+      fi
+      if [ -n "${2-}" ]; then git ls-tree -r -z --name-only --full-tree "$2"; fi
+    } | git update-index -z --info-only --add --remove --stdin
+  fi
+  programs=$(git write-tree --missing-ok)
+  git read-tree --empty
+  if [ "$generates" = all ]; then
+    printf '%s\0' "${dashboard_settings[@]}" | git update-index -z --info-only --add --remove --stdin
+  fi
+  settings=$(git write-tree --missing-ok)
+  echo "$head $index $folder $programs $settings"
+)
+
+# The files that this commit can still take in from the folder: what a step reads
+# to write something that is staged, and what it writes. Git's ignore rules do not
+# count for these steps, so the names that Git hides are given here. A step that
+# only checks takes nothing in, and no step reads a document that is not embedded.
+folder_files() {
+  local kind web=internal/api/dashboardspa/web
+  # The formatter stages each changed Go file whole.
+  git diff "${against[@]}" -z --name-only "${present[@]}" -- '*.go'
+  printf '%s\0' go.mod go.sum Makefile GNUmakefile .golangci.yml .gitattributes \
+    scripts/precommit-format-staged-go scripts/lib/go-toolchain.sh
+  if [ "$generates" = no ]; then
+    return
+  fi
+
+  # The schema docs take their words from the comments of every Go file.
+  local paths=('*.go' 'docs/reference/schema/*.json' 'docs/reference/schema/*.txt' docs/reference/cli.md docs/reference/config.md)
+  if [ "$generates" = all ]; then
+    # The dashboard's build reads all of its sources, with the names of the
+    # styles in its tests, and replaces what is in dist. Its settings are not
+    # here: commit_state looks at them by themselves.
+    paths+=(
+      internal/api/openapi.json internal/api/dashboardspa/dist "$web"
+      ":(exclude)$web/*.md" ":(exclude)$web/frontend/e2e" ":(exclude)$web/eslint.config.mjs"
+      ":(exclude)$web/frontend/playwright.config.ts" ":(exclude)$web/frontend/vitest.config.ts"
+      "${dashboard_settings[@]/#/:(exclude)}"
+    )
+    printf '%s\0' scripts/gen-client.sh
+  fi
+  for kind in --modified --others; do
+    git ls-files -z "$kind" --exclude-standard -- "${paths[@]}"
+  done
+}
+
+# What the generators' programs are built from. Go says which files they embed. It
+# finds its root from the version that use_go_toolchain has set: the folder that
+# the first look found can be gone after the wait. (-buildvcs: Go would start `git
+# status`, which takes the lock of the index that the names go into.) The first
+# look needs all of the names: a package with an error has none of its embedded
+# files listed, and no generator runs with it. The second look has the first one's
+# names, and with -e Go passes over what was taken away in the meantime.
+program_files() {
+  local programs=(./cmd/genschema ./cmd/gc)
+  if [ "$generates" = all ]; then
+    programs+=(./cmd/genspec ./cmd/gen-client)
+  fi
+  unset GOROOT
+  go list -buildvcs=false "$@" -deps -f '{{if .Module}}{{if .Module.Main}}{{$dir := slice .ImportPath (len .Module.Path)}}{{range .GoFiles}}.{{$dir}}/{{.}}
+{{end}}{{range .CgoFiles}}.{{$dir}}/{{.}}
+{{end}}{{range .EmbedFiles}}.{{$dir}}/{{.}}
+{{end}}{{end}}{{end}}' "${programs[@]}" | tr '\n' '\0' || {
+    echo "pre-commit: refused. Go does not name all files that the generators are built from, for the reason that it gives above, and they cannot run like that. Mend it and commit again" >&2
+    return 1
+  }
+}
+
+# A lane works on while its commit waits. What it saved, staged or committed in
+# the meantime is not what it asked to commit. Reads what find_changes found.
+refuse_changes_since() {
+  local head index folder programs settings now now_head now_index now_folder now_programs now_settings changed
+  local so_far='refused, and nothing was formatted or staged'
+  read -r head index folder programs settings generates formatted <<<"$1"
+  if [ -n "$formatted" ]; then
+    so_far="refused. Before the wait $did_format"
+  fi
+  now=$(commit_state "$folder" "$programs")
+  read -r now_head now_index now_folder now_programs now_settings <<<"$now"
+  changed_settings=$(git diff-tree -r --name-only --no-renames "$settings" "$now_settings")
+  changed=$(
+    set -e
+    if [ "$now_head" != "$head" ]; then echo HEAD; fi
+    git diff-tree -r --name-only --no-renames "$index" "$now_index"
+    git diff-tree -r --name-only --no-renames "$folder" "$now_folder"
+    git diff-tree -r --name-only --no-renames "$programs" "$now_programs"
+    if [ -n "$changed_web_src$changed_spec" ]; then echo "$changed_settings"; fi
+  )
+  if [ -n "$changed" ]; then
+    echo "pre-commit: $so_far. While this commit waited for its heavy slot, these changed: $(LC_ALL=C sort -u <<<"$changed" | paste -sd ' ' -). Stage what belongs to it and commit again" >&2
+    exit 1
+  fi
+}
+
+# Whether a commit of Go files changes the API, and so builds the dashboard, shows
+# only when the generators have run. Call it ahead of that build.
+refuse_changed_settings() {
+  if [ -n "$changed_settings" ]; then
+    echo "pre-commit: refused before the dashboard was built, which this commit needs because it changes internal/api/openapi.json. While it waited for its heavy slot, these changed: $(paste -sd ' ' - <<<"$changed_settings"). What was formatted and generated until now is in the folder. Commit again" >&2
+    exit 1
+  fi
 }
 
 find_changes() {
@@ -58,6 +369,55 @@ find_changes() {
 
 check_inventories() {
   make --no-print-directory check-inventories GC_CHECK_INVENTORIES_TIMEOUT=300
+}
+
+# The tree that the generated files make as the folder has them now. (It cleans up
+# without a trap: at the end of a script Bash 3.2 runs none of a subshell's.)
+generated_state() {
+  local scratch state failed=
+  scratch=$(mktemp -d "${TMPDIR:-/var/tmp}/gc-precommit-generated.XXXXXX")
+  state=$(
+    git ls-files -z --cached --others --exclude-standard -- "${generated[@]}" |
+      GIT_INDEX_FILE="$scratch/index" git update-index -z --info-only --add --remove --stdin &&
+      GIT_INDEX_FILE="$scratch/index" git write-tree --missing-ok
+  ) || failed=1
+  rm -f "$scratch/index" "$scratch/index.lock"
+  rmdir "$scratch"
+  if [ -n "$failed" ]; then return 1; fi
+  echo "$state"
+}
+
+# Run these steps of a commit, which generate something, and note which files they
+# wrote over. The lane can have an edit of its own in such a file, and the commit
+# does not show that one when a generator takes it back. A whole run does not come
+# here: it stops at its repairs and names them.
+generate() {
+  local step
+  generated_before=$(generated_state)
+  trap finish_commit EXIT
+  for step; do "$step"; done
+  note_written_over
+}
+
+# What a check or the lane changes after the generators is not theirs.
+note_written_over() {
+  local now
+  if [ -n "$generated_before" ]; then
+    now=$(generated_state)
+    written_over+=$(git diff-tree -r --name-only --no-renames "$generated_before" "$now")$'\n'
+    generated_before=
+  fi
+}
+
+# However a commit ends, red or not and in a generator too, its last word is on
+# the generated files.
+finish_commit() {
+  if [ -n "$package_dirs" ]; then rm -f "$package_dirs"; fi
+  note_written_over
+  written_over=$(LC_ALL=C sort -u <<<"$written_over" | sed '/^$/d')
+  if [ -n "$written_over" ]; then
+    echo "pre-commit: the generators wrote over these files: $(paste -sd ' ' - <<<"$written_over")" >&2
+  fi
 }
 
 use_go_toolchain() {
@@ -220,6 +580,9 @@ find_mac_only_files() {
   if [ -n "$(git diff "${against[@]}" --name-only -- '*.go')" ]; then
     mac_only_files=$("$repo_root/scripts/mac-only-go-files" ${base:+"$base"})
   fi
+}
+
+refuse_mac_only_files() {
   if [ -n "$mac_only_files" ] && [ "$(uname -s)" != Darwin ]; then
     echo "pre-commit: only a Mac builds these files, so lint and vet cannot read them on this machine or in the hosted checks:" >&2
     printf '%s\n' "$mac_only_files" >&2
@@ -228,32 +591,53 @@ find_mac_only_files() {
   fi
 }
 
+# What no hosted job checks in this commit, and a slot for it when there is any.
+find_light_checks() {
+  find_mac_only_files
+  schema_sources=$(git diff "${against[@]}" --name-only -- 'internal/supervisor/*.go' 'internal/docgen/*.go' 'cmd/genschema/*.go' 'docs/reference/schema/supervisor-schema.*' ':(exclude)*_test.go')
+  if [ -n "$schema_sources" ]; then
+    generates=schema
+  fi
+  if [ -n "$mac_only_files$schema_sources" ]; then
+    take_heavy_slot
+  fi
+}
+
 run_light() {
+  local staged
   drop_caller_settings
   if [ -n "$changed_go_files" ]; then
     use_go_toolchain
-    format_go
   fi
 
-  find_mac_only_files
+  find_light_checks
+  if [ -n "$changed_go_files" ] && [ -z "$formatted" ]; then
+    staged=$(git write-tree)
+    format_go
+    formatted=yes
+    # The formatter can take a change back, or move a file's build line.
+    if [ "$(git write-tree)" != "$staged" ]; then
+      find_light_checks
+    fi
+  fi
+  refuse_mac_only_files
   if [ -n "$(git diff "${against[@]}" --name-only -- scripts/check-inventories.py scripts/test_check_inventories.py scripts/test-integration-shard)" ]; then
     echo "pre-commit: light: the inventory check itself changed, and no hosted check runs all of it: running it" >&2
     check_inventories
   fi
 
-  schema_sources=$(git diff "${against[@]}" --name-only -- 'internal/supervisor/*.go' 'internal/docgen/*.go' 'cmd/genschema/*.go' 'docs/reference/schema/supervisor-schema.*' ':(exclude)*_test.go')
   if [ -n "$mac_only_files$schema_sources" ]; then
     prepare_go
   fi
   if [ -n "$schema_sources" ]; then
     echo "pre-commit: light: the supervisor schema or its source changed: regenerating the schema docs" >&2
-    generate_schema_docs
+    generate generate_schema_docs
   fi
   if [ -n "$mac_only_files" ]; then
     echo "pre-commit: light: no hosted check reads a file that only a Mac builds: linting and vetting the packages of" >&2
     printf '%s\n' "$mac_only_files" >&2
     package_dirs=$(mktemp "${TMPDIR:-/var/tmp}/gc-precommit-dirs.XXXXXX")
-    trap 'rm -f "$package_dirs"' EXIT
+    trap finish_commit EXIT
     # A package that lost its last Go file has nothing left to check.
     printf '%s\n' "$mac_only_files" | while IFS= read -r file; do
       directory=$(dirname "$file")
@@ -269,6 +653,10 @@ run_light() {
 }
 
 run_full() {
+  if [ -n "$changed_go_files" ]; then
+    generates=all
+    take_heavy_slot
+  fi
   if [ -n "$changed_inventories" ]; then
     check_inventories
   fi
@@ -282,9 +670,7 @@ run_full() {
     format_go
     lint_go LINT_CHANGED_SCOPE=staged LINT_FLAGS="--new-from-rev=HEAD --whole-files"
     load_cgo_env
-    generate_spec
-    generate_go_client
-    generate_schema_docs
+    generate generate_spec generate_go_client generate_schema_docs
     vet_go
   fi
 
@@ -295,10 +681,11 @@ run_full() {
   find_spec_change
   if have_npm; then
     if [ -n "$spec_changed" ]; then
-      generate_dashboard_client
+      refuse_changed_settings
+      generate generate_dashboard_client
     fi
     if [ -n "$spec_changed" ] || [ -n "$changed_web_src" ]; then
-      check_dashboard
+      generate check_dashboard
     fi
   fi
 }
@@ -328,18 +715,35 @@ stop_at_repair() {
   fi
 }
 
-# The last line of every whole run. Tools read it, so keep its shape.
+# The last line vouches for one commit. It must be the one that was read.
+refuse_another_commit() {
+  current_step="unchanged tree"
+  if [ "$(git rev-parse HEAD)" != "$head" ]; then
+    refuse_range "HEAD moved from $head $1"
+  fi
+  stop_at_repair "something else, $1,"
+}
+
+# The last line of every whole run that has begun. Tools read it, so keep its shape
+# and its first words: when the run fails, `make check-range` adds Make's own line
+# after it. A run in its slot tells the shell that waits for it, which speaks last:
+# follow_range.
 report_range() {
   local failed_step=
+  if [ -n "$tell_result" ]; then
+    echo "$result $current_step" >"$tell_result"
+    return
+  fi
   if [ "$result" = failed ]; then
     failed_step=" step=\"$current_step\""
   fi
   echo "check-range: result=$result head=$head tree=$tree base=$base$failed_step"
 }
 
-run_range() {
-  drop_caller_settings
-
+# Whether a whole run can begin. It looks ahead of its slot and again inside it,
+# because what was there when it asked can be gone after the wait. The first look
+# takes the slot, if one is needed, and then does not return.
+open_range() {
   # A branch name moves while other work lands. A sha says what was compared.
   if ! [[ $base =~ ^[0-9a-f]{40}$ ]]; then
     refuse_range "BASE must be the full 40-hex sha of the commit the change is based on, for example: make check-range BASE=\$(git merge-base HEAD origin/main)"
@@ -355,22 +759,26 @@ run_range() {
     refuse_range "the tree is not clean; commit these files or move them away"
   fi
 
-  head=$(git rev-parse HEAD)
-  tree=$(git rev-parse 'HEAD^{tree}')
-  result=failed
+  # What this run vouches for is the commit that it was started on.
+  if [ -z "$asked_on" ]; then
+    head=$(git rev-parse HEAD)
+    tree=$(git rev-parse 'HEAD^{tree}')
+    result=failed
+    trap report_range EXIT
+  fi
   current_step=start
   echo "check-range: base=$base head=$head tree=$tree" >&2
-  trap report_range EXIT
 
   if git diff --quiet "$base" HEAD; then
     echo "check-range: BASE and HEAD have the same files: nothing was checked" >&2
     result=empty
-    return
+    exit 0
   fi
 
   step "list of changes" find_changes
   if [ "$(uname -s)" != Darwin ]; then
     step "Mac-only files" find_mac_only_files
+    refuse_mac_only_files
   fi
   # The inventory check leaves the BUILD files out where bazel is missing, and
   # still passes. The last line must not vouch for what was not read.
@@ -378,6 +786,21 @@ run_range() {
     current_step=inventories
     refuse_range "bazel is not on PATH, and without it the BUILD files cannot be compared. Install it (bazelisk works under the name bazel), or run this on a machine that has it"
   fi
+  if [ -n "$changed_go_files" ]; then
+    current_step="heavy slot"
+    take_heavy_slot
+  fi
+}
+
+run_range() {
+  drop_caller_settings
+  if [ -n "$asked_on" ]; then
+    read -r head tree <<<"$asked_on"
+    result=failed
+    trap report_range EXIT
+    refuse_another_commit "while this waited for its heavy slot"
+  fi
+  open_range
 
   # Repairs come first, so a change they make costs no slow check.
   step "beads chain" run_beads_chain
@@ -415,12 +838,7 @@ run_range() {
     step "docs check" make check-docs
   fi
 
-  # The last line vouches for one commit. It must be the one that was read.
-  current_step="unchanged tree"
-  if [ "$(git rev-parse HEAD)" != "$head" ]; then
-    refuse_range "HEAD moved from $head while the checks ran"
-  fi
-  stop_at_repair "something else, while the checks ran,"
+  refuse_another_commit "while the checks ran"
   result=passed
 }
 
@@ -429,8 +847,18 @@ if [ "$mode" = range ]; then
   exit 0
 fi
 
-# Beads runs first so a bead-validation rejection short-circuits before the
-# expensive codegen below.
-run_beads_chain ${1+"$@"}
-find_changes
+if [ -n "$asked_on" ]; then
+  # Bash left the pipe to say_wait on 63 too. A step that leaves a program behind
+  # must not keep it open.
+  if { : >&9; } 2>/dev/null; then
+    exec 2>&9 9>&- 63>&-
+  fi
+  find_changes
+  refuse_changes_since "$asked_on"
+else
+  # Beads runs first so a bead-validation rejection short-circuits before the
+  # wait for a slot and the expensive codegen below.
+  run_beads_chain ${1+"$@"}
+  find_changes
+fi
 "run_$mode"

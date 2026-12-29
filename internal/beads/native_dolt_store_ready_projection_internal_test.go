@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 
 	beadslib "github.com/steveyegge/beads"
+
+	"github.com/gastownhall/gascity/internal/beadmeta"
 )
 
 // nativeBlockedColumnStorage is a native beadslib backing that carries the one
@@ -429,4 +432,97 @@ func idsBeyond(got, want []string) []string {
 	}
 	sort.Strings(extra)
 	return extra
+}
+
+// The verdict on a bead's edges is the store's, also where another mark keeps the
+// bead from Ready and wrappers stand before the store.
+func TestReadBlockedVerdictAsksTheStoreBehindItsWrappers(t *testing.T) {
+	storage := &nativeBlockedColumnStorage{nativeDoltMemStorage: newNativeDoltMemStorage(), blocked: map[string]bool{}}
+	native := newNativeDoltStoreForTest(storage)
+	blocked, met := true, false
+	var rows []Bead
+	for _, title := range []string{"let through", "kept back", "with a verdict of its own"} {
+		b, err := native.Create(Bead{Type: "task", Title: title, Metadata: map[string]string{beadmeta.WorkOutcomeMetadataKey: beadmeta.WorkOutcomeShipped}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b.IsBlocked != nil {
+			t.Fatalf("the row of %s carries a verdict: %v", b.ID, *b.IsBlocked)
+		}
+		rows = append(rows, b)
+	}
+	storage.blocked[rows[1].ID], storage.blocked[rows[2].ID] = true, true
+	rows[2].IsBlocked = &met
+
+	for name, store := range map[string]Store{
+		"native": native,
+		"typed":  WorkStore{native},
+		"cached": WorkStore{NewCachingStoreForTest(WorkStore{native}, nil)},
+	} {
+		got, err := ReadBlockedVerdict(store, rows)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, want := range []*bool{&met, &blocked, &met} {
+			if got[i].IsBlocked == nil || *got[i].IsBlocked != *want {
+				t.Errorf("%s: the verdict on %q = %v, want %v", name, rows[i].Title, got[i].IsBlocked, *want)
+			}
+		}
+	}
+	if rows[0].IsBlocked != nil {
+		t.Error("the caller's own rows were changed")
+	}
+	// bd sets the flag on no pinned bead, so it says nothing of one.
+	pinned := &pinnedRowStorage{nativeBlockedColumnStorage: storage, id: rows[0].ID}
+	if got, err := ReadBlockedVerdict(newNativeDoltStoreForTest(pinned), rows); err != nil || got[0].IsBlocked != nil || got[1].IsBlocked == nil {
+		t.Errorf("with %q pinned: %+v, %v; want no verdict on it, and one on the next", rows[0].Title, got, err)
+	}
+	// A store that judges edges by the state of their targets alone has no verdict.
+	for name, store := range map[string]Store{
+		"MemStore":                  seededMemoryReadyStore(t, "MemStore", rows, nil),
+		"FileStore":                 seededMemoryReadyStore(t, "FileStore", rows, nil),
+		"a store built on MemStore": struct{ *MemStore }{NewMemStoreFrom(0, rows, nil)},
+	} {
+		if got, err := ReadBlockedVerdict(WorkStore{store}, rows[:1]); err != nil || got[0].IsBlocked != nil {
+			t.Errorf("%s answers %+v, %v; want the row as it was", name, got, err)
+		}
+	}
+}
+
+// pinnedRowStorage has one row in bd's status pinned, which a Bead shows as open.
+type pinnedRowStorage struct {
+	*nativeBlockedColumnStorage
+	id string
+}
+
+func (s *pinnedRowStorage) SearchIssues(ctx context.Context, query string, filter beadslib.IssueFilter) ([]*beadslib.Issue, error) {
+	if filter.Status != nil && *filter.Status == bdStatusPinned {
+		return []*beadslib.Issue{{ID: s.id, Status: bdStatusPinned}}, nil
+	}
+	return s.nativeBlockedColumnStorage.SearchIssues(ctx, query, filter)
+}
+
+func TestReadBlockedVerdictOnABdStore(t *testing.T) {
+	var asked []string
+	runner := func(_, name string, args ...string) ([]byte, error) {
+		asked = append(asked, strings.Join(append([]string{name}, args...), " "))
+		switch args[0] {
+		case "version":
+			return []byte("bd version 1.4.0"), nil
+		case "sql":
+			return []byte(`[{"id":"w-1","is_blocked":0},{"id":"w-2","is_blocked":1},{"id":"w-3","is_blocked":0}]`), nil
+		case "list":
+			return []byte(`[{"id":"w-3","title":"pinned","status":"pinned"}]`), nil
+		default:
+			return nil, errors.New("not expected: " + strings.Join(args, " "))
+		}
+	}
+	rows := []Bead{{ID: "w-1", Status: "open"}, {ID: "w-2", Status: "open"}, {ID: "w-3", Status: "open"}}
+	got, err := ReadBlockedVerdict(NewBdStore(t.TempDir(), runner), rows)
+	if err != nil {
+		t.Fatalf("%v; bd was asked %q", err, asked)
+	}
+	if got[0].IsBlocked == nil || *got[0].IsBlocked || got[1].IsBlocked == nil || !*got[1].IsBlocked || got[2].IsBlocked != nil {
+		t.Errorf("verdicts = %+v, want met, blocked and none for the pinned one; bd was asked %q", got, asked)
+	}
 }

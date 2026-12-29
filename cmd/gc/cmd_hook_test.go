@@ -1056,19 +1056,18 @@ func TestDoHookClaimDrainAckOnNoWork(t *testing.T) {
 }
 
 // TestClaimHookWorkRetriesLaterStoreWhenSelectedStoreLosesClaimRace is the
-// post-merge regression for the federated claim race: when the discovery-
-// selected store still reports ready work at claim-time re-validation but every
-// claimable row is lost to another claimant before the mutation, the claim must
-// drop that store and reselect across the remaining federated stores instead of
-// draining as "no work" while a later store still has claimable routed work.
+// post-merge regression for the federated claim race: when every claimable row
+// of the selected store is lost to another claimant before the mutation, the
+// claim must drop that store and reselect across the remaining federated stores
+// instead of draining as "no work" while a later store still has claimable
+// routed work.
 func TestClaimHookWorkRetriesLaterStoreWhenSelectedStoreLosesClaimRace(t *testing.T) {
 	stores := []hookStore{
 		{dir: "city", env: []string{"GC_STORE=city"}},
 		{dir: "riga", env: []string{"GC_STORE=riga"}},
 	}
-	// Both stores report ready routed work on every query, so the selected
-	// store's claim-time re-validation succeeds; the only reason the city claim
-	// fails is the lost race below, not an emptied store.
+	// Both stores report ready routed work; the only reason the city claim fails
+	// is the lost race below.
 	run := func(_, dir string, _ []string) (string, error) {
 		switch dir {
 		case "city":
@@ -1130,8 +1129,8 @@ func TestClaimHookWorkDrainsWhenPrimaryLosesRaceThenFederatedStoreErrors(t *test
 		{dir: "city", env: []string{"GC_STORE=city"}}, // primary (own) store
 		{dir: "riga", env: []string{"GC_STORE=riga"}}, // best-effort federated store
 	}
-	// The primary store always reports ready work, so discovery and claim-time
-	// re-validation both select it; the federated store errors whenever queried.
+	// The primary store always reports ready work, so it is selected; the
+	// federated store errors whenever queried.
 	run := func(_, dir string, _ []string) (string, error) {
 		switch dir {
 		case "city":
@@ -1179,28 +1178,22 @@ func TestClaimHookWorkDrainsWhenPrimaryLosesRaceThenFederatedStoreErrors(t *test
 }
 
 // TestClaimHookWorkUsesFallbackStoreDirEnvAndOutput covers the load-bearing
-// fallback-store handoff directly at the claim entrypoint: when the discovery-
-// selected store has emptied by claim-time re-validation, the claim mutation
-// must run against the LATER federated store's dir, env, and captured rows — not
-// the original selected store's coordinates.
+// fallback-store handoff directly at the claim entrypoint: when the selected
+// store's ticket was taken since the store answered, the claim mutation must run
+// against the LATER federated store's dir, env, and captured rows — not the
+// original selected store's coordinates.
 func TestClaimHookWorkUsesFallbackStoreDirEnvAndOutput(t *testing.T) {
 	stores := []hookStore{
 		{dir: "city", env: []string{"GC_STORE=city"}},
 		{dir: "riga", env: []string{"GC_STORE=riga"}},
 	}
-	cityCalls := 0
 	run := func(_, dir string, _ []string) (string, error) {
 		switch dir {
 		case "city":
-			cityCalls++
-			if cityCalls == 1 {
-				// Discovery sees ready work in the city store...
-				return `[{"id":"hw-city","status":"open","metadata":{"gc.routed_to":"worker"}}]`, nil
-			}
-			// ...but it has emptied by claim-time re-validation (and stays empty).
-			return `[]`, nil
+			// The city's row is more urgent, so its store is selected first.
+			return `[{"id":"hw-city","status":"open","priority":0,"metadata":{"gc.routed_to":"worker"}}]`, nil
 		case "riga":
-			return `[{"id":"hw-riga","status":"open","metadata":{"gc.routed_to":"worker"}}]`, nil
+			return `[{"id":"hw-riga","status":"open","priority":1,"metadata":{"gc.routed_to":"worker"}}]`, nil
 		default:
 			t.Fatalf("unexpected store dir %q", dir)
 			return "", nil
@@ -1210,9 +1203,13 @@ func TestClaimHookWorkUsesFallbackStoreDirEnvAndOutput(t *testing.T) {
 	var claimEnv []string
 	ops := hookClaimOps{
 		Claim: func(_ context.Context, dir string, env []string, beadID, assignee string) (beads.Bead, bool, error) {
+			if beadID == "hw-city" {
+				return beads.Bead{ID: beadID, Status: "in_progress", Assignee: "worker-2"}, false, nil
+			}
 			claimDir, claimEnv = dir, env
 			return beads.Bead{ID: beadID, Status: "in_progress", Assignee: assignee, Metadata: map[string]string{"gc.routed_to": "worker"}}, true, nil
 		},
+		EmitClaimRejected: func(string, string, string) {},
 		ResolveWorkBranch: func(hookClaimWorkTree) string { return "" },
 	}
 	opts := hookClaimOptions{
@@ -1457,9 +1454,75 @@ func TestHookRunOptionalPackTimeout(t *testing.T) {
 	cmd := newHookCmd(&stdout, &stderr)
 	cmd.SetIn(strings.NewReader(""))
 	cmd.SetArgs([]string{"run", "--timeout", "1ns", "--timeout-exit-code", "0", "--optional-pack", "--", "missing", "hello"})
-	if err := cmd.Execute(); err != nil || stdout.String() != hookTimeoutLine("missing hello", "1ns") || !strings.Contains(stderr.String(), "timed out after 1ns") {
-		t.Fatalf("optional hook timeout: err=%v stdout=%q stderr=%q", err, stdout.String(), stderr.String())
+	if err := cmd.Execute(); err != nil || stdout.Len() != 0 || !strings.Contains(stderr.String(), "timed out after 1ns") {
+		t.Fatalf("optional hook timeout: err=%v stdout=%q stderr=%q, want nothing for the model: nobody looked for the command", err, stdout.String(), stderr.String())
 	}
+}
+
+// A model must not be told of a command that its city does not have. gc hook run
+// names an optional command that ran out of time only when its child has found it.
+func TestHookRunOptionalPackTimeoutNamesOnlyAFoundCommand(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not available")
+	}
+	previousExe, previousContext := hookRunExecutable, hookRunContext
+	t.Cleanup(func() { hookRunExecutable, hookRunContext = previousExe, previousContext })
+	// timeOut runs args as the child exe. Its time ends when the child has
+	// written the file running.
+	timeOut := func(t *testing.T, exe, running string, optional bool, args ...string) string {
+		t.Helper()
+		hookRunExecutable = func() (string, error) { return exe, nil }
+		hookRunContext = func(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+			return newMarkerTimeoutContext(parent, running, timeout)
+		}
+		var stdout, stderr bytes.Buffer
+		code := cmdHookRun(args, hookRunOptions{Timeout: time.Minute, OptionalPack: optional}, nil, &stdout, &stderr)
+		if _, err := os.Stat(running); err != nil {
+			t.Fatalf("the child never got to its end: %v; stderr=%s", err, stderr.String())
+		}
+		if code != 0 || !strings.Contains(stderr.String(), "timed out after 1m0s") {
+			t.Fatalf("exit %d stderr %q, want exit 0 and the time-out", code, stderr.String())
+		}
+		return stdout.String()
+	}
+
+	const found = `printf %s "$GC_HOOK_OPTIONAL_PACK"; `
+	for _, tc := range []struct {
+		name, script    string
+		optional, named bool
+	}{
+		{"still looking", "printf half", true, false},
+		{"found, no output yet", found + ":", true, true},
+		{"found, output cut off", found + "printf half", true, true},
+		{"not optional", "printf half", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			running := filepath.Join(t.TempDir(), "running")
+			script := tc.script + "; : > '" + running + "'; sleep 60"
+			want := ""
+			if tc.named {
+				want = hookTimeoutLine("-c "+script, "1m0s")
+			}
+			if got := timeOut(t, "sh", running, tc.optional, "-c", script); got != want {
+				t.Fatalf("stdout = %q, want %q", got, want)
+			}
+		})
+	}
+
+	// The real child reports a pack command before it runs it.
+	t.Run("real child", func(t *testing.T) {
+		city := setupPackExitCity(t)
+		running := filepath.Join(city, "running")
+		script := "#!/bin/sh\nprintf half\n: > '" + running + "'\nexec sleep 60\n"
+		if err := os.WriteFile(filepath.Join(city, "commands", "hello", "run.sh"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		args := []string{"--city", city, "backstage", "hello"}
+		want := hookTimeoutLine(strings.Join(args, " "), "1m0s")
+		if got := timeOut(t, reexecGCTestBinaryForTests(t), running, true, args...); got != want {
+			t.Fatalf("stdout = %q, want %q", got, want)
+		}
+	})
 }
 
 func TestHookRunTimesOutAndFailsOpenWhenConfigured(t *testing.T) {
@@ -2413,6 +2476,30 @@ func TestWorkQueryHasReadyWorkEmptyJSONArray(t *testing.T) {
 func TestWorkQueryHasReadyWorkNonEmptyJSONArray(t *testing.T) {
 	if !workQueryHasReadyWork(`[{"id":"abc"}]`) {
 		t.Fatal("workQueryHasReadyWork(non-empty array) = false, want true")
+	}
+}
+
+// bd's no-work line counts as bd's own answer only. A ticket that carries the
+// words must hide neither itself nor the others.
+func TestWorkQueryHasReadyWorkReadsNoWorkLineOutsideTicketsOnly(t *testing.T) {
+	for _, tt := range []struct {
+		name, output string
+		want         bool
+	}{
+		{"title in an array", `[{"id":"ga-1","title":"No ready work found"},{"id":"ga-2"}]`, true},
+		{"description in an object", `{"id":"ga-1","description":"it prints:\n✨ No ready work found\n"}`, true},
+		{"title in rows behind a log line", "warning: slow store\n[{\"id\":\"ga-1\",\"title\":\"No ready work found\"}]", true},
+		{"title in a plain row", "○ ga-1 ● P2 No ready work found is printed twice\n", true},
+		{"bd's line", "\n✨ No ready work found (all issues have blocking dependencies)\n\n", false},
+		{"bd's line in color", "\n\x1b[33m✨\x1b[0m No ready work found\n\n", false},
+		{"bd's line without its sign", "No ready work found", false},
+		{"bd's line behind a log line", "warning: slow store\n✨ No ready work found\n", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := workQueryHasReadyWork(tt.output); got != tt.want {
+				t.Errorf("workQueryHasReadyWork(%q) = %v, want %v", tt.output, got, tt.want)
+			}
+		})
 	}
 }
 

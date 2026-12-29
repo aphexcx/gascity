@@ -10,8 +10,8 @@ version = 2
 [[audit_baseline]]
 scope = "all"
 resource = "subprocess"
-baseline_calls = 739
-baseline_files = 218
+baseline_calls = 741
+baseline_files = 220
 reported_calls = 495
 reported_files = 135
 owner_bead = "ga-cp3hwi"
@@ -51,8 +51,8 @@ expires = "2026-12-31"
 [[debt]]
 scope = "untagged"
 resource = "subprocess"
-baseline_calls = 486
-baseline_files = 140
+baseline_calls = 488
+baseline_files = 142
 reported_calls = 380
 reported_files = 98
 owner_bead = "ga-cp3hwi"
@@ -238,6 +238,28 @@ resources = ["subprocess"]
 owner_bead = "ga-cp3hwi"
 invariant = "internal/api tracked-source error URN guard is a checked Medium owner"
 resource_owner = "only the git ls-files call lexically inside TestEveryEmittedErrorCodeIsRegistered leaves Small debt"
+migration_target = "P0.4b"
+expires = "2026-12-31"
+
+[[medium]]
+package_dir = "internal/hooks"
+package_name = "hooks"
+owner = "TestHookCommandsFindGC"
+resources = ["subprocess"]
+owner_bead = "ga-cp3hwi"
+invariant = "the hook lines that carry the GC_BIN guard are run with their own shell by a checked Medium subprocess owner"
+resource_owner = "the one call site is confined to TestHookCommandsFindGC, which runs sh or bash on each line of the embedded Claude, Codex, Copilot, Antigravity and Cursor files with stand-ins for gc in temp folders: which gc answers is decided by the shell and PATH, so only a run can prove it"
+migration_target = "P0.4b"
+expires = "2026-12-31"
+
+[[medium]]
+package_dir = "internal/hooks"
+package_name = "hooks"
+owner = "TestOverlayProviderHooksRunTheSessionsGC"
+resources = ["subprocess"]
+owner_bead = "ga-cp3hwi"
+invariant = "the provider hook files are run with their own interpreters by a checked Medium subprocess owner"
+resource_owner = "the one call site is confined to TestOverlayProviderHooksRunTheSessionsGC, which starts sh, python3, node and bun on the installed hook files with a stand-in for gc in every place they look: which gc answers is decided by the shell, the script runtimes and PATH, so only a run can prove it"
 migration_target = "P0.4b"
 expires = "2026-12-31"
 

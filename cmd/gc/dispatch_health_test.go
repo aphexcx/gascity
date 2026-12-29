@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -622,4 +623,48 @@ func TestDispatchUnopenableRigStoreReportsDegradedAndListsOtherTickets(t *testin
 			t.Fatalf("status first line = %q, want skipped scope 'rig rig1'", line)
 		}
 	})
+}
+
+func TestDispatchHealthNamesTheStoreOfATicket(t *testing.T) {
+	cfg := truthConfig(truthLane("worker-a"))
+	cfg.Rigs = []config.Rig{{Name: "beta", Path: "/tmp/beta"}, {Name: "gamma", Path: "/tmp/gamma"}}
+	opts := truthOptions(t, cfg, truthStore(truthTicket("gc-1", "rig/worker-a", nil), truthClaimed("gc-2", "rig/worker-a", "gm-sess")))
+	opts.RigStores = map[string]beads.Store{
+		"beta":  truthStore(truthTicket("bt-1", "rig/worker-a", nil)),
+		"gamma": &failingReadStore{Store: truthStore(), listErr: func(beads.ListQuery) error { return errors.New("down") }},
+	}
+	health, explanations, err := buildDispatchHealth(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stores := map[string]string{}
+	for _, item := range health.Items {
+		stores[item.ID] = item.Store
+	}
+	if len(stores) != 3 || stores["gc-1"] != "" || stores["bt-1"] != "rig beta" {
+		t.Errorf("stores of the items = %v, want bt-1 in rig beta and the city's own unnamed", stores)
+	}
+	if len(health.SkippedScopes) != 1 || health.SkippedScopes[0] != "rig gamma" || health.State != dispatchHealthStateOverdue {
+		t.Errorf("health = %+v, want rig gamma skipped", health)
+	}
+	want := "holder_gone: gc-2 in progress under gm-sess (not found; not every session could be read: rig gamma) after 600 s"
+	if len(explanations) != 3 || explanations[2].Line != want {
+		t.Errorf("explanations = %+v, want the last to be %q", explanations, want)
+	}
+}
+
+// A suspended rig holds none of the ids the city mints.
+func TestDispatchStatusCallsACityTicketMissingBesideASuspendedRig(t *testing.T) {
+	cfg := truthConfig(truthLane("worker-a"))
+	cfg.Workspace.Prefix = "gc"
+	cfg.Rigs = []config.Rig{{Name: "beta", Path: "/tmp/beta", Prefix: "bt"}}
+	for id, want := range map[string]string{
+		"gc-old": "not claimed: gc-1 (sess-a is bound to gc-old (not found) and drains at each wake)",
+		"bt-9":   "not claimed: gc-1 (sess-a is drained and names bt-9, which could not be read: rig beta)",
+	} {
+		opts := truthOptions(t, cfg, truthStore(truthTicket("gc-1", "rig/worker-a", nil),
+			makeDispatchSessionBead("sess-a", "rig/worker-a", "drained", map[string]string{"gc.trigger_bead_id": id})))
+		opts.UnopenedScopes = []string{"rig beta"}
+		requireStatusLines(t, truthStatus(t, opts), want)
+	}
 }

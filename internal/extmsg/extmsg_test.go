@@ -2817,7 +2817,7 @@ func TestReapStaleParticipants(t *testing.T) {
 	// exists, so only the participant reaper can converge this session.
 	sessBID := respawn(t, store, sessAID, "pl-alpha")
 
-	stats, err := ReapStaleParticipants(context.Background(), store)
+	stats, err := ReapStaleParticipants(context.Background(), store, nil)
 	if err != nil {
 		t.Fatalf("ReapStaleParticipants: %v", err)
 	}
@@ -2837,7 +2837,7 @@ func TestReapStaleParticipants(t *testing.T) {
 
 	// Idempotent: a second sweep finds nothing stale now that the participant
 	// already points at the live bead.
-	stats, err = ReapStaleParticipants(context.Background(), store)
+	stats, err = ReapStaleParticipants(context.Background(), store, nil)
 	if err != nil {
 		t.Fatalf("ReapStaleParticipants(second): %v", err)
 	}
@@ -2909,7 +2909,7 @@ func TestReapStaleParticipantsFinishesPendingCleanupAfterPartialHandover(t *test
 	// transcript lets the reaper finish the handover.
 	healthy := &flakyTranscriptService{}
 	overrideReassignmentTranscript(t, healthy)
-	stats, err := ReapStaleParticipants(context.Background(), store)
+	stats, err := ReapStaleParticipants(context.Background(), store, nil)
 	if err != nil {
 		t.Fatalf("ReapStaleParticipants: %v", err)
 	}
@@ -2937,7 +2937,7 @@ func TestReapStaleParticipantsFinishesPendingCleanupAfterPartialHandover(t *test
 	}
 
 	// Idempotent: a second sweep finds nothing pending now.
-	stats, err = ReapStaleParticipants(context.Background(), store)
+	stats, err = ReapStaleParticipants(context.Background(), store, nil)
 	if err != nil {
 		t.Fatalf("ReapStaleParticipants(second): %v", err)
 	}

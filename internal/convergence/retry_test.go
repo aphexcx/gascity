@@ -332,3 +332,27 @@ func TestRetryHandler_EmitsCreatedEvent(t *testing.T) {
 		t.Errorf("retry_source = %v, want %q", payload.RetrySource, "source-1")
 	}
 }
+
+func TestRetryParams_IterationLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		source string // the source's own limit
+		asked  int
+		want   int
+	}{
+		{"asked for", "7", 3, 3},
+		{"the source's", "7", 0, 7},
+		{"neither", "", 0, DefaultMaxIterations},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newFakeStore()
+			store.addBead("source-1", "closed", "", "", map[string]string{
+				FieldState: StateTerminated, FieldTerminalReason: TerminalNoConvergence, FieldMaxIterations: tc.source,
+			})
+			params, err := (&Handler{Store: store}).RetryParams("source-1", tc.asked)
+			if err != nil || params.MaxIterations != tc.want {
+				t.Errorf("RetryParams = limit %d, %v; want %d", params.MaxIterations, err, tc.want)
+			}
+		})
+	}
+}

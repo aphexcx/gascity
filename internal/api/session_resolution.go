@@ -717,6 +717,9 @@ func (s *Server) submitMessageToSession(ctx context.Context, store beads.Store, 
 	if err != nil {
 		return session.SubmitOutcome{}, err
 	}
+	if intent == "" || intent == session.SubmitIntentDefault {
+		ctx = runtime.WithToolBoundary(ctx, runtime.ToolBoundary{})
+	}
 	result, err := handle.Message(ctx, worker.MessageRequest{
 		Text:     message,
 		Delivery: workerDeliveryIntent(intent),
@@ -727,21 +730,21 @@ func (s *Server) submitMessageToSession(ctx context.Context, store beads.Store, 
 	return session.SubmitOutcome{Queued: result.Queued}, nil
 }
 
-// sendBackgroundMessageToSession preserves the default provider nudge semantics
-// for system-driven messages that should respect wait-idle behavior when the
-// runtime supports it.
+// sendBackgroundMessageToSession delivers a room line. A session whose client
+// runs gc's tool hooks gets it between two tool calls, like every other message;
+// for the rest the provider's own wait-idle behavior stays.
 //
 // It returns the runtime's [worker.NudgeResult] rather than discarding it. A
 // nil error alone does NOT mean the payload reached a terminal — a nudge that
 // downgrades to the queue also returns nil — so a caller that has to report
 // delivery honestly (the inbound receipt, [extmsg.InboundDelivery]) must read
 // Delivered, not just err.
-func (s *Server) sendBackgroundMessageToSession(ctx context.Context, store beads.Store, id, message string) (worker.NudgeResult, error) {
+func (s *Server) sendBackgroundMessageToSession(ctx context.Context, store beads.Store, id, message string, about runtime.ToolBoundary) (worker.NudgeResult, error) {
 	handle, err := s.workerHandleForSession(store, id)
 	if err != nil {
 		return worker.NudgeResult{}, err
 	}
-	return handle.Nudge(ctx, worker.NudgeRequest{Text: message})
+	return handle.Nudge(runtime.WithToolBoundary(ctx, about), worker.NudgeRequest{Text: message})
 }
 
 // sendUserMessageToSession keeps POST /messages as a compatibility alias for

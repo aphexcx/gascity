@@ -235,7 +235,58 @@ Silent rebaseline atomically overwrites `started_config_hash`,
 the current binary. The session keeps running, no `SessionDraining` event is
 recorded, and the supervisor log shows one info line for the affected session.
 The `core_hash_breakdown` JSON shape is part of the same upgrade contract: a
-shape change must be paired with a fingerprint version bump.
+shape change must be paired with a fingerprint version bump, except for an
+optional field that only records evidence of the start (see below).
+
+The content of a generated hook file is part of the hash, and a controller pass
+brings that file up to date before it takes the hash. A configured named session
+that is not running has nothing of the old file loaded, so the reconciler accepts
+the change when it is the whole difference and the file holds just what a pass
+writes into an empty work folder. It moves the stored hashes, keeps
+`session_key`, and logs one `rebaselined generated hooks` line. A file that also
+holds something else is drift as before: hooks of a person's own, or a line that
+the install does not bring up to date. A running session may have loaded the old
+file and stays on the drift path.
+
+Switching `install_agent_hooks` on or off can leave such a file too, and the hash
+does not show it when the only name that comes or goes is the session's own
+provider. So a start also records the selected installs in
+`core_hash_breakdown`, as `install_agent_hooks`, and the change is accepted only
+when they are still the same. A repair carries the record on. A session whose
+start did not record them is judged without it until its next start.
+
+### Drift of a Named Session at Rest
+
+An update of the city can change a named session's skills or model while the
+session is stopped. Its next start reads the new configuration anyway, so the
+reconciler moves the stored hashes, keeps `session_key`, and logs one `keeping the
+conversation of NAME` line. The next start resumes the conversation, with the new
+startup prompt as its first message.
+
+The session gets a new conversation, and a log line with the reason, where the old
+one cannot be taken up again:
+
+| Reason in the log | Case |
+| --- | --- |
+| `conversation_not_found` | The provider wanted now has no conversation file under the stored key: the file is gone, or the provider family changed |
+| `last_start_died` | The conversation ended right after its last start. A start that failed before its launch does not count |
+| `template_changed` | Another agent definition stands behind the name since the last start |
+| `wake_mode_fresh` | The agent starts a new conversation at every wake |
+| `provider_cannot_resume` | The provider has no resume command, or runs over ACP |
+| `no_conversation` | The session has no stored key |
+
+A conversation that was kept can still end right after every start. After three
+such starts in a row (`maxFailedResumes`) the reconciler gives it up, with an
+update or without one: it clears `session_key`, logs one `gave up the
+conversation of NAME` line, and the next start makes a new conversation. Only a
+start that brought the provider up counts, when the session ends within 30
+seconds. A start that fails before its launch, for example on a full disk, says
+nothing about the conversation and uses up no try. The count stands in
+`failed_resumes` with the key it belongs to, so it outlives a quarantine and ends
+with the conversation or with a start that lives. The write that clears the key
+adds a line to `given_up_conversations` on the same record, with the time, the old
+key and the old `started_config_hash`. gc only adds lines there. A resume that ends
+within the first two seconds gets a new conversation in that same start.
 
 Implementation references:
 [`internal/runtime/fingerprint.go`](https://github.com/gastownhall/gascity/blob/main/internal/runtime/fingerprint.go)
@@ -256,7 +307,8 @@ Bump the version when a change:
 - Adds, removes, or reorders an input to `hashCoreFields`, `hashLiveFields`, or
   `buildFingerprintExtra`.
 - Changes `envFingerprintAllow`.
-- Changes the on-disk JSON shape stored in `core_hash_breakdown`.
+- Changes the on-disk JSON shape stored in `core_hash_breakdown`, other than by
+  an optional evidence field.
 - Changes the bytes emitted by an existing input, such as re-encoding
   `CopyEntry` or changing the `HASH_UNAVAILABLE` sentinel used when probed
   file hashing fails.
@@ -266,6 +318,12 @@ Do not bump the version for:
 - Pure refactors that produce the same hash for the same input. Verify with the
   cross-tick stability test for the affected surface.
 - Comments, tests, or documentation.
+- An optional field of `core_hash_breakdown` that only records evidence of the
+  start, such as `overlay_sources` and `install_agent_hooks`. No hash reads it, an
+  older binary ignores it, and a reader has to tell a missing one from an empty
+  one.
+- An edit of a bundled hook template. `TestHookTemplateChangeIsRecorded` in
+  `cmd/gc` names the step it needs instead.
 - Changes to consumers such as `session_reconciler.go` or
   `LogCoreFingerprintDrift` that do not change hash output.
 

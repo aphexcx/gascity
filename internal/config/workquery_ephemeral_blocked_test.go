@@ -1,6 +1,8 @@
 package config
 
 import (
+	"encoding/json"
+	"fmt"
 	"os/exec"
 	"strings"
 	"testing"
@@ -130,5 +132,63 @@ func TestEphemeralInProgressProbeIgnoresBD105Semantics(t *testing.T) {
 	if !strings.Contains(modern, "blocked_by") && !strings.Contains(modern, "dependencies") {
 		t.Errorf("under bd>=1.0.5 ready semantics the ephemeral in_progress probe "+
 			"still runs with no readiness gate:\n%s", modern)
+	}
+}
+
+// TestWorkQueryServesWorkBehindOldMail: a mail names its reader in the assignee
+// field and stays when that worker is gone, so the next worker with the same
+// address finds it among its own short-lived records. Each tier ends the query
+// with the first row it has, and the claim refuses a mail, so a mail served here
+// left the worker without the ticket that waited in a later tier.
+func TestWorkQueryServesWorkBehindOldMail(t *testing.T) {
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq not available; the work-query shell requires it")
+	}
+	const (
+		address = "lane/worker"
+		ticket  = `{"id":"ga-ticket","issue_type":"task","status":"open","metadata":{"gc.routed_to":"lane/worker"}}`
+	)
+	mail := func(status string, dependencies int) string {
+		return fmt.Sprintf(`{"id":"ga-mail","issue_type":"message","status":%q,"assignee":%q,"ephemeral":true,"created_at":"2026-01-01T00:00:00Z","dependency_count":%d}`, status, address, dependencies)
+	}
+	wisp := func(status string) string {
+		return fmt.Sprintf(`{"id":"ga-wisp","issue_type":"task","status":%q,"assignee":%q,"ephemeral":true,"created_at":"2026-01-02T00:00:00Z","dependency_count":0}`, status, address)
+	}
+	one := 1
+	pool := Agent{Name: "worker", Dir: "lane", MaxActiveSessions: &one}
+	control := Agent{Name: ControlDispatcherAgentName, Dir: "lane"}
+	for _, tc := range []struct {
+		name             string
+		agent            Agent
+		open, inProgress string
+		want             string
+	}{
+		{name: "an unread mail", agent: pool, open: mail("open", 0), want: "ga-ticket"},
+		{name: "an unread mail with a dependency", agent: pool, open: mail("open", 1), want: "ga-ticket"},
+		{name: "a mail in progress", agent: pool, inProgress: mail("in_progress", 0), want: "ga-ticket"},
+		{name: "the worker's own record behind an unread mail", agent: pool, open: mail("open", 0) + "," + wisp("open"), want: "ga-wisp"},
+		{name: "the worker's own record behind a mail in progress", agent: pool, inProgress: mail("in_progress", 0) + "," + wisp("in_progress"), want: "ga-wisp"},
+		{name: "control dispatcher, an unread mail", agent: control, open: mail("open", 0), want: "ga-ticket"},
+		{name: "control dispatcher, a mail in progress", agent: control, inProgress: mail("in_progress", 0), want: "ga-ticket"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bd := `#!/bin/sh
+case "$*" in
+  "query "*"status=open "*) printf '%s' '[` + tc.open + `]' ;;
+  "query "*"status=in_progress "*) printf '%s' '[` + tc.inProgress + `]' ;;
+  "ready "*"gc.routed_to="*) printf '%s' '[` + ticket + `]' ;;
+  *) printf '[]' ;;
+esac
+`
+			out := runEffectiveWorkQuery(t, tc.agent, map[string]string{"GC_ALIAS": address}, bd)
+
+			var rows []map[string]any
+			if err := json.Unmarshal([]byte(strings.TrimSpace(out)), &rows); err != nil {
+				t.Fatalf("the query printed no JSON array: %v (%q)", err, out)
+			}
+			if len(rows) != 1 || rows[0]["id"] != tc.want {
+				t.Fatalf("the query served %s, want %s", out, tc.want)
+			}
+		})
 	}
 }

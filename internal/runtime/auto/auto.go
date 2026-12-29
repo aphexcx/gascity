@@ -29,6 +29,8 @@ var (
 	_ runtime.DeadRuntimeSessionChecker     = (*Provider)(nil)
 	_ runtime.InteractionProvider           = (*Provider)(nil)
 	_ runtime.IdleSnapshotProvider          = (*Provider)(nil)
+	_ runtime.InputRestProvider             = (*Provider)(nil)
+	_ runtime.ToolBoundaryProvider          = (*Provider)(nil)
 	_ runtime.InterruptBoundaryWaitProvider = (*Provider)(nil)
 	_ runtime.InterruptedTurnResetProvider  = (*Provider)(nil)
 	_ runtime.InputClearProvider            = (*Provider)(nil)
@@ -344,6 +346,24 @@ func (p *Provider) SnapshotIdle(name string) (bool, error) {
 		return sp.SnapshotIdle(name)
 	}
 	return false, runtime.ErrInteractionUnsupported
+}
+
+// InputState delegates to the routed backend when it can read a session's
+// input line. Like SnapshotIdle it has to be forwarded by name.
+func (p *Provider) InputState(name string) (runtime.InputState, error) {
+	if rp, ok := p.route(name).(runtime.InputRestProvider); ok {
+		return rp.InputState(name)
+	}
+	return runtime.InputNotShown, runtime.ErrInteractionUnsupported
+}
+
+// OfferAtToolBoundary delegates to the routed backend when it can hand a message
+// over between two tool calls.
+func (p *Provider) OfferAtToolBoundary(name, text string, about runtime.ToolBoundary) (bool, error) {
+	if tp, ok := p.route(name).(runtime.ToolBoundaryProvider); ok {
+		return tp.OfferAtToolBoundary(name, text, about)
+	}
+	return false, nil
 }
 
 // NudgeNow delegates to the routed backend when it supports immediate

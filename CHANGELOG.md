@@ -79,8 +79,123 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   2026-06-05). The wide-filesystem-search guard, the ordered lifecycle,
   Escalation and Context Exhaustion are unchanged. Fable 5.1 prompt audit
   hunks M1–M5 (citadel) / F-1–F-5 (jadegate).
+- **A city on the file store offers ready work by priority.** The file and memory
+  stores listed ready tickets in the order they were created and cut a limited
+  read before they had looked at the rest. They now sort by priority, creation
+  time and ID and cut after that. A cached answer over them also holds back a
+  ticket whose blocker is missing, lies in another store or closed as blocked, as
+  the direct answer already did. A ticket in progress that waits for a blocker
+  now reads as blocked there too, so the controller wakes no session for it, as
+  in a city on bd. Upstream #10209.
 
 ### Fixed
+
+- **An idle Claude session whose screen goes on changing gets its queued
+  nudges.** The poller waited for three seconds without output. A background
+  agent's row that counts its seconds, or a status line that refreshes, writes
+  every second, so the queue of such a session lay until the agent ended. The
+  poller now also looks at the input line: no turn runs, and the line is empty
+  or holds gc's own unsent paste, for those three seconds.
+
+- **`gc nudge status` says whether anybody tried.** A pending nudge shows how
+  often the session refused it, with the time and reason of the last refusal or
+  of a later look that found the session at work (`refused_tries`,
+  `last_refused_at` and `last_refusal` with `--json`). The reason is one of a few
+  fixed phrases and holds nothing from the session's screen. None of it brings
+  the dead letter nearer.
+
+- **A named session keeps its conversation over an update that changed its
+  configuration.** When a city came back with other skills or another model, a
+  named session that was stopped with it started in a new conversation. It now
+  resumes the one it had, once, under the new configuration. It still gets a new
+  conversation where the old one cannot be taken up again, for example after a
+  change of the provider family or when its file is gone, and the log says which
+  case it was. A named session whose conversation ends right after three starts in
+  a row gets a new one too. It was tried again without end before.
+
+- **`gc-mail-relay` leaves a dead connection to the relay at once.** All
+  requests share one HTTP/2 connection. When it went dead without closing,
+  every read and every publish ran into its limit on that same connection for
+  about a quarter of an hour, and no mail came or went. The program now asks a
+  silent connection with a ping after 10 seconds and closes it when no answer
+  comes within 5, and it opens a new one after any request that ran out of
+  time. The log says so: `relay-connection given-up reason=...`, then
+  `relay-connection opened`.
+
+- **Old mail no longer hides a pool's tickets from its next worker.** A mail
+  stays at its address when the worker it was written to is gone, and the next
+  worker of the same place has that address. Its search for work found the mail
+  among its own records and ended there; `gc hook --claim` does not take a mail
+  as work, so the worker drained with `no_work` while the ticket waited, and the
+  next one did the same until somebody archived the mail. The search now leaves
+  mail out. The mail stays unread, and `gc mail check` shows it as before. A
+  plain `gc hook` no longer prints a mail as work either, so it exits 1 when mail
+  is all there is.
+
+- **`gc hook` asks a city's stores side by side.** An
+  agent of the city asked its own store and then every rig's, one after the
+  other, and `gc hook --claim` asked the chosen store a second time. On a city
+  with eight stores and a `bd` that takes a second a call, a claim now takes 23
+  seconds instead of 81. The agent's own store is still asked first and alone, so
+  a worker that comes back to its own ticket starts nothing in the rig stores,
+  and the choice between the stores is the same as before. Right before the claim
+  the one ticket is looked at again: a ticket that was closed, blocked, put on
+  hold or routed elsewhere since its store answered is left alone. When the
+  ticket is lost, only its store is asked once more, so the next ticket there is
+  not left lying. And when the query of the agent's own store runs into its
+  time-out, that store gets a second try before another store's ticket is taken.
+
+- **A `bd` that fails inside the work query no longer passes for a store without
+  tickets.** The query went on past the failure and answered "nothing", so a
+  worker could take another store's ticket while its own waited. A query that
+  finds nothing after a failed `bd` now exits 75 and names what it could not
+  read. The agent's own store then gets a second try. If that fails too and there
+  is no other ticket, the session still drains, and a `session.work_query_failed`
+  event says why. The query of a city with a federated store is unchanged.
+
+- **A ticket with the words "No ready work found" in its text no longer hides
+  the other tickets of its store.** gc took them for `bd`'s own line, and the
+  worker drained.
+
+- **A repair of the managed Dolt server no longer ends the healthy server it has
+  just started.** gc took a warning of the dolt client for a part of its answer.
+  The client writes one for each folder below its working directory that it may
+  not read, so every repair failed for a gc started in a directory with such a
+  folder. gc now reads the answer alone, and an answer it cannot parse no longer
+  counts against the server.
+
+- **After a repair that failed, any other gc process may repair the managed Dolt
+  server at once.** The pause of 30 seconds that all processes share now protects
+  a server that lives. It also held, for every process, when no server ran. The
+  process that made the repair still waits 30 seconds before its next one.
+
+- **gc's own unsent pastes no longer block a Claude session's reminders.** Two of
+  them side by side in the input box counted as a person's draft, and every later
+  reminder waited behind them until somebody cleared the box. gc now remembers
+  each paste the box has not shown and submits such a row when the turn ends,
+  each message once. While the turn runs, such a row costs its queued reminder no
+  delivery attempt. A Claude Code that draws nothing gets no second paste: it
+  has not read the first one yet. After somebody clears the box, the queue goes
+  on at once where gc had seen input in it. Text that gc cannot prove to be its
+  own stays, and holds the queue as before.
+
+- **The city's log names a message that waits for a named session which does not
+  start.** A line in a chat room of a configured named session starts that
+  session, or makes the next one of its name. When that start fails too, or is not
+  tried because the agent is suspended, the line stays in the queue for up to a
+  day, and nobody was told. After five minutes in which no session of the name
+  runs, the controller now writes one entry for the message: its id, the name, and
+  the time until which it is kept, never its text. `gc session submit` and
+  `gc session nudge` messages are named in the same way.
+
+- **Chat rooms of a configured named session outlive a failed start.** gc closed
+  the rooms bound to the session, or joined by it, when its start failed, and
+  the next session of the name did not get them back. They now wait for that
+  session, and a line that arrives in between goes to it. Only a session of
+  exactly the same qualified name gets them. They close when that name leaves the
+  config or the record of the ended session is deleted. A room bound to a named
+  session that a person closed waits in the same way. Rooms of a pool worker close
+  as before.
 
 - **`gc mail sent` lists mail in a city whose messaging has a store of its own,
   and `gc mail status` counts mail that was read as delivered.** The listing was
@@ -122,6 +237,18 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   `[[named_session]]` says so, and names the agent's sessions if it has any,
   instead of `unknown recipient`.
 
+- **The local Dolt backup no longer grows without end.** A sync only adds to
+  `<city>/.dolt-backup/<db>`, so the folder kept everything the store had
+  dropped, and Dolt's own prune does not remove it. The `mol-dog-backup` order
+  now replaces a backup that has reached four times the size of its store (and
+  1 GiB) with a fresh one, after a restore has proved it. The old one stays for
+  three days (`GC_DOLT_BACKUP_RENEW_KEEP_DAYS`), and the first sync that works
+  after that removes it. `GC_DOLT_BACKUP_RENEW_FACTOR=0` turns this off. The
+  order no longer runs or previews Dolt's prune, so it writes no `dolt` lines for
+  `GC_RETENTION_APPLY` and `GC_RETENTION_RECEIPTS`; both still steer the JSONL
+  archive and the reconciler trace. The order's timeout is now 3900s, and an
+  offsite publication sends new pieces before the manifests that name them.
+
 - **`[mail] You have mail from …` reminders no longer echo after the mail
   is read.** A `gc mail send --notify` reminder was keyed on the send event
   only: nothing on the queued-delivery path asked whether the mail it
@@ -161,6 +288,21 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   wisp_gc_interval` and `wisp_ttl`) collects expired wisps, including on
   split-storage cities, where `gc bd` refuses the script's writes. Ported
   from upstream #8630. (#4937)
+
+- **`gc status` no longer ends with two notes for good on a city whose store gc
+  reads through bd.** "bead cache unavailable" stood on every such city whose
+  tickets hold no blocking dependency, and "store health: ... list timed out"
+  once some thousands of closed order records were in the store; idle agents
+  read "unknown (partial status)" beside them. The ready count now comes from
+  bd's own verdict on each ticket, without the ones bd holds back for their
+  status, and the size of the store from one count inside bd.
+  The first note still shows while a ticket waits for another by a link other
+  than `blocks`, and until the cache's next refresh after such a link is gone.
+
+- **A blocked ticket set to open through the API becomes open.** On a city whose
+  store gc reads through bd, a bead update with nothing but `status: open`
+  answered "updated" for a ticket that bd held as blocked or hooked, and never
+  reached bd: gc's cache shows such a ticket as open already.
 
 ## [Unreleased]
 

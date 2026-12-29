@@ -22,14 +22,63 @@ Environment:
 USAGE
 }
 
+# With --check-only first, the request is read and nothing runs: a Make goal that
+# has to wait for a heavy slot asks this before (GNUmakefile).
+check_only=
+if [[ "${1-}" == --check-only ]]; then
+  check_only=1
+  shift
+fi
+
 if [[ $# -ne 1 ]]; then
   usage
   exit 1
 fi
 
+require_job_count() {
+  if ! [[ "$1" =~ ^[0-9]+$ && "$1" -gt 0 ]]; then
+    echo "LOCAL_TEST_JOBS must be a positive integer" >&2
+    exit 1
+  fi
+}
+
+# What the caller asked for is judged here. A wrong request ends at once, and not
+# after the wait for a slot below.
 mode="$1"
+cmd_gc_total="${CMD_GC_PROCESS_TOTAL:-6}"
+core_total="${CORE_SHARD_TOTAL:-6}"
+if [[ -n "${LOCAL_TEST_JOBS:-}" ]]; then
+  require_job_count "$LOCAL_TEST_JOBS"
+fi
+if ! [[ "$cmd_gc_total" =~ ^[0-9]+$ && "$cmd_gc_total" -gt 0 ]]; then
+  echo "CMD_GC_PROCESS_TOTAL must be a positive integer" >&2
+  exit 1
+fi
+if ! [[ "$core_total" =~ ^[1-9][0-9]*$ ]]; then
+  echo "CORE_SHARD_TOTAL must be a positive integer without leading zeros" >&2
+  exit 1
+fi
+if [[ -n "${GO_TEST_TIMEOUT:-}" ]] && ! [[ "$GO_TEST_TIMEOUT" =~ ^[0-9]+[smh]$ ]]; then
+  echo "GO_TEST_TIMEOUT must be a Go duration of the form <n>s, <n>m, or <n>h" >&2
+  exit 1
+fi
+case "$mode" in
+  fast | cmd-gc-process | integration | full) ;;
+  *)
+    usage
+    exit 1
+    ;;
+esac
+[[ -z "$check_only" ]] || exit 0
+
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
+
+# One of this Mac's heavy slots, where it has them. The push gate below then
+# stands aside: scripts/lib/heavy-slot.sh. A Make target has asked already.
+# shellcheck source=lib/heavy-slot.sh
+source "$repo_root/scripts/lib/heavy-slot.sh"
+gc_heavy_slot_enter 120 "$repo_root/scripts/test-local-parallel" "$@"
 
 source "$repo_root/scripts/lib/go-toolchain.sh"
 gc_go_toolchain "$repo_root"
@@ -112,9 +161,9 @@ trap 'gc_local_parallel_on_signal HUP' HUP
 # these vars at test-binary init in every covered package.
 unset GC_DOLT_PORT BEADS_DOLT_SERVER_PORT
 
+# Without a number from the caller, the machine's load now decides.
 local_jobs="${LOCAL_TEST_JOBS:-$("$repo_root/scripts/test-local-job-count")}"
-cmd_gc_total="${CMD_GC_PROCESS_TOTAL:-6}"
-core_total="${CORE_SHARD_TOTAL:-6}"
+require_job_count "$local_jobs"
 
 # One per-package go test budget for the unit sweep and the cmd/gc shards. The
 # fan-out runs LOCAL_TEST_JOBS heavyweight test binaries at once, so a package's
@@ -133,10 +182,6 @@ core_total="${CORE_SHARD_TOTAL:-6}"
 # Adding it there would silently replace integration's independent budget.
 go_test_timeout="${GO_TEST_TIMEOUT:-20m}"
 
-if ! [[ "$local_jobs" =~ ^[0-9]+$ && "$local_jobs" -gt 0 ]]; then
-  echo "LOCAL_TEST_JOBS must be a positive integer" >&2
-  exit 1
-fi
 if [[ -z "${GO_TEST_TIMEOUT:-}" ]]; then
   budget_jobs="$local_jobs"
   budget_minutes=20
@@ -145,18 +190,6 @@ if [[ -z "${GO_TEST_TIMEOUT:-}" ]]; then
     budget_jobs=$(((budget_jobs + 1) / 2))
   done
   go_test_timeout="${budget_minutes}m"
-fi
-if ! [[ "$cmd_gc_total" =~ ^[0-9]+$ && "$cmd_gc_total" -gt 0 ]]; then
-  echo "CMD_GC_PROCESS_TOTAL must be a positive integer" >&2
-  exit 1
-fi
-if ! [[ "$core_total" =~ ^[1-9][0-9]*$ ]]; then
-  echo "CORE_SHARD_TOTAL must be a positive integer without leading zeros" >&2
-  exit 1
-fi
-if ! [[ "$go_test_timeout" =~ ^[0-9]+[smh]$ ]]; then
-  echo "GO_TEST_TIMEOUT must be a Go duration of the form <n>s, <n>m, or <n>h" >&2
-  exit 1
 fi
 
 gopath_val="$(go env GOPATH)"
@@ -313,10 +346,6 @@ case "$mode" in
     add_productmetrics_testhook_job
     add_integration_jobs
     ;;
-  *)
-    usage
-    exit 1
-    ;;
 esac
 
 if [[ ${#jobspecs[@]} -eq 0 ]]; then
@@ -444,6 +473,7 @@ run_fan_out() {
     OBSERVABLE_TEST_LOG="${OBSERVABLE_TEST_LOG-}" \
     OBSERVABLE_FAILURE_LINES="${OBSERVABLE_FAILURE_LINES-}" \
     GC_TEST_NO_SLICE="${GC_TEST_NO_SLICE-}" \
+    GC_HEAVY_SLOT="${GC_HEAVY_SLOT:-none}" \
     GC_TEST_BD="${GC_TEST_BD-}" \
     XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-}" \
     GOPATH="${TEST_LOCAL_GOPATH}" \

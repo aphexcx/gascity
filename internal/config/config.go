@@ -1644,7 +1644,8 @@ type SessionConfig struct {
 	// NudgeUnseenPasteAge bounds the hold on an empty composer after the
 	// terminal accepted a Claude paste that was never shown. Once the composer
 	// has stayed empty that long with no client attached, the paste is treated
-	// as lost and delivery resumes. Defaults to "5m".
+	// as lost and delivery resumes. A Claude Code that draws nothing meanwhile
+	// has not read the paste yet and keeps the hold. Defaults to "5m".
 	NudgeUnseenPasteAge string `toml:"nudge_unseen_paste_age,omitempty" jsonschema:"default=5m"`
 	// NudgeReservationAge bounds a retry caller's exclusive ownership of its
 	// paste, measured from the paste time. Defaults to "10m". A dead, expired,
@@ -3650,7 +3651,8 @@ type Agent struct {
 	// at config load time.
 	DependsOn []string `toml:"depends_on,omitempty"`
 	// MailWakeFrom lists agents whose local mail requests a reminder. The
-	// reserved entry human includes local commands sent as human. Defaults to empty.
+	// reserved entry human includes local commands sent as human and mail that
+	// exec orders send as order:<name>. Defaults to empty.
 	MailWakeFrom []string `toml:"mail_wake_from,omitempty"`
 	// MailWakeStart allows listed mail to start an eligible named session
 	// when a managed controller is available. Defaults to false.

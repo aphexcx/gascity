@@ -27,11 +27,19 @@ import (
 // is "<local city>/<identity>", and --from overrides it verbatim.
 
 // remoteMailIdentity returns the identity part of the default remote sender:
-// the first non-empty of GC_ALIAS, GC_AGENT, GC_SESSION_ID, else "human". The
-// alias/agent names lead because they are meaningful to a peer city; a bare
-// session id (the local default, see defaultMailIdentityCandidates) is opaque
-// outside the city that minted it.
-func remoteMailIdentity() string {
+// the exec order of the local city this runs in, else remoteMailboxIdentity.
+func remoteMailIdentity(cityPath string, cfg *config.City) string {
+	if order := orderMailSender(cityPath, cfg, io.Discard); order != "" {
+		return order
+	}
+	return remoteMailboxIdentity()
+}
+
+// remoteMailboxIdentity returns the first non-empty of GC_ALIAS, GC_AGENT,
+// GC_SESSION_ID, else "human". The alias/agent names lead because they are
+// meaningful to a peer city; a bare session id (the local default, see
+// defaultMailIdentityCandidates) is opaque outside the city that minted it.
+func remoteMailboxIdentity() string {
 	for _, k := range []string{"GC_ALIAS", "GC_AGENT", "GC_SESSION_ID"} {
 		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
 			return v
@@ -40,24 +48,23 @@ func remoteMailIdentity() string {
 	return "human"
 }
 
-// localCityNameForRemoteMail returns the effective name of the LOCAL city the
+// localCityForRemoteMail returns the path and config of the LOCAL city the
 // caller is operating from (explicit city env, then cwd discovery), or "" when
 // no local city is discoverable. It never consults the remote target.
-func localCityNameForRemoteMail() string {
-	var cityPath string
+func localCityForRemoteMail() (cityPath string, cfg *config.City) {
 	if ctx, handled, err := resolveContextFromCityEnv(contextResolutionMode{}); handled && err == nil {
 		cityPath = ctx.CityPath
 	} else if ctx, err := resolveContextFromDir(contextResolutionMode{}); err == nil {
 		cityPath = ctx.CityPath
 	}
 	if cityPath == "" {
-		return ""
+		return "", nil
 	}
 	cfg, err := loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
 	if err != nil {
 		cfg = nil
 	}
-	return strings.TrimSpace(loadedCityName(cfg, cityPath))
+	return cityPath, cfg
 }
 
 // remoteMailSender resolves the sender for a remote mail mutation: an explicit
@@ -73,8 +80,26 @@ func remoteMailSender(from string) string {
 	if from = strings.TrimSpace(from); from != "" {
 		return from
 	}
-	id := remoteMailIdentity()
-	if city := localCityNameForRemoteMail(); city != "" {
+	cityPath, cfg := localCityForRemoteMail()
+	return remoteMailAddress(cityPath, cfg, remoteMailIdentity(cityPath, cfg))
+}
+
+// remoteMailbox returns the address whose mail a remote inbox lists by default.
+// It is the default remote sender, except inside an order: an order sends under
+// its own name and has no mailbox, so its script reads the one of the session or
+// person it runs for, as the local inbox does.
+func remoteMailbox() string {
+	cityPath, cfg := localCityForRemoteMail()
+	return remoteMailAddress(cityPath, cfg, remoteMailboxIdentity())
+}
+
+// remoteMailAddress returns id as another city knows it: "<local city>/<id>",
+// or id alone when no local city is discoverable.
+func remoteMailAddress(cityPath string, cfg *config.City, id string) string {
+	if cityPath == "" {
+		return id
+	}
+	if city := strings.TrimSpace(loadedCityName(cfg, cityPath)); city != "" {
 		return city + "/" + id
 	}
 	return id
@@ -192,6 +217,9 @@ func (r mailReplyResolver) target(original mail.Message, providerLocal bool, std
 	if strings.TrimSpace(original.From) == "" || strings.IndexFunc(original.From, unicode.IsControl) >= 0 ||
 		qualified && (city == "" || recipient == "" || strings.Contains(original.From, "//") || strings.HasSuffix(recipient, "/") || strings.HasPrefix(recipient, "-")) {
 		return nil, "", unresolvable()
+	}
+	if err := mail.CheckReplyTo(original.From); err != nil {
+		return nil, "", err
 	}
 	if !qualified {
 		// Exec providers own their local recipient namespace. Only the provider
@@ -398,15 +426,15 @@ func (r remoteInboxReader) Inbox(recipient string) ([]mail.Message, error) {
 }
 
 // cmdMailInboxRemote is the remote arm of `gc mail inbox [recipient]`. With no
-// recipient it reads the mailbox of this client's own remote sender identity
-// ("<local city>/<identity>") stored in the selected city.
+// recipient it reads this client's own mailbox in the selected city
+// (remoteMailbox).
 func cmdMailInboxRemote(c *api.Client, target *remoteTarget, args []string, jsonOut bool, stdout, stderr io.Writer) int {
 	recipient := ""
 	if len(args) > 0 {
 		recipient = strings.TrimSpace(args[0])
 	}
 	if recipient == "" {
-		recipient = remoteMailSender("")
+		recipient = remoteMailbox()
 	}
 	if !jsonOut {
 		fmt.Fprintln(stderr, formatRemoteTarget(target)) //nolint:errcheck // best-effort stderr

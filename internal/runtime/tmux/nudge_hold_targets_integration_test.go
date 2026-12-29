@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -13,8 +14,8 @@ import (
 	"github.com/gastownhall/gascity/internal/runtime"
 )
 
-// restageBeforeRetire runs before the one conditional command that retires an
-// unseen paste's mark, as another paste restaging the mark at that instant.
+// restageBeforeRetire runs before the one conditional command that lets an
+// unseen paste make way, as another paste restaging the mark at that instant.
 type restageBeforeRetire struct {
 	realExecutor
 	before func()
@@ -35,8 +36,9 @@ func (e *restageBeforeRetire) execute(args []string) (string, error) {
 }
 
 // checkUnseenPasteHoldTargets runs the empty-composer hold on a real server.
-// The hold reads pane options, records its first sighting in one, and retires
-// the mark with a single conditional command. Against a single-pane session
+// The hold reads pane options, records its first sighting in one, and lets the
+// paste make way after a single conditional check. The next paste is then staged
+// behind it, and settles it or gives its marks back. Against a single-pane session
 // addressed by name, as delivery addresses it, each of those commands must
 // reach that session's pane and no other: never abc-foreign, which carries a
 // mark of its own, whether abc is live or absent.
@@ -51,13 +53,13 @@ func checkUnseenPasteHoldTargets(t *testing.T, tm *Tmux, operation string) {
 		return strings.TrimSpace(out)
 	}
 	// Stage and confirm a paste mark as delivery does, through the real commands.
-	stage := func(session, text string) {
+	stage := func(session, text string, owner ...string) {
 		t.Helper()
 		pane, err := tm.nudgeDraftOwnershipHook(session, session, true)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := tm.stageNudgeDraftProvenance(pane, text); err != nil {
+		if err := tm.stageNudgeDraftProvenance(pane, text, owner...); err != nil {
 			t.Fatal(err)
 		}
 		if err := tm.confirmNudgeDraftProvenance(pane, text); err != nil {
@@ -99,7 +101,8 @@ func checkUnseenPasteHoldTargets(t *testing.T, tm *Tmux, operation string) {
 	if err := tm.NewSessionWithCommand("abc", t.TempDir(), "exec cat"); err != nil {
 		t.Fatal(err)
 	}
-	stage("abc", "Run gc hook --claim now, then report the result")
+	const owner = "queue 'A', #{pane_id}; $x"
+	stage("abc", "Run gc hook --claim now, then report the result", owner)
 	shape := option("abc", nudgeDraftShapeOption)
 	if !strings.HasSuffix(shape, ":") {
 		t.Fatalf("staged shape %q records a rendering", shape)
@@ -130,15 +133,84 @@ func checkUnseenPasteHoldTargets(t *testing.T, tm *Tmux, operation string) {
 		t.Logf("restaged under the retirement: payload kept %q beside shape %q", mark, option("abc", nudgeDraftShapeOption))
 		return
 	}
+	// cat draws nothing when its window changes size: it stands still.
+	sizing := func() string {
+		t.Helper()
+		out, err := tm.run("display-message", "-p", "-t", exactPaneTarget("abc"), "#{window_width}x#{window_height} #{window-size}")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.TrimSpace(out)
+	}
+	// tmux tells the time of a window's last output to the second. In use minutes
+	// lie between it and the look; here one second must.
+	quietAfter := func(shown string) {
+		t.Helper()
+		for end := time.Now().Add(10 * time.Second); ; <-time.After(50 * time.Millisecond) {
+			out, err := tm.CapturePane("abc", 5)
+			drew, drewErr := tm.run("display-message", "-p", "-t", exactPaneTarget("abc"), "#{window_activity}")
+			last, parseErr := strconv.ParseInt(strings.TrimSpace(drew), 10, 64)
+			if err := errors.Join(err, drewErr, parseErr); err == nil && strings.Contains(out, shown) && last < time.Now().Unix() {
+				return
+			} else if time.Now().After(end) {
+				t.Fatalf("the client did not come to rest: %q, last output %q, %v", out, drew, err)
+			}
+		}
+	}
+	quietAfter("")
+	size := sizing()
 	held, err := tm.holdForUnseenNudgePaste("abc", start.Add(limit))
-	if err != nil || held != nil {
-		t.Fatalf("hold at the limit: held=%+v err=%v; want the mark retired", held, err)
+	if !errors.Is(err, runtime.ErrNudgePasteUnseen) || held == nil {
+		t.Fatalf("hold at the limit on a client that stands still: held=%+v err=%v", held, err)
 	}
-	if got := option("abc", nudgeDraftPayloadOption); got != "" {
-		t.Fatalf("payload mark after retirement = %q", got)
+	if _, err := tm.run("respawn-pane", "-k", "-t", exactPaneTarget("abc"), "trap 'echo drawn' WINCH; echo ready; while :; do sleep 0.1; done"); err != nil {
+		t.Fatal(err)
 	}
-	if got := option("abc", nudgeDraftShapeOption); got != shape {
-		t.Fatalf("shape after retirement = %q, want %q", got, shape)
+	quietAfter("ready")
+	held, err = tm.holdForUnseenNudgePaste("abc", start.Add(limit))
+	if err != nil || held == nil {
+		t.Fatalf("hold at the limit: held=%+v err=%v; want the paste to make way", held, err)
 	}
-	t.Logf("retired at +%s: payload %q -> %q", limit, mark, option("abc", nudgeDraftPayloadOption))
+	if got := sizing(); got != size {
+		t.Fatalf("window after the looks = %q, want its size and setting back: %q", got, size)
+	}
+	marks := map[string]string{nudgeEarlierPastesOption: ""}
+	for _, name := range []string{nudgeDraftPayloadOption, nudgeDraftShapeOption, nudgeDraftIdentityOption, nudgeHeldOption} {
+		marks[name] = option("abc", name)
+	}
+	if marks[nudgeDraftPayloadOption] != mark || marks[nudgeDraftShapeOption] != shape || marks[nudgeHeldOption] == "" {
+		t.Fatalf("marks of the paste that makes way = %q, want them in place", marks)
+	}
+	const next = "one\ntwo\nthree"
+	pane, err := tm.nudgeDraftOwnershipHook("abc", "abc", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unshown, err := tm.keepUnshownPaste(pane, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage("abc", next)
+	earlier, err := parseEarlierPastes(option("abc", nudgeEarlierPastesOption))
+	if err != nil || !slices.Equal(earlier, []earlierPaste{{shape: shape, id: owner}}) || option("abc", nudgeHeldOption) != "" {
+		t.Fatalf("earlier pastes = %+v, %v; want the one that made way", earlier, err)
+	}
+	if restored, err := tm.restoreUnshownPaste(pane, next, unshown); err != nil || !restored {
+		t.Fatalf("restored=%t err=%v", restored, err)
+	}
+	for name, want := range marks {
+		if got := option("abc", name); got != want {
+			t.Errorf("restored %s = %q, want %q", name, got, want)
+		}
+	}
+	if _, err := tm.keepUnshownPaste(pane, ""); err != nil {
+		t.Fatal(err)
+	}
+	stage("abc", next)
+	if err := tm.settleEarlierPastes("abc"); err != nil {
+		t.Fatal(err)
+	}
+	if got := option("abc", recoveredNudgeOption(owner)); got != mark || option("abc", nudgeEarlierPastesOption) != "" {
+		t.Fatalf("receipt = %q beside %q, want %q and an empty list", got, option("abc", nudgeEarlierPastesOption), mark)
+	}
 }

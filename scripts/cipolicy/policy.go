@@ -93,7 +93,9 @@ const (
 	// Fork: cmd-gc-process timeout-minutes 10 -> 15 (gf-j2oxc: 10 of 246 jobs
 	// canceled at the 10-minute limit, six after their tests had printed PASS).
 	// Reviewed delta: that value only.
-	expectedCIExecutionHash     = "a22f043acd5d5f04df6d0b7e42d9599f89fe5d5da854fb8311c9385de6525ae2"
+	// Fork: the five path filters that name the Makefile name GNUmakefile too,
+	// which Make reads first. Reviewed delta: those five paths only.
+	expectedCIExecutionHash     = "dbdc20833a4235a4eab61904bfeb48e4891de041b4027aac5f930a018132db75"
 	expectedNightlyTriggersHash = "0a4400a09ac567e90adf8be1232eef1f14e36efd8dba3e143aa6e36f5b7a36f5"
 	// Nightly: reviewed delta Beads v1.3.0-rc.2 -> v1.3.0, then (v1.5.0 Tier C
 	// first-run drain) the tier-c job's -run selector gained
@@ -160,6 +162,7 @@ var requiredFilterPaths = map[string][]string{
 		"go.sum",
 		".github/workflows/**",
 		"Makefile",
+		"GNUmakefile",
 		"internal/worker/**",
 		"internal/sessionlog/**",
 		"internal/modelwindow/**",
@@ -174,6 +177,7 @@ var requiredFilterPaths = map[string][]string{
 		"go.sum",
 		".github/workflows/**",
 		"Makefile",
+		"GNUmakefile",
 		"internal/worker/**",
 		"internal/sessionlog/**",
 		"internal/modelwindow/**",
@@ -186,6 +190,7 @@ var requiredFilterPaths = map[string][]string{
 		"go.sum",
 		".github/workflows/**",
 		"Makefile",
+		"GNUmakefile",
 		"cmd/gc/**",
 		"internal/**",
 		"examples/gastown/**",
@@ -202,6 +207,7 @@ var requiredFilterPaths = map[string][]string{
 		"go.sum",
 		".github/workflows/**",
 		"Makefile",
+		"GNUmakefile",
 		"**/*.go",
 		"scripts/test-integration-shard",
 		"scripts/test-go-test-shard",
@@ -214,6 +220,7 @@ var requiredFilterPaths = map[string][]string{
 		"go.mod",
 		"go.sum",
 		"Makefile",
+		"GNUmakefile",
 		".github/workflows/**",
 		".github/actions/setup-gascity-ubuntu/**",
 		".github/scripts/install-dolt-archive.sh",

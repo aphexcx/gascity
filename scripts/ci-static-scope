@@ -15,6 +15,7 @@ PROTECTED_FILES = frozenset(
         "go.work",
         "go.work.sum",
         "Makefile",
+        "GNUmakefile",
         "scripts/ci-static-scope",
         "scripts/ci-static-select",
     }

@@ -1,9 +1,13 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -692,7 +696,6 @@ func TestDoltLeakGuardedTestingMFinalSnapshotRunsBeforeRegistryReap(t *testing.T
 	}
 	var scan int
 	registeredReaped := false
-	var reapedLeaks []DoltProcInfo
 	enumerate := func() ([]DoltProcInfo, error) {
 		scan++
 		if scan == 1 {
@@ -708,19 +711,15 @@ func TestDoltLeakGuardedTestingMFinalSnapshotRunsBeforeRegistryReap(t *testing.T
 	code := g.runWith(
 		func() int { return 0 },
 		enumerate,
-		func(string) bool { return false },
+		func() {},
 		func() {},
 		func() { registeredReaped = true },
-		func(leaked []DoltProcInfo) { reapedLeaks = append(reapedLeaks, leaked...) },
 		time.Millisecond,
 		5*time.Millisecond,
 	)
 
 	if code != 1 {
 		t.Fatalf("guard returned code %d, want 1 for leaked registered process", code)
-	}
-	if len(reapedLeaks) != 1 || reapedLeaks[0].PID != leaked.PID {
-		t.Fatalf("reaped leaks = %#v, want only PID %d through injected reaper", reapedLeaks, leaked.PID)
 	}
 	if !registeredReaped {
 		t.Fatal("registered process reaper was not called after leak detection")
@@ -729,8 +728,8 @@ func TestDoltLeakGuardedTestingMFinalSnapshotRunsBeforeRegistryReap(t *testing.T
 
 func TestDoltLeakGuardedTestingMRunWithSweepsOrphanDirsAtStartup(t *testing.T) {
 	// ga-ntbpyb.2 acceptance criterion 2: the symptom-based directory sweep
-	// runs at test-suite startup, alongside the existing stale-process
-	// sweep, before the tests themselves run.
+	// runs at test-suite startup, alongside the stale-process report, before
+	// the tests themselves run.
 	tempRoot := filepath.Join(t.TempDir(), "gct-current")
 	g := newDoltLeakGuardedTestingM(nil, tempRoot)
 
@@ -741,13 +740,9 @@ func TestDoltLeakGuardedTestingMRunWithSweepsOrphanDirsAtStartup(t *testing.T) {
 			return 0
 		},
 		func() ([]DoltProcInfo, error) { return nil, nil },
-		func(string) bool {
-			order = append(order, "sweepStale")
-			return false
-		},
+		func() { order = append(order, "reportStale") },
 		func() { order = append(order, "sweepOrphanDirs") },
 		func() {},
-		func([]DoltProcInfo) {},
 		time.Millisecond,
 		5*time.Millisecond,
 	)
@@ -755,8 +750,8 @@ func TestDoltLeakGuardedTestingMRunWithSweepsOrphanDirsAtStartup(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("guard returned code %d, want 0 for a clean run", code)
 	}
-	if len(order) < 3 || order[0] != "sweepStale" || order[1] != "sweepOrphanDirs" || order[2] != "runTests" {
-		t.Fatalf("call order = %v, want [sweepStale sweepOrphanDirs runTests ...]", order)
+	if len(order) < 3 || order[0] != "reportStale" || order[1] != "sweepOrphanDirs" || order[2] != "runTests" {
+		t.Fatalf("call order = %v, want [reportStale sweepOrphanDirs runTests ...]", order)
 	}
 }
 
@@ -766,7 +761,7 @@ func TestDoltLeakGuardedTestingMRunWithSweepsOrphanDirsAtStartup(t *testing.T) {
 // the process clearing partway through the grace window: the final scan
 // reports it present on the first two polls and gone from the third poll
 // onward, well within the injected grace window, so the guard must not
-// fail the run or reap anything for it.
+// fail the run for it.
 func TestDoltLeakGuardedTestingMToleratesLeakClearingWithinGraceWindow(t *testing.T) {
 	tempRoot := filepath.Join(t.TempDir(), "gct-current")
 	clearing := DoltProcInfo{
@@ -791,23 +786,18 @@ func TestDoltLeakGuardedTestingMToleratesLeakClearingWithinGraceWindow(t *testin
 	}
 	g := newDoltLeakGuardedTestingM(nil, tempRoot)
 
-	var reapedLeaks []DoltProcInfo
 	code := g.runWith(
 		func() int { return 0 },
 		enumerate,
-		func(string) bool { return false },
 		func() {},
 		func() {},
-		func(leaked []DoltProcInfo) { reapedLeaks = append(reapedLeaks, leaked...) },
+		func() {},
 		time.Millisecond,
 		200*time.Millisecond,
 	)
 
 	if code != 0 {
 		t.Fatalf("guard returned code %d, want 0: a leak that clears within the grace window must not fail the run", code)
-	}
-	if len(reapedLeaks) != 0 {
-		t.Fatalf("reaped leaks = %#v, want none: the process cleared on its own within the grace window", reapedLeaks)
 	}
 }
 
@@ -834,9 +824,8 @@ func TestDoltLeakGuardedTestingMWaitForFinalScanToClearReturnsEnumerationError(t
 }
 
 // Same failure, exercised through runWith: a final-scan enumeration error
-// must fail the guard (code 1) and must not reap anything, since an
-// enumeration failure carries no process list to act on. Pre-fix, this
-// returned code 0 -- the swallowed error read as "no leak found".
+// must fail the guard (code 1). Pre-fix, this returned code 0 -- the
+// swallowed error read as "no leak found".
 func TestDoltLeakGuardedTestingMRunWithFailsOnFinalScanError(t *testing.T) {
 	tempRoot := filepath.Join(t.TempDir(), "gct-current")
 	scanErr := errors.New("reading /proc: permission denied")
@@ -850,23 +839,18 @@ func TestDoltLeakGuardedTestingMRunWithFailsOnFinalScanError(t *testing.T) {
 	}
 	g := newDoltLeakGuardedTestingM(nil, tempRoot)
 
-	var reapedLeaks []DoltProcInfo
 	code := g.runWith(
 		func() int { return 0 },
 		enumerate,
-		func(string) bool { return false },
 		func() {},
 		func() {},
-		func(leaked []DoltProcInfo) { reapedLeaks = append(reapedLeaks, leaked...) },
+		func() {},
 		time.Millisecond,
 		5*time.Millisecond,
 	)
 
 	if code != 1 {
 		t.Fatalf("guard returned code %d, want 1: a final-scan enumeration failure must fail the run, not be swallowed as a clean result", code)
-	}
-	if len(reapedLeaks) != 0 {
-		t.Fatalf("reaped leaks = %#v, want none: an enumeration failure carries no process list to reap", reapedLeaks)
 	}
 }
 
@@ -887,9 +871,8 @@ func TestSnapshotDoltProcessesForConfigRootsCatchesSourceTreeLeak(t *testing.T) 
 		PID:  1002,
 		Argv: []string{"dolt", "sql-server", "--config", filepath.Join(sourceRoot, ".gc", "runtime", "packs", "dolt", "dolt-config.yaml")},
 	}
-	// A real city server on the same machine must stay out of the snapshot: the
-	// reaping paths kill everything the snapshot returns, so widening the guard
-	// must not put a developer's own city at risk.
+	// A real city server on the same machine must stay out of the snapshot: a
+	// server that starts during the run and is in it fails the run.
 	realCity := DoltProcInfo{
 		PID:  1003,
 		Argv: []string{"dolt", "sql-server", "--config", filepath.Join("/home", "dev", "city", ".gc", "runtime", "packs", "dolt", "dolt-config.yaml")},
@@ -910,7 +893,7 @@ func TestSnapshotDoltProcessesForConfigRootsCatchesSourceTreeLeak(t *testing.T) 
 		t.Errorf("temp-root leak PID 1001 missing from snapshot: %#v", got)
 	}
 	if _, ok := got[1003]; ok {
-		t.Errorf("real city server PID 1003 must not be snapshotted (the reaper kills these): %#v", got)
+		t.Errorf("real city server PID 1003 must not be snapshotted: %#v", got)
 	}
 
 	// The pre-fix behavior, pinned so a regression to a single root is caught.
@@ -955,7 +938,7 @@ func TestCheckoutRootForTestSourceRejectsUnexpectedLayout(t *testing.T) {
 }
 
 // An unresolved root must narrow the snapshot, never widen it to match every
-// dolt server on the host — the reaping paths would then kill real cities.
+// dolt server on the host: a real city's server would then fail the run.
 func TestSnapshotDoltProcessesForConfigRootsIgnoresEmptyRoots(t *testing.T) {
 	proc := DoltProcInfo{
 		PID:  2001,
@@ -981,5 +964,486 @@ func TestDoltLeakGuardGraceMaxElapsedTimeBudget(t *testing.T) {
 	const floor = 15 * time.Second
 	if doltLeakGuardGraceMaxElapsedTime < floor {
 		t.Fatalf("doltLeakGuardGraceMaxElapsedTime = %s, want >= %s", doltLeakGuardGraceMaxElapsedTime, floor)
+	}
+}
+
+func TestDoltProcessConfigPath(t *testing.T) {
+	absolute := filepath.Join(t.TempDir(), "config.yaml")
+	known := func(int) (string, bool) { return "/srv/other", true }
+	unknown := func(int) (string, bool) { return "", false }
+	for _, tt := range []struct {
+		name       string
+		args       []string
+		workingDir func(int) (string, bool)
+		want       string
+	}{
+		{"absolute", []string{"--config", absolute}, unknown, absolute},
+		{"relative to the server's own folder", []string{"--config", "config.yaml"}, known, "/srv/other/config.yaml"},
+		{"relative, equals form", []string{"--config=sub/config.yaml"}, known, "/srv/other/sub/config.yaml"},
+		{"relative, folder unknown", []string{"--config", "config.yaml"}, unknown, ""},
+		{"no config", []string{"--data-dir", "data"}, known, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			proc := DoltProcInfo{PID: 1, Argv: append([]string{"dolt", "sql-server"}, tt.args...)}
+			if got := doltProcessConfigPath(proc, tt.workingDir); got != tt.want {
+				t.Fatalf("doltProcessConfigPath() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// A relative --config names a file in the server's own working directory. Read
+// against the test binary's directory it lands inside the checkout, one of the
+// guard's roots, and every such server on the machine counts as this run's leak.
+func TestSnapshotDoltProcessesForConfigRootsIgnoresUnresolvedRelativeConfig(t *testing.T) {
+	sourceRoot, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pids := unallocatablePIDs(t, 2)
+	relative := DoltProcInfo{PID: pids[0], Argv: []string{"dolt", "sql-server", "--config", "config.yaml"}}
+	absolute := DoltProcInfo{PID: pids[1], Argv: []string{"dolt", "sql-server", "--config", filepath.Join(sourceRoot, "config.yaml")}}
+
+	got, err := snapshotDoltProcessesForConfigRoots(func() ([]DoltProcInfo, error) {
+		return []DoltProcInfo{relative, absolute}, nil
+	}, []string{sourceRoot})
+	if err != nil {
+		t.Fatalf("snapshotDoltProcessesForConfigRoots: %v", err)
+	}
+	if _, ok := got[relative.PID]; ok {
+		t.Errorf("server with a relative --config taken for this run's own: %#v", got)
+	}
+	if _, ok := got[absolute.PID]; !ok {
+		t.Errorf("server with an absolute --config under the root missing: %#v", got)
+	}
+}
+
+// boundedChild is a process that a test started itself. Every wait on it has a
+// time limit, and the child is gone when the test ends.
+type boundedChild struct {
+	t      *testing.T
+	cmd    *exec.Cmd
+	input  *os.File
+	output *os.File
+	lines  *bufio.Reader
+	stderr bytes.Buffer // complete once exited is closed
+	exited chan struct{}
+	err    error // the result of the child, once exited is closed
+}
+
+func startBoundedChild(t *testing.T, cmd *exec.Cmd) *boundedChild {
+	t.Helper()
+	childInput, input, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, childOutput, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := &boundedChild{
+		t: t, cmd: cmd, input: input, output: output,
+		lines: bufio.NewReader(output), exited: make(chan struct{}),
+	}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = childInput, childOutput, &child.stderr
+	cmd.WaitDelay = hangBudget
+	startErr := cmd.Start()
+	_ = childInput.Close()
+	_ = childOutput.Close()
+	if startErr != nil {
+		t.Fatalf("start %q: %v", cmd.Args, startErr)
+	}
+	go func() {
+		child.err = cmd.Wait()
+		close(child.exited)
+	}()
+	t.Cleanup(func() {
+		_ = input.Close()
+		_, _ = child.wait()
+		_ = output.Close()
+	})
+	return child
+}
+
+// readLine returns the child's next line, or what there is of it when the
+// child has closed its output.
+func (c *boundedChild) readLine() string {
+	c.t.Helper()
+	if err := c.output.SetReadDeadline(time.Now().Add(hangBudget)); err != nil {
+		c.t.Fatal(err)
+	}
+	line, err := c.lines.ReadString('\n')
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		_ = c.input.Close()
+		rest, runErr := c.wait()
+		c.t.Fatalf("%q wrote no line within %s; it ended with %v\n%s%s", c.cmd.Args, hangBudget, runErr, rest, c.stderr.String())
+	}
+	return line
+}
+
+// wait returns the rest of the child's output and its result. A child that is
+// still there after hangBudget fails the test and is killed.
+func (c *boundedChild) wait() (string, error) {
+	c.t.Helper()
+	select {
+	case <-c.exited:
+	case <-time.After(hangBudget):
+		c.t.Errorf("%q did not end within %s; killing it", c.cmd.Args, hangBudget)
+		_ = c.cmd.Process.Kill()
+		<-c.exited
+	}
+	_ = c.output.SetReadDeadline(time.Now().Add(hangBudget))
+	rest, _ := io.ReadAll(c.lines)
+	return string(rest), c.err
+}
+
+// standInDoltServer is a process that the process list shows as
+// `dolt sql-server --config <path>`. It answers each line on its input, and
+// ends by itself when the input closes, so no test has to signal it.
+type standInDoltServer struct {
+	*boundedChild
+	pid int
+}
+
+func startStandInDoltServer(t *testing.T, dir, configPath string) *standInDoltServer {
+	t.Helper()
+	// sh takes its script from the file its first argument names, so a script
+	// called sql-server yields exactly dolt's arguments.
+	if err := os.WriteFile(filepath.Join(dir, "sql-server"), []byte("while read -r _; do echo running; done\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	child := startBoundedChild(t, &exec.Cmd{
+		Path: "/bin/sh",
+		Args: []string{"dolt", "sql-server", "--config", configPath},
+		Dir:  dir,
+	})
+	server := &standInDoltServer{boundedChild: child, pid: child.cmd.Process.Pid}
+	if !server.answers() {
+		t.Fatal("stand-in dolt server did not start")
+	}
+	return server
+}
+
+// answers reports whether the server still runs.
+func (s *standInDoltServer) answers() bool {
+	s.t.Helper()
+	if _, err := io.WriteString(s.input, "\n"); err != nil {
+		return false
+	}
+	return s.readLine() == "running\n"
+}
+
+const (
+	doltLeakGuardHelperReady    = "leak guard helper: tests are running"
+	doltLeakGuardHelperRecorded = "leak guard helper: numbers are recorded"
+)
+
+// Other programs on the machine start Dolt servers with a relative --config
+// while this package's tests run. The servers must still be there after the
+// run, and must not fail it: the guard once took one for its own, killed it and
+// failed the package. Two of them hold a number that the run has recorded, one
+// without a start time and one with a start time that cannot be read again. The
+// run is this same test binary with its whole TestMain.
+func TestDoltLeakGuardSparesAnotherProgramsServer(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		end     func(run *boundedChild) error
+		wantErr string
+	}{
+		{"run ends", func(run *boundedChild) error { return run.input.Close() }, "<nil>"},
+		{"run is interrupted", func(run *boundedChild) error { return run.cmd.Process.Signal(syscall.SIGTERM) }, "signal: terminated"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			executable, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			run := startBoundedChild(t, &exec.Cmd{
+				Path: executable,
+				Args: []string{executable, "-test.run=^TestDoltLeakGuardHelper$"},
+				Env: sanitizedBaseEnv(
+					"GC_TEST_DOLT_LEAK_GUARD_HELPER=1",
+					testTmuxSocketParentRootEnv+"="+shortSocketTempDir(t, "gc-guard-"),
+				),
+			})
+			expectLine := func(want string) {
+				t.Helper()
+				if line := run.readLine(); line != want+"\n" {
+					_ = run.input.Close()
+					rest, runErr := run.wait()
+					t.Fatalf("helper run wrote %q, want %q; it ended with %v\n%s%s", line, want, runErr, rest, run.stderr.String())
+				}
+			}
+
+			expectLine(doltLeakGuardHelperReady)
+			unrecorded := startStandInDoltServer(t, t.TempDir(), "config.yaml")
+			noStartTime := startStandInDoltServer(t, t.TempDir(), "config.yaml")
+			unreadableStartTime := startStandInDoltServer(t, t.TempDir(), "config.yaml")
+			if _, err := fmt.Fprintln(run.input, noStartTime.pid, unreadableStartTime.pid); err != nil {
+				t.Fatal(err)
+			}
+			expectLine(doltLeakGuardHelperRecorded)
+			// One end only: an interrupted run whose input also closed could
+			// finish its tests before the signal handler is through.
+			if err := tt.end(run); err != nil {
+				t.Fatalf("end the run: %v", err)
+			}
+			rest, runErr := run.wait()
+
+			if got := fmt.Sprint(runErr); got != tt.wantErr {
+				t.Errorf("run result = %s, want %s\n%s%s", got, tt.wantErr, rest, run.stderr.String())
+			}
+			if !unrecorded.answers() {
+				t.Error("the run ended a Dolt server that another program had started")
+			}
+			for name, server := range map[string]*standInDoltServer{
+				"no start time":                          noStartTime,
+				"a start time that cannot be read again": unreadableStartTime,
+			} {
+				if !server.answers() {
+					t.Errorf("the run ended a process whose record has %s", name)
+				}
+				if named := fmt.Sprintf("pid=%d: %s", server.pid, doltTestProcessNotShown); !strings.Contains(run.stderr.String(), named) {
+					t.Errorf("the run did not report %q for a record with %s\n%s", named, name, run.stderr.String())
+				}
+			}
+		})
+	}
+}
+
+func TestDoltLeakGuardHelper(t *testing.T) {
+	if os.Getenv("GC_TEST_DOLT_LEAK_GUARD_HELPER") != "1" {
+		t.Skip("helper process only")
+	}
+	fmt.Println(doltLeakGuardHelperReady)
+	var noStartTime, unreadableStartTime int
+	if _, err := fmt.Fscanln(os.Stdin, &noStartTime, &unreadableStartTime); err != nil {
+		t.Fatal(err)
+	}
+	// Not put back: the guard reads the start times after this test, and this
+	// process runs no other.
+	managedDoltTestReadStartTimeTicks = func(int) uint64 { return 0 }
+	managedDoltTestProcessRegistry.Store(noStartTime, managedDoltStartedProcess{PID: noStartTime})
+	managedDoltTestProcessRegistry.Store(unreadableStartTime, managedDoltStartedProcess{PID: unreadableStartTime, StartTimeTicks: 1})
+	fmt.Println(doltLeakGuardHelperRecorded)
+	if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Both servers have an absolute --config under the guard's root, so both are
+// found and fail the run. Only the one this run recorded is ended.
+func TestDoltLeakGuardEndsOnlyRecordedServers(t *testing.T) {
+	useOwnDoltTestRecords(t)
+	start := func(t *testing.T) (root string, recorded, unrecorded *standInDoltServer) {
+		root = t.TempDir()
+		servers := make([]*standInDoltServer, 2)
+		for i, name := range []string{"recorded", "unrecorded"} {
+			dir := filepath.Join(root, name)
+			if err := os.Mkdir(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			servers[i] = startStandInDoltServer(t, dir, filepath.Join(dir, "config.yaml"))
+		}
+		registerManagedDoltTestProcess(managedDoltStartedProcess{PID: servers[0].pid})
+		return root, servers[0], servers[1]
+	}
+	check := func(t *testing.T, recorded, unrecorded *standInDoltServer) {
+		t.Helper()
+		if recorded.answers() {
+			t.Error("the recorded server is still running")
+		}
+		if !unrecorded.answers() {
+			t.Error("a server without a record was ended")
+		}
+	}
+
+	t.Run("package guard", func(t *testing.T) {
+		var recorded, unrecorded *standInDoltServer
+		g := &doltLeakGuardedTestingM{}
+		code := g.runWith(
+			func() int {
+				g.tempRoot, recorded, unrecorded = start(t)
+				return 0
+			},
+			discoverDoltProcesses,
+			func() {},
+			func() {},
+			reapRecordedDoltTestProcesses,
+			time.Millisecond,
+			5*time.Millisecond,
+		)
+		if code != 1 {
+			t.Errorf("guard returned code %d, want 1 for the leaked servers", code)
+		}
+		check(t, recorded, unrecorded)
+	})
+
+	t.Run("per-test guard", func(t *testing.T) {
+		_, recorded, unrecorded := start(t)
+		errs := reapRecordedDoltTestPIDs([]int{recorded.pid, unrecorded.pid})
+		want := fmt.Sprintf("pid %d: %s", unrecorded.pid, doltTestProcessNotShown)
+		if got := errors.Join(errs...); got == nil || got.Error() != want {
+			t.Errorf("errors = %v, want %q", got, want)
+		}
+		check(t, recorded, unrecorded)
+	})
+}
+
+// A record proves nothing without its start time: a server that was stopped in
+// the ordinary way stays recorded, and its number may belong to any other
+// process by now.
+func TestDoltLeakGuardSparesAProcessWhoseStartTimeCannotBeShown(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		record func(t *testing.T, pid int) managedDoltStartedProcess
+	}{
+		{"recorded with no start time", func(_ *testing.T, pid int) managedDoltStartedProcess {
+			return managedDoltStartedProcess{PID: pid}
+		}},
+		{"start time cannot be read again", func(t *testing.T, pid int) managedDoltStartedProcess {
+			ticks, identity := snapshotManagedDoltStartIdentity(pid)
+			if ticks == 0 && identity == "" {
+				t.Fatalf("no start time for pid %d", pid)
+			}
+			setDoltTestStartTimes(t, func(int) (uint64, string) { return 0, "" })
+			return managedDoltStartedProcess{PID: pid, StartTimeTicks: ticks, StartIdentity: identity}
+		}},
+	} {
+		start := func(t *testing.T) (string, *standInDoltServer) {
+			useOwnDoltTestRecords(t)
+			root := t.TempDir()
+			server := startStandInDoltServer(t, root, filepath.Join(root, "config.yaml"))
+			managedDoltTestProcessRegistry.Store(server.pid, tt.record(t, server.pid))
+			return root, server
+		}
+
+		t.Run(tt.name+"/package guard", func(t *testing.T) {
+			var server *standInDoltServer
+			g := &doltLeakGuardedTestingM{}
+			code := g.runWith(
+				func() int {
+					g.tempRoot, server = start(t)
+					return 0
+				},
+				func() ([]DoltProcInfo, error) {
+					if server == nil {
+						return nil, nil
+					}
+					return []DoltProcInfo{{PID: server.pid, Argv: server.cmd.Args}}, nil
+				},
+				func() {},
+				func() {},
+				reapRecordedDoltTestProcesses,
+				time.Millisecond,
+				5*time.Millisecond,
+			)
+			if code != 1 {
+				t.Errorf("guard returned code %d, want 1 for the server it found", code)
+			}
+			if !server.answers() {
+				t.Error("the server was ended")
+			}
+		})
+
+		t.Run(tt.name+"/per-test guard", func(t *testing.T) {
+			_, server := start(t)
+			errs := reapRecordedDoltTestPIDs([]int{server.pid})
+			want := fmt.Sprintf("pid %d: %s", server.pid, doltTestProcessNotShown)
+			if got := errors.Join(errs...); got == nil || got.Error() != want {
+				t.Errorf("errors = %v, want %q", got, want)
+			}
+			if !server.answers() {
+				t.Error("the server was ended")
+			}
+		})
+	}
+}
+
+// setDoltTestStartTimes scripts what the guard reads when it asks for the start
+// time of a process now.
+func setDoltTestStartTimes(t *testing.T, read func(pid int) (ticks uint64, identity string)) {
+	t.Helper()
+	oldTicks, oldIdentity := managedDoltTestReadStartTimeTicks, managedDoltTestReadStartIdentity
+	managedDoltTestReadStartTimeTicks = func(pid int) uint64 { ticks, _ := read(pid); return ticks }
+	managedDoltTestReadStartIdentity = func(pid int) string { _, identity := read(pid); return identity }
+	t.Cleanup(func() {
+		managedDoltTestReadStartTimeTicks, managedDoltTestReadStartIdentity = oldTicks, oldIdentity
+	})
+}
+
+// A server that was stopped in the ordinary way stays recorded, and its
+// watchdog has ended with it. The watchdog's number then belongs to whatever
+// process got it next.
+func TestDoltLeakGuardIgnoresTheWatchdogOfAnEndedServer(t *testing.T) {
+	useOwnDoltTestRecords(t)
+	next := startStandInDoltServer(t, t.TempDir(), "config.yaml")
+	registerManagedDoltTestProcess(managedDoltStartedProcess{
+		PID:         unallocatablePIDs(t, 1)[0],
+		WatchdogPID: next.pid,
+	})
+
+	reapRecordedDoltTestProcesses()
+
+	if !next.answers() {
+		t.Error("the process that got the watchdog's old number was ended")
+	}
+}
+
+// The record names a watchdog without a start time, so nothing shows that the
+// number still means the watchdog. It needs no signal: it ends with its server.
+func TestDoltLeakGuardEndsAServerWithoutSignalingItsWatchdogsNumber(t *testing.T) {
+	useOwnDoltTestRecords(t)
+	server := startStandInDoltServer(t, t.TempDir(), "config.yaml")
+	other := startStandInDoltServer(t, t.TempDir(), "config.yaml")
+	registerManagedDoltTestProcess(managedDoltStartedProcess{PID: server.pid, WatchdogPID: other.pid})
+
+	reapRecordedDoltTestProcesses()
+
+	if server.answers() {
+		t.Error("the recorded server is still running")
+	}
+	if !other.answers() {
+		t.Error("the process that has the watchdog's number was ended")
+	}
+}
+
+func TestWriteDoltLeakReportSaysWhatHappensToEachServer(t *testing.T) {
+	pid := unallocatablePIDs(t, 1)[0]
+	proc := doltTestProc(pid)
+	const ending, sparing = "started by this run; ending it", doltTestProcessNotShown
+	for _, tt := range []struct {
+		name         string
+		recorded     *managedDoltStartedProcess
+		ticksNow     uint64
+		startedAtNow string
+		wantInReport string
+	}{
+		{"no record", nil, 7, "A", sparing},
+		{"same ticks", &managedDoltStartedProcess{StartTimeTicks: 7}, 7, "", ending},
+		{"other ticks", &managedDoltStartedProcess{StartTimeTicks: 7}, 8, "", sparing},
+		{"ticks not readable now", &managedDoltStartedProcess{StartTimeTicks: 7}, 0, "", sparing},
+		{"same start identity", &managedDoltStartedProcess{StartIdentity: "A"}, 0, "A", ending},
+		{"other start identity", &managedDoltStartedProcess{StartIdentity: "A"}, 0, "B", sparing},
+		{"start identity not readable now", &managedDoltStartedProcess{StartIdentity: "A"}, 0, "", sparing},
+		{"recorded without a start time", &managedDoltStartedProcess{}, 7, "A", sparing},
+		{"no start time then or now", &managedDoltStartedProcess{}, 0, "", sparing},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			useOwnDoltTestRecords(t)
+			setDoltTestStartTimes(t, func(int) (uint64, string) { return tt.ticksNow, tt.startedAtNow })
+			if tt.recorded != nil {
+				tt.recorded.PID = pid
+				managedDoltTestProcessRegistry.Store(pid, *tt.recorded)
+			}
+
+			var report strings.Builder
+			writeDoltLeakReport(&report, []DoltProcInfo{proc})
+
+			want := fmt.Sprintf("  pid=%d argv=%q (%s)\n", pid, strings.Join(proc.Argv, " "), tt.wantInReport)
+			if report.String() != want {
+				t.Errorf("report = %q, want %q", report.String(), want)
+			}
+		})
 	}
 }

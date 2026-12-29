@@ -5363,9 +5363,9 @@ func TestBackupOrderTimeoutCoversScriptBudget(t *testing.T) {
 	}
 
 	const intendedDBs = 10
-	required := 30*time.Second + intendedDBs*120*time.Second + 300*time.Second
+	required := 30*time.Second + intendedDBs*120*time.Second + 2*300*time.Second + 1800*time.Second
 	if got := order.TimeoutOrDefault(); got < required {
-		t.Fatalf("backup order timeout = %s, want at least %s for SQL probe + %d DB syncs + offsite rsync", got, required, intendedDBs)
+		t.Fatalf("backup order timeout = %s, want at least %s for SQL probe + %d DB syncs + two offsite rsync passes + renewals", got, required, intendedDBs)
 	}
 }
 

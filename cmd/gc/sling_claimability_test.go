@@ -74,6 +74,7 @@ func slingClaimabilityStore(cfg *config.City) beads.Store {
 		{IssueID: "wk-parent", DependsOnID: "wk-gate", Type: "blocks"},
 		{IssueID: "wk-held", DependsOnID: "wk-holder", Type: "blocks"},
 	})
+	store.HonorExplicitIDs = true // a session added by its ID is found by it
 	return wrapStoreWithBeadPolicies(bdReadyAnswerStore{MemStore: store, leftOut: map[string]bool{"wk-child": true}}, cfg)
 }
 
@@ -132,7 +133,7 @@ func TestSlingNotClaimableNamesCauseAndExits4(t *testing.T) {
 }
 
 func TestSlingNotClaimableShippedOpenTicket(t *testing.T) {
-	const wantLine = "NOT CLAIMABLE: wk-again is open but its gc.work_outcome is shipped from an earlier round; re-sling with --reassign to clear it"
+	const wantLine = "NOT CLAIMABLE: wk-again is open but its gc.work_outcome is shipped from an earlier round; close it if that work is done, or re-sling with --reassign to have it done again"
 	for targetName, target := range slingClaimabilityTargets() {
 		t.Run(targetName, func(t *testing.T) {
 			cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}}
@@ -260,7 +261,7 @@ func TestSlingCommandPathNotClaimable(t *testing.T) {
 		if !payload.Routed {
 			t.Errorf("routed = false, want true: the route is written")
 		}
-		want := "NOT CLAIMABLE: wk-again is open but its gc.work_outcome is shipped from an earlier round; re-sling with --reassign to clear it"
+		want := "NOT CLAIMABLE: wk-again is open but its gc.work_outcome is shipped from an earlier round; close it if that work is done, or re-sling with --reassign to have it done again"
 		found := false
 		for _, w := range payload.Warnings {
 			if w == want {
@@ -579,6 +580,8 @@ func (f *slingBdLedger) run(_, _ string, args ...string) ([]byte, error) {
 		return json.Marshal(edges)
 	case args[0] == "ready":
 		return f.rowsFor(f.order)
+	case args[0] == "query": // the wisps table, empty here
+		return []byte("[]"), nil
 	case args[0] == "update":
 		if len(positional) == 0 {
 			return nil, errors.New("fake bd: update without an id")

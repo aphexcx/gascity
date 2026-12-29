@@ -38,6 +38,22 @@ append_word_once() {
     printf -v "$var_name" '%s' "${current:+$current }$word"
 }
 
+# read_shard_number INDEX TOTAL sets shard_index and shard_total, or ends the
+# script when there is no such shard. Both are plain decimal numbers afterwards:
+# as they are written Bash would take 010 for eight, and 08 for a mistake.
+read_shard_number() {
+    if ! [[ "$1" =~ ^[0-9]+$ && "$2" =~ ^[0-9]+$ ]]; then
+        echo "shard index and total must be positive integers" >&2
+        exit 1
+    fi
+    shard_index=$((10#$1))
+    shard_total=$((10#$2))
+    if ((shard_index < 1 || shard_total < 1 || shard_index > shard_total)); then
+        echo "invalid shard ${shard_index} of ${shard_total}" >&2
+        exit 1
+    fi
+}
+
 configure_linux_system_cgo_fallback() {
     [[ "${SYS_USR_CGO_FALLBACK:-1}" != "0" ]] || return 0
 

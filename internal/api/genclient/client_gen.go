@@ -5081,7 +5081,7 @@ type SlingInputBody struct {
 	// Owned Mark the routed bead as owned by the target.
 	Owned *bool `json:"owned,omitempty"`
 
-	// Reassign Clear any existing human assignee on the bead before routing, so a bead claimed via bd update --claim is handed to the target's pool.
+	// Reassign Release the bead before routing: clear its assignee, a park and an ended run's record. The old assignee and the record's old values stay in gc.reassign_log on the bead. A bead in progress is refused; its holder releases it first.
 	Reassign *bool `json:"reassign,omitempty"`
 
 	// Rig Rig name.
@@ -37976,6 +37976,7 @@ type ReplyMailResponse struct {
 	Body                      []byte
 	HTTPResponse              *http.Response
 	JSON201                   *Message
+	ApplicationproblemJSON400 *ErrorModel
 	ApplicationproblemJSON401 *ErrorModel
 	ApplicationproblemJSON403 *ErrorModel
 	ApplicationproblemJSON404 *ErrorModel
@@ -47217,6 +47218,13 @@ func ParseReplyMailResponse(rsp *http.Response) (*ReplyMailResponse, error) {
 			return nil, err
 		}
 		response.JSON201 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest ErrorModel
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON400 = &dest
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
 		var dest ErrorModel
