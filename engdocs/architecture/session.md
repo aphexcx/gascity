@@ -255,6 +255,39 @@ provider. So a start also records the selected installs in
 when they are still the same. A repair carries the record on. A session whose
 start did not record them is judged without it until its next start.
 
+### Drift of a Named Session at Rest
+
+An update of the city can change a named session's skills or model while the
+session is stopped. Its next start reads the new configuration anyway, so the
+reconciler moves the stored hashes, keeps `session_key`, and logs one `keeping the
+conversation of NAME` line. The next start resumes the conversation, with the new
+startup prompt as its first message.
+
+The session gets a new conversation, and a log line with the reason, where the old
+one cannot be taken up again:
+
+| Reason in the log | Case |
+| --- | --- |
+| `conversation_not_found` | The provider wanted now has no conversation file under the stored key: the file is gone, or the provider family changed |
+| `last_start_died` | The conversation ended right after its last start. A start that failed before its launch does not count |
+| `template_changed` | Another agent definition stands behind the name since the last start |
+| `wake_mode_fresh` | The agent starts a new conversation at every wake |
+| `provider_cannot_resume` | The provider has no resume command, or runs over ACP |
+| `no_conversation` | The session has no stored key |
+
+A conversation that was kept can still end right after every start. After three
+such starts in a row (`maxFailedResumes`) the reconciler gives it up, with an
+update or without one: it clears `session_key`, logs one `gave up the
+conversation of NAME` line, and the next start makes a new conversation. Only a
+start that brought the provider up counts, when the session ends within 30
+seconds. A start that fails before its launch, for example on a full disk, says
+nothing about the conversation and uses up no try. The count stands in
+`failed_resumes` with the key it belongs to, so it outlives a quarantine and ends
+with the conversation or with a start that lives. The write that clears the key
+adds a line to `given_up_conversations` on the same record, with the time, the old
+key and the old `started_config_hash`. gc only adds lines there. A resume that ends
+within the first two seconds gets a new conversation in that same start.
+
 Implementation references:
 [`internal/runtime/fingerprint.go`](https://github.com/gastownhall/gascity/blob/main/internal/runtime/fingerprint.go)
 owns the version constant and hash helpers,

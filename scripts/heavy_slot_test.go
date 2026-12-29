@@ -17,15 +17,17 @@ import (
 )
 
 // heavySlotStandIn answers the call that scripts/lib/heavy-slot.sh makes. It
-// has two slots (or HEAVY_SLOTS) below HEAVY_SLOTS_BASE, and notes who had one.
+// has two slots (or HEAVY_SLOTS) below HEAVY_SLOTS_BASE, notes who had one, and
+// keeps the place of a stopped waiter for its ticket and command.
 // GC_TEST_HEAVY_SLOT_TOOL puts a real tool in its place.
 const heavySlotStandIn = `#!/usr/bin/env bash
 set -u
 [ "${1-}" = run ] || exit 64
 shift
-ticket= minutes= lane=${GC_TEMPLATE-}
+ticket= minutes= same= mine= lane=${GC_TEMPLATE-}
 while [ "$1" != -- ]; do
   case "$1" in
+    --same) same=1; shift; continue ;;
     --ticket) ticket=$2 ;;
     --minutes) minutes=$2 ;;
     --lane) lane=$2 ;;
@@ -41,7 +43,13 @@ mkdir -p "$HEAVY_SLOTS_BASE-queue"
 if grep -qx -- "$ticket" "$HEAVY_SLOTS_BASE-queue"/waits.* 2>/dev/null; then echo "heavy-slot: this ticket waits already: process 1 of $lane" >&2; fi
 echo "heavy-slot: asked for a slot" >&2
 printf '%s\n' "$*" >> "$HEAVY_SLOTS_BASE-queue/commands.txt"
-trap 'rm -f "$place"; exit 143' TERM INT HUP
+kept=$HEAVY_SLOTS_BASE-queue/kept.txt
+while IFS=$'\t' read -r of job; do
+  if [ "$of" != "$ticket" ]; then continue; fi
+  if [ -n "$same" ] || [ "$job" = "$*" ]; then mine=1; break; fi
+  echo "heavy-slot: the place of 00:00:00Z is kept for another job of this ticket: $job. If this is that job, stop this and ask with --same" >&2
+done < <(cat "$kept" 2>/dev/null)
+trap 'rm -f "$place"; printf "%s\t%s\n" "$ticket" "$*" >> "$kept"; exit 143' TERM INT HUP
 while [ -z "$slot" ]; do
   kill -0 $PPID 2>/dev/null || { rm -f "$place"; exit 129; }
   for n in ${HEAVY_SLOTS:-1 2}; do
@@ -50,6 +58,7 @@ while [ -z "$slot" ]; do
   if [ -z "$slot" ]; then
     if [ -z "$told" ]; then
       told=$(find "$HEAVY_SLOTS_BASE-queue" -name 'waits.*' | wc -l)
+      if [ -n "$mine" ]; then told=0; fi
       if [ "$told" -eq 0 ]; then echo "heavy-slot: you are the first in line"; else echo "heavy-slot: $((told)) ahead of you"; fi >&2
       echo "$ticket" > "$place"
     fi

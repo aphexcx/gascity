@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -32,6 +33,8 @@ import (
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/storeref"
 	"github.com/gastownhall/gascity/internal/telemetry"
+	"github.com/gastownhall/gascity/internal/worker"
+	workertranscript "github.com/gastownhall/gascity/internal/worker/transcript"
 )
 
 const maxIdleSleepProbesPerTick = 3
@@ -3365,7 +3368,11 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		// Consume the wake stamp on the same snapshot used by the wake decision.
 		facts := sessionExitFactsInfo(infoByID[id], cfg, alive, dt, clk, reconcileOpts.controllerStartedAt)
 		exitInfo, exit := checkSessionExit(infoByID[id], cfg, facts, sessFront, clk)
+		cameUp := startCameUp(infoByID[id])
 		tick.set(id, exitInfo)
+		if exit == sessionpkg.ExitRapidCrash && cameUp {
+			tick.set(id, countFailedResume(infoByID[id], sessFront, name, clk, stderr))
+		}
 		if exit == sessionpkg.ExitRapidCrash || exit == sessionpkg.ExitChurn {
 			continue
 		}
@@ -3826,13 +3833,36 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 							continue
 						}
 						driftedFields := runtime.CoreFingerprintDriftFieldsFromJSON(infoByID[id].CoreHashBreakdown, agentCfg)
+						lostReason := conversationLostReason(infoByID[id], tp, cfg, driftedFields, cityPath)
+						if lostReason == "" {
+							// The next start reads the new configuration anyway, so it
+							// only has to be recorded here: a stale hash would call the
+							// session drifted again in every pass.
+							rebaseBatch, rebaseErr := acceptConfigAtRest(id, sessFront, agentCfg)
+							if rebaseErr != nil {
+								fmt.Fprintf(stderr, "session reconciler: accepting the changed configuration of %s: %v\n", name, rebaseErr) //nolint:errcheck
+							} else if rebaseBatch != nil {
+								fmt.Fprintf(stderr, "session reconciler: keeping the conversation of %s over its changed configuration (stored=%s current=%s fields=%s)\n", name, truncateHashForLog(storedHash), truncateHashForLog(currentHash), strings.Join(driftedFields, ",")) //nolint:errcheck
+							}
+							tick.apply(id, rebaseBatch)
+							if trace != nil {
+								trace.RecordDecision(TraceSiteReconcilerConfigDrift, TraceReasonConfigDrift, TraceOutcomeRepairInPlace, tp.TemplateName, name, configDriftTracePayload(storedHash, currentHash, driftedFields, traceRecordPayload{
+									"conversation_kept": rebaseBatch != nil,
+								}))
+							}
+							continue
+						}
+						fmt.Fprintf(stderr, "session reconciler: the changed configuration starts a new conversation for %s: %s (stored=%s current=%s fields=%s)\n", name, lostReason, truncateHashForLog(storedHash), truncateHashForLog(currentHash), strings.Join(driftedFields, ",")) //nolint:errcheck
 						// Fold the config-drift reset onto the snapshot (Step 6d
 						// write-returns-Info); this asleep lane `continue`s, so the fold must
 						// run before the continue. Clears restart_requested on the snapshot
 						// (#2574). Pre-pass-masked (STEP6-PREPASS-AUDIT group 10).
 						tick.apply(id, resetConfiguredNamedSessionForConfigDriftInfo(infoByID[id], tp, store, sp, name, false, "asleep", clk.Now().UTC(), stderr))
 						if trace != nil {
-							trace.RecordDecision(TraceSiteReconcilerConfigDrift, TraceReasonConfigDrift, TraceOutcomeRepairInPlace, tp.TemplateName, name, configDriftTracePayload(storedHash, currentHash, driftedFields, nil))
+							trace.RecordDecision(TraceSiteReconcilerConfigDrift, TraceReasonConfigDrift, TraceOutcomeRepairInPlace, tp.TemplateName, name, configDriftTracePayload(storedHash, currentHash, driftedFields, traceRecordPayload{
+								"conversation_kept": false,
+								"reset_reason":      lostReason,
+							}))
 						}
 						continue
 					}
@@ -6610,6 +6640,97 @@ func namedSessionActiveUseReasonInfo(info sessionpkg.Info, sp runtime.Provider, 
 	return "", false, nil
 }
 
+// conversationLostReason says why a named session at rest whose configuration
+// changed cannot take up its stored conversation again, or "" when it can. The
+// next start then resumes the conversation under the new configuration, as a
+// running session does when its configuration changes.
+//
+// The conversation has to be found on disk where the provider wanted now looks
+// for it. That also tells a change to another provider family: it finds nothing
+// under the old one's key. A provider whose files gc cannot find by that key is
+// treated alike, for nothing shows then that a resume would work.
+//
+// A conversation that ended right after its last start is not tried again under a
+// new configuration. A start that failed before its launch does not count.
+func conversationLostReason(info sessionpkg.Info, tp TemplateParams, cfg *config.City, driftedFields []string, cityPath string) string {
+	key := strings.TrimSpace(info.SessionKey)
+	provider := tp.ResolvedProvider
+	switch {
+	case key == "":
+		return "no_conversation"
+	case info.WakeMode == "fresh":
+		return "wake_mode_fresh"
+	case failedResumes(info) > 0:
+		return "last_start_died"
+	case startedOnOtherTemplate(info, tp, cfg, driftedFields):
+		return "template_changed"
+	case provider == nil, tp.IsACP, provider.ResumeFlag == "" && provider.ResumeCommand == "":
+		return "provider_cannot_resume"
+	}
+	workDir := tp.WorkDir
+	if stored := preparedStartSessionWorkDir(info); stored != "" {
+		workDir = resolveWorkDirAgainstCity(cityPath, stored)
+	}
+	if !conversationOnDisk(cfg, sessionTranscriptProvider(provider, info), workDir, key) {
+		return "conversation_not_found"
+	}
+	return ""
+}
+
+// startedOnOtherTemplate reports whether another agent definition stands behind
+// the session's name since its last start. The row keeps the template it was made
+// with, so the name alone would call an old change a new one at every drift; the
+// environment, which carries the template's name, has to have moved as well.
+func startedOnOtherTemplate(info sessionpkg.Info, tp TemplateParams, cfg *config.City, driftedFields []string) bool {
+	template := tp.TemplateName
+	if tp.RigName != "" && !strings.Contains(template, "/") {
+		template = tp.RigName + "/" + template
+	}
+	return info.Template != "" && !agentTemplateIdentitiesEquivalent(cfg, info.Template, template) && slices.Contains(driftedFields, "Env")
+}
+
+// conversationOnDisk reports whether the file of the conversation key lies where
+// provider keeps it.
+func conversationOnDisk(cfg *config.City, provider, workDir, key string) bool {
+	present, probeable := workertranscript.HasKeyedTranscript(worker.DefaultSearchPaths(), provider, workDir, key)
+	if probeable {
+		return present // the next start asks the same and would drop the key
+	}
+	// The next start resumes the others without a look, so look wherever their
+	// files can be. They name the folder the session ran in by its real path.
+	searchPaths := worker.MergeSearchPaths(cfg.Daemon.ObservePaths)
+	if workertranscript.DiscoverKeyedPath(searchPaths, provider, workDir, key) != "" {
+		return true
+	}
+	realDir, err := filepath.EvalSymlinks(workDir)
+	return err == nil && realDir != workDir && workertranscript.DiscoverKeyedPath(searchPaths, provider, realDir, key) != ""
+}
+
+// acceptConfigAtRest records agentCfg as the configuration of a session that is
+// not running. Unlike silentRebaselineSessionHashes it takes the configuration as
+// the drift check compared it and carries no open repair of delivered content on:
+// the next start delivers all content anew, and a hash the check does not compute
+// would call the session drifted in every pass and keep it from starting.
+//
+// It returns the patch it wrote, or nil when a start still has to settle.
+func acceptConfigAtRest(id string, sessFront *sessionpkg.Store, agentCfg runtime.Config) (map[string]string, error) {
+	_, settled, err := sessionInfoAtRebaseline(sessFront, id)
+	if err != nil {
+		return nil, fmt.Errorf("reading session: %w", err)
+	}
+	if !settled {
+		return nil, nil
+	}
+	patch, err := sessionHashRebaselineMetadata(agentCfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := sessFront.ApplyPatch(id, patch); err != nil {
+		return nil, fmt.Errorf("recording hashes: %w", err)
+	}
+	return patch, nil
+}
+
 // resetConfiguredNamedSessionForConfigDriftInfo repairs a configured-named
 // session whose config drifted, reading the session off the typed Info snapshot.
 //
@@ -6619,9 +6740,10 @@ func namedSessionActiveUseReasonInfo(info sessionpkg.Info, sp runtime.Provider, 
 // `--resume <prior-key>` instead of rotating the key. When the key cannot be
 // preserved, the rotation follows the provider's capability rather than
 // minting unconditionally: see the rotation block below. Preservation is
-// gated on StateStartPending/StateCreating because the asleep repair path must
-// still clear started_config_hash — an asleep-bound reset that preserved the stale
-// hash would re-trigger drift every tick. It reads the current per-session
+// gated on StateStartPending/StateCreating because an asleep-bound reset that
+// preserved the stale hash would re-trigger drift every tick. The asleep repair
+// path calls this only for a conversation that is lost (conversationLostReason)
+// and records the new hash itself for one it keeps. It reads the current per-session
 // snapshot and does not provide CAS protection; if preservation is extended to
 // additional reset sites, reload or add conditional-write support first.
 //

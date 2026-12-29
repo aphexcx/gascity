@@ -2,6 +2,7 @@ package scripts_test
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -164,6 +165,13 @@ func TestHeavySlotWaitingCommitRefusesAChange(t *testing.T) {
 			f.git(t, "add", path)
 		}
 	}
+	deletes := func(path string) func(*testing.T, *hookModeFixture) {
+		return func(t *testing.T, f *hookModeFixture) {
+			if err := os.Remove(filepath.Join(f.repo, path)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	// A dashboard whose build takes a setting from a file that Git ignores.
 	const web = "internal/api/dashboardspa/web/frontend/"
 	builds := []string{"PLANT_AT=" + callDashboard, "PLANT_DO=cat " + web + ".env* > internal/api/dashboardspa/dist/app.js"}
@@ -194,11 +202,15 @@ func TestHeavySlotWaitingCommitRefusesAChange(t *testing.T) {
 		"light, the formatter's settings": {file: "alpha/spawn_darwin.go", env: light, change: saves(".golangci.yml"), names: ".golangci.yml"},
 		"light, the formatter's script":   {file: "alpha/spawn_darwin.go", env: light, change: saves("scripts/precommit-format-staged-go"), names: "scripts/precommit-format-staged-go"},
 		"light, the formatter's target":   {file: "alpha/spawn_darwin.go", env: light, change: saves("GNUmakefile"), names: "GNUmakefile"},
-		"full, its file is deleted": {file: "alpha/alpha.go", change: func(t *testing.T, f *hookModeFixture) {
-			if err := os.Remove(filepath.Join(f.repo, "alpha/alpha.go")); err != nil {
-				t.Fatal(err)
-			}
-		}, names: "alpha/alpha.go"},
+		"full, its file is deleted":       {file: "alpha/alpha.go", change: deletes("alpha/alpha.go"), names: "alpha/alpha.go"},
+		// Go still finds what the pattern matches, and no longer names this one.
+		"full, one of its embedded files is deleted": {file: "alpha/alpha.go", change: deletes("internal/supervisor/unit.tmpl"), names: "internal/supervisor/unit.tmpl"},
+		// Without it Go names no embedded file of the package at all.
+		"light, the only file of a pattern is deleted": {file: "internal/supervisor/config.go", env: light, change: deletes("internal/supervisor/notice.txt"), names: "internal/supervisor/notice.txt"},
+		// Asked by a go.mod for a Go that it is not, Go names nothing at all.
+		"full, another version of Go": {file: "alpha/alpha.go", names: "go.mod", change: func(t *testing.T, f *hookModeFixture) {
+			f.write(t, "go.mod", "module example.com/fixture\n\ngo 1.999\n")
+		}},
 		"full, a generator reads it": {
 			file: "alpha/alpha.go", change: saves("alpha/new.go"), names: "alpha/new.go",
 			env: []string{"PLANT_AT=genspec", "PLANT_DO=cat alpha/new.go > " + hookModeSpec},
@@ -264,6 +276,7 @@ func TestHeavySlotWaitingCommitRunsEachStepOnce(t *testing.T) {
 		env    []string
 		steps  []string
 		saved  []string // Files that the lane saves in the wait.
+		gone   string   // A file that the lane deletes in the wait.
 		want   string   // What the commit then holds of file.
 		more   string   // Another file that the commit holds.
 	}{
@@ -276,6 +289,7 @@ func TestHeavySlotWaitingCommitRunsEachStepOnce(t *testing.T) {
 			file: "internal/supervisor/config.go", env: light,
 			steps: []string{callBeads, callFormat, callCGO, callSchema},
 			saved: append([]string{"internal/api/dashboardspa/web/frontend/src/app.ts", hookModeWebSettings}, unrelated...), want: askedContent,
+			gone: "scripts/check-inventories.py",
 		},
 		"full": {
 			// It builds no dashboard, so the settings of one do not count.
@@ -316,6 +330,11 @@ func TestHeavySlotWaitingCommitRunsEachStepOnce(t *testing.T) {
 			f.requireCalls(t, callBeads)
 			for _, path := range tc.saved {
 				f.write(t, path, laterContent)
+			}
+			if tc.gone != "" {
+				if err := os.Remove(filepath.Join(f.repo, tc.gone)); err != nil {
+					t.Fatal(err)
+				}
 			}
 			q.open(t)
 			if code, out := run.result(t); code != 0 {
@@ -366,6 +385,140 @@ func TestHeavySlotWaitingCommitRefusesSettingsOfALateDashboard(t *testing.T) {
 		t.Errorf("a commit was made:\n%s", f.git(t, "show", now))
 	}
 	q.requireOne(t, "ex-lane1")
+}
+
+// Before it waits the hook asks Go what its generators are built from. That is
+// the Go that they run with later, also for a lane whose GOROOT names a folder
+// that is gone, which the toolchain script repairs.
+func TestHeavySlotWaitingCommitAsksTheGoOfItsGenerators(t *testing.T) {
+	t.Parallel()
+	start := func(t *testing.T, q heavyQueue, f *hookModeFixture, env ...string) *slotRun {
+		f.write(t, "alpha/alpha.go", askedContent)
+		f.git(t, "add", "alpha/alpha.go")
+		f.reset(t)
+		q.fill(t)
+		return startSlotRun(t, f.repo, append(append(slices.Clone(f.env), q.env(t)...), env...), "git", "commit", "-qm", "change")
+	}
+	t.Run("an inherited root is gone", func(t *testing.T) {
+		t.Parallel()
+		q, f := newHeavyQueue(t), newHookModeFixture(t)
+		copyHeavySlotFiles(t, f.repo, "scripts/lib/go-toolchain.sh")
+		// Both installations of Go note who was asked for what, and name the
+		// second one as the root. In the wait that one moves, as an update does it.
+		dir, first := t.TempDir(), filepath.Join(f.bin, "go")
+		goroot, asked, fixture, git := filepath.Join(dir, "goroot"), filepath.Join(dir, "asked"), filepath.Join(dir, "fixture-go"), filepath.Join(dir, "git")
+		if err := os.Rename(first, fixture); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(goroot, "bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		second := filepath.Join(goroot, "bin", "go")
+		for _, path := range []string{first, second} {
+			writeExecutable(t, path, `#!/usr/bin/env bash
+root=`+shellQuote(goroot)+`
+if [ ! -d "$root" ]; then root=$root.new; fi
+if [ "$*" = "env GOROOT" ]; then echo "$root"; exit; fi
+echo "$1 $0" >> `+shellQuote(asked)+`
+if [ "${GOROOT-}" = "$root" ]; then unset GOROOT; fi
+if [ "$1" = list ]; then export GIT_TRACE=`+shellQuote(git)+`; fi
+exec `+shellQuote(fixture)+` "$@"
+`)
+		}
+		run := start(t, q, f, "GOROOT="+filepath.Join(dir, "removed"))
+		run.waits(t)
+		if err := os.Rename(goroot, goroot+".new"); err != nil {
+			t.Fatal(err)
+		}
+		q.open(t)
+		if code, out := run.result(t); code != 0 {
+			t.Fatalf("exit %d\n%s", code, out)
+		}
+		body, err := os.ReadFile(asked)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The look after the wait asks what PATH still has, for the version that
+		// the first one had.
+		moved := filepath.Join(goroot+".new", "bin", "go")
+		want := []string{"list " + second, "list " + first, "run " + moved, "generate " + moved, "run " + moved}
+		if got := regexp.MustCompile(`(?m)^(list|run|generate) .*$`).FindAllString(string(body), -1); !slices.Equal(got, want) {
+			t.Errorf("Go was asked for\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+		}
+		// It would take the lock of the index in which the hook collects the names.
+		if started, err := os.ReadFile(git); err == nil {
+			t.Errorf("Go started Git during the look:\n%s", started)
+		}
+		q.requireOne(t, "ex-lane1")
+	})
+	t.Run("Go gives no answer", func(t *testing.T) {
+		t.Parallel()
+		q, f := newHeavyQueue(t), newHookModeFixture(t)
+		writeExecutable(t, filepath.Join(f.bin, "go"), "#!/bin/sh\necho \"go: planted fault in $1\" >&2\nexit 1\n")
+		if code, out := start(t, q, f).ends(t); code == 0 || !strings.Contains(out, "go: planted fault in list") {
+			t.Errorf("exit %d, want a red end in Go's own words\n%s", code, out)
+		}
+		f.requireCalls(t, callBeads)
+	})
+}
+
+// The formatter can bring a light commit to its first check that needs a slot.
+// What it did is staged when the wait begins, and stays done.
+func TestHeavySlotLightCommitWaitsAfterItsFormatter(t *testing.T) {
+	t.Parallel()
+	const formatted = "//go:build darwin\n\npackage alpha\n\n// formatted\n"
+	// Refused for the setting it has no wait. "Nothing ran" is of the slot's run.
+	t.Run("no setting", func(t *testing.T) {
+		t.Parallel()
+		f := newHookModeFixture(t)
+		f.write(t, "alpha/alpha.go", askedContent)
+		f.git(t, "add", "alpha/alpha.go")
+		out, err := f.try(append(heavySlotSetting(t, ""), "GC_PRECOMMIT=light", "PLANT_AT=fmt-staged-go", "FORMATTED="+formatted, `PLANT_DO=printf %s "$FORMATTED" > alpha/alpha.go`), "git", "commit", "-qm", "change")
+		if err == nil || !strings.Contains(out, "heavy-slot: nothing ran: ") || !strings.HasSuffix(out, "\npre-commit: what had to be formatted before that is formatted and staged") {
+			t.Errorf("%v, want a red end that says what stands\n%s", err, out)
+		}
+	})
+	for name, tc := range map[string]struct {
+		change  bool
+		steps   []string
+		refused string
+	}{
+		"made":    {steps: []string{callBeads, callFormat, callCGO, callLintMac, "go vet ./alpha"}},
+		"refused": {change: true, steps: []string{callBeads, callFormat}, refused: "these changed: README.md. Stage what belongs to it and commit again"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			q, f := newHeavyQueue(t), newHookModeFixture(t)
+			f.write(t, "alpha/alpha.go", askedContent)
+			f.git(t, "add", "alpha/alpha.go")
+			f.reset(t)
+			q.fill(t)
+			env := append(append(slices.Clone(f.env), q.env(t)...), "GC_PRECOMMIT=light", "PLANT_AT=fmt-staged-go", "FORMATTED="+formatted, `PLANT_DO=printf %s "$FORMATTED" > alpha/alpha.go`)
+			run := startSlotRun(t, f.repo, env, "git", "commit", "-qm", "change")
+			run.waits(t)
+			if got := f.git(t, "show", ":alpha/alpha.go") + "\n"; got != formatted {
+				t.Errorf("the index holds %q in the wait, want %q", got, formatted)
+			}
+			if tc.change {
+				f.write(t, "README.md", laterContent)
+				f.git(t, "add", "README.md")
+			}
+			q.open(t)
+			code, out := run.result(t)
+			said := regexp.MustCompile(`(?m)^pre-commit: (this commit has to wait|refused).*$`).FindAllString(out, -1)
+			if len(said) == 0 || !strings.Contains(said[0], "is formatted and staged already") {
+				t.Errorf("says %q, want first that the formatting is done\n%s", said, out)
+			}
+			if match := regexp.MustCompile(`(?i)nothing (is|was) formatted`).FindString(out); match != "" {
+				t.Errorf("says %q after the formatter\n%s", match, out)
+			}
+			if (code != 0) != tc.change || (tc.change && (len(said) != 2 || !strings.Contains(said[1], tc.refused))) {
+				t.Errorf("exit %d, says %q, want %q\n%s", code, said, tc.refused, out)
+			}
+			f.requireCalls(t, tc.steps...)
+			q.requireOne(t, "ex-lane1")
+		})
+	}
 }
 
 // A light commit that gets no slot leaves the lane's files and index alone.
@@ -814,6 +967,47 @@ func TestHeavySlotWrongGoalDoesNotWait(t *testing.T) {
 			code, out := run.ends(t)
 			if code == 0 || !strings.Contains(out, tc.want) || strings.Contains(out, "heavy-slot:") || f.tests(t) != 0 {
 				t.Errorf("exit %d, %d Go runs, want %q at once\n%s", code, f.tests(t), tc.want, out)
+			}
+		})
+	}
+	// A setting comes by the environment too. Make hands it on as the one value
+	// that it is, ahead of the wait and without one, and no shell reads a part of
+	// it as a command.
+	const fast, process, shardGoal, full = "test-fast-parallel", "test-cmd-gc-process-parallel", "test-integration-shards-parallel", "test-local-full-parallel"
+	const command = `20m; : >"$$RAN";`
+	for _, tc := range []struct {
+		goal, setting, value, want string
+		direct                     bool // On a machine without a queue.
+	}{
+		{fast, "GO_TEST_TIMEOUT", command, budget, false},
+		{process, "GO_TEST_TIMEOUT", command, budget, false},
+		{shardGoal, "GO_TEST_TIMEOUT", command, budget, false},
+		{full, "GO_TEST_TIMEOUT", command, budget, false},
+		{fast, "GO_TEST_TIMEOUT", "20 m", budget, false},
+		{shardGoal, "GO_TEST_TIMEOUT", "20m ", budget, false},
+		{full, "GO_TEST_TIMEOUT", "20\nm", budget, false},
+		{fast, "GO_TEST_TIMEOUT", "20 m", budget, true},
+		{fast, "CORE_SHARD_TOTAL", "4 x", core, true},
+		{process, "LOCAL_TEST_JOBS", "4 x", jobs, true},
+		{shardGoal, "LOCAL_TEST_JOBS", "4 x", jobs, true},
+		{full, "CMD_GC_PROCESS_TOTAL", "4 x", shards, true},
+	} {
+		t.Run(fmt.Sprintf("%s=%q %s, no queue %v", tc.setting, tc.value, tc.goal, tc.direct), func(t *testing.T) {
+			t.Parallel()
+			q := newHeavyQueue(t)
+			f := newShardRunnerFixture(t)
+			q.fill(t)
+			ran := filepath.Join(filepath.Dir(f.record), "ran")
+			env := append(append(slices.Clone(f.env), q.env(t)...), tc.setting+"="+tc.value, "RAN="+ran)
+			if tc.direct {
+				env = append(env, "GC_HEAVY_SLOT=none")
+			}
+			code, out := startSlotRun(t, f.root, env, "make", tc.goal).ends(t)
+			if code == 0 || !strings.Contains(out, tc.want) || strings.Contains(out, "not found") || f.tests(t) != 0 {
+				t.Errorf("exit %d, %d Go runs, want %q at once\n%s", code, f.tests(t), tc.want, out)
+			}
+			if _, err := os.Stat(ran); err == nil {
+				t.Errorf("a shell ran a part of %q", tc.value)
 			}
 		})
 	}
