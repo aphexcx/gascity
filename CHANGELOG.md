@@ -122,6 +122,16 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   time. The log says so: `relay-connection given-up reason=...`, then
   `relay-connection opened`.
 
+- **Old mail no longer hides a pool's tickets from its next worker.** A mail
+  stays at its address when the worker it was written to is gone, and the next
+  worker of the same place has that address. Its search for work found the mail
+  among its own records and ended there; `gc hook --claim` does not take a mail
+  as work, so the worker drained with `no_work` while the ticket waited, and the
+  next one did the same until somebody archived the mail. The search now leaves
+  mail out. The mail stays unread, and `gc mail check` shows it as before. A
+  plain `gc hook` no longer prints a mail as work either, so it exits 1 when mail
+  is all there is.
+
 - **`gc hook` asks a city's stores side by side.** An
   agent of the city asked its own store and then every rig's, one after the
   other, and `gc hook --claim` asked the chosen store a second time. On a city
