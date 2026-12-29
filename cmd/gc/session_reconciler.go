@@ -1399,17 +1399,17 @@ func pendingResumePreservingNamedRestartInfo(i sessionpkg.Info, clk clock.Clock,
 // has not got it yet. A session that is up has what the request asked for, so
 // the request does not keep it from its idle sleep.
 func explicitWakePendingInfo(info sessionpkg.Info) bool {
-	switch sessionpkg.State(strings.TrimSpace(info.MetadataState)) {
-	case sessionpkg.StateActive, sessionpkg.StateAwake:
-		return false
-	}
-	return sessionpkg.ExplicitWakeUnserved(info)
+	return !sessionUpInfo(info) && sessionpkg.ExplicitWakeUnserved(info)
+}
+
+// sessionUpInfo reports whether the row says that the session is up.
+func sessionUpInfo(info sessionpkg.Info) bool {
+	state := sessionpkg.State(strings.TrimSpace(info.MetadataState))
+	return state == sessionpkg.StateActive || state == sessionpkg.StateAwake
 }
 
 // wakeDemandOverridesSleepSuppression reports whether a wake that the awake set
-// wants counts more than the session's own idle sleep. explicitWake is
-// explicitWakePendingInfo of the session. It is not read off decision.Reason,
-// because the awake set can name another reason for the same session.
+// wants counts more than the session's own idle sleep.
 func wakeDemandOverridesSleepSuppression(
 	decision AwakeDecision,
 	eval wakeEvaluation,
@@ -1417,12 +1417,11 @@ func wakeDemandOverridesSleepSuppression(
 	poolDesired map[string]int,
 	template string,
 	hasExplicitSleepIntent bool,
-	explicitWake bool,
 ) bool {
 	if hasExplicitSleepIntent {
 		return false
 	}
-	if eval.HasAssignedWork || explicitWake {
+	if eval.HasAssignedWork || decision.ExplicitWake {
 		return true
 	}
 	// Routed demand wakes the canonical alias holder. Alias suppression
@@ -4266,7 +4265,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			// signaled it wants to sleep, honor that regardless of demand.
 			template := normalizedSessionTemplateInfo(info, cfg)
 			hasExplicitSleepIntent := info.SleepIntent != ""
-			demandOverrides := wakeDemandOverridesSleepSuppression(decision, eval, policy, poolDesired, template, hasExplicitSleepIntent, explicitWakePendingInfo(info))
+			demandOverrides := wakeDemandOverridesSleepSuppression(decision, eval, policy, poolDesired, template, hasExplicitSleepIntent)
 			if !demandOverrides {
 				eval.ConfigSuppressed = true
 				eval.Reasons = nil // Clear reasons so Phase 2 does not cancel the drain.

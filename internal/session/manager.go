@@ -1454,12 +1454,19 @@ func (m *Manager) suspend(id string, intent suspendIntent) error {
 
 		// Update state and suspension timestamp together so stores with a
 		// write-through cache preserve one coherent lifecycle transition.
-		if err := m.store.Update(id, beads.UpdateOpts{Metadata: map[string]string{
+		patch := map[string]string{
 			"state":        string(StateSuspended),
 			"suspended_at": time.Now().UTC().Format(time.RFC3339),
 			"slept_at":     "",
 			"sleep_reason": "",
-		}}); err != nil {
+		}
+		if intent == suspendIntentOperator {
+			// The newer decision counts: a wake asked for before this suspend must
+			// not start the session again. A city stop is no decision about this
+			// session, so a wake that is still open has to outlive it.
+			patch["wake_request"], patch["wake_requested_at"] = "", ""
+		}
+		if err := m.store.Update(id, beads.UpdateOpts{Metadata: patch}); err != nil {
 			return fmt.Errorf("updating suspension state: %w", err)
 		}
 

@@ -87,7 +87,12 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   post, `gc mail send --notify`, `gc session nudge` and `gc session wake` recorded
   a wake that the sleep then held back: the message waited and the session slept
   on. The idle sleep now holds back only the wakes that the configuration alone
-  would give. When and how long a session sleeps does not change.
+  would give. When and how long a session sleeps does not change. What a person
+  suspended stays down: a suspended agent, rig or city admits no such wake, and
+  suspending one session withdraws the wakes asked for before. gc keeps a message
+  for a suspended agent until the resume, 24 hours at most, and the answers to a
+  chat message, `gc session nudge`, `gc mail send --notify` and `gc session wake`
+  now say so.
 
 - **An idle Claude session whose screen goes on changing gets its queued
   nudges.** The poller waited for three seconds without output. A background

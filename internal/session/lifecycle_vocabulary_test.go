@@ -129,3 +129,35 @@ func TestSuspendClearsSleepVocabulary(t *testing.T) {
 		t.Errorf("sleep_reason = %q survived the transition to suspended", v)
 	}
 }
+
+// TestSuspendWithdrawsTheWakesBeforeIt: a wake that was asked for before a person
+// suspended the session must not start it again. A city stop suspends every
+// session, and a wake that is still open has to outlive it.
+func TestSuspendWithdrawsTheWakesBeforeIt(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		suspend func(*Manager, string) error
+		kept    bool
+	}{
+		{"one session", (*Manager).Suspend, false},
+		{"city stop", (*Manager).SuspendForShutdown, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr, store, id := reproSession(t)
+			front := NewStore(beads.SessionStore{Store: store})
+			if _, err := front.WakeSession(id, time.Now().UTC(), WakeOpts{}); err != nil {
+				t.Fatal(err)
+			}
+			if err := tc.suspend(mgr, id); err != nil {
+				t.Fatal(err)
+			}
+			info, err := front.Get(id)
+			if err != nil || info.MetadataState != string(StateSuspended) {
+				t.Fatalf("state = %q, %v, want suspended", info.MetadataState, err)
+			}
+			if kept := info.WakeRequest != "" && info.WakeRequestedAt != ""; kept != tc.kept || !kept && info.WakeRequest+info.WakeRequestedAt != "" {
+				t.Errorf("wake on the row = %q at %q, want kept = %v", info.WakeRequest, info.WakeRequestedAt, tc.kept)
+			}
+		})
+	}
+}
