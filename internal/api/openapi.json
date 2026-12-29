@@ -478,6 +478,12 @@
               "null"
             ]
           },
+          "SetupTimeout": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "Skills": {
             "items": {
               "type": "string"
@@ -558,6 +564,7 @@
           "Lifecycle",
           "Nudge",
           "IdleTimeout",
+          "SetupTimeout",
           "MaxSessionAge",
           "MaxSessionAgeJitter",
           "AssignedWorkDeferLimit",

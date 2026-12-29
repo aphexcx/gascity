@@ -178,6 +178,7 @@ func buildAwakeInputFromReconcilerWithObservationErrors(
 			ManualSession:          isManualSessionInfo(info),
 			PendingCreate:          lifecycle.HasWakeCause(session.WakeCausePendingCreate),
 			ExplicitWake:           lifecycle.HasWakeCause(session.WakeCauseExplicit),
+			ExplicitWakeUnserved:   explicitWakePendingInfo(info),
 			DependencyOnly:         info.DependencyOnly,
 			NamedIdentity:          lifecycle.NamedIdentity,
 			Alias:                  stableAssignmentAliasForConfigInfo(info, cfg),

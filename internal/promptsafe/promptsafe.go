@@ -14,6 +14,8 @@
 // and the API) without creating an upward or cyclic dependency.
 package promptsafe
 
+import "unicode/utf8"
+
 // SanitizeForSystemReminder takes control characters and literal
 // <system-reminder> open and close tag sequences out of user-controlled text
 // before it is interpolated into a <system-reminder> block. Without this guard,
@@ -31,7 +33,9 @@ package promptsafe
 // when an inner copy is removed among them, so an interleaved payload cannot
 // reconstruct a tag. A tag is printable ASCII, so a rune outside ASCII inside
 // one does not keep it from being one: the tag is cut together with it. The same
-// runes anywhere else in the text are left as they are. This is not a general
+// runes anywhere else in the text are left as they are. The result is valid
+// UTF-8: a byte that is no part of a valid encoding becomes U+FFFD, one for
+// each such byte, and valid text is not changed by this. This is not a general
 // HTML escape and does not touch any other tag or attribute. Callers that
 // interpolate user-controlled text into a <system-reminder> block should pass
 // that text through this helper first; callers that emit user-controlled text
@@ -46,16 +50,28 @@ func SanitizeForSystemReminder(s string) string {
 	// it, so "</system-</system-reminder>reminder>" goes whole. A look back ends
 	// at the first ASCII byte that does not fit, at the latest at the '>' before,
 	// so the pass is linear however deep the nesting.
+	//
+	// The text so far is valid UTF-8 at every step: what is added is a whole
+	// rune or U+FFFD, and a cut begins at a tag's '<'.
 	out := make([]byte, 0, len(s))
-	for i := 0; i < len(s); i++ {
+	for i := 0; i < len(s); {
 		b := s[i]
-		if (b < 0x20 && b != '\t' && b != '\n' && b != '\r') || b == 0x7f {
+		if b >= utf8.RuneSelf {
+			r, size := utf8.DecodeRuneInString(s[i:])
+			switch {
+			case r == utf8.RuneError && size == 1:
+				// No part of a valid encoding.
+				out = utf8.AppendRune(out, utf8.RuneError)
+			case r < 0xa0:
+				// U+0080 to U+009F are control characters too.
+			default:
+				out = append(out, s[i:i+size]...)
+			}
+			i += size
 			continue
 		}
-		// U+0080 to U+009F are control characters too: 0xC2, which only ever begins
-		// a rune, and this byte. Held against the text so far.
-		if n := len(out); b >= 0x80 && b < 0xa0 && n > 0 && out[n-1] == 0xc2 {
-			out = out[:n-1]
+		i++
+		if (b < 0x20 && b != '\t' && b != '\n' && b != '\r') || b == 0x7f {
 			continue
 		}
 		out = append(out, b)
@@ -74,9 +90,10 @@ func SanitizeForSystemReminder(s string) string {
 
 var reminderTags = [...]string{"</system-reminder>", "<system-reminder>"}
 
-// tagAtEnd returns where tag starts when text ends in it, or -1. The text holds
-// no control character but tab, LF and CR. Every byte outside ASCII is passed
-// over. No list of runes is kept here, because no list stays complete.
+// tagAtEnd returns where tag starts when text ends in it, or -1. The text is
+// valid UTF-8 and holds no control character but tab, LF and CR. Every byte
+// outside ASCII is passed over. No list of runes is kept here, because no list
+// stays complete.
 func tagAtEnd(text []byte, tag string) int {
 	left := len(tag)
 	for i := len(text) - 1; i >= 0; i-- {

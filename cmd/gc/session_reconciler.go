@@ -1395,6 +1395,21 @@ func pendingResumePreservingNamedRestartInfo(i sessionpkg.Info, clk clock.Clock,
 	return true
 }
 
+// explicitWakePendingInfo reports whether somebody asked for this session and
+// has not got it yet. A session that is up has what the request asked for, so
+// the request does not keep it from its idle sleep.
+func explicitWakePendingInfo(info sessionpkg.Info) bool {
+	return !sessionUpInfo(info) && sessionpkg.ExplicitWakeUnserved(info)
+}
+
+// sessionUpInfo reports whether the row says that the session is up.
+func sessionUpInfo(info sessionpkg.Info) bool {
+	state := sessionpkg.State(strings.TrimSpace(info.MetadataState))
+	return state == sessionpkg.StateActive || state == sessionpkg.StateAwake
+}
+
+// wakeDemandOverridesSleepSuppression reports whether a wake that the awake set
+// wants counts more than the session's own idle sleep.
 func wakeDemandOverridesSleepSuppression(
 	decision AwakeDecision,
 	eval wakeEvaluation,
@@ -1406,7 +1421,7 @@ func wakeDemandOverridesSleepSuppression(
 	if hasExplicitSleepIntent {
 		return false
 	}
-	if eval.HasAssignedWork {
+	if eval.HasAssignedWork || decision.ExplicitWake {
 		return true
 	}
 	// Routed demand wakes the canonical alias holder. Alias suppression
@@ -4243,7 +4258,9 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			// from before gc stop must not cancel the post-start guarantee.
 			// Interactive sessions honor their idle window against
 			// pool-scale demand — an idle chat session should still sleep
-			// to release resources.
+			// to release resources. A pending explicit wake overrides for
+			// every class: a person, a message or a sling asked for this
+			// session, and the idle sleep holds back configuration alone.
 			// Explicit sleep_intent always wins — if the session has
 			// signaled it wants to sleep, honor that regardless of demand.
 			template := normalizedSessionTemplateInfo(info, cfg)
@@ -7484,7 +7501,7 @@ func relaunchAgentForLaunchDrift(
 		// genuine failure (e.g. the warm box vanished → ErrSessionNotFound). Fall
 		// back to the full restart so the launch change is still applied.
 		if !errors.Is(err, runtime.ErrRelaunchUnsupported) {
-			fmt.Fprintf(stderr, "session reconciler: relaunch %s: %v; falling back to full restart\n", name, err) //nolint:errcheck
+			fmt.Fprintf(stderr, "session reconciler: relaunch %s: %s; falling back to full restart\n", name, formatLifecycleError(err)) //nolint:errcheck
 		}
 		// No process received the key stored for this relaunch.
 		if restoreErr := restoreReusedSessionKey(prepared, sessFront); restoreErr != nil {
