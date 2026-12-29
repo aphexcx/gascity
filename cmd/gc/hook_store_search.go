@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"sync"
 	"time"
 )
@@ -25,9 +26,10 @@ const hookStoresAtOnce = 8
 // (askAgain): an answer can hold a single row, so the store's next ticket may not
 // be in it. Or the agent's own store failed while there are others: its own ticket
 // in progress may lie there, so it gets one more try before the walk goes on to
-// another store's ticket. A failure is a query that failed as a whole, as by its
-// time-out; the generated query of a city without a federated store does not
-// report a single bd program that failed in it.
+// another store's ticket. A generated query that found nothing while one of its bd
+// programs failed (unreadTiersError) gets the one more try even where the own
+// store is the only one. After it that failure is kept like an answer, as it is
+// for a rig store at once: a store can fail so every time.
 //
 // Any other failure is not an answer: it is handed out once, and the store is
 // asked again when the caller asks again. When the agent's own store failed, that
@@ -75,20 +77,22 @@ func (s *hookStoreSearch) ask(command, dir string, env []string) (string, error)
 		}
 	}
 	answer := s.answers[i]
-	if answer.err != nil {
+	var unread *unreadTiersError
+	if answer.err != nil && !errors.As(answer.err, &unread) {
 		s.answers[i] = nil
 	}
 	return answer.out, answer.err
 }
 
-// askOwn asks the agent's own store, and once more when it fails and another
-// store's ticket would be taken in its place.
+// askOwn asks the agent's own store, and once more when it fails and the worker
+// would then take another store's ticket or drain.
 func (s *hookStoreSearch) askOwn() {
 	if s.ownFailed {
 		clear(s.answers)
 	}
 	s.askTogether([]int{0})
-	if s.answers[0].err != nil && s.asksSeveral() && !s.ownRetried {
+	var unread *unreadTiersError
+	if err := s.answers[0].err; err != nil && !s.ownRetried && (s.asksSeveral() || errors.As(err, &unread)) {
 		s.ownRetried = true
 		time.Sleep(hookClaimQueryRetryInterval)
 		s.askTogether([]int{0})
