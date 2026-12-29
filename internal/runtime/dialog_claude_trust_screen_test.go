@@ -55,6 +55,19 @@ func TestWorkspaceTrustConfirmKeysClaudeFolderAndRepositoryScreens(t *testing.T)
 	}
 }
 
+func TestWorkspaceTrustConfirmKeysClaudeScreenInAClosedBox(t *testing.T) {
+	for name, screen := range map[string]string{"folder": readClaudeTrustScreen(t, "folder-80"), "older": realTrustDialogNoExitSelected} {
+		boxed := "╭──────╮\n"
+		for line := range strings.Lines(strings.TrimSpace(strings.TrimLeft(screen, "\n─"))) {
+			boxed += "│ " + strings.TrimSuffix(line, "\n") + " │\n"
+		}
+		keys, ok := workspaceTrustConfirmKeys(boxed + "╰──────╯\n")
+		if want := []string{"Down", "Enter"}; !ok || !reflect.DeepEqual(keys, want) {
+			t.Errorf("%s: workspaceTrustConfirmKeys() = %v, %v, want %v, true", name, keys, ok, want)
+		}
+	}
+}
+
 func TestWorkspaceTrustConfirmKeysClaudeScreenWithYesFirst(t *testing.T) {
 	const content = ` Trust this repository?
 
@@ -122,11 +135,13 @@ func TestWorkspaceTrustConfirmKeysLeavesAQuotedScreenAlone(t *testing.T) {
 		"printed by a tool, at a request":                 printed + approval,
 		"alone with yes chosen, at a request":             chooseClaudeTrustRow(readClaudeTrustScreen(t, "folder-80")) + approval,
 		"above a list with no rule and no question":       chooseClaudeTrustRow(readClaudeTrustScreen(t, "folder-80")) + "\n Pick one\n ❯ 1. This\n   2. That",
-		"above a question whose list has another cursor":  chooseClaudeTrustRow(readClaudeTrustScreen(t, "folder-80")) + "\n Do you want to proceed?\n › 1. Yes\n   2. No",
-		"older screen with yes chosen, at a request":      chooseClaudeTrustRow(older) + approval,
-		"in the prompt, at work":                          quote + "\n\n────\n❯ \n────",
-		"in the prompt, at a request":                     quote + "\n" + approval,
-		"printed by a tool, at work":                      printed + "\n────\n❯ \n────",
+		// Without its own cursor the quoted menu would take the input box's.
+		"quoted without its cursor, above an input box":  strings.Replace(readClaudeTrustScreen(t, "folder-80"), "❯ No, exit", "  No, exit", 1) + "\n────\n❯ \n────",
+		"above a question whose list has another cursor": chooseClaudeTrustRow(readClaudeTrustScreen(t, "folder-80")) + "\n Do you want to proceed?\n › 1. Yes\n   2. No",
+		"older screen with yes chosen, at a request":     chooseClaudeTrustRow(older) + approval,
+		"in the prompt, at work":                         quote + "\n\n────\n❯ \n────",
+		"in the prompt, at a request":                    quote + "\n" + approval,
+		"printed by a tool, at work":                     printed + "\n────\n❯ \n────",
 	} {
 		if keys, ok := workspaceTrustConfirmKeys(content); ok {
 			t.Errorf("%s: workspaceTrustConfirmKeys() = %v, want no keys", name, keys)
@@ -231,6 +246,16 @@ func TestVerifyWorkspaceTrustAnsweredNamesTheScreenThatStands(t *testing.T) {
 
  ❯ No, exit
    Yes, continue`, "Do you want to continue in this folder?"},
+		{"unknown words, a numbered menu some rows below", ` Do you want to work in this folder
+
+ Is it one you trust?
+
+ ❯ 1. No, exit
+   2. Yes`, "Do you want to work in this folder"},
+		{"unknown words, asked like an approval", ` Do you want to trust the files in this folder?
+
+ ❯ 1. No, exit
+   2. Yes`, "Do you want to trust the files in this folder?"},
 		{"unknown words under an answered screen", readClaudeTrustScreen(t, "folder-80") + unknownClaudeTrustScreen, "Trusting: Trust every worktree listed in this folder, now or later?"},
 		{"unknown words in a box", "│ Do you trust it here?\n│\n│ ❯ Leave\n│   Go on", "Do you trust it here?"},
 		{"unknown words in color", "\x1b[1m Do you trust it here?\x1b[0m\n\n \x1b[36m❯ Leave\x1b[39m\n   Go on", "Do you trust it here?"},
@@ -396,7 +421,8 @@ func TestVerifyWorkspaceTrustAnsweredAcceptsOtherScreensAtOnce(t *testing.T) {
 
  Do you want to make this edit t
  o a-long-name-that-says-trust-a
- nd-goes-on.go?
+ nd-goes-on-and-on-until-it-fill
+ s-four-rows.go?
    1. Yes
  ❯ 2. No`, claudeStartConfig(), 1},
 		{"older edit approval alone", ` trust.go

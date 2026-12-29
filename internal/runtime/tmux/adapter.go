@@ -1241,7 +1241,7 @@ func (o *tmuxStartOps) hasSession(name string) (bool, error) {
 	return o.tm.HasSession(name)
 }
 
-// capturePane returns the dead pane's output with credentials removed.
+// capturePane returns the pane's output with credentials removed.
 //
 // This is the redaction chokepoint for the whole startup-failure path: the one
 // caller folds the result into a returned error AND writes it to disk, so

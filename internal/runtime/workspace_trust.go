@@ -57,7 +57,7 @@ func runsClaude(cfg Config) bool {
 // claudeApprovalRe matches the question of a tool approval, hard-wrapped or
 // not, with its numbered menu right below. It is the rule of the tmux
 // provider's approval reader (approvalQuestionAt), which imports this package.
-var claudeApprovalRe = regexp.MustCompile(`(?m)^(?:Do you want to (?:.*\n){0,3}.*\?|Approve edits\?)\n+(?:❯ *)?\d+\. `)
+var claudeApprovalRe = regexp.MustCompile(`(?m)^(?:Do you want to (?:.+\n){0,3}.*\?|Approve edits\?)\n+(?:❯ *)?\d+\. `)
 
 // claudeTurnQuestions are phrases of the other option lists Claude Code shows
 // during a turn: a finished plan, a usage limit, a question of the agent. Like
@@ -104,7 +104,8 @@ func claudeTrustQuestion(content string) (string, bool) {
 	if !strings.Contains(strings.ToLower(screen), "trust") || containsExternalImportsDialog(screen) {
 		return "", false
 	}
-	if claudeApprovalRe.MatchString(strings.Join(lines[top:], "\n")) {
+	approval := claudeApprovalRe.FindString(strings.Join(lines[top:], "\n"))
+	if approval != "" && !strings.HasPrefix(approval, "Do you want to trust ") {
 		return "", false
 	}
 	if slices.ContainsFunc(claudeTurnQuestions, func(phrase string) bool { return strings.Contains(screen, phrase) }) {

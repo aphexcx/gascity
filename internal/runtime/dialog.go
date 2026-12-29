@@ -802,7 +802,7 @@ func claudeTrustTitle(content string) string {
 // claudeTrustMenuIsLive reports whether the trust menu in window, which starts
 // at its title, still has the keyboard. It does not when a session quotes the
 // screen and an option list, a question or an input box stands below it: a key
-// would go there.
+// would go there. The bottom edge of a box around the menu is none of these.
 func claudeTrustMenuIsLive(window string) bool {
 	belowOption, cursors := false, 0
 	for line := range strings.Lines(window) {
@@ -810,7 +810,8 @@ func claudeTrustMenuIsLive(window string) bool {
 		if strings.HasPrefix(row, "❯") {
 			cursors++
 		}
-		if belowOption && (strings.Contains(row, terminalRule) || strings.HasSuffix(row, "?")) {
+		rule := strings.Contains(row, terminalRule) && !strings.HasPrefix(row, "╰") && !strings.HasPrefix(row, "└")
+		if belowOption && (rule || strings.HasSuffix(row, "?")) {
 			return false
 		}
 		belowOption = belowOption || strings.Contains(row, claudeTrustOption)
@@ -870,7 +871,8 @@ var piTrustDialogLayout = trustDialogLayout{
 //
 // For the list-style layouts, it reports ok=false when the cursor or the
 // trust row can't be located — a layout still mid-render, or one none of
-// the known layouts match — so the caller sends nothing rather than
+// the known layouts match — and when a Claude menu no longer has the keyboard
+// (claudeTrustMenuIsLive), so the caller sends nothing rather than
 // guessing: a fixed key sequence would confirm whichever option happens to
 // be pre-selected, including a "don't trust" option (the original bug, for
 // Claude).
