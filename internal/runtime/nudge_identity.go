@@ -2,6 +2,8 @@ package runtime
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log"
 	"time"
 )
@@ -116,7 +118,38 @@ func WithNudgeDeliveryCheck(ctx context.Context, check func() error) context.Con
 func CheckNudgeDelivery(ctx context.Context) error {
 	if ctx != nil {
 		if check, _ := ctx.Value(nudgeDeliveryCheckKey{}).(func() error); check != nil {
-			return check()
+			if err := check(); err != nil {
+				return err
+			}
+		}
+	}
+	return checkNudgeStillDue(ctx)
+}
+
+type nudgeStillDueKey struct{}
+
+// ErrNudgeNotDue marks a nudge that was not sent because it was no longer due
+// ([WithNudgeStillDue]). The caller's own error is wrapped too.
+var ErrNudgeNotDue = errors.New("the nudge is no longer due")
+
+// WithNudgeStillDue attaches to a live wait-idle delivery the question whether it
+// is still due; an error says that it is not. It is asked with the check of
+// [WithNudgeDeliveryCheck], and again by a runtime that lets one delivery to a
+// session wait for another, when that wait is over ([NudgeStillDue]). The session's
+// input is held then, so the answer must come quickly.
+func WithNudgeStillDue(ctx context.Context, stillDue func() error) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, nudgeStillDueKey{}, stillDue)
+}
+
+func checkNudgeStillDue(ctx context.Context) error {
+	if ctx != nil {
+		if stillDue, _ := ctx.Value(nudgeStillDueKey{}).(func() error); stillDue != nil {
+			if err := stillDue(); err != nil {
+				return fmt.Errorf("%w: %w", ErrNudgeNotDue, err)
+			}
 		}
 	}
 	return nil
@@ -135,12 +168,16 @@ func WithNudgeIdentity(ctx context.Context, id string) context.Context {
 	return context.WithValue(ctx, nudgeIdentityKey{}, id)
 }
 
-// NudgeContent constructs text with the delivery identity carried by ctx.
-// The identity survives in-process provider routing but is not serialized.
+// NudgeContent constructs text with the delivery identity carried by ctx and its
+// question whether the delivery is still due. Both survive in-process provider
+// routing but are not serialized.
 func NudgeContent(ctx context.Context, text string) []ContentBlock {
 	content := TextContent(text)
 	if ctx != nil {
 		content[0].nudgeID, _ = ctx.Value(nudgeIdentityKey{}).(string)
+		if ctx.Value(nudgeStillDueKey{}) != nil {
+			content[0].nudgeStillDue = func() error { return checkNudgeStillDue(ctx) }
+		}
 	}
 	return content
 }
@@ -151,4 +188,14 @@ func NudgeIdentity(content []ContentBlock) string {
 		return ""
 	}
 	return content[0].nudgeID
+}
+
+// NudgeStillDue returns the question attached to a single nudge text block
+// ([WithNudgeStillDue]), nil when it has none. A runtime asks it when nothing but
+// its own typing is left to wait for, and types nothing when it returns an error.
+func NudgeStillDue(content []ContentBlock) func() error {
+	if len(content) != 1 {
+		return nil
+	}
+	return content[0].nudgeStillDue
 }

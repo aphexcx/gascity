@@ -449,6 +449,9 @@ func (p localMailWakePolicy) request(message mail.Message, address string, sende
 		if errors.Is(err, errMailReminderWithdrawn) {
 			return mailWakeDecline("")
 		}
+		if errors.Is(err, errMailAlreadyListed) {
+			return mailWakeAskedTurn("")
+		}
 		if err != nil {
 			return mailWakeFailedAsk(false, "delivery", err)
 		}

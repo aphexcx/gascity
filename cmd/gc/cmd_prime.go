@@ -277,6 +277,9 @@ func doPrimeWithHookFormatOpts(args []string, stdout, stderr io.Writer, hookMode
 	if hookMode {
 		defer beginPromptHook()()
 		hookContext = readPrimeHookContext()
+		if consumeHandoff && primeHookSessionStart(hookContext) {
+			forgetListedMail(stderr)
+		}
 		suppressHookPrompt = managedSessionHookPromptAlreadyDelivered(hookContext)
 		// A hook invocation carrying no gc identity at all did not come from a
 		// session gc started, so there is nothing to prime and nothing to

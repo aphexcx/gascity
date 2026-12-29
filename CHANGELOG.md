@@ -90,6 +90,14 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
 
 ### Fixed
 
+- **Two mails that arrive together no longer start two turns.** Each
+  `gc mail send --notify` types its own reminder. When the prompt that the
+  first one starts has already listed the second mail, the second reminder is
+  now dropped, by the sender and by the queue (`mail-already-listed`). The
+  prompt hook notes the mails it has listed under the city runtime root
+  (`inject/shown/`). A mail that was not listed in the session's present
+  conversation, or whose note cannot be read, keeps its reminder.
+
 - **A session that fell asleep by its own idle sleep starts again when somebody
   asks for it.** With `sleep_after_idle`, or a city-wide `[session_sleep]`, a chat
   post, `gc mail send --notify`, `gc session nudge` and `gc session wake` recorded

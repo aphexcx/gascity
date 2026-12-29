@@ -55,6 +55,9 @@ the recipient even when earlier mail is still unread. In a managed city, that
 request can wake a non-running recipient; an unmanaged city queues the nudge for
 later delivery; without a city store there is nothing to ask for a turn with.
 
+Mails that arrive together share a turn: when the prompt that starts for one of
+them already lists the others, their own reminders are dropped.
+
 When the mail is stored but the turn could not be requested, the command exits 4
 and its last line names the stored mail and the `gc session nudge` that asks for
 the turn alone. Do not send again on 4: the recipient would get the mail twice.

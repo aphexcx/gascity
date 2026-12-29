@@ -181,6 +181,9 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 	// spawns the child: gc hook run fails open to the timeout exit code in the
 	// timeout branch below instead of hanging before it spawns.
 	payload := drainHookStdin(ctx, stdin)
+	if hookEventName(payload) == "SessionStart" {
+		forgetListedMail(stderr)
+	}
 	cmd.Stdin = bytes.NewReader(payload)
 	// Buffer child stdout instead of streaming it straight to the provider so
 	// a wedged command cannot leak partial injectable output before the
