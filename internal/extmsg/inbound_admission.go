@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -28,6 +29,9 @@ type InboundTurn struct {
 	root, city, conversation string
 	status                   InboundReceiptStatus
 	attempt                  string
+	// Target is the session the conversation is bound to, when there is one.
+	// Set it before Route, which lists it first.
+	Target string
 
 	// mu guards what the members' deliveries change side by side.
 	mu    sync.Mutex
@@ -38,13 +42,15 @@ type InboundTurn struct {
 	// waiting has the routed sessions that cannot have any of the message yet:
 	// an earlier one is ahead of it, or the last try typed nothing.
 	waiting map[string]bool
+	// settled has the outcome of each member that is done with the message.
+	settled map[string]InboundDeliveryMember
 }
 
 // inboundPlace is a message's place in a queue. previous is nil at its head.
 type inboundPlace struct{ previous, done chan struct{} }
 
 // An unrouted attempt is positive evidence that no pane was touched. Route
-// removes it before fan-out, unless the line still waits for all its sessions.
+// removes it before fan-out, unless none of its sessions can have the line yet.
 // Older receipts lack this proof and stay closed to replay. The marker is
 // private to SQLite, never part of the wire type.
 type storedInboundReceipt struct {
@@ -118,6 +124,7 @@ func (s *InboundReceiptStore) Admit(root, city string, msg ExternalInboundMessag
 	turn := &InboundTurn{
 		store: s, root: root, city: city, conversation: messageIndexKey(city, conversationLockKey(ref)), status: st,
 		attempt: attempt, saved: data, places: make(map[string]inboundPlace), waiting: make(map[string]bool),
+		settled: make(map[string]InboundDeliveryMember),
 	}
 	turn.join(turn.conversation)
 	return st, turn, nil
@@ -213,6 +220,10 @@ func (t *InboundTurn) Route(ids []string) error {
 	}
 	t.store.admissionMu.Unlock()
 	t.status.SessionIDs = slices.Clone(ids)
+	// A pending answer names the first one as the message's target.
+	if i := slices.Index(ids, t.Target); i > 0 {
+		t.status.SessionIDs[0], t.status.SessionIDs[i] = ids[i], ids[0]
+	}
 	if err := t.save(sql.NullInt64{}); err != nil {
 		return err
 	}
@@ -238,13 +249,35 @@ func (t *InboundTurn) Enter(sessionID string) error {
 }
 
 // Refused records that the last try for a routed session typed nothing and
-// that the line waits for another. Once that holds for every routed session,
-// no pane can have the message: should this process end now, the receipt lets
-// the sender's next post through, as before Route.
+// that the line waits for another.
 func (t *InboundTurn) Refused(sessionID string) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.waiting[sessionID] = true
+	return t.saveUntouched()
+}
+
+// Settle records the outcome of a member that is done with the message, while
+// others may still wait for up to two minutes.
+func (t *InboundTurn) Settle(m InboundDeliveryMember) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.settled[m.SessionID] = m
+	return t.saveUntouched()
+}
+
+// Settled returns the outcomes recorded so far by session. The receipt on disk
+// has none of them before Conclude.
+func (t *InboundTurn) Settled() map[string]InboundDeliveryMember {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return maps.Clone(t.settled)
+}
+
+// saveUntouched marks the receipt once no pane can have the message: should
+// this process end now, the receipt lets the sender's next post through, as
+// before Route. It needs t.mu.
+func (t *InboundTurn) saveUntouched() error {
 	if !t.untouched() {
 		return nil
 	}
@@ -258,9 +291,14 @@ func (t *InboundTurn) Leave(sessionID string) {
 	t.leave(t.memberQueue(sessionID))
 }
 
-// untouched reports that no routed session can have any of the message.
+// untouched reports that no routed session can have any of the message: some
+// wait, and each of the others ended with nothing of it.
 func (t *InboundTurn) untouched() bool {
-	return len(t.waiting) > 0 && !slices.ContainsFunc(t.status.SessionIDs, func(id string) bool { return !t.waiting[id] })
+	return len(t.waiting) > 0 && !slices.ContainsFunc(t.status.SessionIDs, func(id string) bool {
+		m := t.settled[id]
+		empty := m.DeliveredBytes == 0 && (m.Status == InboundDeliveryFailed || m.Status == InboundDeliveryHeld)
+		return !t.waiting[id] && !empty
+	})
 }
 
 // Conclude publishes late confirmation under the original id. Runtime

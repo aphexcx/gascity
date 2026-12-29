@@ -17,7 +17,7 @@ import (
 )
 
 func TestInboundReceiptAfterProcessDeath(t *testing.T) {
-	for _, stage := range []string{"admitted", "routed", "waiting"} {
+	for _, stage := range []string{"admitted", "routed", "waiting", "held-and-waiting"} {
 		t.Run(stage, func(t *testing.T) {
 			root := t.TempDir()
 			run := func(action, id string) ([]byte, error) {
@@ -61,12 +61,21 @@ func TestInboundReceiptProcess(t *testing.T) {
 			t.Fatalf("admit: %+v, %v", st, err)
 		}
 		if stage != "admitted" {
-			if err := turn.Route([]string{"s1"}); err != nil {
+			ids := []string{"s1"}
+			if stage == "held-and-waiting" {
+				ids = append(ids, "s2")
+			}
+			if err := turn.Route(ids); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if stage == "waiting" {
+		if stage == "waiting" || stage == "held-and-waiting" {
 			if err := turn.Refused("s1"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if stage == "held-and-waiting" {
+			if err := turn.Settle(InboundDeliveryMember{SessionID: "s2", Status: InboundDeliveryHeld}); err != nil {
 				t.Fatal(err)
 			}
 		}

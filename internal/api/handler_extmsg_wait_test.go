@@ -236,6 +236,9 @@ func TestInboundLineThatCannotBeTypedEndsAsFailedWithAReason(t *testing.T) {
 		if waited := time.Since(began); !about(waited, 2*time.Minute) {
 			t.Fatalf("gave the line up after %v, want two minutes", waited)
 		}
+		if last := p.tries[len(p.tries)-1].Sub(began); last >= 2*time.Minute {
+			t.Fatalf("a try began after %v, when the two minutes were over", last)
+		}
 		// Not a try a second: each one runs a dozen tmux commands.
 		if n := p.tried(); n < 5 || n > 40 {
 			t.Fatalf("%d tries in two minutes", n)
@@ -340,11 +343,7 @@ func TestInboundLineWaitingForOneMemberDoesNotHoldTheOthers(t *testing.T) {
 		f := boundInbound(t)
 		other := createTestSession(t, f.fs.cityBeadStore, f.fs.sp, "At a prompt")
 		addMember(t, f, other.ID)
-		free, err := f.fs.cityBeadStore.Get(f.id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		p := &roomProvider{Fake: f.fs.sp, free: free.Metadata["session_name"], typed: map[string]time.Duration{}, began: time.Now(), pace: 2 * time.Second}
+		p := &roomProvider{Fake: f.fs.sp, free: sessionName(t, f, f.id), typed: map[string]time.Duration{}, began: time.Now(), pace: 2 * time.Second}
 		f.fs.sessionProvider = p
 		for _, id := range []string{"one", "two", "three"} {
 			f.post(t, id)
@@ -364,6 +363,106 @@ func TestInboundLineWaitingForOneMemberDoesNotHoldTheOthers(t *testing.T) {
 		}
 		if total := time.Since(p.began); total > 2*time.Minute+10*time.Second {
 			t.Fatalf("the lines of the session at the prompt took %v together", total)
+		}
+	})
+}
+
+// answersProvider has an answer of its own for each session, by its name.
+type answersProvider struct {
+	*runtime.Fake
+	answers map[string]func() (runtime.NudgeDelivery, error)
+}
+
+func (p *answersProvider) NudgeDelivered(name string, _ []runtime.ContentBlock) (runtime.NudgeDelivery, error) {
+	return p.answers[name]()
+}
+
+func sessionName(t *testing.T, f inboundFixture, id string) string {
+	t.Helper()
+	b, err := f.fs.cityBeadStore.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b.Metadata["session_name"]
+}
+
+// A member that ends with nothing of a line is told to the sender at once, and
+// does not close the line to a second post, while another member still waits.
+func TestInboundLineRefusedByOneMemberWhileAnotherWaits(t *testing.T) {
+	draft := &runtime.NudgeHeld{State: "unowned_draft", Since: time.Unix(1700000000, 0).UTC(), AgeMS: 8000}
+	for _, tc := range []struct {
+		name            string
+		refused, prompt time.Duration // how long each member takes to answer a try
+		delivery        runtime.NudgeDelivery
+		err             error
+		status          extmsg.InboundDeliveryStatus
+		mark            string
+	}{
+		{"a draft, refused first", 0, 100 * time.Millisecond, runtime.NudgeDelivery{Held: draft}, errors.New("a draft is in the box"), extmsg.InboundDeliveryHeld, "unrouted"},
+		{"a draft, refused last", 100 * time.Millisecond, 0, runtime.NudgeDelivery{Held: draft}, errors.New("a draft is in the box"), extmsg.InboundDeliveryHeld, "unrouted"},
+		{"a session that closed", 0, 0, runtime.NudgeDelivery{}, session.ErrSessionClosed, extmsg.InboundDeliveryFailed, "unrouted"},
+		{"a paste that nobody took", 0, 0, runtime.NudgeDelivery{Delivered: true, Bytes: 1, Submit: runtime.NudgeSubmitNotSubmitted}, nil, extmsg.InboundDeliveryPending, "routed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := boundInbound(t)
+				other := createTestSession(t, f.fs.cityBeadStore, f.fs.sp, "At a prompt")
+				addMember(t, f, other.ID)
+				f.fs.sessionProvider = &answersProvider{Fake: f.fs.sp, answers: map[string]func() (runtime.NudgeDelivery, error){
+					sessionName(t, f, f.id): func() (runtime.NudgeDelivery, error) {
+						<-time.After(tc.refused)
+						return tc.delivery, tc.err
+					},
+					sessionName(t, f, other.ID): func() (runtime.NudgeDelivery, error) {
+						<-time.After(tc.prompt)
+						return runtime.NudgeDelivery{}, runtime.ErrPendingInteraction
+					},
+				}}
+				got := f.post(t, "one").Delivery
+				if got.Status != extmsg.InboundDeliveryPending || len(got.Members) != 2 {
+					t.Fatalf("answered %+v, want pending with both members", got)
+				}
+				for _, m := range got.Members {
+					want := extmsg.InboundDeliveryPending
+					if m.SessionID == f.id {
+						want = tc.status
+					}
+					if m.Status != want || (m.Held != nil) != (want == extmsg.InboundDeliveryHeld) {
+						t.Errorf("member %+v, want %s", m, want)
+					}
+				}
+				if st := f.read(t, "one"); st.State != extmsg.InboundReceiptPending || st.Delivery != nil {
+					t.Fatalf("receipt %+v, want pending without a delivery", st)
+				}
+				if got := storedMark(t, f); got != tc.mark {
+					t.Fatalf("marked %q while the other member waits, want %q", got, tc.mark)
+				}
+			})
+		})
+	}
+}
+
+// A pending answer names the session the conversation is bound to, whichever
+// member waits and whatever the ids are.
+func TestInboundLinePendingNamesTheBoundSession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fs, srv, svc, ref := newExtMsgAgentBindingFixture(t)
+		member := createTestSession(t, fs.cityBeadStore, fs.sp, "At a prompt")
+		bound := createTestSession(t, fs.cityBeadStore, fs.sp, "Receiver")
+		if member.ID >= bound.ID {
+			t.Fatalf("the member %q has to sort before the bound session %q", member.ID, bound.ID)
+		}
+		if _, err := svc.Bindings.Bind(t.Context(), extmsg.Caller{Kind: extmsg.CallerController, ID: "test"}, extmsg.BindInput{Conversation: ref, SessionID: bound.ID, Now: time.Now().UTC()}); err != nil {
+			t.Fatal(err)
+		}
+		f := inboundFixture{fs, srv, ref, bound.ID}
+		addMember(t, f, member.ID)
+		fs.sessionProvider = &roomProvider{Fake: fs.sp, free: sessionName(t, f, bound.ID), typed: map[string]time.Duration{}, began: time.Now()}
+		for _, post := range []string{"first", "second"} {
+			got := f.post(t, "one")
+			if got.Delivery.Status != extmsg.InboundDeliveryPending || got.TargetSessionID != bound.ID {
+				t.Fatalf("%s post: %s for %q, want pending for %q", post, got.Delivery.Status, got.TargetSessionID, bound.ID)
+			}
 		}
 	})
 }

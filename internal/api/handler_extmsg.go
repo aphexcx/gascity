@@ -226,8 +226,16 @@ func (s *Server) extmsgNotifyMembers(ctx context.Context, b extmsgNotifyBroadcas
 	outcomes := make([]extmsg.InboundDeliveryMember, 0, len(members))
 	record := func(m extmsg.InboundDeliveryMember) {
 		outcomesMu.Lock()
-		defer outcomesMu.Unlock()
 		outcomes = append(outcomes, m)
+		outcomesMu.Unlock()
+		if b.Turn == nil {
+			return
+		}
+		if err := b.Turn.Settle(m); err != nil {
+			// The receipt still says that the line may have been typed. Only
+			// a post after a restart would notice: it is refused.
+			log.Printf("extmsg: recording the outcome for session %s: %v", m.SessionID, err)
+		}
 	}
 
 	emitEvent := s.extmsgEmitEvent()

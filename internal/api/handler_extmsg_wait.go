@@ -37,8 +37,8 @@ func refusedForNow(result worker.NudgeResult, err error) bool {
 
 // typeWhenFree calls try in the line's turn with the session, until the session
 // takes the line, turns it away for good, or two minutes have passed since it
-// arrived. It returns the last try's outcome. A line that comes to its turn
-// later than that has one try.
+// arrived. It returns the last try's outcome. No try begins after the two
+// minutes, but for a line that comes to its turn later than that: it has one.
 //
 // Between two tries the receipt says that nothing was typed, so the line
 // survives the end of this process. Without a turn there is no receipt that
@@ -64,6 +64,9 @@ func typeWhenFree(turn *extmsg.InboundTurn, sessionID string, try func() (worker
 			log.Printf("extmsg: recording that a line waits for session %s: %v", sessionID, err)
 		}
 		time.Sleep(min(pause, left))
+		if time.Until(until) <= 0 {
+			return result, err
+		}
 	}
 }
 
