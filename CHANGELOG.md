@@ -82,6 +82,13 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
 
 ### Fixed
 
+- **A session that fell asleep by its own idle sleep starts again when somebody
+  asks for it.** With `sleep_after_idle`, or a city-wide `[session_sleep]`, a chat
+  post, `gc mail send --notify`, `gc session nudge` and `gc session wake` recorded
+  a wake that the sleep then held back: the message waited and the session slept
+  on. The idle sleep now holds back only the wakes that the configuration alone
+  would give. When and how long a session sleeps does not change.
+
 - **An idle Claude session whose screen goes on changing gets its queued
   nudges.** The poller waited for three seconds without output. A background
   agent's row that counts its seconds, or a status line that refreshes, writes

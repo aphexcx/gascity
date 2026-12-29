@@ -118,6 +118,33 @@ func TestExplainDispatchTable(t *testing.T) {
 			wantInHealth:   false,
 		},
 		{
+			name: "2_lane_asleep_with_a_wake_of_its_last_run",
+			bead: beads.Bead{
+				ID:     "t-2",
+				Title:  "asleep lane work",
+				Type:   "task",
+				Status: "open",
+				Metadata: map[string]string{
+					beadmeta.RoutedToMetadataKey: "rig/worker-a",
+					dispatchAtMetadataKey:        dispatched180,
+				},
+			},
+			sessions: []beads.Bead{
+				makeDispatchSessionBead("sess-2", "rig/worker-a", "asleep", map[string]string{
+					"sleep_reason":      "idle",
+					"wake_request":      "explicit",
+					"wake_requested_at": "2026-12-01T08:00:00Z",
+					"slept_at":          "2026-12-01T09:00:00Z",
+				}),
+			},
+			wantReason:     dispatchReasonLaneAsleep,
+			wantLineSubstr: []string{"t-2", "asleep", "no wake requested"},
+			wantExit:       3,
+			wantInStatus:   true,
+			wantInHealth:   true,
+			wantHealthSt:   dispatchItemStateOverdue,
+		},
+		{
 			name: "2_lane_asleep",
 			bead: beads.Bead{
 				ID:     "t-2",
