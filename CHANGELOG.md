@@ -90,6 +90,20 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
 
 ### Fixed
 
+- **Claude sessions start again in a folder that is new to Claude Code
+  2.1.358.** That version asks "Trust this folder?" or "Trust this
+  repository?" where older ones showed "Quick safety check". gc read the new
+  screen from the wrong line or did not know it, pressed nothing, and reported
+  a good start, so the session never took a turn. gc now answers the new
+  wordings the way it answers the old one: it reads which row is chosen, moves
+  to "Yes, I trust this ...", and presses Enter only once that row is chosen.
+
+- **A Claude session that still waits at a trust question is a failed start.**
+  This holds for a question in words gc does not know, and for a known one that
+  does not take gc's answer, which was a warning before. The start error quotes
+  the first line of the screen, and the session is taken down like after any
+  failed start. Other programs start as before.
+
 - **An idle Claude session whose screen goes on changing gets its queued
   nudges.** The poller waited for three seconds without output. A background
   agent's row that counts its seconds, or a status line that refreshes, writes

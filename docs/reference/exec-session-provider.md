@@ -293,7 +293,8 @@ bypass-permissions dialog (a provider's `accept_startup_dialogs` setting
 overrides both), it dismisses known startup dialogs, such as workspace trust,
 through `watch-startup`, `peek` and `send-keys` (`peek` and `send-keys` go
 over `exec` when the runtime implements it) before it counts the session
-started.
+started. A Claude Code session that still waits at a workspace trust question
+after that step does not count as started: the step fails.
 
 If `start` fails or times out, or the dialog step after it fails, gc runs
 `stop <name>` to tear down whatever the attempt created, then reports the

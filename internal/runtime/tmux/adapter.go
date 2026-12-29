@@ -1603,6 +1603,29 @@ func ignoreDeadlineIfSessionAlive(ops startOps, name string, err error) error {
 	return err
 }
 
+// finishStartPastDeadline ends a start whose time ran out. A live session
+// counts as started, except one that waits at a workspace trust question.
+func finishStartPastDeadline(ctx context.Context, ops startOps, name string, cfg runtime.Config, err error) error {
+	if err := ignoreDeadlineIfSessionAlive(ops, name, err); err != nil {
+		return err
+	}
+	return failIfTrustUnanswered(ctx, ops, name, cfg)
+}
+
+// failIfTrustUnanswered fails the start of a session that waits at a workspace
+// trust question. A pane that cannot be read says nothing about the session,
+// so that is a warning.
+func failIfTrustUnanswered(ctx context.Context, ops startOps, name string, cfg runtime.Config) error {
+	err := runtime.VerifyWorkspaceTrustAnswered(ctx, cfg, func(lines int) (string, error) { return ops.capturePane(name, lines) })
+	if errors.Is(err, runtime.ErrWorkspaceTrustUnanswered) {
+		return fmt.Errorf("session %q: %w", name, err)
+	}
+	if err != nil && ctx.Err() == nil {
+		_, _ = fmt.Fprintf(startupDialogWarningOut, "warning: session %q: %v\n", name, err)
+	}
+	return nil
+}
+
 func startupDeadSessionError(ops startOps, name string) error {
 	pane, err := ops.capturePane(name, startupPaneCaptureLines)
 	if err != nil {
@@ -1802,7 +1825,7 @@ func launchOrchestration(ctx context.Context, ops startOps, name string, cfg run
 			}
 		}
 		if err := ctx.Err(); err != nil {
-			return ignoreDeadlineIfSessionAlive(ops, name, err)
+			return finishStartPastDeadline(ctx, ops, name, cfg, err)
 		}
 	}
 
@@ -1817,7 +1840,7 @@ func launchOrchestration(ctx context.Context, ops startOps, name string, cfg run
 			_, _ = fmt.Fprintf(startupDialogWarningOut, "warning: session %q: %v\n", name, err)
 		}
 		if err := ctx.Err(); err != nil {
-			return ignoreDeadlineIfSessionAlive(ops, name, err)
+			return finishStartPastDeadline(ctx, ops, name, cfg, err)
 		}
 	}
 
@@ -1831,6 +1854,9 @@ func launchOrchestration(ctx context.Context, ops startOps, name string, cfg run
 	}
 	if !ops.isSessionRunning(name) {
 		return startupDeadSessionError(ops, name)
+	}
+	if err := failIfTrustUnanswered(ctx, ops, name, cfg); err != nil {
+		return err
 	}
 
 	// Step 5.5: Run session setup commands and script.
