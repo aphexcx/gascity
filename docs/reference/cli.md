@@ -2877,6 +2877,8 @@ gc mail peek <id> [flags]
 Display a message and mark it as read.
 
 Shows the full message details (ID, sender, recipient, subject, date, body).
+A session the message is not for, such as its sender, sees it and leaves it
+unread, so that it stays in the recipient's inbox and reminders.
 The message stays in the store — use "gc mail archive" to remove it.
 
 ```
@@ -2928,7 +2930,9 @@ the recipient has the mail and would get it twice. The last line on standard
 error names the mail and the command that asks for the turn alone; with --json,
 "notify" is "failed" and "notify_failures" lists each such mail. While the nudge
 queue is busy the command keeps trying: up to 40 seconds for one mail, and in a
-broadcast 8 seconds for each recipient and 32 more in all.
+broadcast 8 seconds for each recipient and 32 more in all. A request that still
+finds it busy is kept beside the queue, goes in with its next change, and counts
+as made.
 
 ```
 gc mail reply <id> [-s subject] [-m body] [flags]
@@ -3005,7 +3009,9 @@ the recipient has the mail and would get it twice. The last line on standard
 error names the mail and the command that asks for the turn alone; with --json,
 "notify" is "failed" and "notify_failures" lists each such mail. While the nudge
 queue is busy the command keeps trying: up to 40 seconds for one mail, and in a
-broadcast 8 seconds for each recipient and 32 more in all.
+broadcast 8 seconds for each recipient and 32 more in all. A request that still
+finds it busy is kept beside the queue, goes in with its next change, and counts
+as made.
 
 ```
 gc mail send [<to>] [<body>] [flags]

@@ -245,6 +245,10 @@ type State struct {
 	// stays visible to a `gc nudge status` invocation running in a
 	// different process than the supervisor that incremented it.
 	DispatchSkips map[string]int64 `json:"dispatch_skips,omitempty"`
+
+	// setAsideFiles are the files whose nudges are among Pending and not yet in
+	// the queue file.
+	setAsideFiles []string
 }
 
 // ReservationRelease is durable cleanup intent for an ended retry owner.
@@ -613,6 +617,7 @@ func withStateBounded(cityPath string, waitTimeout time.Duration, clk clock.Cloc
 	if err != nil {
 		return err
 	}
+	setAsideFiles := state.setAsideFiles
 	previousShadows := slices.Clone(state.DeliveredShadows)
 	previous := append(append([]Item(nil), state.Pending...), state.InFlight...)
 	receipts := len(state.Deliveries)
@@ -673,6 +678,9 @@ func withStateBounded(cityPath string, waitTimeout time.Duration, clk clock.Cloc
 		if err := fsys.WriteFileAtomic(fsys.OSFS{}, StatePath(cityPath), data, 0o644); err != nil {
 			return fmt.Errorf("write nudge queue: %w", err)
 		}
+	}
+	if err := removeSetAside(setAsideFiles); err != nil {
+		return err
 	}
 	// Persist any expiry changes before lifting a hold. A failed hold
 	// write leaves the previous pending prefix and its replay marker intact.
@@ -788,20 +796,25 @@ func saveDeliveredShadows(cityPath string, shadows []DeliveredShadow) error {
 }
 
 func loadQueue(cityPath string) (State, []byte, error) {
-	data, err := os.ReadFile(StatePath(cityPath))
-	if errors.Is(err, os.ErrNotExist) {
-		return State{}, nil, nil
-	}
+	// The nudges set aside are read before the queue file. A change that takes
+	// them in meanwhile writes that file first, so a reader without the lock
+	// finds each of them in one place or the other.
+	aside, files, err := loadSetAside(cityPath)
 	if err != nil {
+		return State{}, nil, err
+	}
+	data, err := os.ReadFile(StatePath(cityPath))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return State{}, nil, fmt.Errorf("read nudge queue: %w", err)
 	}
-	if len(data) == 0 {
-		return State{}, data, nil
-	}
 	var state State
-	if err := json.Unmarshal(data, &state); err != nil {
-		return State{}, nil, fmt.Errorf("parse nudge queue: %w", err)
+	if len(data) != 0 {
+		if err := json.Unmarshal(data, &state); err != nil {
+			return State{}, nil, fmt.Errorf("parse nudge queue: %w", err)
+		}
 	}
+	state.setAsideFiles = files
+	state.takeIn(aside)
 	for _, items := range [][]Item{state.Pending, state.InFlight} {
 		for i := range items {
 			item := &items[i]

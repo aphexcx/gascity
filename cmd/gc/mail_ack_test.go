@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -447,6 +448,112 @@ func TestMailAckReadRecipientVsNonRecipientAndFinality(t *testing.T) {
 	}
 	if strings.Contains(stdout.String(), m.ID) {
 		t.Fatalf("read mail %s was shown again in check --inject:\n%s", m.ID, stdout.String())
+	}
+}
+
+// TestMailStaysListedUntilItsRecipientReadsIt pins that gc mail read by a session
+// the mail is not for, its sender above all, takes it from nobody's inbox and
+// withdraws no reminder. A sender runs it to see that a mail whose nudge failed is
+// stored.
+func TestMailStaysListedUntilItsRecipientReadsIt(t *testing.T) {
+	reads := func(cityPath, id string) (n int) {
+		for _, ev := range readCityEventTypes(t, cityPath) {
+			if ev.Type == events.MailRead && ev.Subject == id {
+				n++
+			}
+		}
+		return n
+	}
+	for _, confirmOn := range []bool{false, true} {
+		t.Run(fmt.Sprintf("confirm=%t", confirmOn), func(t *testing.T) {
+			cityPath, store := setupMailAckTestCity(t, confirmOn, "sender", "reader", "clerk")
+			sender := createTestSessionBead(t, store, "sender", "sender", "asleep", "1", "")
+			reader := createTestSessionBead(t, store, "reader", "reader", "asleep", "1", "")
+			clerk := createTestSessionBead(t, store, "clerk", "clerk", "asleep", "1", "")
+			if err := store.SetMetadata(reader.ID, "session_name", "reader-runtime"); err != nil {
+				t.Fatal(err)
+			}
+
+			asMailTestSession(t, sender)
+			id := strings.Fields(mustRunMailTestCommand(t, "mail", "send", "reader", "-s", "ruling", "-m", "go on", "--notify"))[2]
+			// The last has a session's names and no session record that can be found.
+			unknown := beads.Bead{ID: "gc-999", Title: "unknown", Metadata: map[string]string{"alias": "unknown"}}
+			for _, other := range []beads.Bead{sender, clerk, unknown} {
+				asMailTestSession(t, other)
+				stdout, stderr, code := runMailTestCommand("mail", "read", id)
+				if code != 0 || !strings.Contains(stdout, "Body:     go on") {
+					t.Fatalf("%s: gc mail read = %d; stdout=%q stderr=%q", other.Title, code, stdout, stderr)
+				}
+				if want := "gc mail read: " + id + " stays unread: it is for reader, not for you\n"; !strings.HasSuffix(stderr, want) {
+					t.Fatalf("%s: stderr = %q, want %q", other.Title, stderr, want)
+				}
+			}
+			if n := reads(cityPath, id); n != 0 {
+				t.Fatalf("%d mail.read events before the recipient read the mail, want none", n)
+			}
+			forPerson, err := beadmail.New(store).Send("sender", "human", "", "for a person")
+			if err != nil {
+				t.Fatal(err)
+			}
+			mustRunMailTestCommand(t, "mail", "read", forPerson.ID) // still as unknown
+			asPerson(t)
+			if inbox := mustRunMailTestCommand(t, "mail", "inbox"); !strings.Contains(inbox, forPerson.ID) {
+				t.Fatalf("the person's inbox = %q, want mail %s in it", inbox, forPerson.ID)
+			}
+			mustRunMailTestCommand(t, "mail", "read", forPerson.ID)
+			if n := reads(cityPath, forPerson.ID); n != 1 {
+				t.Fatalf("%d mail.read events of the person's own read, want 1", n)
+			}
+
+			asMailTestSession(t, reader)
+			if inbox := mustRunMailTestCommand(t, "mail", "inbox"); !strings.Contains(inbox, id) {
+				t.Fatalf("the recipient's inbox = %q, want mail %s in it", inbox, id)
+			}
+			target, err := resolveNudgeTarget("reader", io.Discard)
+			if err != nil {
+				t.Fatal(err)
+			}
+			claimed, err := claimHookNudgesForTarget(cityPath, target, time.Now())
+			if err != nil || len(claimed) != 1 {
+				t.Fatalf("the recipient's prompt claims %+v, %v; want the reminder", claimed, err)
+			}
+			if reason, blocked, err := blockedQueuedMailNudgeReason(beadmail.New(openMailTestStore(t, cityPath)), claimed[0]); err != nil || blocked {
+				t.Fatalf("the reminder is withdrawn: %s, %v", reason, err)
+			}
+
+			if _, stderr, code := runMailTestCommand("mail", "read", id); code != 0 || strings.Contains(stderr, "stays unread") {
+				t.Fatalf("the recipient's gc mail read = %d, stderr=%q", code, stderr)
+			}
+			if inbox := mustRunMailTestCommand(t, "mail", "inbox"); strings.Contains(inbox, id) || reads(cityPath, id) != 1 {
+				t.Fatalf("after the recipient read it: inbox=%q, %d mail.read events; want it gone with one", inbox, reads(cityPath, id))
+			}
+
+			// gc mail inbox lists mail that is stored under the session's runtime
+			// name too, so reading it marks it.
+			named, err := beadmail.New(store).Send("sender", "reader-runtime", "", "by runtime name")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if inbox := mustRunMailTestCommand(t, "mail", "inbox"); !strings.Contains(inbox, named.ID) {
+				t.Fatalf("the recipient's inbox = %q, want mail %s in it", inbox, named.ID)
+			}
+			mustRunMailTestCommand(t, "mail", "read", named.ID)
+			if inbox := mustRunMailTestCommand(t, "mail", "inbox"); strings.Contains(inbox, named.ID) {
+				t.Fatalf("mail %s is listed after its recipient read it: %q", named.ID, inbox)
+			}
+		})
+	}
+
+	// A person at a terminal has no session, and marks what they read as before.
+	_, store := setupMailAckTestCity(t, false, "reader")
+	createTestSessionBead(t, store, "reader", "reader", "asleep", "1", "")
+	m, err := beadmail.New(store).Send("human", "reader", "", "hello")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustRunMailTestCommand(t, "mail", "read", m.ID)
+	if inbox := mustRunMailTestCommand(t, "mail", "inbox", "reader"); strings.Contains(inbox, m.ID) {
+		t.Fatalf("inbox = %q, want mail %s read by the person", inbox, m.ID)
 	}
 }
 

@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "replay.go",
         "session_hold.go",
+        "set_aside.go",
         "state.go",
         "store.go",
         "waits.go",
@@ -26,6 +27,7 @@ go_test(
         "hold_recovery_test.go",
         "replay_test.go",
         "session_hold_test.go",
+        "set_aside_test.go",
         "state_noop_write_test.go",
         "state_test.go",
         "store_test.go",
