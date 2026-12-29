@@ -275,18 +275,42 @@ one cannot be taken up again:
 | `provider_cannot_resume` | The provider has no resume command, or runs over ACP |
 | `no_conversation` | The session has no stored key |
 
-A conversation that was kept can still end right after every start. After three
-such starts in a row (`maxFailedResumes`) the reconciler gives it up, with an
-update or without one: it clears `session_key`, logs one `gave up the
-conversation of NAME` line, and the next start makes a new conversation. Only a
-start that brought the provider up counts, when the session ends within 30
-seconds. A start that fails before its launch, for example on a full disk, says
-nothing about the conversation and uses up no try. The count stands in
-`failed_resumes` with the key it belongs to, so it outlives a quarantine and ends
-with the conversation or with a start that lives. The write that clears the key
+A conversation can end at every start, with an update or without one. After three
+such starts in a row (`MaxFailedResumes`) gc gives it up for a configured named
+session. Two places count, on one number:
+
+- The start itself (`judgeDeadResume` in `internal/session/chat.go`), when the
+  program ends during the start or within its first two seconds. While the
+  conversation's file is there, the start fails and the next one takes the same
+  conversation up again. The third start in a row goes on with a new conversation.
+  It runs the session's launch command, never what an explicit `resume_command`
+  leaves without its key. When that one dies as well, the old one is not at fault:
+  it goes back on the record, over the key that the dead program's own hook stored,
+  and its count begins again. A new conversation that was not even launched leaves
+  the count as it was. A cause that ends between the third death and the new
+  conversation still costs the old one.
+- The reconciler (`countFailedResume`), when a session that is kept running
+  (`mode = "always"`) ends within 30 seconds after its start. At the third it logs
+  one `gave up the conversation of NAME` line, and the next start makes a new
+  conversation. A Codex conversation goes at the first such end, and so does the
+  one of a session that is woken on demand.
+
+A conversation goes at once, in the same start, when its file is gone or when the
+program refuses it by name. Claude Code and Codex say the same words for a file
+that is missing, empty or damaged. The log line is `dropped the conversation of
+NAME: RULE (failed starts in a row: N, old=KEY)`. Pool workers and sessions opened
+by hand have no count, so their first failed start makes a new conversation.
+
+A start that fails before its launch, for example on a full disk, says nothing
+about the conversation and uses up no try. Such an error carries a mark
+(`runtime.ErrNotLaunched`, `runtime.ErrPreStartFailed`). An error without the mark
+can come from a program that ran. The count stands in `failed_resumes`
+with the key it belongs to, so it outlives a quarantine and ends with the
+conversation or with a start that lives: two seconds for a start by hand or by a
+message, 30 seconds for one by the reconciler. The write that gives a conversation up
 adds a line to `given_up_conversations` on the same record, with the time, the old
-key and the old `started_config_hash`. gc only adds lines there. A resume that ends
-within the first two seconds gets a new conversation in that same start.
+key and the old `started_config_hash`. The line goes only when the conversation
+itself comes back.
 
 Implementation references:
 [`internal/runtime/fingerprint.go`](https://github.com/gastownhall/gascity/blob/main/internal/runtime/fingerprint.go)

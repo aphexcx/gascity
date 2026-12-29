@@ -6677,7 +6677,7 @@ func conversationLostReason(info sessionpkg.Info, tp TemplateParams, cfg *config
 		return "no_conversation"
 	case info.WakeMode == "fresh":
 		return "wake_mode_fresh"
-	case failedResumes(info) > 0:
+	case sessionpkg.FailedResumes(info) > 0:
 		return "last_start_died"
 	case startedOnOtherTemplate(info, tp, cfg, driftedFields):
 		return "template_changed"
@@ -6714,13 +6714,8 @@ func conversationOnDisk(cfg *config.City, provider, workDir, key string) bool {
 		return present // the next start asks the same and would drop the key
 	}
 	// The next start resumes the others without a look, so look wherever their
-	// files can be. They name the folder the session ran in by its real path.
-	searchPaths := worker.MergeSearchPaths(cfg.Daemon.ObservePaths)
-	if workertranscript.DiscoverKeyedPath(searchPaths, provider, workDir, key) != "" {
-		return true
-	}
-	realDir, err := filepath.EvalSymlinks(workDir)
-	return err == nil && realDir != workDir && workertranscript.DiscoverKeyedPath(searchPaths, provider, realDir, key) != ""
+	// files can be.
+	return workertranscript.KeyedFileExists(worker.MergeSearchPaths(cfg.Daemon.ObservePaths), provider, workDir, key)
 }
 
 // acceptConfigAtRest records agentCfg as the configuration of a session that is

@@ -123,7 +123,7 @@ func (p *Provider) IsCityScoped(cityName string) bool {
 // an agent with no startup hints gets fire-and-forget.
 func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) error {
 	if err := cachevalidation.ValidateLaunchForCity(ctx, cfg, p.cacheCity); err != nil {
-		return err
+		return runtime.NotLaunched(err)
 	}
 	ctx = cacheexec.WithCityOrWithoutCity(ctx, p.cacheCity, "standalone tmux launch without loaded city configuration")
 	var err error
@@ -141,7 +141,7 @@ func (p *Provider) Start(ctx context.Context, name string, cfg runtime.Config) e
 	}
 
 	if err := stageStartFiles(cfg, os.Stderr); err != nil {
-		return err
+		return runtime.NotLaunched(err)
 	}
 
 	ops := p.startOps(cfg, true)
@@ -2365,7 +2365,7 @@ func buildLaunchCommand(name string, cfg runtime.Config) (fullCommand, promptFil
 func ensureFreshSession(ops startOps, name string, cfg runtime.Config) error {
 	fullCommand, promptFile, err := buildLaunchCommand(name, cfg)
 	if err != nil {
-		return err
+		return runtime.NotLaunched(err)
 	}
 	err = ops.createSession(name, cfg.WorkDir, fullCommand, cfg.Env)
 	if err == nil {
@@ -2386,7 +2386,7 @@ func ensureFreshSession(ops startOps, name string, cfg runtime.Config) error {
 	// Safe to recycle even when ProcessNames are unavailable.
 	if !ops.isSessionRunning(name) {
 		if err := ops.killSession(name); err != nil {
-			return cleanupPromptFileOnError(promptFile, fmt.Errorf("killing dead session: %w", err))
+			return cleanupPromptFileOnError(promptFile, runtime.NotLaunched(fmt.Errorf("killing dead session: %w", err)))
 		}
 		if err := recreateSessionAfterCleanup(ops, name, cfg.WorkDir, fullCommand, cfg.Env, promptFile); err != nil {
 			return cleanupPromptFileOnError(promptFile, fmt.Errorf("creating session after dead-session cleanup: %w", err))
@@ -2407,7 +2407,7 @@ func ensureFreshSession(ops startOps, name string, cfg runtime.Config) error {
 
 	// Zombie: tmux alive but agent dead. Kill and recreate.
 	if err := ops.killSession(name); err != nil {
-		return cleanupPromptFileOnError(promptFile, fmt.Errorf("killing zombie session: %w", err))
+		return cleanupPromptFileOnError(promptFile, runtime.NotLaunched(fmt.Errorf("killing zombie session: %w", err)))
 	}
 	if err := recreateSessionAfterCleanup(ops, name, cfg.WorkDir, fullCommand, cfg.Env, promptFile); err != nil {
 		return cleanupPromptFileOnError(promptFile, fmt.Errorf("creating session after zombie cleanup: %w", err))
