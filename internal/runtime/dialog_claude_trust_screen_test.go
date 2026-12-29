@@ -88,6 +88,22 @@ func TestAcceptStartupDialogsAnswersClaudeFolderAndRepositoryScreens(t *testing.
 	}
 }
 
+// The folder's path stands on the screen and may hold any words.
+func TestClaudeTrustScreenInAFolderNamedAfterClaudeCode(t *testing.T) {
+	screen := strings.Replace(readClaudeTrustScreen(t, "repository-80"), "/home/code/r\n", "/Claude Code videos\n", 1)
+	if !strings.Contains(screen, "Claude Code videos") {
+		t.Fatal("the path was not replaced")
+	}
+	if keys, ok := workspaceTrustConfirmKeys(screen); !ok || !reflect.DeepEqual(keys, []string{"Down", "Enter"}) {
+		t.Errorf("workspaceTrustConfirmKeys() = %v, %v, want Down and Enter", keys, ok)
+	}
+	useSteppedDialogClock(t)
+	err := VerifyWorkspaceTrustAnswered(context.Background(), claudeStartConfig(), func(int) (string, error) { return screen, nil })
+	if !errors.Is(err, ErrWorkspaceTrustUnanswered) {
+		t.Errorf("VerifyWorkspaceTrustAnswered() error = %v, want ErrWorkspaceTrustUnanswered", err)
+	}
+}
+
 // A session at work may quote the screen. No key may reach it, least of all an
 // Enter for the question it is asking just then.
 func TestWorkspaceTrustConfirmKeysLeavesAQuotedScreenAlone(t *testing.T) {
@@ -100,13 +116,28 @@ func TestWorkspaceTrustConfirmKeysLeavesAQuotedScreenAlone(t *testing.T) {
  ❯ 1. Yes
    2. No`
 	printed := "❯ Print the file.\n\n⏺ Bash(cat screen.txt)\n" + readClaudeTrustScreen(t, "repository-80")
+	older := "⏺ Bash(cat screen.txt)\n" + realTrustDialogNoExitSelected
 	for name, content := range map[string]string{
-		"in the prompt, at work":      quote + "\n\n────\n❯ \n────",
-		"in the prompt, at a request": quote + "\n" + approval,
-		"printed by a tool, at work":  printed + "\n────\n❯ \n────",
+		"printed by a tool with yes chosen, at a request": chooseClaudeTrustRow(printed) + approval,
+		"printed by a tool, at a request":                 printed + approval,
+		"alone with yes chosen, at a request":             chooseClaudeTrustRow(readClaudeTrustScreen(t, "folder-80")) + approval,
+		"older screen with yes chosen, at a request":      chooseClaudeTrustRow(older) + approval,
+		"in the prompt, at work":                          quote + "\n\n────\n❯ \n────",
+		"in the prompt, at a request":                     quote + "\n" + approval,
+		"printed by a tool, at work":                      printed + "\n────\n❯ \n────",
 	} {
 		if keys, ok := workspaceTrustConfirmKeys(content); ok {
 			t.Errorf("%s: workspaceTrustConfirmKeys() = %v, want no keys", name, keys)
+		}
+		useSteppedDialogClock(t)
+		err := AcceptStartupDialogsWithTimeout(context.Background(), time.Second,
+			func(int) (string, error) { return content, nil },
+			func(keys ...string) error {
+				t.Errorf("%s: the startup pass sent %v, want no keys", name, keys)
+				return nil
+			})
+		if err != nil {
+			t.Errorf("%s: AcceptStartupDialogsWithTimeout() error = %v", name, err)
 		}
 	}
 }
@@ -331,6 +362,33 @@ func TestVerifyWorkspaceTrustAnsweredAcceptsOtherScreensAtOnce(t *testing.T) {
  trust.go
 
  Do you want to create trust.go?
+ ❯ 1. Yes
+   2. No`, claudeStartConfig(), 1},
+		{"overwrite approval alone", `────────────────────────────────────────────────────────────────────────────────
+ Overwrite file
+ trust.go
+
+ Do you want to overwrite trust.go?
+ ❯ 1. Yes
+   2. No`, claudeStartConfig(), 1},
+		{"fetch approval alone", `────────────────────────────────────────────────────────────────────────────────
+ Fetch
+ https://example.com/trust
+
+ Do you want to allow Claude to fetch this content?
+ ❯ 1. Yes
+   2. No`, claudeStartConfig(), 1},
+		{"hard-wrapped approval alone", `────────────────────────────────
+ Edit file
+
+ Do you want to make this edit t
+ o a-long-name-that-says-trust-a
+ nd-goes-on.go?
+   1. Yes
+ ❯ 2. No`, claudeStartConfig(), 1},
+		{"older edit approval alone", ` trust.go
+
+ Approve edits?
  ❯ 1. Yes
    2. No`, claudeStartConfig(), 1},
 		{"plan approval alone", `────────────────────────────────────────────────────────────────────────────────

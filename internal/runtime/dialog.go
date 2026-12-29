@@ -799,6 +799,25 @@ func claudeTrustTitle(content string) string {
 	return title
 }
 
+// claudeTrustMenuIsLive reports whether the trust menu in window, which starts
+// at its title, still has the keyboard. It does not when a session quotes the
+// screen and an option list, a question or an input box stands below it: a key
+// would go there.
+func claudeTrustMenuIsLive(window string) bool {
+	belowOption, cursors := false, 0
+	for line := range strings.Lines(window) {
+		row := strings.TrimSpace(stripLeadingBoxBorder(line))
+		if strings.HasPrefix(row, "❯") {
+			cursors++
+		}
+		if belowOption && (strings.Contains(row, terminalRule) || strings.HasSuffix(row, "?")) {
+			return false
+		}
+		belowOption = belowOption || strings.Contains(row, claudeTrustOption)
+	}
+	return cursors <= 1
+}
+
 // opensLine reports whether only blanks and a box border stand before content[i]
 // on its line.
 func opensLine(content string, i int) bool {
@@ -864,6 +883,9 @@ func workspaceTrustConfirmKeys(content string) ([]string, bool) {
 		question := claudeTrustTitle(content)
 		if question == "" {
 			question = "trust this folder"
+		}
+		if !claudeTrustMenuIsLive(trustDialogWindow(content, question)) {
+			return nil, false
 		}
 		return deriveTrustDialogKeys(content, question, claudeTrustDialogLayout)
 	case strings.Contains(content, "Do you trust the files in this folder?"):

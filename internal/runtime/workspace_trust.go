@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -53,13 +54,15 @@ func runsClaude(cfg Config) bool {
 	return cfg.ProviderName == "claude" || slices.Contains(cfg.ProcessNames, "claude")
 }
 
-// claudeTurnQuestions are phrases of the option lists Claude Code shows during
-// a turn: a tool approval, a finished plan, a usage limit, a question of the
-// agent. Such a list may quote anything, talk of trust included.
+// claudeApprovalRe matches the question of a tool approval, hard-wrapped or
+// not, with its numbered menu right below. It is the rule of the tmux
+// provider's approval reader (approvalQuestionAt), which imports this package.
+var claudeApprovalRe = regexp.MustCompile(`(?m)^(?:Do you want to (?:.*\n){0,3}.*\?|Approve edits\?)\n+(?:❯ *)?\d+\. `)
+
+// claudeTurnQuestions are phrases of the other option lists Claude Code shows
+// during a turn: a finished plan, a usage limit, a question of the agent. Like
+// an approval, such a list may quote anything, talk of trust included.
 var claudeTurnQuestions = []string{
-	"Do you want to proceed?",
-	"Do you want to make this edit",
-	"Do you want to create ",
 	"Would you like to proceed?",
 	"What do you want to do?",
 	"Type something",
@@ -71,7 +74,7 @@ var claudeTurnQuestions = []string{
 // Claude asks its startup questions before it draws its banner and sends its
 // first prompt, so an option list below either of them belongs to a running
 // turn. Claude's pane keeps no history, and a long prompt can push both out of
-// sight; claudeTurnQuestions tells a turn's lists by their words then.
+// sight; claudeApprovalRe and claudeTurnQuestions tell a turn's lists then.
 //
 // The live screen is the bottom-most: its cursor row is the last one in
 // content, and it starts below the last rule above that row.
@@ -101,6 +104,9 @@ func claudeTrustQuestion(content string) (string, bool) {
 	if !strings.Contains(strings.ToLower(screen), "trust") || containsExternalImportsDialog(screen) {
 		return "", false
 	}
+	if claudeApprovalRe.MatchString(strings.Join(lines[top:], "\n")) {
+		return "", false
+	}
 	if slices.ContainsFunc(claudeTurnQuestions, func(phrase string) bool { return strings.Contains(screen, phrase) }) {
 		return "", false
 	}
@@ -111,12 +117,15 @@ func claudeTrustQuestion(content string) (string, bool) {
 // box, with or without a label in them.
 const terminalRule = "───"
 
+// claudeBannerRe matches the banner of a running session, "Claude Code v2.1.358".
+var claudeBannerRe = regexp.MustCompile(`Claude Code v\d`)
+
 // claudeSessionRuns reports whether content shows a Claude Code session past
 // its startup questions: its banner, or its "❯" in the first column, where the
 // input box and the prompts sent stand. The rows of an option list are indented.
 func claudeSessionRuns(content string) bool {
 	for line := range strings.Lines(content) {
-		if strings.HasPrefix(line, "❯") || strings.Contains(line, "Claude Code v") {
+		if strings.HasPrefix(line, "❯") || claudeBannerRe.MatchString(line) {
 			return true
 		}
 	}
