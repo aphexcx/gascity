@@ -79,6 +79,14 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   2026-06-05). The wide-filesystem-search guard, the ordered lifecycle,
   Escalation and Context Exhaustion are unchanged. Fable 5.1 prompt audit
   hunks M1–M5 (citadel) / F-1–F-5 (jadegate).
+- **A city on the file store offers ready work by priority.** The file and memory
+  stores listed ready tickets in the order they were created and cut a limited
+  read before they had looked at the rest. They now sort by priority, creation
+  time and ID and cut after that. A cached answer over them also holds back a
+  ticket whose blocker is missing, lies in another store or closed as blocked, as
+  the direct answer already did. A ticket in progress that waits for a blocker
+  now reads as blocked there too, so the controller wakes no session for it, as
+  in a city on bd. Upstream #10209.
 
 ### Fixed
 
@@ -122,6 +130,16 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   comes within 5, and it opens a new one after any request that ran out of
   time. The log says so: `relay-connection given-up reason=...`, then
   `relay-connection opened`.
+
+- **Old mail no longer hides a pool's tickets from its next worker.** A mail
+  stays at its address when the worker it was written to is gone, and the next
+  worker of the same place has that address. Its search for work found the mail
+  among its own records and ended there; `gc hook --claim` does not take a mail
+  as work, so the worker drained with `no_work` while the ticket waited, and the
+  next one did the same until somebody archived the mail. The search now leaves
+  mail out. The mail stays unread, and `gc mail check` shows it as before. A
+  plain `gc hook` no longer prints a mail as work either, so it exits 1 when mail
+  is all there is.
 
 - **`gc hook` asks a city's stores side by side.** An
   agent of the city asked its own store and then every rig's, one after the

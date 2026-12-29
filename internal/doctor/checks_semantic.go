@@ -124,6 +124,10 @@ func (c *DurationRangeCheck) collectRanges() []durationRange {
 			ranges = append(ranges,
 				durationRange{ctx, "idle_timeout", a.IdleTimeout, minTimeout, maxWindow})
 		}
+		if a.SetupTimeout != "" {
+			ranges = append(ranges,
+				durationRange{ctx, "setup_timeout", a.SetupTimeout, minTimeout, maxTimeout})
+		}
 		if a.DrainTimeout != "" {
 			ranges = append(ranges,
 				durationRange{ctx, "drain_timeout", a.DrainTimeout, minTimeout, maxTimeout})

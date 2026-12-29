@@ -458,6 +458,16 @@ func ephemeralReadyBaseSelectorJQ(selector string, excludeHoldLabels bool) strin
 	return body
 }
 
+// excludeMailJQClause leaves mail out of a tier that selects by assignee. A mail
+// names its reader there and stays when that worker is gone, so the next worker
+// with the same address finds it among its own records. It is read, not worked
+// on: gc hook --claim passes over it (hookClaimCandidateIsMessage in cmd/gc), but
+// the query has ended by then, because each tier ends it with the first row it
+// finds, and the work in the tiers below is never seen.
+func excludeMailJQClause() string {
+	return ` | select((.issue_type // .type // "") != "message")`
+}
+
 // legacyEphemeralReadyFilterJQ is the fast path: it withholds any candidate
 // with a nonzero dependency_count outright, since bd query --json carries no
 // detail on whether those dependencies are still open. dependency_count == 0
@@ -708,7 +718,8 @@ func assignedInProgressTierCommandWithLimit(shellVar string, topo QueryTopology,
 	fed := topo.FederatedReady
 	reader := bdListInProgressCommand
 	if fed {
-		reader = gcReadyCommand + ` --status in_progress`
+		// bd list leaves mail out by itself (excludeMailJQClause says why it must).
+		reader = gcReadyCommand + ` --status in_progress --exclude-type=message`
 	}
 	return `r=$(` + reader + ` --assignee="$` + shellVar + `" --json --limit=` + strconv.Itoa(limit) +
 		readyReaderStderrSink(fed) + `)` + readyReaderFailurePropagation(fed, tier) + `; `
@@ -972,7 +983,7 @@ func legacyControlAssignedReadyWorkQueryScript(topo QueryTopology) string {
 // serving a surviving candidate, or a blocked in_progress wisp step is
 // re-served on every hook tick (ga-qjozkw).
 func ephemeralAssignedInProgressProbeScript(shellVar string, topo QueryTopology) string {
-	filter := `[.[] | select((.assignee // "") == $id)` + excludeHoldLabelsJQClause() + `] | .[:1]`
+	filter := `[.[] | select((.assignee // "") == $id)` + excludeMailJQClause() + excludeHoldLabelsJQClause() + `] | .[:1]`
 	// federated=false: this row comes from `bd query`, which never carries a
 	// resolved blocked_by, so the carried-lookup branch would only ever fall
 	// through to bd show — skip straight to it. checkHold=false: the filter
@@ -987,7 +998,7 @@ func ephemeralAssignedInProgressProbeScript(shellVar string, topo QueryTopology)
 }
 
 func ephemeralAssignedInProgressProbeScriptDeferringGraphAnchor(shellVar string, topo QueryTopology) string {
-	baseFilter := `[.[] | select((.assignee // "") == $id)` + excludeHoldLabelsJQClause() + `]`
+	baseFilter := `[.[] | select((.assignee // "") == $id)` + excludeMailJQClause() + excludeHoldLabelsJQClause() + `]`
 	return ephemeralStatusSnapshotShell("gc_open_ephemeral_in_progress", "in_progress", topo.FederatedReady, tierInProgressEphemeral) +
 		`r=$(printf "%s" "$gc_open_ephemeral_in_progress" | jq --arg id "$` + shellVar + `" ` + shellquote.Quote(baseFilter+` | .[:1]`) + ` 2>/dev/null); ` +
 		`if [ -n "$r" ] && [ "$r" != "[]" ]; then ` +
@@ -1020,8 +1031,9 @@ func ephemeralAssignedReadyProbeScript(shellVar string, topo QueryTopology) stri
 	if topo.includeEphemeralReady() {
 		return ""
 	}
-	fastFilter := legacyEphemeralReadyFilterJQ(`select((.assignee // "") == $id)`, 1, false)
-	slowFilter := ephemeralReadyDependencyCandidateFilterJQ(`select((.assignee // "") == $id)`, 1, false)
+	selector := `select((.assignee // "") == $id)` + excludeMailJQClause()
+	fastFilter := legacyEphemeralReadyFilterJQ(selector, 1, false)
+	slowFilter := ephemeralReadyDependencyCandidateFilterJQ(selector, 1, false)
 	return ephemeralStatusSnapshotShell("open_ephemeral", "open", topo.FederatedReady, tierAssignedEphemeral) +
 		`r=$(printf "%s" "$open_ephemeral" | jq --arg id "$` + shellVar + `" ` + shellquote.Quote(fastFilter) + ` 2>/dev/null); ` +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +

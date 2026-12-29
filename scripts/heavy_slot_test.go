@@ -17,14 +17,15 @@ import (
 )
 
 // heavySlotStandIn answers the call that scripts/lib/heavy-slot.sh makes. It
-// has two slots (or HEAVY_SLOTS) below HEAVY_SLOTS_BASE, notes who had one, and
-// keeps the place of a stopped waiter for its ticket and command.
-// GC_TEST_HEAVY_SLOT_TOOL puts a real tool in its place.
+// has two slots (or HEAVY_SLOTS) below HEAVY_SLOTS_BASE, gives them in the order
+// of asking and notes who had one. A stopped waiter's place, with its time of
+// asking, is kept for its ticket and command, and --same takes the ticket's
+// oldest one. GC_TEST_HEAVY_SLOT_TOOL puts a real tool in its place.
 const heavySlotStandIn = `#!/usr/bin/env bash
 set -u
 [ "${1-}" = run ] || exit 64
 shift
-ticket= minutes= same= mine= lane=${GC_TEMPLATE-}
+ticket= minutes= same= lane=${GC_TEMPLATE-}${GC_AGENT-}
 while [ "$1" != -- ]; do
   case "$1" in
     --same) same=1; shift; continue ;;
@@ -38,35 +39,64 @@ done
 shift
 [ -n "$ticket" ] && [ "$minutes" -gt 10 ] && [ -n "$lane" ] || exit 64
 [ -z "${STAND_IN_RESULT-}" ] || exit "$STAND_IN_RESULT"
-told= slot= place="$HEAVY_SLOTS_BASE-queue/waits.$$"
-mkdir -p "$HEAVY_SLOTS_BASE-queue"
-if grep -qx -- "$ticket" "$HEAVY_SLOTS_BASE-queue"/waits.* 2>/dev/null; then echo "heavy-slot: this ticket waits already: process 1 of $lane" >&2; fi
-echo "heavy-slot: asked for a slot" >&2
-printf '%s\n' "$*" >> "$HEAVY_SLOTS_BASE-queue/commands.txt"
-kept=$HEAVY_SLOTS_BASE-queue/kept.txt
-while IFS=$'\t' read -r of job; do
+
+# A command is all of its words, each with its end: "a b" is not "a" and "b".
+end=$(printf '\037') queue=$HEAVY_SLOTS_BASE-queue
+job=$(printf "%s$end" "$@")
+mkdir -p "$queue"
+printf '%s\n' "$job" >> "$queue/commands.txt"
+
+# A place is a file that has the time of asking in its name: waits.N, and kept.N
+# when its waiter was stopped. The oldest comes first.
+asked= notices=
+for place in "$queue"/kept.*; do
+  { read -r _; read -r of; read -r was; } 2>/dev/null < "$place" || continue
   if [ "$of" != "$ticket" ]; then continue; fi
-  if [ -n "$same" ] || [ "$job" = "$*" ]; then mine=1; break; fi
-  echo "heavy-slot: the place of 00:00:00Z is kept for another job of this ticket: $job. If this is that job, stop this and ask with --same" >&2
-done < <(cat "$kept" 2>/dev/null)
-trap 'rm -f "$place"; printf "%s\t%s\n" "$ticket" "$*" >> "$kept"; exit 143' TERM INT HUP
-while [ -z "$slot" ]; do
-  kill -0 $PPID 2>/dev/null || { rm -f "$place"; exit 129; }
-  for n in ${HEAVY_SLOTS:-1 2}; do
-    if mkdir "$HEAVY_SLOTS_BASE-$n.lock" 2>/dev/null; then slot=$n; break; fi
-  done
-  if [ -z "$slot" ]; then
-    if [ -z "$told" ]; then
-      told=$(find "$HEAVY_SLOTS_BASE-queue" -name 'waits.*' | wc -l)
-      if [ -n "$mine" ]; then told=0; fi
-      if [ "$told" -eq 0 ]; then echo "heavy-slot: you are the first in line"; else echo "heavy-slot: $((told)) ahead of you"; fi >&2
-      echo "$ticket" > "$place"
-    fi
-    sleep 0.05
-  fi
+  if [ -n "$same" ] || [ "$was" = "$job" ]; then asked=${place##*.}; break; fi
+  notices="$notices"$(printf '\nheavy-slot: the place of %s is kept for another job of this ticket: %s. If this is that job, stop this and ask with --same' "${place##*.}" "${was//$end/ }")
 done
-rm -f "$place"
-echo "TAKEN slot $slot: $ticket, $lane" >> "$HEAVY_SLOTS_BASE-queue/log.txt"
+if [ -z "$asked" ]; then
+  echo $$ >> "$queue/asked.txt"
+  asked=$(printf '%06d' "$(grep -nx $$ "$queue/asked.txt" | tail -n 1 | cut -d : -f 1)")
+  if [ -n "$notices" ]; then echo "${notices#?}" >&2; fi
+fi
+printf '%s\n' $$ "$ticket" "$job" > "$queue/part.$$"
+mv -f "$queue/part.$$" "$queue/waits.$asked"
+rm -f "$queue/kept.$asked"
+leave() { mv -f "$queue/waits.$asked" "$queue/kept.$asked"; exit "$1"; }
+trap 'leave 143' TERM INT HUP
+
+# Who else waits now: how many asked before, and whether one has this ticket.
+look() {
+  local place pid of
+  ahead=0 twin=
+  for place in "$queue"/waits.*; do
+    { read -r pid; read -r of; } 2>/dev/null < "$place" || continue
+    if [ "$pid" = $$ ] || ! kill -0 "$pid" 2>/dev/null; then continue; fi
+    if [ "$of" = "$ticket" ]; then twin=$pid; fi
+    if [[ ${place##*.} < $asked ]]; then ahead=$((ahead + 1)); fi
+  done
+}
+look
+if [ -n "$twin" ]; then echo "heavy-slot: this ticket waits already: process $twin of $lane" >&2; fi
+echo "heavy-slot: asked for a slot" >&2
+told= slot=
+while :; do
+  kill -0 $PPID 2>/dev/null || leave 129
+  if [ "$ahead" -eq 0 ]; then
+    for n in ${HEAVY_SLOTS:-1 2}; do
+      if mkdir "$HEAVY_SLOTS_BASE-$n.lock" 2>/dev/null; then slot=$n; break 2; fi
+    done
+  fi
+  if [ -z "$told" ]; then
+    told=1
+    if [ "$ahead" -eq 0 ]; then echo "heavy-slot: you are the first in line"; else echo "heavy-slot: $ahead ahead of you"; fi >&2
+  fi
+  sleep 0.05
+  look
+done
+rm -f "$queue/waits.$asked"
+echo "TAKEN slot $slot: $ticket, $lane" >> "$queue/log.txt"
 echo "heavy-slot: slot $slot is yours after 0 min" >&2
 exec 3<&0
 set -m
