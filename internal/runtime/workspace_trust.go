@@ -15,10 +15,11 @@ import (
 var ErrWorkspaceTrustUnanswered = errors.New("trust question left unanswered")
 
 // VerifyWorkspaceTrustAnswered returns ErrWorkspaceTrustUnanswered, with the
-// first line of the screen, when a Claude Code session still stands at a
-// question about workspace trust. Call it after AcceptStartupDialogs. It needs
-// no knowledge of the question's wording, so a Claude Code that words it in a
-// new way is reported instead of being taken for ready.
+// first line of the screen or the whole question about a repository, when a
+// Claude Code session still stands at a question about workspace trust. Call it
+// after AcceptStartupDialogs. It needs no knowledge of the question's wording,
+// so a Claude Code that words it in a new way is reported instead of being taken
+// for ready.
 //
 // A screen that was just answered gets the startup dialog timeout to go away.
 // Other programs, and sessions whose startup dialogs gc leaves alone, are not
@@ -69,7 +70,9 @@ var claudeTurnQuestions = []string{
 }
 
 // claudeTrustQuestion returns the first line of the option list Claude Code
-// waits at when that screen speaks of trust, in whatever words.
+// waits at when that screen speaks of trust, in whatever words. A question about
+// a repository comes whole, however the pane wraps it, for its end says whether
+// it asks for the home folder as well.
 //
 // Claude asks its startup questions before it draws its banner and sends its
 // first prompt, so an option list below either of them belongs to a running
@@ -110,6 +113,9 @@ func claudeTrustQuestion(content string) (string, bool) {
 	}
 	if slices.ContainsFunc(claudeTurnQuestions, func(phrase string) bool { return strings.Contains(screen, phrase) }) {
 		return "", false
+	}
+	if question, _, ends := strings.Cut(screen, "?"); ends && strings.HasPrefix(question, claudeRepositoryTitle) {
+		heading = question + "?"
 	}
 	return heading, true
 }

@@ -777,6 +777,11 @@ func containsWorkspaceTrustDialog(content string) bool {
 // this folder", "... this repository", "... this repository and my home folder".
 const claudeTrustOption = "I trust this"
 
+// claudeRepositoryTitle opens Claude's trust question for a repository. gc gives
+// the yes to "Trust this repository?" alone. "Trust this repository and your home
+// folder?" asks for more, and that yes is a person's to give.
+const claudeRepositoryTitle = "Trust this repository"
+
 // claudeTrustTitle returns the words that open the last Claude trust screen in
 // content, or "" without one. Claude Code up to 2.1.309 says "Quick safety
 // check"; 2.1.358 asks "Trust this folder?", "Trust this repository?" or
@@ -790,13 +795,19 @@ func claudeTrustTitle(content string) string {
 	if at >= 0 {
 		title = safetyCheck
 	}
-	for _, question := range []string{"Trust this folder?", "Trust this repository"} {
+	for _, question := range []string{"Trust this folder?", claudeRepositoryTitle} {
 		i := strings.LastIndex(content, question)
 		if i > at && opensLine(content, i) && strings.Contains(content[i:], claudeTrustOption) && !claudeSessionRuns(content[i:]) {
 			title, at = question, i
 		}
 	}
 	return title
+}
+
+// claudeAsksBeyondRepository reports whether a question in window goes on where
+// "Trust this repository?" ends.
+func claudeAsksBeyondRepository(window string) bool {
+	return strings.Count(window, claudeRepositoryTitle) > strings.Count(window, claudeRepositoryTitle+"?")
 }
 
 // claudeTrustMenuIsLive reports whether the trust menu in window, which starts
@@ -875,7 +886,8 @@ var piTrustDialogLayout = trustDialogLayout{
 // (claudeTrustMenuIsLive), so the caller sends nothing rather than
 // guessing: a fixed key sequence would confirm whichever option happens to
 // be pre-selected, including a "don't trust" option (the original bug, for
-// Claude).
+// Claude). A Claude question about more than the repository gets no keys either
+// (claudeAsksBeyondRepository).
 func workspaceTrustConfirmKeys(content string) ([]string, bool) {
 	switch {
 	case strings.Contains(content, "trust this folder") || claudeTrustTitle(content) != "":
@@ -886,7 +898,8 @@ func workspaceTrustConfirmKeys(content string) ([]string, bool) {
 		if question == "" {
 			question = "trust this folder"
 		}
-		if !claudeTrustMenuIsLive(trustDialogWindow(content, question)) {
+		window := trustDialogWindow(content, question)
+		if claudeAsksBeyondRepository(window) || !claudeTrustMenuIsLive(window) {
 			return nil, false
 		}
 		return deriveTrustDialogKeys(content, question, claudeTrustDialogLayout)

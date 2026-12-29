@@ -11,14 +11,17 @@ import (
 	"time"
 )
 
-// claudeTrustScreens are the trust screens of Claude Code 2.1.358 as a tmux
-// pane shows them, by wording and pane width. Every one comes up with
-// "No, exit" chosen.
+// claudeTrustScreens are the trust screens of Claude Code 2.1.358 that gc
+// answers, as a tmux pane shows them, by wording and pane width. Every screen
+// comes up with "No, exit" chosen.
 var claudeTrustScreens = []string{
 	"folder-24", "folder-80", "folder-200",
 	"repository-24", "repository-80", "repository-200",
-	"repository-and-home-30", "repository-and-home-80",
 }
+
+// claudeHomeTrustScreens ask for trust in the user's home folder as well, a yes
+// that only a person may give.
+var claudeHomeTrustScreens = []string{"repository-and-home-30", "repository-and-home-80"}
 
 func readClaudeTrustScreen(t *testing.T, name string) string {
 	t.Helper()
@@ -98,6 +101,58 @@ func TestAcceptStartupDialogsAnswersClaudeFolderAndRepositoryScreens(t *testing.
 				t.Fatalf("confirmed %q after %v, want the trust row", confirmed, sent)
 			}
 		})
+	}
+}
+
+func TestClaudeHomeFolderTrustScreenIsLeftToAPerson(t *testing.T) {
+	for _, name := range claudeHomeTrustScreens {
+		screen := readClaudeTrustScreen(t, name)
+		for state, content := range map[string]string{
+			"no chosen":  screen,
+			"yes chosen": chooseClaudeTrustRow(screen),
+			"yes chosen under an older session, after a relaunch": claudeReadyScreen + "\n" + chooseClaudeTrustRow(screen),
+			"yes chosen under an answered screen":                 readClaudeTrustScreen(t, "repository-80") + chooseClaudeTrustRow(screen),
+			"yes chosen under words of the older screen":          "$ claude 'Do you trust this folder?'\n" + chooseClaudeTrustRow(screen),
+			// Some words in the folder's path keep the title from being known.
+			"yes chosen under words of the older screen, title unknown": "$ claude 'Do you trust this folder?'\n" +
+				strings.Replace(chooseClaudeTrustRow(screen), " Files here", " /src/Claude Code v2\n\n Files here", 1),
+			"yes chosen under words of the older screen, in a folder named after the plain question": "$ claude 'Do you trust this folder?'\n" +
+				strings.Replace(chooseClaudeTrustRow(screen), " Files here", " /src/Trust this repository?\n\n Files here", 1),
+		} {
+			t.Run(name+"/"+state, func(t *testing.T) {
+				if keys, ok := workspaceTrustConfirmKeys(content); ok {
+					t.Errorf("workspaceTrustConfirmKeys() = %v, want no keys", keys)
+				}
+				useSteppedDialogClock(t)
+				err := AcceptStartupDialogsWithTimeout(context.Background(), 8*time.Second,
+					func(int) (string, error) { return content, nil },
+					func(keys ...string) error {
+						t.Errorf("the startup pass sent %v, want no keys", keys)
+						return nil
+					})
+				if err != nil {
+					t.Errorf("AcceptStartupDialogsWithTimeout() error = %v", err)
+				}
+				snapshots := make(chan string, 1)
+				snapshots <- content
+				close(snapshots)
+				_, err = AcceptStartupDialogsFromStreamWithStatus(context.Background(), time.Second, snapshots,
+					func(keys ...string) error {
+						t.Errorf("the startup pass over the stream sent %v, want no keys", keys)
+						return nil
+					})
+				if err != nil {
+					t.Errorf("AcceptStartupDialogsFromStreamWithStatus() error = %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestWorkspaceTrustConfirmKeysClaudeScreenBelowAHomeFolderScreen(t *testing.T) {
+	content := readClaudeTrustScreen(t, "repository-and-home-80") + readClaudeTrustScreen(t, "folder-80")
+	if keys, ok := workspaceTrustConfirmKeys(content); !ok || !reflect.DeepEqual(keys, []string{"Down", "Enter"}) {
+		t.Errorf("workspaceTrustConfirmKeys() = %v, %v, want Down and Enter", keys, ok)
 	}
 }
 
@@ -261,6 +316,8 @@ func TestVerifyWorkspaceTrustAnsweredNamesTheScreenThatStands(t *testing.T) {
 		{"unknown words in color", "\x1b[1m Do you trust it here?\x1b[0m\n\n \x1b[36m❯ Leave\x1b[39m\n   Go on", "Do you trust it here?"},
 		{"known screen that takes no key", readClaudeTrustScreen(t, "repository-80"), "Trust this repository?"},
 		{"known older screen that takes no key", realTrustDialogNoExitSelected, "Accessing workspace:"},
+		{"home folder", readClaudeTrustScreen(t, "repository-and-home-80"), "Trust this repository and your home folder?"},
+		{"home folder, title wrapped", readClaudeTrustScreen(t, "repository-and-home-30"), "Trust this repository and your home folder?"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			clock := useSteppedDialogClock(t)

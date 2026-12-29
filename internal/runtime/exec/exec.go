@@ -401,7 +401,10 @@ func (p *Provider) dismissStartupDialogs(ctx context.Context, name string, cfg r
 	if err := p.answerStartupDialogs(ctx, name, cfg); err != nil {
 		return err
 	}
-	err := runtime.VerifyWorkspaceTrustAnswered(ctx, cfg, func(lines int) (string, error) { return p.Peek(name, lines) })
+	err := runtime.VerifyWorkspaceTrustAnswered(ctx, cfg, func(lines int) (string, error) {
+		screen, err := p.Peek(name, lines)
+		return runtime.RedactSecrets(screen, runtime.SetupCommandSecrets(cfg.Env)), err
+	})
 	if errors.Is(err, runtime.ErrWorkspaceTrustUnanswered) || errors.Is(err, context.Canceled) {
 		return err
 	}

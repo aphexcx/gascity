@@ -704,6 +704,28 @@ esac
 	}
 }
 
+func TestStartHidesASecretInTheTrustQuestionItReports(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		script := writeScript(t, t.TempDir(), `
+case "$1" in
+  start) cat > /dev/null ;;
+  peek) printf '%s\n' '+ export AGENT_API_KEY=made-up-credential-0123456789' ' Do you trust this place?' '' ' ❯ Not now' '   Go on' ;;
+  stop) ;;
+  *) exit 2 ;;
+esac
+`)
+		err := NewProvider(script).Start(context.Background(), "test-sess", runtime.Config{
+			ProviderName: "claude", ProcessNames: []string{"claude"}, Env: map[string]string{"AGENT_API_KEY": "made-up-credential-0123456789"},
+		})
+		if !errors.Is(err, runtime.ErrWorkspaceTrustUnanswered) {
+			t.Fatalf("Start() error = %v, want ErrWorkspaceTrustUnanswered", err)
+		}
+		if strings.Contains(err.Error(), "made-up-credential") || !strings.Contains(err.Error(), "AGENT_API_KEY="+runtime.RedactedValue) {
+			t.Errorf("error = %q, want the credential's value hidden", err)
+		}
+	})
+}
+
 // A screen that cannot be read says nothing about the session, so a session
 // that was seen ready stays up.
 func TestStartKeepsAReadySessionWhoseScreenCannotBeRead(t *testing.T) {

@@ -97,12 +97,14 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   a good start, so the session never took a turn. gc now answers the new
   wordings the way it answers the old one: it reads which row is chosen, moves
   to "Yes, I trust this ...", and presses Enter only once that row is chosen.
+  It does not answer "Trust this repository and your home folder?": that start
+  fails and names the question, until a person has said yes to it once by hand.
 
 - **A Claude session that still waits at a trust question is a failed start.**
   This holds for a question in words gc does not know, and for a known one that
   does not take gc's answer, which was a warning before. The start error quotes
-  the first line of the screen, and the session is taken down like after any
-  failed start. Other programs start as before.
+  how the screen begins, and the session is taken down like after any failed
+  start. Other programs start as before.
 
 - **An idle Claude session whose screen goes on changing gets its queued
   nudges.** The poller waited for three seconds without output. A background
