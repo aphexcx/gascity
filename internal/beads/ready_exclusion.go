@@ -309,6 +309,9 @@ func ReadBlockedVerdict(store Store, items []Bead) ([]Bead, error) {
 	if cache, ok := store.(*CachingStore); ok {
 		store = followConditionalWritesResolveTarget(cache.Backing())
 	}
+	if _, stateOnly := store.(blockerStateProjector); stateOnly {
+		return items, nil
+	}
 	reader, ok := store.(readyProjectionEnrichmentStore)
 	if !ok {
 		return items, nil
@@ -330,6 +333,20 @@ func ReadBlockedVerdict(store Store, items []Bead) ([]Bead, error) {
 	}
 	return judged, nil
 }
+
+// blockerStateProjector is a store whose ready projection says no more than the state
+// of the blockers. A store built on MemStore has this method wherever it has MemStore's
+// projection.
+type blockerStateProjector interface {
+	projectsBlockerStateOnly()
+}
+
+var (
+	_ blockerStateProjector = (*MemStore)(nil)
+	_ blockerStateProjector = (*FileStore)(nil)
+)
+
+func (*MemStore) projectsBlockerStateOnly() {}
 
 // pinnedBeadLister is a store whose beads can have bd's status pinned, which a Bead
 // shows as open.

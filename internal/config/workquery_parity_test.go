@@ -4,6 +4,7 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -32,26 +33,24 @@ func oldEffectiveWorkQuery(a *Agent, topo QueryTopology) string {
 	legacyTarget := legacyWorkflowControlQualifiedName(target)
 	if legacyTarget == "" {
 		script := standardAssignedWorkQueryScript(topo) +
-			poolDemandOriginGateScriptWithGraphAnchorFallback() +
+			poolDemandOriginGateScriptWithGraphAnchorFallback(topo) +
 			poolDemandFirstRowFunctionScript(topo) +
 			assignedGraphWorkflowAnchorReadyFunctionScript(topo) +
 			`probe_assigned_graph_anchor_ready "$1"; ` +
 			graphWorkflowAnchorFallbackBeforeFreshPoolScript() +
-			`probe_pool_demand "$1"; ` +
-			`printf "[]"`
-		return shellquote.Join([]string{"sh", "-c", script, "--", target})
+			`probe_pool_demand "$1"; `
+		return shellquote.Join([]string{"sh", "-c", wholeQueryScript(topo, script), "--", target})
 	}
 	script := legacyControlAssignedWorkQueryScript(topo) +
-		poolDemandOriginGateScriptWithGraphAnchorFallback() +
+		poolDemandOriginGateScriptWithGraphAnchorFallback(topo) +
 		poolDemandFirstRowFunctionScript(topo) +
 		assignedGraphWorkflowAnchorReadyFunctionScript(topo) +
 		`probe_assigned_graph_anchor_ready "$1"; ` +
 		`probe_assigned_graph_anchor_ready "$2"; ` +
 		graphWorkflowAnchorFallbackBeforeFreshPoolScript() +
 		`probe_pool_demand "$1"; ` +
-		`probe_pool_demand "$2"; ` +
-		`printf "[]"`
-	return shellquote.Join([]string{"sh", "-c", script, "--", target, legacyTarget})
+		`probe_pool_demand "$2"; `
+	return shellquote.Join([]string{"sh", "-c", wholeQueryScript(topo, script), "--", target, legacyTarget})
 }
 
 func oldEffectiveAssignedInProgressQuery(a *Agent, topo QueryTopology) string {
@@ -60,9 +59,9 @@ func oldEffectiveAssignedInProgressQuery(a *Agent, topo QueryTopology) string {
 	}
 	target := a.poolDemandTarget()
 	if legacyWorkflowControlQualifiedName(target) != "" {
-		return shellquote.Join([]string{"sh", "-c", legacyControlAssignedInProgressWorkQueryScript(topo) + `printf "[]"`})
+		return shellquote.Join([]string{"sh", "-c", wholeQueryScript(topo, legacyControlAssignedInProgressWorkQueryScript(topo))})
 	}
-	return shellquote.Join([]string{"sh", "-c", standardAssignedInProgressWorkQueryScript(topo) + `printf "[]"`})
+	return shellquote.Join([]string{"sh", "-c", wholeQueryScript(topo, standardAssignedInProgressWorkQueryScript(topo))})
 }
 
 func oldEffectiveAssignedReadyQuery(a *Agent, topo QueryTopology) string {
@@ -71,9 +70,9 @@ func oldEffectiveAssignedReadyQuery(a *Agent, topo QueryTopology) string {
 	}
 	target := a.poolDemandTarget()
 	if legacyWorkflowControlQualifiedName(target) != "" {
-		return shellquote.Join([]string{"sh", "-c", legacyControlAssignedReadyWorkQueryScript(topo) + `printf "[]"`})
+		return shellquote.Join([]string{"sh", "-c", wholeQueryScript(topo, legacyControlAssignedReadyWorkQueryScript(topo))})
 	}
-	return shellquote.Join([]string{"sh", "-c", standardAssignedReadyWorkQueryScript(topo) + `printf "[]"`})
+	return shellquote.Join([]string{"sh", "-c", wholeQueryScript(topo, standardAssignedReadyWorkQueryScript(topo))})
 }
 
 func oldEffectiveRoutedPoolQuery(a *Agent, topo QueryTopology) string {
@@ -416,6 +415,23 @@ func renormalizeFederatedCommand(federated string) string {
 	return federated
 }
 
+var unreadTierNote = regexp.MustCompile(` \|\| gc_note_unread [a-z-]+`)
+
+// withoutUnreadTiers takes the single-store failure handling out of a command:
+// the notes behind its bd reads and the report at its ends. The federated form
+// exits at the failed read instead.
+func withoutUnreadTiers(command string) string {
+	report := reportUnreadTiersShell(QueryTopology{})
+	for _, part := range []string{
+		unreadTiersFunctionsScript(QueryTopology{}),
+		`[ -n "$gc_assigned_workflow_anchor_json" ] || ` + report,
+		report,
+	} {
+		command = strings.ReplaceAll(command, singleQuoteEscaped(part), "")
+	}
+	return unreadTierNote.ReplaceAllString(command, "")
+}
+
 func TestFederatedSwapChangesOnlyTheReader(t *testing.T) {
 	for _, shape := range parityAgentShapes() {
 		for _, v := range parityVariants() {
@@ -440,7 +456,11 @@ func TestFederatedSwapChangesOnlyTheReader(t *testing.T) {
 			// crash-recovery presence key, and single-store shipped filter must
 			// be untouched. Normalizing the federated form back onto the
 			// single-store one is what proves it.
-			if renormalized := renormalizeFederatedCommand(federated); renormalized != single {
+			if strings.Contains(federated, "gc_note_unread") || strings.Contains(federated, "gc_report_unread") {
+				t.Errorf("%s/%s: the federated command notes unread tiers; it exits at the failed read instead: %q", shape.name, v.name, federated)
+			}
+			single = withoutUnreadTiers(single)
+			if renormalized := withoutUnreadTiers(renormalizeFederatedCommand(federated)); renormalized != single {
 				t.Errorf("%s/%s: the federated command differs from the single-store one outside the reader, failure handling, crash-recovery presence key, and shipped-demand filtering\n federated(normalized)=%q\n      single-store=%q", shape.name, v.name, renormalized, single)
 			}
 		}

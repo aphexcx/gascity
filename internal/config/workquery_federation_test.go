@@ -122,12 +122,11 @@ printf 'bd: store unreadable\n' >&2
 exit 1
 `
 
-// TestSingleStoreWorkQueryKeepsItsFallThrough is the other half of the byte
-// identity claim, stated as behavior rather than as bytes: a non-relocated city
-// still swallows `bd ready`'s failure and falls through to the next tier. This
-// is not an oversight being pinned — the tiers have somewhere to fall through
-// TO, and changing it would alter what every deployed city does on a flaky
-// store.
+// TestSingleStoreWorkQueryKeepsItsFallThrough states the single-store half as
+// behavior rather than as bytes: a non-relocated city still falls through a
+// failed `bd ready` to the next tier, because the tiers have somewhere to fall
+// through TO. Only a query that then found nothing fails, and it does so at its
+// end, after every tier was asked.
 //
 // The failing binary is `bd`, and it has to be: a single-store work query never
 // invokes `gc`, so installing the failure as `gc` would leave every tier reading
@@ -143,15 +142,15 @@ func TestSingleStoreWorkQueryKeepsItsFallThrough(t *testing.T) {
 		"GC_SESSION_ORIGIN": "ephemeral",
 		"FAKE_BD_LOG":       bdLog,
 	}, fakeGCReadyFails, fakeBDFails)
-	if res.exit != 0 {
-		t.Fatalf("the single-store work_query exited %d over a failing bd; a non-relocated city must behave exactly as it does today (stderr=%q)", res.exit, res.stderr)
+	if res.exit != WorkQueryUnreadExitCode {
+		t.Fatalf("the single-store work_query exited %d over a failing bd, want %d (stderr=%q)", res.exit, WorkQueryUnreadExitCode, res.stderr)
 	}
-	if strings.TrimSpace(res.stdout) != "[]" {
-		t.Errorf("single-store work_query stdout = %q, want %q", res.stdout, "[]")
+	if res.stdout != "" {
+		t.Errorf("single-store work_query stdout = %q over a failing bd, want nothing that reads as no work", res.stdout)
 	}
 	invocations, err := os.ReadFile(bdLog)
-	if err != nil || !strings.Contains(string(invocations), "ready") {
-		t.Fatalf("the failing `bd` was never asked for `ready` (log=%q, err=%v); a case whose failure injection is not invoked proves nothing about the fall-through", invocations, err)
+	if err != nil || !strings.Contains(string(invocations), "gc.routed_to=worker") || !strings.Contains(string(invocations), "gc.run_target=worker") {
+		t.Fatalf("the failing `bd` was not asked for both routed tiers (log=%q, err=%v), so the query did not fall through", invocations, err)
 	}
 }
 
