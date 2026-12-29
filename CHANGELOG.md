@@ -90,6 +90,25 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
 
 ### Fixed
 
+- **A session that fell asleep by its own idle sleep starts again when somebody
+  asks for it.** With `sleep_after_idle`, or a city-wide `[session_sleep]`, a chat
+  post, `gc mail send --notify`, `gc session nudge` and `gc session wake` recorded
+  a wake that the sleep then held back: the message waited and the session slept
+  on. The idle sleep now holds back only the wakes that the configuration alone
+  would give. When and how long a session sleeps does not change. What a person
+  suspended stays down: a suspended agent, rig or city admits no such wake, and
+  suspending one session withdraws the wakes asked for before. gc keeps a message
+  for a suspended agent until the resume, 24 hours at most, and the answers to a
+  chat message, `gc session nudge`, `gc mail send --notify` and `gc session wake`
+  now say so.
+
+- **An idle Claude session whose screen goes on changing gets its queued
+  nudges.** The poller waited for three seconds without output. A background
+  agent's row that counts its seconds, or a status line that refreshes, writes
+  every second, so the queue of such a session lay until the agent ended. The
+  poller now also looks at the input line: no turn runs, and the line is empty
+  or holds gc's own unsent paste, for those three seconds.
+
 - **The second of two quick chat messages is no longer lost.** While the first
   one's prompt hooks ran, gc turned the second away and ended it as `failed`,
   and an adapter that reads the HTTP status alone never sent it again. The
@@ -103,13 +122,6 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
 - **A session that takes no input no longer holds up a whole conversation.** Each
   member session has its own queue for the conversation's messages, so the other
   members get the next message without waiting for it.
-
-- **An idle Claude session whose screen goes on changing gets its queued
-  nudges.** The poller waited for three seconds without output. A background
-  agent's row that counts its seconds, or a status line that refreshes, writes
-  every second, so the queue of such a session lay until the agent ended. The
-  poller now also looks at the input line: no turn runs, and the line is empty
-  or holds gc's own unsent paste, for those three seconds.
 
 - **`gc nudge status` says whether anybody tried.** A pending nudge shows how
   often the session refused it, with the time and reason of the last refusal or

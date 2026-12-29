@@ -144,6 +144,9 @@ func doSessionWake(target string, stdout, stderr io.Writer, asJSON bool, deps se
 		if rigName, suspended := sessionWakeOwningRigSuspended(agent, deps.cfg, deps.cityPath); suspended {
 			fmt.Fprintf(stderr, "gc session wake: rig %q is suspended -- wake dropped; run `gc rig resume %s`\n", rigName, rigName) //nolint:errcheck
 			rejectStuck = true
+		} else if !sessionUpInfo(res.Info) && templateSuspended(deps.cfg, deps.cityPath, agent.QualifiedName()) {
+			fmt.Fprintf(stderr, "gc session wake: wake recorded for session %s, but its agent or city is suspended; it starts after the resume\n", id) //nolint:errcheck
+			rejectStuck = true
 		} else if session.DemandOnlySingletonWakeRefused(deps.cfg, agent, res.Info) {
 			// Same shape again: the wake is recorded (holds and quarantine are
 			// cleared), but the reconciler starts this session only from pool

@@ -27,6 +27,9 @@ type InboundMemberEvidence struct {
 	// Undelivered is the runtime's reason for a live delivery that did not
 	// happen without an error (a downgrade to the queue), when it gave one.
 	Undelivered string
+	// Suspended means that the message is queued for a session whose agent, rig or
+	// city is suspended: it waits for the resume, and its sender has to hear that.
+	Suspended bool
 }
 
 // InboundMemberOutcome is the verdict on one member: the status and delivered
@@ -99,6 +102,9 @@ type InboundMemberOutcome struct {
 func ClassifyInboundMember(e InboundMemberEvidence) InboundMemberOutcome {
 	if e.Queued && e.AtToolCall {
 		return InboundMemberOutcome{Status: InboundDeliveryPending, Reason: "waits for the session's next tool call; do not resend"}
+	}
+	if e.Queued && e.Suspended {
+		return InboundMemberOutcome{Status: InboundDeliveryPending, Reason: "held: its agent, rig or city is suspended; gc keeps the message for 24 hours at most and hands it over after the resume; do not resend"}
 	}
 	if e.Queued {
 		return InboundMemberOutcome{Status: InboundDeliveryPending, Reason: "queued for the replacement session; do not resend"}

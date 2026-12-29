@@ -316,6 +316,7 @@ func (s *Server) extmsgNotifyMembers(ctx context.Context, b extmsgNotifyBroadcas
 			ExpectedBytes: len(nudge),
 			Err:           err,
 			Undelivered:   string(result.Undelivered),
+			Suspended:     result.Queued && !result.AtToolCall && s.sessionAgentSuspended(store, resolvedID),
 		})
 		observed := time.Now().UTC()
 		if result.Queued {
@@ -457,6 +458,22 @@ func (s *Server) extmsgNotifyMembers(ctx context.Context, b extmsgNotifyBroadcas
 		return outcomes[i].SessionID < outcomes[j].SessionID
 	})
 	return outcomes, nil
+}
+
+// sessionAgentSuspended reports whether the agent of a session is suspended, by
+// itself or with its rig or city. The controller then starts no session of it for
+// a message, so one in the queue waits for the resume.
+func (s *Server) sessionAgentSuspended(store beads.Store, id string) bool {
+	state, ok := s.state.(interface{ AgentSuspended(template string) bool })
+	if !ok {
+		return false
+	}
+	info, err := session.NewStore(beads.SessionStore{Store: store}).Get(id)
+	if err != nil {
+		log.Printf("extmsg: reading session %s for its suspension: %v", id, err)
+		return false
+	}
+	return state.AgentSuspended(info.Template)
 }
 
 // configuredSeatOfEndedSession returns the configured named-session identity an
