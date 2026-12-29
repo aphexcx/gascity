@@ -46,6 +46,8 @@ type slowBDCity struct {
 //   - in-progress.json: the resume tier
 //   - ready.json: the tier of open tickets already assigned to the worker
 //   - routed.json: the routed tier
+//   - wisps-open.json, wisps-in-progress.json: the short-lived records of that
+//     status, whoever they are assigned to
 //   - in-progress-again.json, ready-again.json, routed-again.json: the same tiers
 //     from the second read on
 //   - taken, closed: the tickets another worker takes or closes right before the
@@ -81,6 +83,8 @@ case "$*" in
     printf '%s' "$row" ;;
   *"--status in_progress --assignee=$GC_SESSION_ID "*) tier in-progress ;;
   "ready "*"--assignee=$GC_SESSION_ID "*) tier ready ;;
+  "query "*"status=open "*) tier wisps-open ;;
+  "query "*"status=in_progress "*) tier wisps-in-progress ;;
   *"--metadata-field gc.routed_to=worker"* | *"--metadata-field gc.routed_to=rig1/worker"*) tier routed ;;
   *) printf '[]' ;;
 esac
@@ -575,6 +579,31 @@ func TestHookClaimOfAnAssignedOpenTicket(t *testing.T) {
 			}
 			if n := run.count(c.dir, "update tc-1 --claim"); n != tc.writes {
 				t.Errorf("tc-1 was written %d times, want %d", n, tc.writes)
+			}
+		})
+	}
+}
+
+// A mail stays at its address when the worker it was written to is gone, and the
+// next worker of the same place has that address too. It is no work, so it must
+// not end the search before the lane's own ticket is found.
+func TestHookClaimTakesTheTicketBehindOldMail(t *testing.T) {
+	for _, tc := range []struct{ name, file, status string }{
+		{name: "unread", file: "wisps-open.json", status: "open"},
+		{name: "in progress", file: "wisps-in-progress.json", status: "in_progress"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newSlowBDCity(t)
+			c.put(t, c.dir, tc.file, fmt.Sprintf(`[{"id":"tc-mail","issue_type":"message","ephemeral":true,"assignee":%q,"status":%q}]`, c.sessionID, tc.status))
+			c.put(t, c.dir, "routed.json", routedTicket("tc-1", 1))
+
+			run := c.hook(t, hookCommandOptions{Claim: true, JSON: true})
+
+			if got := run.claimed(t); got.BeadID != "tc-1" || got.Reason != "claimed" {
+				t.Fatalf("claim = %+v, want tc-1 claimed; stderr=%s", got, run.stderr)
+			}
+			if n := run.count(c.dir, "update tc-mail"); n != 0 {
+				t.Errorf("the mail was written %d times, want none", n)
 			}
 		})
 	}
