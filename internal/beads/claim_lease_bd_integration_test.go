@@ -20,7 +20,7 @@ import (
 // TestBdStoreClaimLeasesAgainstRealBd holds the leases of a ledger that is reached
 // through the bd program to what the program itself does: every lease is listed,
 // whatever kind of row it is on and whatever label the directory is given; the beads
-// library lists the same; and a renewal moves a lease as far as bd heartbeat does,
+// library lists the same where it opens the ledger; and a renewal moves a lease as far as bd heartbeat does,
 // but leaves the ticket alone that a bd update without an id would change.
 func TestBdStoreClaimLeasesAgainstRealBd(t *testing.T) {
 	ctx := context.Background()
@@ -90,16 +90,21 @@ func TestBdStoreClaimLeasesAgainstRealBd(t *testing.T) {
 		t.Fatalf("lease = %+v, want its holder, its session and its label", got)
 	}
 
-	native, err := beads.OpenNativeDoltStoreAtWithoutAmbientEnv(ctx, dir)
-	if err != nil {
+	// The library opens only a ledger of its own schema, and an older bd makes another.
+	// gc goes through the program alone then, and so does the rest of this test.
+	switch native, err := beads.OpenNativeDoltStoreAtWithoutAmbientEnv(ctx, dir); {
+	case err != nil && strings.Contains(err.Error(), "database schema is at"):
+		t.Logf("not compared with the library, which does not open a ledger of this bd: %v", err)
+	case err != nil:
 		t.Fatalf("opening the ledger through the library: %v", err)
-	}
-	through := leases(native)
-	if err := native.CloseStore(); err != nil {
-		t.Fatalf("CloseStore: %v", err)
-	}
-	if !reflect.DeepEqual(through, before) {
-		t.Fatalf("the library lists %+v, the program %+v", through, before)
+	default:
+		through := leases(native)
+		if err := native.CloseStore(); err != nil {
+			t.Fatalf("CloseStore: %v", err)
+		}
+		if !reflect.DeepEqual(through, before) {
+			t.Fatalf("the library lists %+v, the program %+v", through, before)
+		}
 	}
 
 	lastTouched := func() string {
