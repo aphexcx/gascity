@@ -1,6 +1,9 @@
 package extmsg
 
-import "github.com/gastownhall/gascity/internal/events"
+import (
+	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/nudgequeue"
+)
 
 // Extmsg event payloads. Each type implements events.Payload so it
 // flows through the bus's central registry and emerges on the typed
@@ -81,6 +84,26 @@ type InboundNotSubmittedEventPayload struct {
 // IsEventPayload marks InboundNotSubmittedEventPayload as an events.Payload variant.
 func (InboundNotSubmittedEventPayload) IsEventPayload() {}
 
+// InboundUndeliveredEventPayload is emitted on events.ExtMsgInboundUndelivered
+// when gc gives up an inbound message for one member session. TargetSession is
+// that member and Selector the membership selector that resolved to it; both are
+// empty when gc failed before it knew the members. Refusal
+// is the fixed word for what kept the message out, the same as on the member's
+// receipt row, and WaitedMS the time since the message arrived. The message
+// text is never carried.
+type InboundUndeliveredEventPayload struct {
+	Provider          string             `json:"provider"`
+	ConversationID    string             `json:"conversation_id"`
+	ProviderMessageID string             `json:"provider_message_id,omitempty"`
+	TargetSession     string             `json:"target_session"`
+	Selector          string             `json:"selector,omitempty"`
+	Refusal           nudgequeue.Refusal `json:"refusal"`
+	WaitedMS          int64              `json:"waited_ms" minimum:"0"`
+}
+
+// IsEventPayload marks InboundUndeliveredEventPayload as an events.Payload variant.
+func (InboundUndeliveredEventPayload) IsEventPayload() {}
+
 // OutboundEventPayload is emitted on "extmsg.outbound" events.
 type OutboundEventPayload struct {
 	Provider       string `json:"provider"`
@@ -160,6 +183,7 @@ func init() {
 	events.RegisterPayload(events.ExtMsgInboundDropped, InboundDroppedEventPayload{})
 	events.RegisterPayload(events.ExtMsgInboundDuplicate, InboundDuplicateEventPayload{})
 	events.RegisterPayload(events.ExtMsgInboundNotSubmitted, InboundNotSubmittedEventPayload{})
+	events.RegisterPayload(events.ExtMsgInboundUndelivered, InboundUndeliveredEventPayload{})
 	events.RegisterPayload(events.ExtMsgOutbound, OutboundEventPayload{})
 	events.RegisterPayload(events.ExtMsgOutboundChannelMismatch, OutboundChannelMismatchPayload{})
 }

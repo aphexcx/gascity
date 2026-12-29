@@ -17,7 +17,7 @@ import (
 )
 
 func TestInboundReceiptAfterProcessDeath(t *testing.T) {
-	for _, stage := range []string{"admitted", "routed"} {
+	for _, stage := range []string{"admitted", "routed", "waiting"} {
 		t.Run(stage, func(t *testing.T) {
 			root := t.TempDir()
 			run := func(action, id string) ([]byte, error) {
@@ -60,8 +60,13 @@ func TestInboundReceiptProcess(t *testing.T) {
 		if err != nil || turn == nil || st.ReceiptID == "" {
 			t.Fatalf("admit: %+v, %v", st, err)
 		}
-		if stage == "routed" {
+		if stage != "admitted" {
 			if err := turn.Route([]string{"s1"}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if stage == "waiting" {
+			if err := turn.Refused("s1"); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -83,5 +88,13 @@ func TestInboundReceiptProcess(t *testing.T) {
 	}
 	if byID.State != InboundReceiptUnknown || byKey.State != InboundReceiptUnknown || byID.ReceiptID != id || byKey.ReceiptID != id {
 		t.Fatalf("want unknown with id %q, got by id %s (%q), by key %s (%q)", id, byID.State, byID.ReceiptID, byKey.State, byKey.ReceiptID)
+	}
+	// The sender posts again. Only a line that a pane may have is refused.
+	_, turn, err := store.Admit(root, "city", msg, nil)
+	if err != nil || (turn != nil) != (stage != "routed") {
+		t.Fatalf("second post of a line that was %s: taken = %t, %v", stage, turn != nil, err)
+	}
+	if turn != nil {
+		turn.Finish()
 	}
 }

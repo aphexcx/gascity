@@ -90,6 +90,20 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
 
 ### Fixed
 
+- **The second of two quick chat messages is no longer lost.** While the first
+  one's prompt hooks ran, gc turned the second away and ended it as `failed`,
+  and an adapter that reads the HTTP status alone never sent it again. The
+  message now waits in its place of the conversation's queue, for up to two
+  minutes from its arrival, and is typed when the session takes input. The same
+  goes for a message that meets a permission prompt. Its receipt stays `pending`
+  meanwhile. One that could not be typed ends as `failed` with the reason in
+  `refusal`, and gc records `extmsg.inbound_undelivered`. If gc ends while a
+  message waits, it takes the sender's next post of it.
+
+- **A session that takes no input no longer holds up a whole conversation.** Each
+  member session has its own queue for the conversation's messages, so the other
+  members get the next message without waiting for it.
+
 - **An idle Claude session whose screen goes on changing gets its queued
   nudges.** The poller waited for three seconds without output. A background
   agent's row that counts its seconds, or a status line that refreshes, writes

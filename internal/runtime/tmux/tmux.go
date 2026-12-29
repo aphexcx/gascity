@@ -265,9 +265,9 @@ var (
 	// consumer of delivery evidence ([runtime.NudgeDelivery]) translates to
 	// the same error; this name is kept for existing errors.Is callers.
 	ErrNudgeSubmitUnconfirmed = runtime.ErrNudgeSubmitUnconfirmed
-	// ErrNudgeDraftDeferred means the composer could not safely accept a paste.
-	// Startup preserves the live session and records the unresolved nudge.
-	ErrNudgeDraftDeferred = errors.New("nudge: preserved draft deferred delivery")
+	// ErrNudgeDraftDeferred is [runtime.ErrNudgeDraftDeferred]. Startup
+	// preserves the live session and records the unresolved nudge.
+	ErrNudgeDraftDeferred = runtime.ErrNudgeDraftDeferred
 	// errPartialPasteDelivery means one or more chunks reached the provider
 	// before a later chunk failed. Startup callers must discard that session so
 	// reconciliation cannot accept an agent with a truncated role prompt.
@@ -5772,12 +5772,8 @@ func codexTranscriptTailContainsTurnAborted(tail string) bool {
 // "(main)", "⏱️ Jun 4 02:57:04", or the "✻ Worked for 3m 38s" done marker.
 var claudeBusySpinnerRe = regexp.MustCompile(`\([0-9]+[ms][^)]*[·•]`)
 
-// ErrNudgePromptHookPhase is a plain deferral: the pane showed a prompt's
-// UserPromptSubmit hooks running, so this attempt pasted and submitted
-// nothing. Like every plain [ErrNudgeDraftDeferred] the queue requeues it
-// with no attempt spent. It carries no draft-hold error: a hook phase is a
-// few seconds of an ordinary turn, not input preserved for an operator.
-var ErrNudgePromptHookPhase = fmt.Errorf("%w: the pane shows a prompt's UserPromptSubmit hooks running", ErrNudgeDraftDeferred)
+// ErrNudgePromptHookPhase is [runtime.ErrNudgePromptHookPhase].
+var ErrNudgePromptHookPhase = runtime.ErrNudgePromptHookPhase
 
 // claudePromptHookPhase is what Claude Code's spinner shows while a prompt's
 // UserPromptSubmit hooks run: "(running UserPromptSubmit hook · 5s)" for one

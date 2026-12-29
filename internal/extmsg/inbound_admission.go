@@ -28,13 +28,25 @@ type InboundTurn struct {
 	root, city, conversation string
 	status                   InboundReceiptStatus
 	attempt                  string
-	saved                    []byte
-	previous, done           chan struct{}
+
+	// mu guards what the members' deliveries change side by side.
+	mu    sync.Mutex
+	saved []byte
+	// places has the queues this message stands in: its conversation's until
+	// Route, then one for each routed session.
+	places map[string]inboundPlace
+	// waiting has the routed sessions that cannot have any of the message yet:
+	// an earlier one is ahead of it, or the last try typed nothing.
+	waiting map[string]bool
 }
 
+// inboundPlace is a message's place in a queue. previous is nil at its head.
+type inboundPlace struct{ previous, done chan struct{} }
+
 // An unrouted attempt is positive evidence that no pane was touched. Route
-// removes it before fan-out. Older receipts lack this proof and stay closed
-// to replay. The marker is private to SQLite, never part of the wire type.
+// removes it before fan-out, unless the line still waits for all its sessions.
+// Older receipts lack this proof and stay closed to replay. The marker is
+// private to SQLite, never part of the wire type.
 type storedInboundReceipt struct {
 	InboundReceiptStatus
 	Unrouted string `json:"unrouted,omitempty"`
@@ -103,15 +115,11 @@ func (s *InboundReceiptStore) Admit(root, city string, msg ExternalInboundMessag
 		return InboundReceiptStatus{}, nil, err
 	}
 
-	conv := messageIndexKey(city, conversationLockKey(ref))
-	if s.tails == nil {
-		s.tails = make(map[string]chan struct{})
-	}
 	turn := &InboundTurn{
-		store: s, root: root, city: city, conversation: conv, status: st,
-		attempt: attempt, saved: data, previous: s.tails[conv], done: make(chan struct{}),
+		store: s, root: root, city: city, conversation: messageIndexKey(city, conversationLockKey(ref)), status: st,
+		attempt: attempt, saved: data, places: make(map[string]inboundPlace), waiting: make(map[string]bool),
 	}
-	s.tails[conv] = turn.done
+	turn.join(turn.conversation)
 	return st, turn, nil
 }
 
@@ -137,29 +145,122 @@ func (st storedInboundReceipt) retryable() bool {
 // QueuedAt is the admission time, including time behind earlier turns.
 func (t *InboundTurn) QueuedAt() time.Time { return t.status.BegunAt }
 
-// Wait blocks only the background worker until earlier messages finish.
-func (t *InboundTurn) Wait() {
-	if t.previous != nil {
-		<-t.previous
+// join takes the last place of a queue. It needs the store's admissionMu.
+func (t *InboundTurn) join(queue string) (free bool) {
+	if t.store.tails == nil {
+		t.store.tails = make(map[string]chan struct{})
+	}
+	place := inboundPlace{previous: t.store.tails[queue], done: make(chan struct{})}
+	t.places[queue], t.store.tails[queue] = place, place.done
+	return place.previous == nil
+}
+
+// leave lets the next message of a queue in and removes an idle queue. It needs
+// the store's admissionMu.
+func (t *InboundTurn) leave(queue string) {
+	place, ok := t.places[queue]
+	if !ok {
+		return
+	}
+	delete(t.places, queue)
+	close(place.done)
+	if t.store.tails[queue] == place.done {
+		delete(t.store.tails, queue)
 	}
 }
 
-// Finish releases the following turn and removes an idle conversation.
+// memberQueue names the queue of the conversation's messages for one session.
+func (t *InboundTurn) memberQueue(sessionID string) string {
+	return t.conversation + "\x00" + sessionID
+}
+
+// Wait blocks only the background worker until earlier messages are routed.
+func (t *InboundTurn) Wait() { t.waitIn(t.conversation) }
+
+func (t *InboundTurn) waitIn(queue string) {
+	t.store.admissionMu.Lock()
+	previous := t.places[queue].previous
+	t.store.admissionMu.Unlock()
+	if previous != nil {
+		<-previous
+	}
+}
+
+// Finish releases every queue the message still stands in.
 func (t *InboundTurn) Finish() {
 	t.store.admissionMu.Lock()
 	defer t.store.admissionMu.Unlock()
 	liveInboundAttempts.Delete(t.attempt)
-	close(t.done)
-	if t.store.tails[t.conversation] == t.done {
-		delete(t.store.tails, t.conversation)
+	for queue := range t.places {
+		t.leave(queue)
 	}
 }
 
 // Route replaces the admission snapshot with the actual fan-out targets.
 // A write failure must abort delivery before any member touches a pane.
+//
+// The message takes its place in the queue of each session, and the next one of
+// the conversation may follow: a session that takes no input holds back its own
+// messages, not those of the other members.
 func (t *InboundTurn) Route(ids []string) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.store.admissionMu.Lock()
+	for _, id := range ids {
+		if !t.join(t.memberQueue(id)) {
+			t.waiting[id] = true
+		}
+	}
+	t.store.admissionMu.Unlock()
 	t.status.SessionIDs = slices.Clone(ids)
+	if err := t.save(sql.NullInt64{}); err != nil {
+		return err
+	}
+	t.store.admissionMu.Lock()
+	defer t.store.admissionMu.Unlock()
+	t.leave(t.conversation)
+	return nil
+}
+
+// Enter comes before each try for a routed session. It waits until the
+// conversation's earlier messages are done with that session. As with Route, a
+// write failure must abort the delivery: another process may own the line.
+func (t *InboundTurn) Enter(sessionID string) error {
+	t.waitIn(t.memberQueue(sessionID))
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	untouched := t.untouched()
+	delete(t.waiting, sessionID)
+	if !untouched {
+		return nil
+	}
 	return t.save(sql.NullInt64{})
+}
+
+// Refused records that the last try for a routed session typed nothing and
+// that the line waits for another. Once that holds for every routed session,
+// no pane can have the message: should this process end now, the receipt lets
+// the sender's next post through, as before Route.
+func (t *InboundTurn) Refused(sessionID string) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.waiting[sessionID] = true
+	if !t.untouched() {
+		return nil
+	}
+	return t.save(sql.NullInt64{})
+}
+
+// Leave lets the conversation's next message for a routed session in.
+func (t *InboundTurn) Leave(sessionID string) {
+	t.store.admissionMu.Lock()
+	defer t.store.admissionMu.Unlock()
+	t.leave(t.memberQueue(sessionID))
+}
+
+// untouched reports that no routed session can have any of the message.
+func (t *InboundTurn) untouched() bool {
+	return len(t.waiting) > 0 && !slices.ContainsFunc(t.status.SessionIDs, func(id string) bool { return !t.waiting[id] })
 }
 
 // Conclude publishes late confirmation under the original id. Runtime
@@ -170,12 +271,15 @@ func (t *InboundTurn) Conclude(delivery InboundDelivery) error {
 		d.Members[i].Error = ""
 	}
 	now := t.store.now().UTC()
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	t.status.State = InboundReceiptConcluded
 	t.status.ConcludedAt = &now
 	t.status.Delivery = &d
 	return t.save(sql.NullInt64{Int64: now.Add(inboundReceiptRetention).UnixNano(), Valid: true})
 }
 
+// save needs t.mu.
 func (t *InboundTurn) save(expires sql.NullInt64) error {
 	db, err := openInboundReceipts(t.root, false)
 	if err != nil {
@@ -184,7 +288,11 @@ func (t *InboundTurn) save(expires sql.NullInt64) error {
 	defer closeInboundReceipts(db)
 	st := storedInboundReceipt{InboundReceiptStatus: t.status}
 	if st.State == InboundReceiptPending {
-		st.Routed = t.attempt
+		if t.untouched() {
+			st.Unrouted = t.attempt
+		} else {
+			st.Routed = t.attempt
+		}
 	}
 	data, err := json.Marshal(st)
 	if err != nil {

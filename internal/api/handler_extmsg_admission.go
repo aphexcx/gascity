@@ -47,6 +47,7 @@ func (s *Server) admitInbound(ctx context.Context, deps extmsg.InboundDeps, msg 
 		if routeErr != nil {
 			log.Printf("extmsg: inbound routing failed (receipt=%s): %v", st.ReceiptID, routeErr)
 			delivery = extmsg.FailedInboundDelivery(st.ReceiptID, routeErr.Error())
+			s.announceUndelivered(msg.Conversation, msg.ProviderMessageID, turn.QueuedAt(), delivery.Members[0])
 		} else {
 			members, err := s.extmsgNotifyInboundMembers(context.Background(), msg, turn)
 			if err != nil {

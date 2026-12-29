@@ -19,6 +19,7 @@ import (
 	"github.com/gastownhall/gascity/internal/nudgequeue"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
+	"github.com/gastownhall/gascity/internal/worker"
 )
 
 // extmsgEmitEvent builds an event emitter closure for extmsg handlers.
@@ -230,6 +231,11 @@ func (s *Server) extmsgNotifyMembers(ctx context.Context, b extmsgNotifyBroadcas
 	}
 
 	emitEvent := s.extmsgEmitEvent()
+	giveUp := func(m extmsg.InboundDeliveryMember) {
+		if !b.InboundAt.IsZero() {
+			s.announceUndelivered(conv, b.ProviderMessageID, b.InboundAt, m)
+		}
+	}
 	notifyResolved := func(sessionSelector, resolvedID string) {
 		handle := s.extmsgSessionHandleForResolvedID(resolvedID, sessionSelector)
 		nudge := formatExtmsgNotifyReminder(extmsgNotifyReminder{
@@ -267,13 +273,21 @@ func (s *Server) extmsgNotifyMembers(ctx context.Context, b extmsgNotifyBroadcas
 			outcome.QueuedAt = &b.InboundAt
 			item.CreatedAt = b.InboundAt
 		}
-		held, err := nudgequeue.HoldDelivery(s.state.CityPath(), item)
-		if err != nil {
-			outcome.Status, outcome.Error = extmsg.InboundDeliveryFailed, err.Error()
-			log.Printf("extmsg: checking session hold for %s: %v", resolvedID, err)
-			record(outcome)
-			return
-		}
+		held := false
+		result, err := typeWhenFree(b.Turn, resolvedID, func() (worker.NudgeResult, error) {
+			var err error
+			if held, err = nudgequeue.HoldDelivery(s.state.CityPath(), item); err != nil {
+				return worker.NudgeResult{}, fmt.Errorf("checking session hold: %w", err)
+			}
+			if held {
+				return worker.NudgeResult{}, nil
+			}
+			sendCtx, cancel := context.WithTimeout(ctx, extmsgNotifyTimeout)
+			defer cancel()
+			// A tool hook records the line as delivered when it hands it over.
+			return s.sendBackgroundMessageToSession(sendCtx, store, resolvedID, nudge,
+				runtime.ToolBoundary{Source: item.Source, Key: item.Key, CreatedAt: b.InboundAt})
+		})
 		if held {
 			queued := time.Now().UTC()
 			outcome.QueuedAt = &queued
@@ -281,11 +295,6 @@ func (s *Server) extmsgNotifyMembers(ctx context.Context, b extmsgNotifyBroadcas
 			record(outcome)
 			return
 		}
-		sendCtx, cancel := context.WithTimeout(ctx, extmsgNotifyTimeout)
-		defer cancel()
-		// A tool hook records the line as delivered when it hands it over.
-		result, err := s.sendBackgroundMessageToSession(sendCtx, store, resolvedID, nudge,
-			runtime.ToolBoundary{Source: item.Source, Key: item.Key, CreatedAt: b.InboundAt})
 		// One decision point. Every fact the send path produced goes in —
 		// the error, the runtime's delivered flag, its byte count, its submit
 		// verdict, its downgrade reason — and the status comes out of
@@ -328,6 +337,10 @@ func (s *Server) extmsgNotifyMembers(ctx context.Context, b extmsgNotifyBroadcas
 				// The paste already landed. A retry by the adapter would duplicate it.
 				log.Printf("extmsg: recording delivered paste for session %s: %v", resolvedID, err)
 			}
+		}
+		if verdict.Status == extmsg.InboundDeliveryFailed {
+			outcome.Refusal = inboundRefusal(err)
+			giveUp(outcome)
 		}
 		if verdict.NotSubmitted {
 			// The paste holds the session's input line, and every later
@@ -378,12 +391,15 @@ func (s *Server) extmsgNotifyMembers(ctx context.Context, b extmsgNotifyBroadcas
 				// An unresolvable member is an undelivered recipient, not a
 				// non-member: report it so the aggregate cannot read
 				// "delivered" while a transcript member got nothing.
-				record(extmsg.InboundDeliveryMember{
+				unresolved := extmsg.InboundDeliveryMember{
 					SessionID: sessionSelector,
 					Selector:  sessionSelector,
 					Status:    extmsg.InboundDeliveryFailed,
 					Error:     "resolve session: " + err.Error(),
-				})
+					Refusal:   inboundRefusal(err),
+				}
+				giveUp(unresolved)
+				record(unresolved)
 				return
 			}
 			if preErr != nil {
@@ -615,7 +631,7 @@ func (s *Server) extmsgNotifyInboundMembers(ctx context.Context, msg extmsg.Exte
 	if turn != nil {
 		queuedAt = turn.QueuedAt()
 	}
-	return s.extmsgNotifyMembers(ctx, extmsgNotifyBroadcast{
+	members, err := s.extmsgNotifyMembers(ctx, extmsgNotifyBroadcast{
 		InboundAt:         queuedAt,
 		Turn:              turn,
 		Conversation:      msg.Conversation,
@@ -626,6 +642,10 @@ func (s *Server) extmsgNotifyInboundMembers(ctx context.Context, msg extmsg.Exte
 		ProviderMessageID: msg.ProviderMessageID,
 		ReplyToMessageID:  msg.ReplyToMessageID,
 	})
+	if err != nil {
+		s.announceUndelivered(msg.Conversation, msg.ProviderMessageID, queuedAt, extmsg.InboundDeliveryMember{Refusal: inboundRefusal(err)})
+	}
+	return members, err
 }
 
 // titleCaseProvider uppercases the first ASCII byte of a provider name.

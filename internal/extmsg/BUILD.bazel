@@ -37,6 +37,7 @@ go_library(
         "//internal/beads",
         "//internal/citylayout",
         "//internal/events",
+        "//internal/nudgequeue",
         "//internal/promptsafe",
         "//internal/runtime",
         "//internal/session",

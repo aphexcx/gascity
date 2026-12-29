@@ -1,9 +1,11 @@
 package extmsg
 
 import (
+	"errors"
 	"os"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
@@ -200,4 +202,159 @@ func TestInboundAdmissionFailsClosed(t *testing.T) {
 	if _, turn, err := NewInboundReceiptStore().Admit(root, "city", msg, nil); err == nil || turn != nil {
 		t.Fatal("accepted without a durable receipt")
 	}
+}
+
+// While every member's pane has turned the line away, nothing of it can stand
+// anywhere: a process that dies then leaves a receipt whose next post is taken.
+func TestInboundAdmissionWaitingLineSurvivesItsProcess(t *testing.T) {
+	root := t.TempDir()
+	now := time.Now().UTC()
+	msg := ExternalInboundMessage{Conversation: testConversationRef(), ProviderMessageID: "item"}
+	first, turn, err := newTestReceiptStore(&now).Admit(root, "city", msg, nil)
+	if err != nil || turn == nil {
+		t.Fatalf("admit: %+v, %v", first, err)
+	}
+	if err := turn.Route([]string{"s1", "s2"}); err != nil {
+		t.Fatal(err)
+	}
+	// repost says whether a post after the owner's death would be taken.
+	repost := func() bool {
+		t.Helper()
+		db, err := openInboundReceipts(root, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeInboundReceipts(db)
+		st, err := scanReceipt(db.QueryRow("SELECT status FROM receipt WHERE id=?", first.ReceiptID), "")
+		if err != nil || st.State != InboundReceiptPending || !slices.Equal(st.SessionIDs, []string{"s1", "s2"}) {
+			t.Fatalf("stored %+v, %v", st, err)
+		}
+		liveInboundAttempts.Delete(turn.attempt)
+		defer liveInboundAttempts.Store(turn.attempt, struct{}{})
+		return st.retryable()
+	}
+	steps := []struct {
+		name string
+		do   func() error
+		want bool
+	}{
+		{"routed, both panes may be touched", func() error { return nil }, false},
+		{"one refused, the other still being typed into", func() error { return turn.Refused("s1") }, false},
+		{"both refused", func() error { return turn.Refused("s2") }, true},
+		{"one is tried again", func() error { return turn.Enter("s1") }, false},
+		{"and refused again", func() error { return turn.Refused("s1") }, true},
+		{"tried again and typed", func() error { return turn.Enter("s1") }, false},
+		{"the other tried and refused", func() error { return errors.Join(turn.Enter("s2"), turn.Refused("s2")) }, false},
+	}
+	for _, step := range steps {
+		if err := step.do(); err != nil {
+			t.Fatalf("%s: %v", step.name, err)
+		}
+		if got := repost(); got != step.want {
+			t.Fatalf("%s: a post after the owner's death is taken = %t, want %t", step.name, got, step.want)
+		}
+		// The live owner keeps the line, whatever the row says.
+		if st, again, err := newTestReceiptStore(&now).Admit(root, "city", msg, nil); err != nil || again != nil || st.ReceiptID != first.ReceiptID {
+			t.Fatalf("%s: a second post beside the live owner got %+v, %v", step.name, st, err)
+		}
+	}
+	turn.Finish()
+}
+
+// The owner of a line that another process took over must not type it.
+func TestInboundAdmissionFencesWaitingTurn(t *testing.T) {
+	root := t.TempDir()
+	now := time.Now().UTC()
+	msg := ExternalInboundMessage{Conversation: testConversationRef(), ProviderMessageID: "item"}
+	_, old, err := newTestReceiptStore(&now).Admit(root, "city", msg, nil)
+	if err != nil || old == nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(old.Route([]string{"s1"}), old.Refused("s1")); err != nil {
+		t.Fatal(err)
+	}
+	old.Finish()
+	_, next, err := newTestReceiptStore(&now).Admit(root, "city", msg, nil)
+	if err != nil || next == nil {
+		t.Fatalf("the waiting line of a dead process was refused: %v", err)
+	}
+	defer next.Finish()
+	if err := old.Enter("s1"); err == nil {
+		t.Fatal("two owners could type the line")
+	}
+}
+
+// Each session has a queue of its own for the conversation's messages.
+func TestInboundAdmissionQueuesPerSession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		root, store := t.TempDir(), NewInboundReceiptStore()
+		admit := func(id string) *InboundTurn {
+			t.Helper()
+			_, turn, err := store.Admit(root, "city", ExternalInboundMessage{Conversation: testConversationRef(), ProviderMessageID: id}, nil)
+			if err != nil || turn == nil {
+				t.Fatalf("admit %s: %v", id, err)
+			}
+			return turn
+		}
+		// after says whether step has returned once everything stands still.
+		after := func(step func()) func() bool {
+			done := make(chan struct{})
+			go func() { step(); close(done) }()
+			return func() bool {
+				synctest.Wait()
+				select {
+				case <-done:
+					return true
+				default:
+					return false
+				}
+			}
+		}
+		enter := func(turn *InboundTurn, session string) func() bool {
+			return after(func() {
+				if err := turn.Enter(session); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		first, second := admit("one"), admit("two")
+		routed := after(second.Wait)
+		if routed() {
+			t.Fatal("the second message was routed before the first")
+		}
+		if err := first.Route([]string{"busy", "free"}); err != nil {
+			t.Fatal(err)
+		}
+		if !routed() {
+			t.Fatal("the first message was routed and still holds the conversation")
+		}
+		if err := errors.Join(second.Route([]string{"busy", "free"}), first.Enter("busy"), first.Enter("free")); err != nil {
+			t.Fatal(err)
+		}
+		db, err := openInboundReceipts(root, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored, err := scanReceipt(db.QueryRow("SELECT status FROM receipt WHERE id=?", second.status.ReceiptID), "")
+		closeInboundReceipts(db)
+		if err != nil || stored.Unrouted == "" || stored.Routed != "" {
+			t.Fatalf("a message behind another one everywhere is stored as %+v, %v", stored, err)
+		}
+		first.Leave("free")
+		free, busy := enter(second, "free"), enter(second, "busy")
+		if !free() || busy() {
+			t.Fatalf("entered: free %t, busy %t, want the free session alone", free(), busy())
+		}
+		if second.untouched() {
+			t.Fatal("a message whose turn has come counts as untouched")
+		}
+		first.Finish()
+		if !busy() {
+			t.Fatal("a finished message still holds a session")
+		}
+		second.Finish()
+		if len(store.tails) != 0 {
+			t.Fatalf("queues left behind: %v", store.tails)
+		}
+	})
 }
