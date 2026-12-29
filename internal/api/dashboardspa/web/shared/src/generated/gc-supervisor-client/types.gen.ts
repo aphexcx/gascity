@@ -110,6 +110,7 @@ export type AgentPatch = {
     SessionSetup: Array<string> | null;
     SessionSetupAppend: Array<string> | null;
     SessionSetupScript: string | null;
+    SetupTimeout: string | null;
     Skills: Array<string> | null;
     SkillsAppend: Array<string> | null;
     SleepAfterIdle: string | null;
@@ -922,7 +923,7 @@ export type EventEmitRequest = {
     type: string;
 };
 
-export type EventPayload = AdapterEventPayload | BackendCredentialResolvedPayload | BeadClaimRejectedPayload | BeadClaimReleasedPayload | BeadDeadAssigneeReopenedPayload | BeadEventPayload | BeadWorktreeReapSkippedPayload | BeadWorktreeReapedPayload | BeadsSchemaMigrationPendingPayload | BlockedRecomputedPayload | BoundEventPayload | CityCreateSucceededPayload | CityLifecyclePayload | CityUnregisterSucceededPayload | ConditionalWritesDegradedPayload | ControlDispatcherScopeGapPayload | ControlRootSettleFailedPayload | ControlStalledPayload | ExecutionClaimWindowExpiredPayload | ExecutionStepStalledPayload | GroupCreatedEventPayload | HookClaimReclaimedStalePayload | InboundDroppedEventPayload | InboundDuplicateEventPayload | InboundEventPayload | InboundNotSubmittedEventPayload | MailEventPayload | MoleculeResolvedPayload | NoPayload | OrderSkippedPayload | OrderSuppressedPayload | OutboundChannelMismatchPayload | OutboundEventPayload | ProjectIdentityStampedPayload | Record | RequestFailedPayload | RigCreateSucceededPayload | RigProvisionProgressPayload | RotatedPayload | SessionCreateSucceededPayload | SessionDemandClaimDivergencePayload | SessionDialogUnansweredPayload | SessionDrainAckedWithAssignedWorkPayload | SessionLifecyclePayload | SessionMessageSucceededPayload | SessionPoolSlotRetiredAtDrainDeadlinePayload | SessionResetStalledPayload | SessionStrandedPayload | SessionSubmitSucceededPayload | SessionUnknownStatePayload | SessionWakeRefusedPayload | StorageBindingOutcomePayload | StoreDiskCriticalPayload | StoreDiskWarnPayload | StoreMaintenanceDonePayload | StoreMaintenanceFailedPayload | SupervisorFsPressureSkippedTickPayload | SupervisorRequestPayload | SupervisorShutdownPayload | SupervisorStartedPayload | UnboundEventPayload | WebhookReceivedPayload | WebhookRejectedPayload | WorkerOperationEventPayload;
+export type EventPayload = AdapterEventPayload | BackendCredentialResolvedPayload | BeadClaimRejectedPayload | BeadClaimReleasedPayload | BeadDeadAssigneeReopenedPayload | BeadEventPayload | BeadWorktreeReapSkippedPayload | BeadWorktreeReapedPayload | BeadsSchemaMigrationPendingPayload | BlockedRecomputedPayload | BoundEventPayload | CityCreateSucceededPayload | CityLifecyclePayload | CityUnregisterSucceededPayload | ConditionalWritesDegradedPayload | ControlDispatcherScopeGapPayload | ControlRootSettleFailedPayload | ControlStalledPayload | ExecutionClaimWindowExpiredPayload | ExecutionStepStalledPayload | GroupCreatedEventPayload | HookClaimReclaimedStalePayload | InboundDroppedEventPayload | InboundDuplicateEventPayload | InboundEventPayload | InboundNotSubmittedEventPayload | InboundUndeliveredEventPayload | MailEventPayload | MoleculeResolvedPayload | NoPayload | OrderSkippedPayload | OrderSuppressedPayload | OutboundChannelMismatchPayload | OutboundEventPayload | ProjectIdentityStampedPayload | Record | RequestFailedPayload | RigCreateSucceededPayload | RigProvisionProgressPayload | RotatedPayload | SessionCreateSucceededPayload | SessionDemandClaimDivergencePayload | SessionDialogUnansweredPayload | SessionDrainAckedWithAssignedWorkPayload | SessionLifecyclePayload | SessionMessageSucceededPayload | SessionPoolSlotRetiredAtDrainDeadlinePayload | SessionResetStalledPayload | SessionStrandedPayload | SessionSubmitSucceededPayload | SessionUnknownStatePayload | SessionWakeRefusedPayload | StorageBindingOutcomePayload | StoreDiskCriticalPayload | StoreDiskWarnPayload | StoreMaintenanceDonePayload | StoreMaintenanceFailedPayload | SupervisorFsPressureSkippedTickPayload | SupervisorRequestPayload | SupervisorShutdownPayload | SupervisorStartedPayload | UnboundEventPayload | WebhookReceivedPayload | WebhookRejectedPayload | WorkerOperationEventPayload;
 
 export type EventRotateAnchor = {
     /**
@@ -1543,6 +1544,10 @@ export type InboundDeliveryMember = {
     held?: NudgeHeld;
     pasted_at?: string;
     queued_at?: string;
+    /**
+     * What kept the payload out of a failed member, in fixed words.
+     */
+    refusal?: string;
     selector?: string;
     session_id: string;
     /**
@@ -1608,6 +1613,16 @@ export type InboundResult = {
     TargetSessionID: string;
     TranscriptEntry?: ConversationTranscriptRecord;
     delivery?: InboundDelivery;
+};
+
+export type InboundUndeliveredEventPayload = {
+    conversation_id: string;
+    provider: string;
+    provider_message_id?: string;
+    refusal: string;
+    selector?: string;
+    target_session: string;
+    waited_ms: number;
 };
 
 export type ListBodyAgentPatch = {
@@ -5532,6 +5547,8 @@ export type TypedEventStreamEnvelope = ({
 } & TypedEventStreamEnvelopeExtmsgInboundDuplicate) | ({
     type: 'extmsg.inbound_not_submitted';
 } & TypedEventStreamEnvelopeExtmsgInboundNotSubmitted) | ({
+    type: 'extmsg.inbound_undelivered';
+} & TypedEventStreamEnvelopeExtmsgInboundUndelivered) | ({
     type: 'extmsg.outbound';
 } & TypedEventStreamEnvelopeExtmsgOutbound) | ({
     type: 'extmsg.outbound_channel_mismatch';
@@ -6476,6 +6493,24 @@ export type TypedEventStreamEnvelopeExtmsgInboundNotSubmitted = {
     subject?: string;
     ts: string;
     type: 'extmsg.inbound_not_submitted';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
+ * TypedEventStreamEnvelope extmsg.inbound_undelivered
+ */
+export type TypedEventStreamEnvelopeExtmsgInboundUndelivered = {
+    actor: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: InboundUndeliveredEventPayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'extmsg.inbound_undelivered';
     workflow?: WorkflowEventProjection;
 };
 
@@ -7779,6 +7814,8 @@ export type TypedTaggedEventStreamEnvelope = ({
 } & TypedTaggedEventStreamEnvelopeExtmsgInboundDuplicate) | ({
     type: 'extmsg.inbound_not_submitted';
 } & TypedTaggedEventStreamEnvelopeExtmsgInboundNotSubmitted) | ({
+    type: 'extmsg.inbound_undelivered';
+} & TypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered) | ({
     type: 'extmsg.outbound';
 } & TypedTaggedEventStreamEnvelopeExtmsgOutbound) | ({
     type: 'extmsg.outbound_channel_mismatch';
@@ -8768,6 +8805,25 @@ export type TypedTaggedEventStreamEnvelopeExtmsgInboundNotSubmitted = {
     subject?: string;
     ts: string;
     type: 'extmsg.inbound_not_submitted';
+    workflow?: WorkflowEventProjection;
+};
+
+/**
+ * TypedTaggedEventStreamEnvelope extmsg.inbound_undelivered
+ */
+export type TypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered = {
+    actor: string;
+    city: string;
+    depends_on_step_ids?: Array<string>;
+    message?: string;
+    payload: InboundUndeliveredEventPayload;
+    run_id?: string;
+    seq: number;
+    session_id?: string;
+    step_id?: string;
+    subject?: string;
+    ts: string;
+    type: 'extmsg.inbound_undelivered';
     workflow?: WorkflowEventProjection;
 };
 

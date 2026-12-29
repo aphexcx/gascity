@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -115,6 +116,10 @@ func (s *Store) ClosedRunsForRetentionDue(opts RetentionReadOptions) ([]OrderRun
 // that still have fewer than opts.RetainLast young rows, it reads unlabeled
 // legacy order-tracking rows while excluding labeled orders.
 //
+// Neither floor read needs the order of a store's rows: a run is deleted for the
+// number of young runs beside it, so a read may stop at opts.RetainLast young
+// rows or when no further row exists, and nowhere else.
+//
 // ctx is checked before every backing List call; a canceled read returns no
 // runs and ctx's error. Identified row-decoding warnings accompany usable runs.
 func (s *Store) ClosedRunsForRetentionDueContext(ctx context.Context, opts RetentionReadOptions) ([]OrderRun, error) {
@@ -203,6 +208,42 @@ func (s *Store) ClosedRunsForRetentionDueContext(ctx context.Context, opts Reten
 		}
 	}
 
+	var cutRows []beads.Bead // The rows of runs known from results that bd cut.
+	var proof *beads.SinglePlaneProof
+	bdCannotName := make(map[string]bool) // Due jobs whose label no bd flag can carry.
+	recordCutRun := func(b beads.Bead) {
+		known := len(out)
+		recordRun(b)
+		if len(out) > known {
+			cutRows = append(cutRows, b)
+		}
+	}
+	finish := func() ([]OrderRun, error) {
+		if len(cutRows) > 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if !proof.Holds(cutRows) {
+				// A run may sit in both of bd's planes, with two copies. Only a
+				// whole read settles which one counts. It also finds young runs
+				// that a label bd cannot name misses. Counting them would delete
+				// runs that the floor of such a job keeps today.
+				found := make(map[string]string)
+				for _, run := range out {
+					if !RetentionReferenceTime(run).Before(opts.Cutoff) {
+						found[run.ID] = run.Scoped
+					}
+				}
+				whole, err := s.ClosedRunsForRetentionContext(ctx)
+				return slices.DeleteFunc(whole, func(run OrderRun) bool {
+					return bdCannotName[run.Scoped] && !RetentionReferenceTime(run).Before(opts.Cutoff) && found[run.ID] != run.Scoped
+				}), err
+			}
+		}
+		sortRetentionRuns(out)
+		return out, warnings
+	}
+
 	// Step 1: read only closed tracking beads past the cutoff.
 	visitedStep1 := make(map[string]bool)
 	for {
@@ -251,8 +292,7 @@ func (s *Store) ClosedRunsForRetentionDueContext(ctx context.Context, opts Reten
 	}
 
 	if len(dueBuckets) == 0 || opts.RetainLast == 0 {
-		sortRetentionRuns(out)
-		return out, warnings
+		return finish()
 	}
 
 	// Deterministic bucket order for per-order keep-floor probes.
@@ -263,6 +303,15 @@ func (s *Store) ClosedRunsForRetentionDueContext(ctx context.Context, opts Reten
 		}
 	}
 	sort.Strings(dueNames)
+
+	_, bdCuts := growingRetentionQuery(reader, beads.ListQuery{Status: "closed", Label: labelOrderTracking, TierMode: beads.TierBoth, Limit: 1})
+	bdCuts = bdCuts && !pagesFloor
+	if bdCuts {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		proof = beads.StartSinglePlaneProof(reader)
+	}
 
 	// Step 2A: for each named order that has due rows, read only enough newest
 	// closed order-run:<name> beads to establish whether opts.RetainLast young
@@ -341,6 +390,29 @@ func (s *Store) ClosedRunsForRetentionDueContext(ctx context.Context, opts Reten
 			Limit:                    opts.RetainLast,
 			SkipDependencies:         true,
 		}
+		if growing, ok := growingRetentionQuery(reader, probeQ); ok {
+			warned, err := walkGrowingRetentionRead(ctx, reader, growing, func(page []beads.Bead) ([]string, bool) {
+				for _, b := range page {
+					if resolved, _ := NameFromTrackingBead(b); resolved == name {
+						recordCutRun(b)
+					}
+				}
+				return nil, youngCounts[name] >= opts.RetainLast
+			})
+			if err != nil {
+				return nil, fmt.Errorf("reading retention keep floor for %q: %w", name, err)
+			}
+			warnings = errors.Join(warnings, warned)
+			continue
+		}
+		recordFloorRun := recordRun
+		if bdCuts {
+			// bd reads this job's label as other labels. Its answer may miss runs
+			// of the job, which keeps more of them, and it may hold one copy of a
+			// run and miss the other.
+			recordFloorRun = recordCutRun
+			bdCannotName[name] = true
+		}
 		page, err := reader.List(probeQ)
 		if err != nil && len(beads.SkippedListRowIDs(err)) == 0 {
 			return nil, fmt.Errorf("reading retention keep floor for %q: %w", name, err)
@@ -354,7 +426,7 @@ func (s *Store) ClosedRunsForRetentionDueContext(ctx context.Context, opts Reten
 			if resolved != name {
 				continue
 			}
-			recordRun(b)
+			recordFloorRun(b)
 		}
 		if youngCounts[name] >= opts.RetainLast || len(page) < probeQ.Limit {
 			continue
@@ -382,7 +454,7 @@ func (s *Store) ClosedRunsForRetentionDueContext(ctx context.Context, opts Reten
 			if resolved != name {
 				continue
 			}
-			recordRun(b)
+			recordFloorRun(b)
 		}
 	}
 
@@ -396,8 +468,7 @@ func (s *Store) ClosedRunsForRetentionDueContext(ctx context.Context, opts Reten
 		}
 	}
 	if len(needLegacy) == 0 {
-		sortRetentionRuns(out)
-		return out, warnings
+		return finish()
 	}
 
 	excludeSet := make(map[string]bool, len(dueNames))
@@ -479,6 +550,42 @@ func (s *Store) ClosedRunsForRetentionDueContext(ctx context.Context, opts Reten
 				q.Limit = retentionDuePageLimit
 			}
 		}
+	} else if growing, ok := growingRetentionQuery(reader, beads.ListQuery{
+		Status:           "closed",
+		Label:            labelOrderTracking,
+		ExcludeLabels:    excludeLabels,
+		TierMode:         beads.TierBoth,
+		Limit:            opts.RetainLast * retentionGrowth,
+		SkipDependencies: true,
+	}); ok {
+		warned, err := walkGrowingRetentionRead(ctx, reader, growing, func(page []beads.Bead) ([]string, bool) {
+			var newLabels []string
+			for _, b := range page {
+				hasRunLabel := false
+				for _, label := range b.Labels {
+					if _, ok := ScopedFromRunLabel(label); ok {
+						hasRunLabel = true
+						if !excludeSet[label] {
+							excludeSet[label] = true
+							newLabels = append(newLabels, label)
+						}
+					}
+				}
+				resolved, _ := NameFromTrackingBead(b)
+				if hasRunLabel || !needLegacy[resolved] {
+					continue
+				}
+				recordCutRun(b)
+				if youngCounts[resolved] >= opts.RetainLast {
+					delete(needLegacy, resolved)
+				}
+			}
+			return newLabels, len(needLegacy) == 0
+		})
+		if err != nil {
+			return nil, fmt.Errorf("reading legacy retention keep floor: %w", err)
+		}
+		warnings = errors.Join(warnings, warned)
 	} else {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -515,8 +622,7 @@ func (s *Store) ClosedRunsForRetentionDueContext(ctx context.Context, opts Reten
 		}
 	}
 
-	sortRetentionRuns(out)
-	return out, warnings
+	return finish()
 }
 
 func sortRetentionRuns(out []OrderRun) {

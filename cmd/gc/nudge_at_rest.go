@@ -9,7 +9,6 @@ import (
 
 	"github.com/gastownhall/gascity/internal/nudgequeue"
 	"github.com/gastownhall/gascity/internal/runtime"
-	"github.com/gastownhall/gascity/internal/runtime/tmux"
 )
 
 // errNudgeSessionAtWork is the poller's answer for a session that is not at
@@ -123,35 +122,13 @@ func (u undeliveredNudges) recordLook(state *nudgeQueueState, now time.Time) {
 	}
 }
 
-// nudgeRefusalOf returns the word on record for a try's error. The error itself
-// can quote the screen.
-func nudgeRefusalOf(cause error) nudgequeue.Refusal {
-	var refusal nudgequeue.Refusal
-	switch {
-	case errors.As(cause, &refusal):
-		return refusal
-	case errors.Is(cause, runtime.ErrDialogUnanswered):
-		return nudgequeue.RefusedDialog
-	case errors.Is(cause, runtime.ErrPendingInteraction):
-		return nudgequeue.RefusedPermissionPrompt
-	case errors.Is(cause, runtime.ErrSessionNotFound):
-		return nudgequeue.RefusedSessionGone
-	case errors.Is(cause, tmux.ErrNudgePromptHookPhase):
-		return nudgequeue.RefusedPromptHooks
-	case errors.Is(cause, tmux.ErrNudgeDraftDeferred):
-		return nudgequeue.RefusedInput
-	default:
-		return nudgequeue.RefusedUnfinished
-	}
-}
-
 // refusedQueuedNudge records a try that ended without a delivery and is no
 // failure of the nudge. It leaves the attempts alone, so it does not bring the
 // dead letter nearer.
 func refusedQueuedNudge(item queuedNudge, cause error, now time.Time) queuedNudge {
 	item.RefusedTries++
 	item.LastRefusedAt = now.UTC()
-	item.LastRefusal = nudgeRefusalOf(cause)
+	item.LastRefusal = nudgequeue.RefusalOf(cause)
 	return item
 }
 

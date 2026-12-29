@@ -83,6 +83,20 @@ func (s *Store) Get(id string) (Info, error) {
 	return infoFromPersistedBead(b), nil
 }
 
+// GetLive is Get, with the same errors, past any cache in front of the store. It is
+// for a decision about what another process may have written a moment ago: a cache
+// learns of such a write only later.
+func (s *Store) GetLive(id string) (Info, error) {
+	if s == nil || s.store.Store == nil {
+		return Info{}, fmt.Errorf("loading session %q: %w", id, beads.ErrNotFound)
+	}
+	b, err := beads.HandlesFor(s.store.Store).Live.Get(id)
+	if err = validateSessionBead(id, b, err); err != nil {
+		return Info{}, err
+	}
+	return infoFromPersistedBead(b), nil
+}
+
 // GetByExactID is Get, with the same errors, asked as a list of one exact id.
 // On a bd-backed store that is a bd list --id. A bd show of the same bead also
 // resolves its dependents, comments and counts, in half again as many round
@@ -152,13 +166,22 @@ func (s *Store) validatedBead(id string) (beads.Bead, error) {
 		return beads.Bead{}, fmt.Errorf("loading session %q: %w", id, beads.ErrNotFound)
 	}
 	b, err := s.store.Get(id)
-	if err != nil {
-		return beads.Bead{}, fmt.Errorf("loading session %q: %w", id, err)
-	}
-	if strings.TrimSpace(b.ID) == "" || !IsSessionBeadOrRepairable(b) {
-		return beads.Bead{}, fmt.Errorf("%w: %s", ErrSessionNotFound, id)
+	if err = validateSessionBead(id, b, err); err != nil {
+		return beads.Bead{}, err
 	}
 	return b, nil
+}
+
+// validateSessionBead judges what a read of id returned, for validatedBead and
+// GetLive.
+func validateSessionBead(id string, b beads.Bead, err error) error {
+	if err != nil {
+		return fmt.Errorf("loading session %q: %w", id, err)
+	}
+	if strings.TrimSpace(b.ID) == "" || !IsSessionBeadOrRepairable(b) {
+		return fmt.Errorf("%w: %s", ErrSessionNotFound, id)
+	}
+	return nil
 }
 
 // List returns the persisted session.Info for all session beads, applying the

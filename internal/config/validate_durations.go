@@ -94,7 +94,7 @@ func ValidateDurations(cfg *City, source string) []string {
 	}
 
 	// Session config durations.
-	check("[session]", "setup_timeout", cfg.Session.SetupTimeout)
+	checkPositive("[session]", "setup_timeout", cfg.Session.SetupTimeout)
 	check("[session]", "setup_max_timeout", cfg.Session.SetupMaxTimeout)
 	check("[session]", "nudge_ready_timeout", cfg.Session.NudgeReadyTimeout)
 	check("[session]", "nudge_retry_interval", cfg.Session.NudgeRetryInterval)
@@ -201,6 +201,12 @@ func ValidateDurations(cfg *City, source string) []string {
 	for _, a := range cfg.Agents {
 		ctx := fmt.Sprintf("agent %q", a.QualifiedName())
 		check(ctx, "idle_timeout", a.IdleTimeout)
+		checkPositive(ctx, "setup_timeout", a.SetupTimeout)
+		if setupDur, startupDur := a.SetupTimeoutDuration(), cfg.Session.StartupTimeoutDuration(); setupDur > 0 && setupDur >= startupDur {
+			warnings = append(warnings, fmt.Sprintf(
+				"%s: %s setup_timeout (%s) >= [session] startup_timeout (%s): %s",
+				source, ctx, setupDur, startupDur, setupTimeoutMaskedByStartupWarningFragment))
+		}
 		checkSleep(ctx, "sleep_after_idle", a.SleepAfterIdle)
 		check(ctx, "drain_timeout", a.DrainTimeout)
 	}

@@ -632,41 +632,46 @@ func (c *updatedCity) starts(t *testing.T, n int, err error, atStart bool) (resu
 
 // settle runs the pass that sees the end of the last start and no further start.
 func (c *updatedCity) settle() string {
-	c.env.sp.StartErrors[c.name] = errors.New("no further start in this pass")
+	c.env.sp.StartErrors[c.name] = runtime.NotLaunched(errors.New("no further start in this pass"))
 	defer delete(c.env.sp.StartErrors, c.name)
 	return c.pass()
 }
 
 // errsBeforeLaunch are failures in which the provider never ran.
 var errsBeforeLaunch = map[string]error{
-	"staging a file":         errors.New("staging overlay: is a directory"),
-	"a full disk":            fmt.Errorf("creating session: %w", syscall.ENOSPC),
+	"staging a file":         runtime.NotLaunched(errors.New("staging overlay: is a directory")),
+	"a full disk":            runtime.NotLaunched(fmt.Errorf("creating session: %w", syscall.ENOSPC)),
 	"no answer in time":      fmt.Errorf("starting session: %w", context.DeadlineExceeded),
 	"refused in pre_start":   runtime.PreStartFailed(errors.New("exit status 1")),
-	"the runtime was absent": errors.New("tmux: no server running"),
+	"the runtime was absent": runtime.NotLaunched(errors.New("tmux: no server running")),
 }
 
 // A start that failed before its launch says nothing about the conversation. It
 // uses up no try, through a quarantine and over a further update.
 func TestFailuresBeforeTheLaunchKeepTheConversation(t *testing.T) {
-	for name, startErr := range errsBeforeLaunch {
-		t.Run(name, func(t *testing.T) {
-			c := newUpdatedCity(t, "claude")
-			c.changeSkill(t)
-			tried, fresh, log := c.starts(t, 7, startErr, false)
-			if tried != 7 || fresh != nil || c.metadata("session_key") != hookRollConversation {
-				t.Fatalf("after %d failed starts: session_key %q, new conversation %+v, want 7 and the conversation: %s", tried, c.metadata("session_key"), fresh, log)
+	for _, provider := range []string{"claude", "codex"} {
+		for name, startErr := range errsBeforeLaunch {
+			if provider == "codex" && errors.Is(startErr, context.DeadlineExceeded) {
+				continue // it may have run, and Codex has no count for a resume that hangs
 			}
-			c.changeSkill(t)
-			if until, err := time.Parse(time.RFC3339, c.metadata("quarantined_until")); err == nil {
-				c.env.clk.Time = until.Add(time.Second)
-			}
-			c.before = len(c.env.sp.SnapshotCalls())
-			more, starts, stops := c.passes(4)
-			if len(starts) != 1 || stops != 0 || !strings.Contains(starts[0].Command, "--resume "+hookRollConversation) {
-				t.Errorf("starts %+v, %d stops, want one start that resumes: %s", starts, stops, more)
-			}
-		})
+			t.Run(name+"/"+provider, func(t *testing.T) {
+				c := newUpdatedCity(t, provider)
+				c.changeSkill(t)
+				tried, fresh, log := c.starts(t, 7, startErr, false)
+				if tried != 7 || fresh != nil || c.metadata("session_key") != hookRollConversation {
+					t.Fatalf("after %d failed starts: session_key %q, new conversation %+v, want 7 and the conversation: %s", tried, c.metadata("session_key"), fresh, log)
+				}
+				c.changeSkill(t)
+				if until, err := time.Parse(time.RFC3339, c.metadata("quarantined_until")); err == nil {
+					c.env.clk.Time = until.Add(time.Second)
+				}
+				c.before = len(c.env.sp.SnapshotCalls())
+				more, starts, stops := c.passes(4)
+				if len(starts) != 1 || stops != 0 || !strings.Contains(starts[0].Command, hookRollConversation) || strings.Contains(starts[0].Command, "--session-id") {
+					t.Errorf("starts %+v, %d stops, want one start that resumes: %s", starts, stops, more)
+				}
+			})
+		}
 	}
 }
 
@@ -834,11 +839,11 @@ func TestGivenUpConversationStaysOnTheRecord(t *testing.T) {
 // The count belongs to one conversation, and to a configured named session.
 func TestFailedResumesCountOneConversation(t *testing.T) {
 	named := sessionpkg.Info{ID: "b1", SessionKey: "key-2", FailedResumes: "key-1:2", ConfiguredNamedSession: true}
-	if got := failedResumes(named); got != 0 {
+	if got := sessionpkg.FailedResumes(named); got != 0 {
 		t.Errorf("the count of another conversation = %d, want 0", got)
 	}
 	named.SessionKey = "key-1"
-	if got := failedResumes(named); got != 2 {
+	if got := sessionpkg.FailedResumes(named); got != 2 {
 		t.Errorf("the count = %d, want 2", got)
 	}
 	pool := named

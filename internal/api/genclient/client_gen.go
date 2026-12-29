@@ -1091,6 +1091,7 @@ type AgentPatch struct {
 	SessionSetup            *[]string          `json:"SessionSetup"`
 	SessionSetupAppend      *[]string          `json:"SessionSetupAppend"`
 	SessionSetupScript      *string            `json:"SessionSetupScript"`
+	SetupTimeout            *string            `json:"SetupTimeout"`
 	Skills                  *[]string          `json:"Skills"`
 	SkillsAppend            *[]string          `json:"SkillsAppend"`
 	SleepAfterIdle          *string            `json:"SleepAfterIdle"`
@@ -2373,8 +2374,11 @@ type InboundDeliveryMember struct {
 	Held           *NudgeHeld `json:"held,omitempty"`
 	PastedAt       *time.Time `json:"pasted_at,omitempty"`
 	QueuedAt       *time.Time `json:"queued_at,omitempty"`
-	Selector       *string    `json:"selector,omitempty"`
-	SessionId      string     `json:"session_id"`
+
+	// Refusal What kept the payload out of a failed member, in fixed words.
+	Refusal   *string `json:"refusal,omitempty"`
+	Selector  *string `json:"selector,omitempty"`
+	SessionId string  `json:"session_id"`
 
 	// Status One of delivered, no_route, partial, failed, held, pending. When held, nothing landed: retain the message and retry after the composer clears. The held object carries state, since and age_ms. Never automatically redeliver pending.
 	Status      string     `json:"status"`
@@ -2445,6 +2449,17 @@ type InboundResult struct {
 	TargetSessionID string                        `json:"TargetSessionID"`
 	TranscriptEntry *ConversationTranscriptRecord `json:"TranscriptEntry,omitempty"`
 	Delivery        *InboundDelivery              `json:"delivery,omitempty"`
+}
+
+// InboundUndeliveredEventPayload defines model for InboundUndeliveredEventPayload.
+type InboundUndeliveredEventPayload struct {
+	ConversationId    string  `json:"conversation_id"`
+	Provider          string  `json:"provider"`
+	ProviderMessageId *string `json:"provider_message_id,omitempty"`
+	Refusal           string  `json:"refusal"`
+	Selector          *string `json:"selector,omitempty"`
+	TargetSession     string  `json:"target_session"`
+	WaitedMs          int64   `json:"waited_ms"`
 }
 
 // ListBodyAgentPatch defines model for ListBodyAgentPatch.
@@ -6361,6 +6376,22 @@ type TypedEventStreamEnvelopeExtmsgInboundNotSubmitted struct {
 	Workflow         *WorkflowEventProjection        `json:"workflow,omitempty"`
 }
 
+// TypedEventStreamEnvelopeExtmsgInboundUndelivered defines model for TypedEventStreamEnvelopeExtmsgInboundUndelivered.
+type TypedEventStreamEnvelopeExtmsgInboundUndelivered struct {
+	Actor            string                         `json:"actor"`
+	DependsOnStepIds *[]string                      `json:"depends_on_step_ids,omitempty"`
+	Message          *string                        `json:"message,omitempty"`
+	Payload          InboundUndeliveredEventPayload `json:"payload"`
+	RunId            *string                        `json:"run_id,omitempty"`
+	Seq              int64                          `json:"seq"`
+	SessionId        *string                        `json:"session_id,omitempty"`
+	StepId           *string                        `json:"step_id,omitempty"`
+	Subject          *string                        `json:"subject,omitempty"`
+	Ts               time.Time                      `json:"ts"`
+	Type             string                         `json:"type"`
+	Workflow         *WorkflowEventProjection       `json:"workflow,omitempty"`
+}
+
 // TypedEventStreamEnvelopeExtmsgOutbound defines model for TypedEventStreamEnvelopeExtmsgOutbound.
 type TypedEventStreamEnvelopeExtmsgOutbound struct {
 	Actor            string                   `json:"actor"`
@@ -8201,6 +8232,23 @@ type TypedTaggedEventStreamEnvelopeExtmsgInboundNotSubmitted struct {
 	Ts               time.Time                       `json:"ts"`
 	Type             string                          `json:"type"`
 	Workflow         *WorkflowEventProjection        `json:"workflow,omitempty"`
+}
+
+// TypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered defines model for TypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered.
+type TypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered struct {
+	Actor            string                         `json:"actor"`
+	City             string                         `json:"city"`
+	DependsOnStepIds *[]string                      `json:"depends_on_step_ids,omitempty"`
+	Message          *string                        `json:"message,omitempty"`
+	Payload          InboundUndeliveredEventPayload `json:"payload"`
+	RunId            *string                        `json:"run_id,omitempty"`
+	Seq              int64                          `json:"seq"`
+	SessionId        *string                        `json:"session_id,omitempty"`
+	StepId           *string                        `json:"step_id,omitempty"`
+	Subject          *string                        `json:"subject,omitempty"`
+	Ts               time.Time                      `json:"ts"`
+	Type             string                         `json:"type"`
+	Workflow         *WorkflowEventProjection       `json:"workflow,omitempty"`
 }
 
 // TypedTaggedEventStreamEnvelopeExtmsgOutbound defines model for TypedTaggedEventStreamEnvelopeExtmsgOutbound.
@@ -11633,6 +11681,32 @@ func (t *EventPayload) FromInboundNotSubmittedEventPayload(v InboundNotSubmitted
 
 // MergeInboundNotSubmittedEventPayload performs a merge with any union data inside the EventPayload, using the provided InboundNotSubmittedEventPayload
 func (t *EventPayload) MergeInboundNotSubmittedEventPayload(v InboundNotSubmittedEventPayload) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsInboundUndeliveredEventPayload returns the union data inside the EventPayload as a InboundUndeliveredEventPayload
+func (t EventPayload) AsInboundUndeliveredEventPayload() (InboundUndeliveredEventPayload, error) {
+	var body InboundUndeliveredEventPayload
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromInboundUndeliveredEventPayload overwrites any union data inside the EventPayload as the provided InboundUndeliveredEventPayload
+func (t *EventPayload) FromInboundUndeliveredEventPayload(v InboundUndeliveredEventPayload) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeInboundUndeliveredEventPayload performs a merge with any union data inside the EventPayload, using the provided InboundUndeliveredEventPayload
+func (t *EventPayload) MergeInboundUndeliveredEventPayload(v InboundUndeliveredEventPayload) error {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -15538,6 +15612,34 @@ func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeExtmsgInboundNot
 	return err
 }
 
+// AsTypedEventStreamEnvelopeExtmsgInboundUndelivered returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopeExtmsgInboundUndelivered
+func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopeExtmsgInboundUndelivered() (TypedEventStreamEnvelopeExtmsgInboundUndelivered, error) {
+	var body TypedEventStreamEnvelopeExtmsgInboundUndelivered
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedEventStreamEnvelopeExtmsgInboundUndelivered overwrites any union data inside the TypedEventStreamEnvelope as the provided TypedEventStreamEnvelopeExtmsgInboundUndelivered
+func (t *TypedEventStreamEnvelope) FromTypedEventStreamEnvelopeExtmsgInboundUndelivered(v TypedEventStreamEnvelopeExtmsgInboundUndelivered) error {
+	v.Type = "extmsg.inbound_undelivered"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedEventStreamEnvelopeExtmsgInboundUndelivered performs a merge with any union data inside the TypedEventStreamEnvelope, using the provided TypedEventStreamEnvelopeExtmsgInboundUndelivered
+func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeExtmsgInboundUndelivered(v TypedEventStreamEnvelopeExtmsgInboundUndelivered) error {
+	v.Type = "extmsg.inbound_undelivered"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
 // AsTypedEventStreamEnvelopeExtmsgOutbound returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopeExtmsgOutbound
 func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopeExtmsgOutbound() (TypedEventStreamEnvelopeExtmsgOutbound, error) {
 	var body TypedEventStreamEnvelopeExtmsgOutbound
@@ -17546,6 +17648,8 @@ func (t TypedEventStreamEnvelope) ValueByDiscriminator() (interface{}, error) {
 		return t.AsTypedEventStreamEnvelopeExtmsgInboundDuplicate()
 	case "extmsg.inbound_not_submitted":
 		return t.AsTypedEventStreamEnvelopeExtmsgInboundNotSubmitted()
+	case "extmsg.inbound_undelivered":
+		return t.AsTypedEventStreamEnvelopeExtmsgInboundUndelivered()
 	case "extmsg.outbound":
 		return t.AsTypedEventStreamEnvelopeExtmsgOutbound()
 	case "extmsg.outbound_channel_mismatch":
@@ -18917,6 +19021,34 @@ func (t *TypedTaggedEventStreamEnvelope) FromTypedTaggedEventStreamEnvelopeExtms
 // MergeTypedTaggedEventStreamEnvelopeExtmsgInboundNotSubmitted performs a merge with any union data inside the TypedTaggedEventStreamEnvelope, using the provided TypedTaggedEventStreamEnvelopeExtmsgInboundNotSubmitted
 func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeExtmsgInboundNotSubmitted(v TypedTaggedEventStreamEnvelopeExtmsgInboundNotSubmitted) error {
 	v.Type = "extmsg.inbound_not_submitted"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsTypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered returns the union data inside the TypedTaggedEventStreamEnvelope as a TypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered
+func (t TypedTaggedEventStreamEnvelope) AsTypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered() (TypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered, error) {
+	var body TypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered overwrites any union data inside the TypedTaggedEventStreamEnvelope as the provided TypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered
+func (t *TypedTaggedEventStreamEnvelope) FromTypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered(v TypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered) error {
+	v.Type = "extmsg.inbound_undelivered"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered performs a merge with any union data inside the TypedTaggedEventStreamEnvelope, using the provided TypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered
+func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered(v TypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered) error {
+	v.Type = "extmsg.inbound_undelivered"
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -20935,6 +21067,8 @@ func (t TypedTaggedEventStreamEnvelope) ValueByDiscriminator() (interface{}, err
 		return t.AsTypedTaggedEventStreamEnvelopeExtmsgInboundDuplicate()
 	case "extmsg.inbound_not_submitted":
 		return t.AsTypedTaggedEventStreamEnvelopeExtmsgInboundNotSubmitted()
+	case "extmsg.inbound_undelivered":
+		return t.AsTypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered()
 	case "extmsg.outbound":
 		return t.AsTypedTaggedEventStreamEnvelopeExtmsgOutbound()
 	case "extmsg.outbound_channel_mismatch":

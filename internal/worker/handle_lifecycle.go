@@ -41,6 +41,8 @@ func (h *SessionHandle) StartResolved(ctx context.Context, startCommand string, 
 
 // StartResolvedWithPreparation prepares only an actual launch and reports whether
 // it started a runtime. Reusing an already-running session skips preparation.
+// hints.Command is what the worker launches with when it has no conversation. It
+// runs in place of startCommand when that one's conversation is given up.
 func (h *SessionHandle) StartResolvedWithPreparation(ctx context.Context, startCommand string, hints runtime.Config, prepare func(runtime.Config) (runtime.Config, error)) (started bool, err error) {
 	event := h.beginOperationEvent(ctx, workerOperationStartResolved)
 	defer func() { event.finish(err) }()
