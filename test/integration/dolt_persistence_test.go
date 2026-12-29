@@ -51,17 +51,17 @@ var doltPersistenceWorkspaceCounter atomic.Int64
 
 // realBdRunner returns a beads.CommandRunner that resolves "bd" to the
 // real bd binary (via realBDBinary, set in integration_test.go) rather
-// than the file-shim used by the conformance suite. envOverrides is
-// merged on top of the inherited environment so each test can mirror
-// gascity's prod settings (BD_EXPORT_AUTO=false, BEADS_DOLT_AUTO_START=0).
+// than the file-shim used by the conformance suite. env is the whole
+// environment of its commands: the isolated one of the setup commands, in
+// which a test can mirror gascity's prod settings (BD_EXPORT_AUTO=false).
 //
 // The runner logs one timing line for every bd subprocess. These tests are the
 // guardrail for the Dolt persistence contract, and the timing lines make any
 // fix that adds expensive subprocesses or export work visible in `go test -v`
 // output without baking in brittle machine-specific thresholds.
-func realBdRunner(t testing.TB, envOverrides map[string]string) beads.CommandRunner {
+func realBdRunner(t testing.TB, env []string) beads.CommandRunner {
 	t.Helper()
-	base := beads.ExecCommandRunnerWithEnv(envOverrides)
+	base := beads.ExecCommandRunnerWithExactEnvContext(context.Background(), parseEnvList(env))
 	return func(dir, name string, args ...string) ([]byte, error) {
 		displayName := name
 		if name == "bd" && realBDBinary != "" {
@@ -116,7 +116,7 @@ func newDoltPersistenceWorkspace(t *testing.T, env []string, doltPort string) *d
 
 	// Permissive runner: matches the bd default. Initial Create()s on this
 	// runner auto-export to JSONL, giving us a populated baseline to freeze.
-	permissive := realBdRunner(t, nil)
+	permissive := realBdRunner(t, env)
 
 	return &doltPersistenceWorkspace{
 		dir:    wsDir,
@@ -142,9 +142,7 @@ func (ws *doltPersistenceWorkspace) freezeJSONLAndDisableAutoExport(t *testing.T
 	runRealBDExportAll(t, ws.env, ws.dir)
 	runRealBDConfigSet(t, ws.env, ws.dir, "export.auto", "false")
 
-	frozen := realBdRunner(t, map[string]string{
-		"BD_EXPORT_AUTO": "false",
-	})
+	frozen := realBdRunner(t, replaceEnv(ws.env, "BD_EXPORT_AUTO", "false"))
 	ws.store = beads.NewBdStoreWithPrefix(ws.dir, frozen, ws.prefix)
 }
 
@@ -357,6 +355,7 @@ func withDoltPersistenceFixture(t *testing.T, fn func(ws *doltPersistenceWorkspa
 	if strings.TrimSpace(os.Getenv(bdPersistenceOptInEnv)) != "1" {
 		t.Skipf("%s!=1; requires bd >= gastownhall/beads@1cf8337", bdPersistenceOptInEnv)
 	}
+	forbidCredentialHelper(t)
 	env := newIsolatedToolEnv(t, true)
 
 	doltDataDir := filepath.Join(t.TempDir(), "dolt")

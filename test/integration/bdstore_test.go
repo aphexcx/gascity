@@ -87,7 +87,7 @@ func TestBdStoreConformance(t *testing.T) {
 
 		configureCustomTypes(t, env, wsDir, doctor.RequiredCustomTypes)
 
-		return beads.NewBdStore(wsDir, pinnedBdStoreCommandRunner())
+		return beads.NewBdStore(wsDir, pinnedBdStoreCommandRunner(env))
 	}
 
 	// Run conformance suite. We skip RunSequentialIDTests because BdStore
@@ -208,7 +208,7 @@ func TestBdStoreMailWispInsert(t *testing.T) {
 	runBDInit(t, env, wsDir, "mc", serverPort)
 	configureCustomTypes(t, env, wsDir, doctor.RequiredCustomTypes)
 
-	store := beads.NewBdStore(wsDir, pinnedBdStoreCommandRunner())
+	store := beads.NewBdStore(wsDir, pinnedBdStoreCommandRunner(env))
 
 	// Create an ephemeral message bead — exercises bd create --ephemeral →
 	// Dolt SQL INSERT INTO wisps + INSERT INTO wisp_events.
@@ -256,6 +256,7 @@ func TestBdStoreMailWispInsert(t *testing.T) {
 // Whatever is not closed must come back, from both planes.
 func TestBdStoreLabelsAnyMissesNoUnfinishedRow(t *testing.T) {
 	requireDoltIntegration(t)
+	forbidCredentialHelper(t)
 	env := newIsolatedToolEnv(t, true)
 
 	rootDir := t.TempDir()
@@ -278,7 +279,7 @@ func TestBdStoreLabelsAnyMissesNoUnfinishedRow(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	store := beads.NewBdStore(wsDir, pinnedBdStoreCommandRunner())
+	store := beads.NewBdStore(wsDir, pinnedBdStoreCommandRunner(env))
 	const label = "order-run:sample"
 	want := map[string]string{}
 	for _, ephemeral := range []bool{false, true} {
@@ -323,6 +324,28 @@ func TestBdStoreLabelsAnyMissesNoUnfinishedRow(t *testing.T) {
 			t.Errorf("%s: List(LabelsAny) = %v, want %v", name, got, want)
 		}
 	}
+}
+
+// forbidCredentialHelper gives the test process a credential helper, as a coding
+// session has one, and fails the test if anything it starts calls the helper.
+// The helper only records the call and returns an error. Call it before the
+// test builds an environment.
+func forbidCredentialHelper(t *testing.T) {
+	t.Helper()
+
+	dir := t.TempDir()
+	helper := filepath.Join(dir, "credential-helper")
+	calls := filepath.Join(dir, "calls")
+	script := fmt.Sprintf("#!/bin/sh\necho called >>'%s'\nexit 1\n", calls)
+	if err := os.WriteFile(helper, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := os.Stat(calls); !os.IsNotExist(err) {
+			t.Errorf("the credential helper of the session was called (stat of its record: %v)", err)
+		}
+	})
+	t.Setenv("BEADS_DOLT_CREDENTIAL_COMMAND", helper)
 }
 
 func configureCustomTypes(t *testing.T, env []string, wsDir string, customTypes []string) {

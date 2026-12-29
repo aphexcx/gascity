@@ -428,9 +428,11 @@ func buildPinnedIntegrationBDBinary(tmpDir string) (string, error) {
 // same bd shim used by their setup commands. The default runner resolves the
 // ambient process PATH before its per-command environment applies, so using it
 // directly could select a host bd whose schema knowledge predates the pinned
-// Beads module that created the test database.
-func pinnedBdStoreCommandRunner() beads.CommandRunner {
-	runner := beads.ExecCommandRunner()
+// Beads module that created the test database. env is the environment of those
+// setup commands, and the store's commands run in it and nothing else: what it
+// leaves out, such as the credential helper of a session, reaches neither.
+func pinnedBdStoreCommandRunner(env []string) beads.CommandRunner {
+	runner := beads.ExecCommandRunnerWithExactEnvContext(context.Background(), parseEnvList(env))
 	return func(dir, name string, args ...string) ([]byte, error) {
 		if name == "bd" {
 			name = bdBinary
@@ -1302,6 +1304,9 @@ func integrationEnvFor(gcHome, runtimeDir string, useDolt bool) []string {
 	env = filterEnv(env, "BEADS_DOLT_DATABASE")
 	env = filterEnv(env, "BEADS_DOLT_DATA_DIR")
 	env = filterEnv(env, "BEADS_DOLT_PASSWORD")
+	env = filterEnv(env, "BEADS_DOLT_CREDENTIAL_COMMAND")
+	env = filterEnv(env, "GC_DOLT_CRED_CMD")
+	env = filterEnv(env, "BEADS_CREDENTIALS_FILE")
 	env = filterEnv(env, "GC_SUPERVISOR_ENV")
 	env = filterEnv(env, "GC_SUPERVISOR_PRESERVE_SESSIONS_ON_SIGNAL")
 	env = filterEnv(env, "GC_SUPERVISOR_LOG_TEE")
@@ -1321,6 +1326,9 @@ func integrationEnvFor(gcHome, runtimeDir string, useDolt bool) []string {
 	env = append(env, managedDoltTestParentEnv+"="+strconv.Itoa(os.Getpid()))
 	env = append(env, integrationRealBDBinaryEnv+"="+realBDBinary)
 	env = append(env, "DOLT_ROOT_PATH="+gcHome)
+	// HOME below is the user's own, where bd looks for a credentials file unless
+	// it is given another. Nothing writes this one, so bd finds no password.
+	env = append(env, "BEADS_CREDENTIALS_FILE="+filepath.Join(gcHome, "no-beads-credentials"))
 	env = append(env, "PATH="+prependPath(integrationToolBinDir, os.Getenv("PATH")))
 	// Match production: suppress bd's CLI Dolt auto-start so integration
 	// tests can't spawn rogue servers when the managed Dolt port file is
@@ -1903,6 +1911,9 @@ func TestIntegrationEnvForPinsRealHome(t *testing.T) {
 	t.Setenv("BEADS_DOLT_DATABASE", "ambient-legacy-db")
 	t.Setenv("BEADS_DOLT_DATA_DIR", filepath.Join(t.TempDir(), "ambient-dolt-data"))
 	t.Setenv("BEADS_DOLT_PASSWORD", "ambient-beads-password")
+	t.Setenv("BEADS_DOLT_CREDENTIAL_COMMAND", "/host/credential-helper")
+	t.Setenv("GC_DOLT_CRED_CMD", "/host/credential-helper")
+	t.Setenv("BEADS_CREDENTIALS_FILE", "/host/credentials")
 	t.Setenv("DOLT_HOST", "ambient-raw-host")
 	t.Setenv("DOLT_PORT", "0")
 	t.Setenv("DOLT_USER", "ambient-raw-user")
@@ -1945,7 +1956,12 @@ func TestIntegrationEnvForPinsRealHome(t *testing.T) {
 	if got["BEADS_DOLT_AUTO_START"] != "0" {
 		t.Fatalf("BEADS_DOLT_AUTO_START = %q, want %q; tests must match bdRuntimeEnv and suppress bd's rogue auto-start", got["BEADS_DOLT_AUTO_START"], "0")
 	}
+	if want := filepath.Join(testGCHome, "no-beads-credentials"); got["BEADS_CREDENTIALS_FILE"] != want {
+		t.Fatalf("BEADS_CREDENTIALS_FILE = %q, want %q; without it bd reads the credentials file in the real home", got["BEADS_CREDENTIALS_FILE"], want)
+	}
 	for _, key := range []string{
+		"BEADS_DOLT_CREDENTIAL_COMMAND",
+		"GC_DOLT_CRED_CMD",
 		"BEADS_DIR",
 		"GC_BEADS_SCOPE_ROOT",
 		"GC_DOLT_HOST",
