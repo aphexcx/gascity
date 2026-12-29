@@ -4710,7 +4710,7 @@ func TestCanonicalPoolRoutedRefusedPendingCreate(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			cfg, store, holder := canonicalPoolFixture(t, "asleep", "drained", "")
 			cfg.Daemon.MaxWakesPerTick = intPtr(1)
-			// Ready returns tickets in creation order. Keep the older ticket
+			// Ready returns tickets of one priority in creation order. Keep the older ticket
 			// off this lane until the waiting one has spent all its starts.
 			older := createRoutedReadyBeadForReplacement(t, store, "other", "older")
 			waiting := createRoutedReadyBeadForReplacement(t, store, "lane", "waiting")

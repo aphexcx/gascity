@@ -142,6 +142,16 @@
         "last_error": {
           "type": "string"
         },
+        "refused_tries": {
+          "type": "integer"
+        },
+        "last_refused_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "last_refusal": {
+          "type": "string"
+        },
         "claimed_at": {
           "type": "string",
           "format": "date-time"
