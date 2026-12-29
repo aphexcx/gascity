@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -500,6 +501,7 @@ func TestDoStartSession_FullSequence(t *testing.T) {
 		"acceptStartupDialogs",
 		"hasSession",
 		"isSessionRunning",
+		"capturePane",
 	})
 
 	// Verify createSession got full config.
@@ -1718,6 +1720,7 @@ func TestDoStartSession_TreatsDeadlineAfterReadyAsSuccessWhenSessionAlive(t *tes
 		"waitForReady",
 		"hasSession",
 		"isSessionRunning",
+		"capturePane",
 	})
 }
 
@@ -1759,6 +1762,7 @@ func TestDoStartSession_TreatsDeadlineAfterPostReadyAsSuccessWhenSessionAlive(t 
 		"acceptStartupDialogs",
 		"hasSession",
 		"isSessionRunning",
+		"capturePane",
 	})
 }
 
@@ -1817,6 +1821,7 @@ func TestDoStartSession_ProcessNamesAndReadyPrefix(t *testing.T) {
 		"acceptStartupDialogs",
 		"hasSession",
 		"isSessionRunning",
+		"capturePane",
 	})
 }
 
@@ -2003,6 +2008,7 @@ func TestDoStartSession_SessionSetupRunsAfterAlive(t *testing.T) {
 		"acceptStartupDialogs",
 		"hasSession",
 		"isSessionRunning",
+		"capturePane",
 		"runSetupCommand",
 		"runSetupCommand",
 	})
@@ -2051,6 +2057,7 @@ func TestDoStartSession_SessionSetupScriptRunsAfterCommands(t *testing.T) {
 		"acceptStartupDialogs",
 		"hasSession",
 		"isSessionRunning",
+		"capturePane",
 		"runSetupCommand",
 		"runSetupCommand",
 		"sendKeys",
@@ -2611,6 +2618,7 @@ func TestDoRelaunchSession_RespawnsThenOrchestrates(t *testing.T) {
 		"acceptStartupDialogs",
 		"hasSession", // step 5: verify survived
 		"isSessionRunning",
+		"capturePane",
 	})
 
 	respawn := callsByMethod(t, ops, "respawnAgent", 1)[0]
@@ -3726,5 +3734,78 @@ func TestDoStartSession_WarnsWhenTrustDialogLeftUnconfirmed(t *testing.T) {
 	}
 	if !strings.Contains(warnings.String(), `"gc-city-mayor"`) {
 		t.Fatalf("warning %q does not name the session", warnings.String())
+	}
+}
+
+// A Claude that stands at a trust question gc did not answer takes no turn:
+// the start must fail and name the question, not count as good.
+func TestStartFailsAtAnUnansweredTrustQuestion(t *testing.T) {
+	const unknownTrustScreen = `
+────────────────────────────────────────────────────────────────────────────────
+ Trusting: Trust every worktree listed in this folder, now or later?
+
+ /home/u/src/project
+
+ ❯ Not now
+   Open all of them
+
+ enter to confirm · esc to cancel`
+	const readyScreen = `
+❯ Do you trust this folder?
+
+────────────────────────────────────────────────────────────────────────────────
+❯ 
+────────────────────────────────────────────────────────────────────────────────`
+
+	starts := map[string]func(context.Context, startOps, string, runtime.Config, time.Duration) error{
+		"start": doStartSession, "relaunch": doRelaunchSession,
+	}
+	for how, start := range starts {
+		for _, tc := range []struct {
+			name, provider, process, pane string
+			// late lets the ready wait use up the time the start has.
+			late, fails bool
+		}{
+			{name: "unknown question", provider: "claude", process: "claude", pane: unknownTrustScreen, fails: true},
+			{name: "unknown question, provider family unknown", process: "claude", pane: unknownTrustScreen, fails: true},
+			{name: "unknown question past the deadline", provider: "claude", process: "claude", pane: unknownTrustScreen, late: true, fails: true},
+			{name: "ready", provider: "claude", process: "claude", pane: readyScreen},
+			{name: "ready past the deadline", provider: "claude", process: "claude", pane: readyScreen, late: true},
+			{name: "another program", provider: "codex", process: "codex", pane: unknownTrustScreen},
+		} {
+			t.Run(how+"/"+tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					ops := &fakeStartOps{hasSessionResult: true, capturePaneText: tc.pane}
+					cfg := runtime.Config{Command: "agent", ProviderName: tc.provider, ProcessNames: []string{tc.process}, ReadyPromptPrefix: "❯ ", Nudge: "begin"}
+					ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+					defer cancel()
+					if tc.late {
+						ops.waitReadyHook = func() { <-ctx.Done() }
+					}
+					err := start(ctx, ops, "worker-1", cfg, time.Second)
+					nudged := slices.ContainsFunc(ops.calls, func(c startCall) bool { return c.method == "sendKeys" })
+					if !tc.fails {
+						if err != nil {
+							t.Fatalf("error = %v, want a good start", err)
+						}
+						if !tc.late && !nudged {
+							t.Fatal("the start did not send its nudge")
+						}
+						return
+					}
+					if !errors.Is(err, runtime.ErrWorkspaceTrustUnanswered) {
+						t.Fatalf("error = %v, want ErrWorkspaceTrustUnanswered", err)
+					}
+					for _, want := range []string{`"worker-1"`, `"Trusting: Trust every worktree listed in this folder, now or later?"`} {
+						if !strings.Contains(err.Error(), want) {
+							t.Errorf("error = %q, want it to name %s", err, want)
+						}
+					}
+					if nudged {
+						t.Error("the start typed its nudge into the trust question")
+					}
+				})
+			})
+		}
 	}
 }

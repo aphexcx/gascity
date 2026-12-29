@@ -1,0 +1,21 @@
+
+──────────────────────────────
+ Trust this repository and
+ your home folder?
+
+ │ /private/tmp/w8-w2d83g9u/h
+ │ ome
+ │ Opened from
+ │ /private/tmp/w8-w2d83g9u/y
+
+ Files here can run code
+ without asking.
+ Learn more
+
+ ❯ No, exit
+   Yes, I trust this
+   repository and my home
+   folder
+
+ enter to confirm · esc to
+ cancel

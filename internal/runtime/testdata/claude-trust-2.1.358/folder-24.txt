@@ -1,0 +1,17 @@
+
+────────────────────────
+ Trust this folder?
+
+ │ /private/tmp/w8-bgax
+ │ 785n/home/work
+
+ Files here can run
+ code without asking.
+ Learn more
+
+ ❯ No, exit
+   Yes, I trust this
+   folder
+
+ enter to confirm · esc
+ to cancel
