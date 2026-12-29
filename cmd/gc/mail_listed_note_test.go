@@ -3,15 +3,18 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/mail"
 	"github.com/gastownhall/gascity/internal/mail/beadmail"
@@ -27,6 +30,9 @@ import (
 type listedMailPane struct {
 	*runtime.Fake
 	waiting, behind func()
+	// unsent, when set, runs once the poller's text stands in the input line, and
+	// says why it could not be submitted.
+	unsent func() error
 }
 
 func (p *listedMailPane) WaitForIdle(context.Context, string, time.Duration) error { //nolint:unparam // runtime.IdleWaitProvider sets the signature
@@ -48,6 +54,14 @@ func (p *listedMailPane) NudgeNow(name string, content []runtime.ContentBlock) e
 		}
 	}
 	return p.Fake.NudgeNow(name, content)
+}
+
+// Nudge is how the poller types.
+func (p *listedMailPane) Nudge(name string, content []runtime.ContentBlock) error {
+	if err := p.Fake.Nudge(name, content); err != nil || p.unsent == nil {
+		return err
+	}
+	return p.unsent()
 }
 
 // typed returns the texts that were typed into the pane.
@@ -135,7 +149,8 @@ func (s *listedMailSeat) promptOutsideHookRun(t *testing.T, conversation string,
 	s.promptOf(t, fmt.Sprintf(`{"hook_event_name":"UserPromptSubmit","session_id":%q}`, conversation), out)
 }
 
-// promptOf runs the prompt hook on what the client sends it.
+// promptOf runs the prompt hook on what the client sends it, and settles its note as
+// gc hook run does when the client was shown the output.
 func (s *listedMailSeat) promptOf(t *testing.T, input string, out io.Writer) {
 	t.Helper()
 	stdin := injectShownReadHookStdin
@@ -144,6 +159,10 @@ func (s *listedMailSeat) promptOf(t *testing.T, input string, out io.Writer) {
 	var stderr bytes.Buffer
 	if code := cmdMailCheckWithFormat(nil, true, "", out, &stderr); code != 0 {
 		t.Fatalf("mail check: exit %d; stderr=%s", code, stderr.String())
+	}
+	settleListedMail(os.Getenv(hookOutputEndEnv), true, &stderr)
+	if strings.Contains(stderr.String(), "listed mail") {
+		t.Fatal(stderr.String())
 	}
 }
 
@@ -168,10 +187,15 @@ func (s *listedMailSeat) queueBell(t *testing.T, m mail.Message, at time.Time) q
 // poll is one delivery pass of the poller over an idle pane.
 func (s *listedMailSeat) poll(t *testing.T) {
 	t.Helper()
-	idle := time.Now().Add(-time.Minute)
-	if _, err := tryDeliverQueuedNudgesByPoller(s.target, s.store, s.store, s.pane, time.Second, worker.LiveObservation{Running: true, LastActivity: &idle}); err != nil {
+	if err := s.tryPoll(); err != nil {
 		t.Fatalf("poller: %v", err)
 	}
+}
+
+func (s *listedMailSeat) tryPoll() error {
+	idle := time.Now().Add(-time.Minute)
+	_, err := tryDeliverQueuedNudgesByPoller(s.target, s.store, s.store, s.pane, time.Second, worker.LiveObservation{Running: true, LastActivity: &idle})
+	return err
 }
 
 func (s *listedMailSeat) queued(t *testing.T) int {
@@ -359,6 +383,20 @@ func TestMailThatWasNotListedStillRings(t *testing.T) {
 		{name: "a client that names no conversation", prompt: func(t *testing.T, s *listedMailSeat, _ mail.Message) {
 			s.prompt(t, "")
 		}},
+		// After /clear such a program can keep silent until its next prompt.
+		{name: "a program that does not tell gc of a cleared conversation", prompt: func(t *testing.T, s *listedMailSeat, m mail.Message) {
+			s.set(t, "provider", "codex")
+			if out := s.prompt(t, listedMailConversation); !strings.Contains(out, m.ID) {
+				t.Fatalf("the prompt gave %q, want the mail listed", out)
+			}
+			if notes := listedMailNotes(t, s.target.cityPath); len(notes) != 0 {
+				t.Fatalf("notes %v, want none for this program", notes)
+			}
+		}},
+		{name: "the note of the program that ran here before", prompt: func(t *testing.T, s *listedMailSeat, _ mail.Message) {
+			s.prompt(t, listedMailConversation)
+			s.set(t, "provider", "codex")
+		}},
 		{name: "a session whose conversation gc does not know", prompt: func(t *testing.T, s *listedMailSeat, _ mail.Message) {
 			s.set(t, "session_key", "")
 			s.prompt(t, "")
@@ -511,5 +549,168 @@ func TestListedMailIsKeptOverTheNextPrompt(t *testing.T) {
 	}
 	if notes := listedMailNotes(t, s.target.cityPath); len(notes) != 1 {
 		t.Fatalf("notes %v, want one file for the session", notes)
+	}
+}
+
+// What the prompt hook lists passes through gc hook run. A list that the client
+// did not get, or that came with an error, is none.
+func TestMailIsListedOnceTheClientHasTheList(t *testing.T) {
+	const stay = `: > "$` + hookChildMarkEnv + `"; while :; do sleep 0.05; done`
+	for _, tc := range []struct {
+		name string
+		// then is what the hook's process does after its list.
+		then string
+		// gone says that the client reads no more.
+		gone bool
+		// timeoutExit is what gc hook run tells the client when the time is up.
+		timeoutExit int
+		listed      bool
+	}{
+		{name: "the client has it", then: "exit 0", listed: true},
+		{name: "the client is gone", then: "exit 0", gone: true},
+		{name: "the hook failed", then: "exit 7"},
+		{name: "time ran out behind the list", then: stay, listed: true},
+		{name: "time ran out behind the list and the client is gone", then: stay, gone: true},
+		{name: "time ran out behind the list and that is an error", then: stay, timeoutExit: 124},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newListedMailSeat(t)
+			m := s.mail(t, "wanted")
+			self, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := t.TempDir()
+			child, mark := filepath.Join(dir, "child.sh"), filepath.Join(dir, "mark")
+			if err := os.WriteFile(child, fmt.Appendf(nil, "#!/bin/sh\n%q\n%s\n", self, tc.then), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv(hookChildEnv, "mail check")
+			t.Setenv(hookChildMarkEnv, mark)
+			t.Setenv("GC_TESTENV_PASSTHROUGH", "GC_CITY,GC_BEADS,GC_HOME,GC_SESSION_ID")
+			executable, limit := hookRunExecutable, hookRunContext
+			t.Cleanup(func() { hookRunExecutable, hookRunContext = executable, limit })
+			hookRunExecutable = func() (string, error) { return child, nil }
+			hookRunContext = cutAtMark(mark)
+
+			var shown, stderr bytes.Buffer
+			var client io.Writer = &shown
+			if tc.gone {
+				client = brokenWriter{}
+			}
+			input := strings.NewReader(fmt.Sprintf(`{"hook_event_name":"UserPromptSubmit","session_id":%q}`, listedMailConversation))
+			cmdHookRun([]string{"mail", "check", "--inject"}, hookRunOptions{TimeoutExitCode: tc.timeoutExit}, input, client, &stderr)
+			if !tc.gone && !strings.Contains(shown.String(), m.ID) {
+				t.Fatalf("the client was shown %q, want the mail listed; stderr=%s", shown.String(), stderr.String())
+			}
+			if notes := listedMailNotes(t, s.target.cityPath); (len(notes) == 1) != tc.listed || len(notes) > 1 {
+				t.Errorf("notes %v, but listed is %t", notes, tc.listed)
+			}
+			s.ring(t, m)
+			if tc.listed {
+				s.requireNoReminder(t)
+			} else if typed := s.pane.typed(); len(typed) != 1 {
+				t.Errorf("typed %q, want the one reminder", typed)
+			}
+		})
+	}
+}
+
+// heldPastePane keeps a sender's text in its input line, unsent. refusal is what
+// the runtime says beside that evidence.
+type heldPastePane struct {
+	*listedMailPane
+	refusal error
+}
+
+func (p heldPastePane) NudgeNowDelivered(_ string, content []runtime.ContentBlock) (runtime.NudgeDelivery, error) {
+	return runtime.NudgeDelivery{Delivered: true, Bytes: len(runtime.FlattenText(content)), Submit: runtime.NudgeSubmitNotSubmitted}, p.refusal
+}
+
+// A reminder that was typed once can stand in the input line, where it holds up
+// the next ones. Only its own next try sends it from there, so that try is made
+// although a prompt has listed the mail by then.
+func TestReminderThatWasTypedOnceIsNotWithdrawn(t *testing.T) {
+	bySender := func(refusal error) func(*testing.T, *listedMailSeat, mail.Message) {
+		return func(t *testing.T, s *listedMailSeat, m mail.Message) {
+			if err := sendMailNotifyWithWorker(s.target, s.store, heldPastePane{s.pane, refusal}, "writer", m.ID); err != nil || s.queued(t) != 1 {
+				t.Fatalf("setup: err=%v with %d queued, want the reminder queued", err, s.queued(t))
+			}
+			s.prompt(t, listedMailConversation)
+		}
+	}
+	for name, typeOnce := range map[string]func(*testing.T, *listedMailSeat, mail.Message){
+		"by the sender": bySender(nil),
+		"by the sender, behind a permission prompt":         bySender(runtime.ErrPendingInteraction),
+		"by the sender, who could not see the screen again": bySender(errors.New("could not check for a pending permission prompt")),
+		"by the poller": func(t *testing.T, s *listedMailSeat, m mail.Message) {
+			s.queueBell(t, m, time.Now())
+			// A prompt's hooks begin during the paste and outlast the wait for its
+			// submit.
+			s.pane.unsent = func() error {
+				s.prompt(t, listedMailConversation)
+				return runtime.ErrNudgePromptHookPhase
+			}
+			if err := s.tryPoll(); !errors.Is(err, runtime.ErrNudgePromptHookPhase) || len(s.pane.typed()) != 1 {
+				t.Fatalf("setup: err=%v typed=%q, want a paste whose submit is held", err, s.pane.typed())
+			}
+			s.pane.unsent = nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newListedMailSeat(t)
+			m := s.mail(t, "wanted")
+			typeOnce(t, s, m)
+			if notes := listedMailNotes(t, s.target.cityPath); len(notes) != 1 {
+				t.Fatalf("setup: notes %v, want the mail listed", notes)
+			}
+			s.pane.Calls = nil
+			previous := nudgePollClock
+			t.Cleanup(func() { nudgePollClock = previous })
+			nudgePollClock = &clock.Fake{Time: time.Now().Add(2 * defaultQueuedNudgeRetryDelay)}
+			s.poll(t)
+			if typed := s.pane.typed(); len(typed) != 1 || !strings.Contains(typed[0], "You have mail from writer") {
+				t.Fatalf("the second try typed %q, want the same reminder", typed)
+			}
+		})
+	}
+}
+
+// slowSessionRecords is a store whose answers take their time.
+type slowSessionRecords struct {
+	beads.Store
+	takes time.Duration
+}
+
+func (s slowSessionRecords) Get(id string) (beads.Bead, error) {
+	<-time.After(s.takes)
+	return s.Store.Get(id)
+}
+
+// The question is asked while the pane is held for this reminder. A busy store
+// must not make the others wait, and no answer means that the reminder goes out.
+func TestListedMailIsNotWaitedForLong(t *testing.T) {
+	s := newListedMailSeat(t)
+	m := s.mail(t, "wanted")
+	s.prompt(t, listedMailConversation)
+	item := mailReminderItem(s.target, "writer", m.ID, time.Now())
+	for _, tc := range []struct {
+		takes time.Duration
+		want  error
+	}{
+		{takes: time.Second, want: errMailAlreadyListed},
+		{takes: time.Hour},
+	} {
+		t.Run(tc.takes.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := withListedMailCheck(t.Context(), s.target, slowSessionRecords{Store: s.store, takes: tc.takes}, item)
+				start := time.Now()
+				err := runtime.CheckNudgeDelivery(ctx)
+				if took := time.Since(start); !errors.Is(err, tc.want) || took > 3*time.Second {
+					t.Errorf("answered %v after %s, want %v within three seconds", err, took, tc.want)
+				}
+				<-time.After(tc.takes) // until the look that nobody waits for has ended
+			})
+		})
 	}
 }

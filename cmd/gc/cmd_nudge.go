@@ -2400,10 +2400,11 @@ func deliverLiveMailReminder(ctx context.Context, target nudgeTarget, sessStore 
 		if errors.Is(nudgeErr, runtime.ErrNudgeSubmitUnconfirmed) {
 			item, _ = failedQueuedNudge(item, nudgeErr, time.Now())
 		}
-		if result.Landed() && errors.Is(nudgeErr, runtime.ErrPendingInteraction) {
-			// The reminder's text was pasted under item.ID, and a permission
-			// prompt refused an Enter of its delivery: the caller queues it.
-			// It is still in the input line, or an earlier Enter took it and
+		if result.Landed() && nudgeErr != nil {
+			// The reminder's text was pasted under item.ID and is not known to be
+			// submitted: no Enter was seen to take, or one was refused, by a
+			// permission prompt or a look for one that failed. The caller queues
+			// it. It is still in the input line, or an earlier Enter took it and
 			// the runtime holds a retry receipt under item.ID.
 			item = queuedAfterLivePaste(item, time.Now())
 		}

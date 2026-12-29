@@ -32,7 +32,8 @@ import (
 //
 // The note of a session is one small file beside the other records of what hooks
 // have shown (inject_shown.go). It takes no lock: only the session's own hooks
-// write it, and a lost write costs a reminder too many.
+// write it, and a lost write costs a reminder too many. It waits under a name of
+// its own until gc hook run has handed the hook's output to the client.
 
 const (
 	mailListedSuffix = ".mail-listed.json"
@@ -44,6 +45,10 @@ const (
 	// and still be answered by it: a sender stores its mail first and asks for the
 	// turn when it has found the session. A later request is a new one.
 	mailListedGrace = time.Minute
+
+	// mailListedLookLimit bounds the question that is asked while the pane is held
+	// for the reminder. A busy store can take longer to give the session's record.
+	mailListedLookLimit = 2 * time.Second
 )
 
 // errMailAlreadyListed ends the live delivery of a listed mail's reminder.
@@ -59,9 +64,12 @@ type mailListedNote struct {
 	Listed map[string]time.Time `json:"listed"`
 }
 
-// of reports whether the note is about the conversation info is in.
+// of reports whether the note is about the conversation info is in. Only Claude
+// Code tells gc of a cleared context at once. Another program can keep silent until
+// its next prompt, so there is no note about its sessions.
 func (n mailListedNote) of(info session.Info) bool {
-	return n.Conversation != "" && n.Conversation == strings.TrimSpace(info.SessionKey) &&
+	return sessionProviderFamily(info) == "claude" &&
+		n.Conversation != "" && n.Conversation == strings.TrimSpace(info.SessionKey) &&
 		n.SessionID == info.ID && n.ContinuationEpoch == strings.TrimSpace(info.ContinuationEpoch)
 }
 
@@ -74,8 +82,35 @@ func readMailListedNote(cityPath, sessionID string) (mailListedNote, error) {
 	return note, json.Unmarshal(data, &note)
 }
 
+// waitingMailNotePath is where the hook of one gc hook run leaves its note. The
+// run's one-time end text (hookOutputEndEnv) names it.
+func waitingMailNotePath(cityPath, sessionID, outputEnd string) string {
+	return injectShownFilePath(cityPath, sessionID, "."+strings.TrimSpace(outputEnd)+mailListedSuffix)
+}
+
+// settleListedMail makes the note that a hook has left, if any, the session's note
+// when the client was shown the hook's output, and drops it otherwise.
+func settleListedMail(outputEnd string, shown bool, stderr io.Writer) {
+	sessionID := strings.TrimSpace(os.Getenv("GC_SESSION_ID"))
+	if sessionID == "" {
+		return
+	}
+	cityPath := injectShownCityPath("")
+	waiting := waitingMailNotePath(cityPath, sessionID, outputEnd)
+	var err error
+	if shown {
+		err = os.Rename(waiting, injectShownFilePath(cityPath, sessionID, mailListedSuffix))
+	} else {
+		err = os.Remove(waiting)
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintf(stderr, "gc hook run: settling the note of listed mail: %v\n", err) //nolint:errcheck // best-effort stderr
+	}
+}
+
 // noteListedMail records that the running prompt hook has listed messages in
-// output. The hook calls it when its output is complete.
+// output. The hook calls it when its output is complete, and settleListedMail
+// decides about the record.
 //
 // Only gc hook run shows the output of a hook that is stopped later, and hands it
 // the provider's whole input. The conversation named there must be the one gc
@@ -114,17 +149,17 @@ func noteListedMail(output string, messages []mail.Message, stderr io.Writer) {
 	for _, m := range messages {
 		current.Listed[m.ID] = now
 	}
-	if err := current.write(seat.cityPath, now); err != nil {
+	if err := current.write(seat.cityPath, os.Getenv(hookOutputEndEnv), now); err != nil {
 		fmt.Fprintf(stderr, "gc mail check: noting the listed mail: %v\n", err) //nolint:errcheck // best-effort stderr
 	}
 }
 
-func (n mailListedNote) write(cityPath string, now time.Time) error {
+func (n mailListedNote) write(cityPath, outputEnd string, now time.Time) error {
 	data, err := json.Marshal(n)
 	if err != nil {
 		return err
 	}
-	path := injectShownFilePath(cityPath, n.SessionID, mailListedSuffix)
+	path := waitingMailNotePath(cityPath, n.SessionID, outputEnd)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
@@ -156,7 +191,14 @@ func forgetListedMail(stderr io.Writer) {
 // session has been shown by a prompt hook in its present conversation. The session
 // is read again, past any cache, and only for a mail that is noted: target can be
 // older than the note, and another process may just have reset the conversation.
+//
+// A reminder whose delivery was tried before is never answered. Its text can stand
+// in the input line, and only its own next delivery sends it from there. The first
+// claim of an item stamps both times alike (nudgequeue.ClaimDueBatch).
 func mailReminderAnswered(target nudgeTarget, sessFront *session.Store, item queuedNudge) bool {
+	if !item.LastAttemptAt.IsZero() && item.LastAttemptAt.Before(item.ClaimedAt) {
+		return false
+	}
 	if item.Source != "mail" || item.Reference == nil || item.Reference.Kind != "mail" || target.sessionID == "" || !sessFront.Backed() {
 		return false
 	}
@@ -182,15 +224,22 @@ func mailReminderAnswered(target nudgeTarget, sessFront *session.Store, item que
 }
 
 // withListedMailCheck adds mailReminderAnswered to what is asked right before the
-// reminder item is typed.
+// reminder item is typed. Without an answer in mailListedLookLimit it goes out.
 func withListedMailCheck(ctx context.Context, target nudgeTarget, sessStore beads.Store, item queuedNudge) context.Context {
 	if sessStore == nil {
 		return ctx
 	}
 	return runtime.WithNudgeStillDue(ctx, func() error {
-		if mailReminderAnswered(target, sessionFrontDoor(sessStore), item) {
-			log.Printf("mail reminder: target=%q mail=%s reason=%s; nothing typed", target.sessionName, item.Reference.ID, mailAlreadyListed)
-			return errMailAlreadyListed
+		answer := make(chan bool, 1)
+		go func() { answer <- mailReminderAnswered(target, sessionFrontDoor(sessStore), item) }()
+		select {
+		case answered := <-answer:
+			if answered {
+				log.Printf("mail reminder: target=%q mail=%s reason=%s; nothing typed", target.sessionName, item.Reference.ID, mailAlreadyListed)
+				return errMailAlreadyListed
+			}
+		case <-time.After(mailListedLookLimit):
+			log.Printf("mail reminder: target=%q: not known after %s whether its mail was listed, so it goes out", target.sessionName, mailListedLookLimit)
 		}
 		return nil
 	})
