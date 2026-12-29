@@ -12,6 +12,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/agentutil"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/mail"
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -145,13 +146,14 @@ const mailWakeRecordAttempts = 5
 // request that arrived through its API: its open session provider, the nudge
 // store its storage routes resolve to, the lock under which it reads the wake
 // history, decides and records, and whether another live delivery to the
-// same recipient is in flight. A local command passes the zero value, opens
+// same recipient is in flight. A local command leaves these at zero, opens
 // its own provider, queues through its own store and takes no lock.
 type mailWakeHost struct {
 	provider  runtime.Provider
 	nudges    beads.NudgesStore
 	reserve   sync.Locker
 	queueOnly bool
+	patience  *nudgeLockPatience // nil for a caller that asks again by itself
 }
 
 // localMailWake runs after a successful send or reply.
@@ -195,7 +197,7 @@ func newLocalMailWake(cityPath string, cfg *config.City, store, sessions beads.S
 		if identity.key == "" || message.To == "human" {
 			return false
 		}
-		result := p.request(message, sender, identity, now().UTC(), mailWakeHost{})
+		result := p.request(message, sender, identity, now().UTC(), mailWakeHost{patience: &nudgeLockPatience{}})
 		if result.reason != "" {
 			fmt.Fprintf(stderr, "%s: %s: %s\n", command, message.To, result.reason) //nolint:errcheck // best-effort stderr
 		}
@@ -460,7 +462,7 @@ func (p localMailWakePolicy) request(message mail.Message, address string, sende
 	if nudges.Store == nil {
 		nudges = cliNudgesStore(p.work, p.cfg, p.cityPath)
 	}
-	if err := enqueueQueuedNudgeWithStore(p.cityPath, nudges, item); err != nil {
+	if err := enqueueQueuedNudgePatiently(p.cityPath, nudges, item, clock.Real{}, host.patience); err != nil {
 		if action == mailWakeRemind {
 			_ = releaseLiveNudgeReservation(target, sp, item.ID)
 		}

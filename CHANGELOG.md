@@ -140,12 +140,15 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   marks any mail as before, and so does a person outside a session.
 
 - **The request for a mail's turn outlasts a busy nudge queue.** When the queue's
-  lock could not be had for 8 seconds, a mail that came through the API or the
-  relay lost its reminder without a word, and `gc mail send --notify` lost it
-  after 40 seconds with exit 4. The reminder is now kept beside the queue
+  lock could not be had for 8 seconds, a mail that came through the API lost its
+  reminder without a word, and `gc mail send --notify` lost it after 40 seconds
+  with exit 4. The reminder is now kept beside the queue
   (`.gc/nudges/aside-*.json`), counts as pending, and goes in with the queue's
   next change. The command says so and exits 0. An older gc that still runs
-  leaves such a file alone.
+  leaves such a file alone. A file that cannot go in, because it is damaged or
+  because the queue has that nudge with another text, stops no other nudge: it
+  is moved to `.gc/nudges/refused`, and the log names it. `gc mail notify --peer`
+  still fails on a busy queue, because the mail relay asks again by itself.
 
 - **`gc hook` asks a city's stores side by side.** An
   agent of the city asked its own store and then every rig's, one after the

@@ -2238,6 +2238,7 @@ func (cs *controllerState) NotifyListedMail(message mail.Message, originKid stri
 		provider: sp,
 		nudges:   beads.NudgesStore{Store: resolveNudgesStore(cs.storageRoutes, cs.cityBeadStore, cfg, cityPath, cs.eventProv)},
 		reserve:  &cs.mailWakeReserve,
+		patience: &nudgeLockPatience{},
 	}
 	cs.mu.RUnlock()
 	if message.To == "human" || cfg == nil || !slices.ContainsFunc(cfg.Agents, func(a config.Agent) bool { return len(a.MailWakeFrom) > 0 }) {
@@ -2300,7 +2301,7 @@ func (d mailNotifyDelivery) deliver(target nudgeTarget, msg, messageID string) e
 	if messageID != "" {
 		opts.Reference = &nudgeReference{Kind: "mail", ID: messageID}
 	}
-	item := newQueuedNudgeWithOptions(target.agentKey(), msg, mailNudgeSource, now, opts)
+	item := newQueuedNudgeWithOptions(target.agentKey(), msg, "mail", now, opts)
 	obs, err := workerObserveNudgeTarget(target, d.sessions, d.provider)
 	if err != nil {
 		return err
@@ -2320,8 +2321,9 @@ func (d mailNotifyDelivery) deliver(target nudgeTarget, msg, messageID string) e
 			return nil
 		}
 	}
+	once := &nudgeLockPatience{} // the mail's sender is told nothing that would make it ask again
 	if !obs.Running && canRequestManagedNudgeWake(target, d.nudges.Store) {
-		if err := enqueueManagedNudgeWithStores(target, d.nudges, item, nil, func() error {
+		if err := enqueueManagedNudgeWithStores(target, d.nudges, item, once, func() error {
 			return requestManagedNudgeWakeWithWithdrawal(target, sessionFrontDoor(d.sessions), d.withdraw)
 		}); err != nil {
 			return err
@@ -2333,7 +2335,7 @@ func (d mailNotifyDelivery) deliver(target nudgeTarget, msg, messageID string) e
 		}
 		return nil
 	}
-	if err := enqueueQueuedNudgeWithStore(target.cityPath, d.nudges, item); err != nil {
+	if err := enqueueQueuedNudgePatiently(target.cityPath, d.nudges, item, clock.Real{}, once); err != nil {
 		return errors.Join(err, releaseLiveNudgeReservation(target, d.provider, item.ID))
 	}
 	if obs.Running {
@@ -2342,16 +2344,13 @@ func (d mailNotifyDelivery) deliver(target nudgeTarget, msg, messageID string) e
 	return nil
 }
 
-// mailNudgeSource is the source of the nudge that announces a stored mail.
-const mailNudgeSource = "mail"
-
 func mailReminderItem(target nudgeTarget, sender, messageID string, now time.Time) queuedNudge {
 	opts := queuedNudgeOptionsFromTarget(target)
 	// Recheck the referenced message before delivering from the queue.
 	if messageID != "" {
 		opts.Reference = &nudgeReference{Kind: "mail", ID: messageID}
 	}
-	return newQueuedNudgeWithOptions(target.agentKey(), mailReminderText(target.cfg, sender, messageID), mailNudgeSource, now, opts)
+	return newQueuedNudgeWithOptions(target.agentKey(), mailReminderText(target.cfg, sender, messageID), "mail", now, opts)
 }
 
 func deliverLiveMailReminder(ctx context.Context, target nudgeTarget, sessStore beads.Store, sp runtime.Provider, item queuedNudge) (queuedNudge, bool, error) {
@@ -3752,14 +3751,15 @@ func enqueueQueuedNudgePatiently(cityPath string, store beads.NudgesStore, item 
 		sortQueuedNudges(state)
 		return nil
 	})
-	if item.Source == mailNudgeSource && errors.Is(err, nudgequeue.ErrLockTimeout) {
-		// A mail's reminder waits beside the queue until the queue is free. It may
-		// come late, because it is checked against its mail before it is delivered.
-		// Any other nudge has words that its sender still holds and asks with again.
+	if patience != nil && errors.Is(err, nudgequeue.ErrLockTimeout) {
+		// The reminder waits beside the queue until the queue is free. It may come
+		// late, because it is checked against its mail before it is delivered.
 		asideErr := nudgequeue.SetAside(cityPath, item)
 		if asideErr == nil {
 			// No wake of the dispatcher: it would wait for the same lock.
-			patience.setAside()
+			if patience.aside != nil {
+				patience.aside()
+			}
 			return nil
 		}
 		err = errors.Join(err, asideErr)

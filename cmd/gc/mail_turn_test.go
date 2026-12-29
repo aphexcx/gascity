@@ -221,15 +221,38 @@ func TestMailTurnOfTheAPIOutlastsABusyNudgeQueue(t *testing.T) {
 	}
 }
 
-// TestOnlyAMailsReminderIsSetAside pins that a nudge with words of its own still
-// fails when the lock is not to be had: its sender has the words and asks again,
-// and would then have it delivered twice.
-func TestOnlyAMailsReminderIsSetAside(t *testing.T) {
+// TestDamagedReminderOfAnotherSessionStopsNoPrompt pins that a prompt gets its own
+// reminder while the file of another session's, set aside, cannot be read.
+func TestDamagedReminderOfAnotherSessionStopsNoPrompt(t *testing.T) {
+	cityPath, _ := setupMailTurnCity(t, "", "alice")
+	if err := enqueueQueuedNudge(cityPath, newQueuedNudge("alice", "look at the build", time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	damaged := filepath.Join(filepath.Dir(nudgequeue.StatePath(cityPath)), "aside-for-bob.json")
+	if err := os.WriteFile(damaged, []byte("{cut"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	target, err := resolveNudgeTarget("alice", io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := claimHookNudgesForTarget(cityPath, target, time.Now())
+	if err != nil || len(claimed) != 1 || claimed[0].Message != "look at the build" {
+		t.Fatalf("alice's prompt got %+v, %v; want her nudge", claimed, err)
+	}
+}
+
+// TestOnlyARequestMadeOnceIsSetAside pins that a nudge still fails when the lock is
+// not to be had and its sender asks again: the sender of a nudge with words of its
+// own, and who asks for a mail's turn from a list. It would be delivered twice.
+func TestOnlyARequestMadeOnceIsSetAside(t *testing.T) {
 	cityPath, _ := setupMailTurnCity(t, "", "alice")
 	holdNudgeQueueLock(t, cityPath)
-	err := enqueueQueuedNudge(cityPath, newQueuedNudge("alice", "look at the build", time.Now()))
-	if !errors.Is(err, nudgequeue.ErrLockTimeout) {
-		t.Fatalf("err = %v, want the lock timeout", err)
+	reminder := newQueuedNudgeWithOptions("alice", "You have mail", "mail", time.Now(), queuedNudgeOptions{Reference: &nudgeReference{Kind: "mail", ID: "gc-9"}})
+	for _, item := range []queuedNudge{newQueuedNudge("alice", "look at the build", time.Now()), reminder} {
+		if err := enqueueQueuedNudge(cityPath, item); !errors.Is(err, nudgequeue.ErrLockTimeout) {
+			t.Fatalf("%s: err = %v, want the lock timeout", item.Message, err)
+		}
 	}
 	if state, err := nudgequeue.LoadState(cityPath); err != nil || len(state.Pending) != 0 {
 		t.Fatalf("queue = %+v, %v; want nothing", state.Pending, err)

@@ -4,9 +4,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/fsys"
 )
@@ -41,75 +44,137 @@ func SetAside(cityPath string, item Item) error {
 	return nil
 }
 
-// loadSetAside returns the nudges set aside, and the files to remove once the
-// queue has them.
-func loadSetAside(cityPath string) (items []Item, files []string, err error) {
+// asideFile is one file beside the queue.
+type asideFile struct {
+	path  string
+	empty bool  // the machine stopped before the text reached the disk
+	item  Item  // the nudge in it
+	err   error // or why there is none
+}
+
+func readSetAside(cityPath string) ([]asideFile, error) {
 	dir := filepath.Dir(StatePath(cityPath))
 	entries, err := os.ReadDir(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil, nil
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("listing nudges set aside: %w", err)
 	}
-	if err != nil {
-		return nil, nil, fmt.Errorf("listing nudges set aside: %w", err)
-	}
+	var files []asideFile
 	for _, entry := range entries {
-		if !strings.HasPrefix(entry.Name(), setAsidePrefix) || !strings.HasSuffix(entry.Name(), setAsideSuffix) {
+		id, isAside := strings.CutPrefix(entry.Name(), setAsidePrefix)
+		id, isJSON := strings.CutSuffix(id, setAsideSuffix)
+		if !isAside || !isJSON {
 			continue
 		}
-		file := filepath.Join(dir, entry.Name())
-		data, err := os.ReadFile(file)
+		file := asideFile{path: filepath.Join(dir, entry.Name())}
+		data, err := os.ReadFile(file.path)
 		if errors.Is(err, os.ErrNotExist) {
 			// A change of the queue has taken it in since the folder was listed.
 			continue
 		}
-		if err != nil {
-			return nil, nil, fmt.Errorf("read nudge set aside: %w", err)
+		file.empty = err == nil && len(data) == 0
+		if err == nil && !file.empty {
+			err = json.Unmarshal(data, &file.item)
 		}
+		if err == nil && !file.empty && file.item.ID != id {
+			err = fmt.Errorf("it holds the nudge %q", file.item.ID)
+		}
+		file.err = err
 		files = append(files, file)
-		if len(data) == 0 {
-			// The machine stopped before the text reached the disk.
-			continue
-		}
-		var item Item
-		if err := json.Unmarshal(data, &item); err != nil {
-			return nil, nil, fmt.Errorf("parse nudge set aside in %s: %w", file, err)
-		}
-		items = append(items, item)
 	}
-	return items, files, nil
+	return files, nil
 }
 
-// takeIn adds the nudges set aside to the pending ones. One the queue has
-// already is left out: a process can end after it wrote the queue and before it
-// removed the file.
-func (state *State) takeIn(items []Item) {
-	if len(items) == 0 {
+// asideNews says what a file beside the queue is to the queue.
+type asideNews int
+
+const (
+	asideNew     asideNews = iota // a nudge the queue does not know
+	asideHeld                     // nothing the queue does not hold
+	asideRefused                  // nothing the queue can take in; err says why
+)
+
+func (state *State) judgeAside(file asideFile) (asideNews, error) {
+	if file.err != nil {
+		return asideRefused, file.err
+	}
+	if file.empty {
+		return asideHeld, nil
+	}
+	for _, bucket := range [][]Item{state.Pending, state.InFlight, state.Dead} {
+		for _, held := range bucket {
+			if held.ID != file.item.ID {
+				continue
+			}
+			// Reminders of different mails can read the same.
+			if held.Message == file.item.Message && reflect.DeepEqual(held.Reference, file.item.Reference) {
+				return asideHeld, nil
+			}
+			return asideRefused, errors.New("the queue holds this nudge with another text")
+		}
+	}
+	for _, ended := range state.Tombstones {
+		if ended.ID == file.item.ID {
+			return asideRefused, errors.New("this nudge has ended, and the queue has kept no text of it")
+		}
+	}
+	return asideNew, nil
+}
+
+// takeInSetAside reads the queue file and moves the nudges set aside into it. It
+// needs the queue's lock. A file is removed only when it is empty or the queue
+// file holds its nudge with the same text. Any other that cannot be taken in is
+// moved out of the way and stops nothing: it is one nudge, the queue is the city's.
+// What it took in stays in the queue whatever becomes of the change that follows.
+func takeInSetAside(cityPath string) (State, []byte, error) {
+	files, err := readSetAside(cityPath)
+	if err != nil {
+		return State{}, nil, err
+	}
+	state, data, err := readQueue(cityPath)
+	if err != nil || len(files) == 0 {
+		return state, data, err
+	}
+	var held []string
+	pending := len(state.Pending)
+	for _, file := range files {
+		switch news, why := state.judgeAside(file); news {
+		case asideNew:
+			state.Pending = append(state.Pending, file.item)
+			held = append(held, file.path)
+		case asideHeld:
+			held = append(held, file.path)
+		case asideRefused:
+			refuseSetAside(file.path, why)
+		}
+	}
+	if len(state.Pending) > pending {
+		SortState(&state)
+		if data, err = writeQueue(cityPath, state, data); err != nil {
+			return State{}, nil, err
+		}
+	}
+	for _, path := range held {
+		// An error stops the change: a file that stays would have its nudge
+		// delivered again after every delivery.
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return State{}, nil, fmt.Errorf("removing nudge set aside: %w", err)
+		}
+	}
+	return state, data, nil
+}
+
+// refuseSetAside moves a file into the folder "refused", under a name of its own
+// there, and says so in the log. One that cannot be moved stays, and is met again.
+func refuseSetAside(path string, why error) {
+	dir := filepath.Join(filepath.Dir(path), "refused")
+	kept := filepath.Join(dir, time.Now().UTC().Format("20060102T150405.000000000Z")+"-"+filepath.Base(path))
+	err := os.MkdirAll(dir, 0o700)
+	if err == nil {
+		err = os.Rename(path, kept)
+	}
+	if err != nil {
+		log.Printf("nudge queue: %s cannot be taken in (%v), nor moved out of the way: %v", path, why, err)
 		return
 	}
-	known := make(map[string]bool)
-	for _, bucket := range [][]Item{state.Pending, state.InFlight, state.Dead} {
-		for _, item := range bucket {
-			known[item.ID] = true
-		}
-	}
-	for _, item := range state.Tombstones {
-		known[item.ID] = true
-	}
-	for _, item := range items {
-		if !known[item.ID] {
-			state.Pending = append(state.Pending, item)
-		}
-	}
-}
-
-// removeSetAside removes the files of nudges that the queue file has now. An
-// error stops the change that took them in: a file that stays would have its
-// nudge delivered again after every delivery.
-func removeSetAside(files []string) error {
-	for _, file := range files {
-		if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("removing nudge set aside: %w", err)
-		}
-	}
-	return nil
+	log.Printf("nudge queue: %s cannot be taken in (%v); it is kept as %s", path, why, kept)
 }

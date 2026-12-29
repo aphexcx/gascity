@@ -116,22 +116,21 @@ func finishBroadcast(result mailActionResult, asked bool, failures []mailNotifyF
 // their recipients, before the request for a turn is set aside.
 var mailNotifyLockPatience = 32 * time.Second
 
-// nudgeLockPatience lets a command go on trying for the queue's lock after an
-// ordinary wait for it has run out. One value serves all recipients of a
-// command, so a broadcast adds the longer wait once, not once per recipient.
+// nudgeLockPatience is for a caller that asks for a mail's turn once and has no
+// second try of its own. Its request goes on trying for the queue's lock after an
+// ordinary wait for it has run out, for left more, and is then set aside
+// (nudgequeue.SetAside). One value serves all recipients of a command, so a
+// broadcast adds the longer wait once, not once per recipient.
+//
+// A caller that asks again by itself passes nil, and its request fails: the mail
+// relay (gc mail notify --peer) keeps a list of the turns it still has to ask for,
+// and the dispatch check asks on its next pass.
 type nudgeLockPatience struct {
 	left time.Duration
 	// notice runs when the ordinary wait has run out, before the longer one.
 	notice func(left time.Duration)
 	// aside runs when the longer one has run out too and the nudge was set aside.
 	aside func()
-}
-
-// setAside says that the nudge waits beside the queue (nudgequeue.SetAside).
-func (p *nudgeLockPatience) setAside() {
-	if p != nil && p.aside != nil {
-		p.aside()
-	}
 }
 
 // withState changes the queue as withNudgeQueueState does. A nil or spent

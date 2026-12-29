@@ -245,10 +245,6 @@ type State struct {
 	// stays visible to a `gc nudge status` invocation running in a
 	// different process than the supervisor that incremented it.
 	DispatchSkips map[string]int64 `json:"dispatch_skips,omitempty"`
-
-	// setAsideFiles are the files whose nudges are among Pending and not yet in
-	// the queue file.
-	setAsideFiles []string
 }
 
 // ReservationRelease is durable cleanup intent for an ended retry owner.
@@ -613,11 +609,14 @@ func withStateBounded(cityPath string, waitTimeout time.Duration, clk clock.Cloc
 	}
 	defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) //nolint:errcheck
 
-	state, previousQueue, previousHolds, err := loadState(cityPath)
+	state, previousQueue, err := takeInSetAside(cityPath)
 	if err != nil {
 		return err
 	}
-	setAsideFiles := state.setAsideFiles
+	previousHolds, err := loadBesideQueue(cityPath, &state)
+	if err != nil {
+		return err
+	}
 	previousShadows := slices.Clone(state.DeliveredShadows)
 	previous := append(append([]Item(nil), state.Pending...), state.InFlight...)
 	receipts := len(state.Deliveries)
@@ -669,17 +668,7 @@ func withStateBounded(cityPath string, waitTimeout time.Duration, clk clock.Cloc
 			return err
 		}
 	}
-	data, err := json.Marshal(state)
-	if err != nil {
-		return fmt.Errorf("marshal nudge queue: %w", err)
-	}
-	data = append(data, '\n')
-	if !bytes.Equal(data, previousQueue) {
-		if err := fsys.WriteFileAtomic(fsys.OSFS{}, StatePath(cityPath), data, 0o644); err != nil {
-			return fmt.Errorf("write nudge queue: %w", err)
-		}
-	}
-	if err := removeSetAside(setAsideFiles); err != nil {
+	if _, err := writeQueue(cityPath, state, previousQueue); err != nil {
 		return err
 	}
 	// Persist any expiry changes before lifting a hold. A failed hold
@@ -735,31 +724,33 @@ func (state *State) archiveReceipts(dir string) error {
 
 // LoadState reads all snapshots without taking the writer lock.
 func LoadState(cityPath string) (State, error) {
-	state, _, _, err := loadState(cityPath)
-	return state, err
+	state, err := loadQueue(cityPath)
+	if err != nil {
+		return State{}, err
+	}
+	if _, err := loadBesideQueue(cityPath, &state); err != nil {
+		return State{}, err
+	}
+	return state, nil
 }
 
 // LoadQueueOnly reads state.json without reading holds.json or taking the
 // writer lock. Callers that only inspect Pending, InFlight, Dead, or
 // DraftHolds can use this to avoid parsing holds.json on every poll tick.
 func LoadQueueOnly(cityPath string) (State, error) {
-	state, _, err := loadQueue(cityPath)
-	return state, err
+	return loadQueue(cityPath)
 }
 
-func loadState(cityPath string) (State, []byte, []byte, error) {
-	state, queueData, err := loadQueue(cityPath)
-	if err != nil {
-		return State{}, nil, nil, err
-	}
-	holdData, err := loadHolds(cityPath, &state.holdState)
-	if err != nil {
-		return State{}, nil, nil, err
+// loadBesideQueue adds what the snapshots beside the queue file hold to state,
+// and returns the text of the holds.
+func loadBesideQueue(cityPath string, state *State) (holdData []byte, err error) {
+	if holdData, err = loadHolds(cityPath, &state.holdState); err != nil {
+		return nil, err
 	}
 	if state.DeliveredShadows, err = loadDeliveredShadows(cityPath); err != nil {
-		return State{}, nil, nil, err
+		return nil, err
 	}
-	return state, queueData, holdData, nil
+	return holdData, nil
 }
 
 // deliveredPath is a file of its own for the reason holdPath is one. A writer
@@ -795,14 +786,31 @@ func saveDeliveredShadows(cityPath string, shadows []DeliveredShadow) error {
 	return nil
 }
 
-func loadQueue(cityPath string) (State, []byte, error) {
-	// The nudges set aside are read before the queue file. A change that takes
-	// them in meanwhile writes that file first, so a reader without the lock
-	// finds each of them in one place or the other.
-	aside, files, err := loadSetAside(cityPath)
+// loadQueue reads the queue for a caller without its lock, with the nudges set
+// aside among the pending ones. They are read before the queue file: a change
+// that takes them in meanwhile writes that file first, so each of them is found in
+// one place or the other. A file that cannot be taken in is passed over; the
+// queue's next change deals with it.
+func loadQueue(cityPath string) (State, error) {
+	files, err := readSetAside(cityPath)
 	if err != nil {
-		return State{}, nil, err
+		return State{}, err
 	}
+	state, _, err := readQueue(cityPath)
+	if err != nil {
+		return State{}, err
+	}
+	for _, file := range files {
+		if news, _ := state.judgeAside(file); news == asideNew {
+			state.Pending = append(state.Pending, file.item)
+		}
+	}
+	SortState(&state)
+	return state, nil
+}
+
+// readQueue reads the queue file alone, and returns its text too.
+func readQueue(cityPath string) (State, []byte, error) {
 	data, err := os.ReadFile(StatePath(cityPath))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return State{}, nil, fmt.Errorf("read nudge queue: %w", err)
@@ -813,8 +821,6 @@ func loadQueue(cityPath string) (State, []byte, error) {
 			return State{}, nil, fmt.Errorf("parse nudge queue: %w", err)
 		}
 	}
-	state.setAsideFiles = files
-	state.takeIn(aside)
 	for _, items := range [][]Item{state.Pending, state.InFlight} {
 		for i := range items {
 			item := &items[i]
@@ -829,6 +835,22 @@ func loadQueue(cityPath string) (State, []byte, error) {
 	}
 	SortState(&state)
 	return state, data, nil
+}
+
+// writeQueue writes the queue file unless its text is previous already, and
+// returns the text.
+func writeQueue(cityPath string, state State, previous []byte) ([]byte, error) {
+	data, err := json.Marshal(state)
+	if err != nil {
+		return nil, fmt.Errorf("marshal nudge queue: %w", err)
+	}
+	data = append(data, '\n')
+	if !bytes.Equal(data, previous) {
+		if err := fsys.WriteFileAtomic(fsys.OSFS{}, StatePath(cityPath), data, 0o644); err != nil {
+			return nil, fmt.Errorf("write nudge queue: %w", err)
+		}
+	}
+	return data, nil
 }
 
 // StatePath returns the persisted queue state path for a city.
