@@ -110,6 +110,7 @@ export type AgentPatch = {
     SessionSetup: Array<string> | null;
     SessionSetupAppend: Array<string> | null;
     SessionSetupScript: string | null;
+    SetupTimeout: string | null;
     Skills: Array<string> | null;
     SkillsAppend: Array<string> | null;
     SleepAfterIdle: string | null;

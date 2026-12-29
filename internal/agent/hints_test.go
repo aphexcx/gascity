@@ -3,6 +3,7 @@ package agent
 import (
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/runtime"
 )
@@ -45,7 +46,7 @@ func setNonZero(t *testing.T, name string, v reflect.Value) {
 	switch v.Kind() {
 	case reflect.String:
 		v.SetString("x")
-	case reflect.Int:
+	case reflect.Int, reflect.Int64:
 		v.SetInt(1)
 	case reflect.Bool:
 		v.SetBool(true)
@@ -72,6 +73,7 @@ func TestStartupHintsToRuntimeConfigCopiesValues(t *testing.T) {
 		MouseOn:                true,
 		Nudge:                  "go",
 		PreStart:               []string{"mkdir -p x"},
+		SetupTimeout:           45 * time.Second,
 		SessionSetup:           []string{"echo setup"},
 		SessionSetupScript:     "/tmp/setup.sh",
 		SessionLive:            []string{"tmux set -g status on"},
@@ -111,6 +113,9 @@ func TestStartupHintsToRuntimeConfigCopiesValues(t *testing.T) {
 	}
 	if len(cfg.PreStart) != 1 || cfg.PreStart[0] != "mkdir -p x" {
 		t.Errorf("PreStart = %v", cfg.PreStart)
+	}
+	if cfg.SetupTimeout != 45*time.Second {
+		t.Errorf("SetupTimeout = %v, want 45s", cfg.SetupTimeout)
 	}
 	if len(cfg.SessionSetup) != 1 || cfg.SessionSetup[0] != "echo setup" {
 		t.Errorf("SessionSetup = %v", cfg.SessionSetup)
