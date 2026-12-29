@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -1642,6 +1643,246 @@ func TestStoppedCityCannotCountTheLoops(t *testing.T) {
 			cr.settleConvergenceRequests(req)
 			if reply := <-req.replyCh; !strings.Contains(reply.Error, tc.want) {
 				t.Errorf("answered %q, want an error with %q", reply.Error, tc.want)
+			}
+		})
+	}
+}
+
+// slowCountStore is a store that lists the loops once counted is closed. It takes
+// no time to read one of them.
+type slowCountStore struct {
+	beads.Store
+	counted chan struct{}
+}
+
+func (s slowCountStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	if q.Type == "convergence" {
+		<-s.counted
+	}
+	return s.Store.List(q)
+}
+
+// TestStoppedCityKeepsARetrysRefusal is a retry queued in a city that stops
+// before it has indexed its loops, so that the store has to tell what the loop
+// is and how many its agent has. What is wrong with the retry is its answer, also
+// when the time for the checks ends before the loops are counted. When they are
+// counted in time, the limit goes first.
+func TestStoppedCityKeepsARetrysRefusal(t *testing.T) {
+	const full = "per-agent limit reached"
+	for _, count := range []struct {
+		name  string
+		takes time.Duration
+	}{
+		{"counted too late", 2 * convergenceSettleBudget},
+		{"counted in time", convergenceSettleBudget / 2},
+	} {
+		inTime := count.takes < convergenceSettleBudget
+		for _, tc := range []struct {
+			name, id string
+			refusal  string // what is wrong with the retry itself
+		}{
+			{"approved loop", "gc-approved", "approved loops cannot be retried"},
+			{"loop has not ended", "gc-waiting", `state is "waiting_manual", expected "terminated"`},
+			{"unknown gate mode", "gc-failed-bad-gate", "has invalid gate config"},
+			{"formula not there", "gc-failed-no-formula", "no-such-formula"},
+			{"nothing wrong", "gc-failed", ""},
+		} {
+			for _, target := range []string{"idle", "busy"} {
+				want := tc.refusal
+				switch {
+				case inTime && target == "busy":
+					want = full
+				case want == "" && inTime:
+					want = convergenceStoppingReply
+				case want == "":
+					want = convergenceUncheckedReply
+				}
+				t.Run(count.name+"/"+tc.name+"/"+target+" agent", func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						cr, _ := setupConvergenceRuntime(t)
+						counted := make(chan struct{})
+						loops := seedQueuedCommandLoops(t)
+						if err := loops.SetMetadata(tc.id, convergence.FieldTarget, target); err != nil {
+							t.Fatal(err)
+						}
+						cr.convScopes[""] = cr.newConvergenceScope("", slowCountStore{loops, counted}, cr.cityPath, []string{sharedTestFormulaDir}, false)
+						req := convergenceRequest{Command: "retry", BeadID: tc.id, User: "someone", replyCh: make(chan convergenceReply, 1)}
+
+						time.AfterFunc(count.takes, func() { close(counted) })
+						cr.settleConvergenceRequests(req)
+						if reply := <-req.replyCh; !strings.Contains(reply.Error, want) {
+							t.Errorf("answered %q, want an error with %q", reply.Error, want)
+						}
+						cr.convergenceSettling.end()
+					})
+				})
+			}
+		}
+	}
+}
+
+// TestStoppedCityStartsNoBdUpkeep is a command queued in a city on a bd store
+// that stops before it has indexed its loops, so that they are counted in the
+// store. A bd command that is not strictly read-only may bring bd's version
+// markers up to date, and a database with them. So the checks ask bd with
+// --readonly. A store that has no such mode is asked nothing about a command that
+// gc knows to be wrong without it: that is its answer. About any other command it
+// is asked as ever, and it counts for a retry once it has told what is wrong.
+func TestStoppedCityStartsNoBdUpkeep(t *testing.T) {
+	const (
+		server  = `{"backend":"dolt","dolt_mode":"server"}`
+		proxied = `{"backend":"dolt","dolt_mode":"proxied-server"}`
+		full    = "per-agent limit reached (2/2 active loops)"
+	)
+	create := func(target, gateMode string) convergenceRequest {
+		return convergenceRequest{Command: "create", User: "someone", Params: map[string]string{
+			"formula": "test-formula", "target": target, "gate_mode": gateMode,
+		}}
+	}
+	retry := convergenceRequest{Command: "retry", BeadID: "gc-approved", User: "someone"}
+	source := "list --json --all --include-infra --include-gates --include-templates --limit 0 --id gc-approved"
+	count := []string{
+		"list --json --type=convergence --include-infra --include-gates --include-templates --limit 0",
+		"query --json ephemeral=true AND type=convergence --limit 0",
+	}
+	readonly := func(calls ...string) []string {
+		for i := range calls {
+			calls[i] = "--readonly " + calls[i]
+		}
+		return calls
+	}
+	for _, tc := range []struct {
+		name     string
+		metadata string // the store's metadata.json; "" writes none
+		req      convergenceRequest
+		want     string
+		calls    []string // what bd is asked
+	}{
+		{"unknown gate mode", server, create("idle", "guess"), `"guess"`, readonly(count[0], count[1])},
+		{"unknown gate mode, agent at its limit", server, create("busy", "guess"), full, readonly(count[0], count[1])},
+		{"nothing wrong", server, create("idle", ""), convergenceStoppingReply, readonly(count[0], count[1])},
+		{"approved loop", server, retry, "approved loops cannot be retried", readonly(source, count[0], count[1])},
+		{"no such mode, unknown gate mode", proxied, create("idle", "guess"), `"guess"`, nil},
+		{"no such mode, unknown gate mode, agent at its limit", proxied, create("busy", "guess"), `"guess"`, nil},
+		{"no such mode, agent at its limit", proxied, create("busy", ""), full, count},
+		{"no such mode, approved loop", proxied, retry, "approved loops cannot be retried", append([]string{source}, count...)},
+		{"mode not known, unknown gate mode", "", create("idle", "guess"), `"guess"`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withConvergenceSettleBudget(t, stopSweepWait)
+			dir := t.TempDir()
+			if tc.metadata != "" {
+				if err := os.Mkdir(filepath.Join(dir, ".beads"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, ".beads", "metadata.json"), []byte(tc.metadata), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			bd := &bdStandIn{}
+			for _, b := range allBeads(t, seedQueuedCommandLoops(t)) {
+				bd.add(b)
+			}
+			cr, _ := setupConvergenceRuntime(t)
+			cached := beads.NewCachingStoreForTest(beads.NewBdStore(dir, bd.run), nil)
+			cr.convScopes[""] = cr.newConvergenceScope("", wrapStoreWithBeadPolicies(cached, cr.cfg), cr.cityPath, []string{sharedTestFormulaDir}, false)
+			tc.req.replyCh = make(chan convergenceReply, 1)
+
+			cr.settleConvergenceRequests(tc.req)
+			if reply := <-tc.req.replyCh; !strings.Contains(reply.Error, tc.want) {
+				t.Errorf("answered %q, want an error with %q", reply.Error, tc.want)
+			}
+			cr.convergenceSettling.end()
+			if !slices.Equal(bd.calls, tc.calls) {
+				t.Errorf("bd was asked\n     %s\nwant %s", strings.Join(bd.calls, "\n     "), strings.Join(tc.calls, "\n     "))
+			}
+		})
+	}
+}
+
+// TestStoppedCityCountsTheLoopsInItsCache is a command queued in a city that stops
+// before it has indexed its loops, on a bd store without a strict read-only mode.
+// gc's cache holds every open bead of that store, so the loops are counted there:
+// the limit goes first, as ever, and bd is run only for a loop that has ended,
+// which the cache does not hold. A cache that holds a part, or is not sure of a
+// bead, counts nothing.
+func TestStoppedCityCountsTheLoopsInItsCache(t *testing.T) {
+	const full = "per-agent limit reached (2/2 active loops)"
+	create := func(target, gateMode string) convergenceRequest {
+		return convergenceRequest{Command: "create", User: "someone", Params: map[string]string{
+			"formula": "test-formula", "target": target, "gate_mode": gateMode,
+		}}
+	}
+	retry := func(id string) convergenceRequest {
+		return convergenceRequest{Command: "retry", BeadID: id, User: "someone"}
+	}
+	const whole, part, unsure = "whole", "holds a part", "not sure of a bead"
+	for _, tc := range []struct {
+		name   string
+		cache  string
+		forced bool
+		req    convergenceRequest
+		want   string
+		source string // the one loop that bd is asked for
+	}{
+		{"unknown gate mode, agent at its limit", whole, false, create("busy", "guess"), full, ""},
+		{"unknown gate mode", whole, false, create("idle", "guess"), `"guess"`, ""},
+		{"nothing wrong", whole, false, create("idle", ""), convergenceStoppingReply, ""},
+		{"active source, agent at its limit", whole, false, retry("gc-active"), full, ""},
+		{"waiting source", whole, false, retry("gc-waiting"), `state is "waiting_manual", expected "terminated"`, ""},
+		{"ended source, agent at its limit", whole, false, retry("gc-failed-busy"), full, "gc-failed-busy"},
+		{"forced stop, unknown gate mode, agent at its limit", whole, true, create("busy", "guess"), full, ""},
+		{"unknown gate mode, agent at its limit", part, false, create("busy", "guess"), `"guess"`, ""},
+		{"unknown gate mode, agent at its limit", unsure, false, create("busy", "guess"), `"guess"`, ""},
+	} {
+		t.Run("cache "+tc.cache+"/"+tc.name, func(t *testing.T) {
+			withConvergenceSettleBudget(t, stopSweepWait)
+			dir := t.TempDir()
+			if err := os.Mkdir(filepath.Join(dir, ".beads"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, ".beads", "metadata.json"), []byte(`{"backend":"dolt","dolt_mode":"proxied-server"}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			bd := &bdStandIn{}
+			for _, b := range allBeads(t, seedQueuedCommandLoops(t)) {
+				bd.add(b)
+			}
+			cached := beads.NewCachingStoreForTest(beads.NewBdStore(dir, bd.run), nil)
+			prime := func() error { return cached.Prime(t.Context()) }
+			if tc.cache == part {
+				prime = cached.PrimeActive
+			}
+			if err := prime(); err != nil {
+				t.Fatalf("priming the cache: %v", err)
+			}
+			if _, ok := cached.CachedList(beads.ListQuery{AllowScan: true, TierMode: beads.TierBoth}); ok != (tc.cache != part) {
+				t.Fatalf("the primed cache holds every open bead: %t, want %t; bd was asked\n     %s", ok, !ok, strings.Join(bd.calls, "\n     "))
+			}
+			if tc.cache == unsure {
+				bd.failUpdates = true
+				if err := cached.SetMetadataBatch("gc-waiting", map[string]string{"note": "lost"}); err == nil {
+					t.Fatal("the write that leaves the cache unsure did not fail")
+				}
+			}
+			cr, _ := setupConvergenceRuntime(t)
+			cr.convScopes[""] = cr.newConvergenceScope("", wrapStoreWithBeadPolicies(cached, cr.cfg), cr.cityPath, []string{sharedTestFormulaDir}, false)
+			cr.forceStopShutdown = &atomic.Bool{}
+			cr.forceStopShutdown.Store(tc.forced)
+			tc.req.replyCh = make(chan convergenceReply, 1)
+			var want []string
+			if tc.source != "" {
+				want = []string{"list --json --all --include-infra --include-gates --include-templates --limit 0 --id " + tc.source}
+			}
+			before := len(bd.calls)
+
+			cr.settleConvergenceRequests(tc.req)
+			if reply := <-tc.req.replyCh; !strings.Contains(reply.Error, tc.want) {
+				t.Errorf("answered %q, want an error with %q", reply.Error, tc.want)
+			}
+			cr.convergenceSettling.end()
+			if calls := bd.calls[before:]; !slices.Equal(calls, want) {
+				t.Errorf("bd was asked\n     %s\nwant %s", strings.Join(calls, "\n     "), strings.Join(want, "\n     "))
 			}
 		})
 	}

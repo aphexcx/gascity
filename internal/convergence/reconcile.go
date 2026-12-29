@@ -356,6 +356,7 @@ func (r *Reconciler) reconcileActive(ctx context.Context, beadID string, meta ma
 	// Sub-path B: Check active_wisp status.
 	activeWispID := meta[FieldActiveWisp]
 	recoveredActiveWisp := false
+	keep := "" // the pending wisp that a replay leaves alone
 
 	if activeWispID != "" {
 		wispInfo, err := r.Handler.Store.GetBead(activeWispID)
@@ -363,7 +364,7 @@ func (r *Reconciler) reconcileActive(ctx context.Context, beadID string, meta ma
 			if !errors.Is(err, beads.ErrNotFound) {
 				return ActionNoAction, fmt.Errorf("reading active wisp %q: %w", activeWispID, err)
 			}
-			recoveredWisp, found, recoverErr := r.Handler.recoverCurrentActiveWisp(beadID, meta[FieldLastProcessedWisp])
+			recoveredWisp, found, recoverErr := r.Handler.recoverCurrentActiveWisp(beadID, meta[FieldLastProcessedWisp], meta[FieldPendingNextWisp])
 			if recoverErr != nil {
 				return ActionNoAction, recoverErr
 			}
@@ -374,12 +375,16 @@ func (r *Reconciler) reconcileActive(ctx context.Context, beadID string, meta ma
 				activeWispID = ""
 			} else {
 				activeWispID = recoveredWisp.ID
-				wispInfo = recoveredWisp
+				wispInfo = recoveredWisp.BeadInfo
+				keep = recoveredWisp.keep
 				recoveredActiveWisp = true
 			}
 		}
 		if activeWispID != "" {
-			if recoveredActiveWisp {
+			// With a pending wisp to keep, the loop goes on saying that its active
+			// wisp is gone until the replay is through. A replay that was cut short
+			// is then this recovery again, not one that deletes the pending wisp.
+			if recoveredActiveWisp && keep == "" {
 				if err := r.Handler.Store.SetMetadata(beadID, FieldActiveWisp, activeWispID); err != nil {
 					return ActionRepairedState, fmt.Errorf("setting recovered active wisp %q: %w", activeWispID, err)
 				}
@@ -403,8 +408,16 @@ func (r *Reconciler) reconcileActive(ctx context.Context, beadID string, meta ma
 				}
 
 				// Closed but not processed — replay the wisp_closed event.
-				if _, err := r.Handler.HandleWispClosed(ctx, beadID, activeWispID); err != nil {
+				result, err := r.Handler.handleWispClosed(ctx, beadID, activeWispID, keep)
+				if err != nil {
 					return ActionRepairedState, fmt.Errorf("replaying wisp_closed for %q: %w", activeWispID, err)
+				}
+				// A loop that ends keeps the active wisp it had; any other
+				// outcome has written its own.
+				if keep != "" && (result.Action == ActionApproved || result.Action == ActionNoConvergence) {
+					if err := r.Handler.Store.SetMetadata(beadID, FieldActiveWisp, activeWispID); err != nil {
+						return ActionRepairedState, fmt.Errorf("setting recovered active wisp %q: %w", activeWispID, err)
+					}
 				}
 				return ActionRepairedState, nil
 
@@ -416,12 +429,11 @@ func (r *Reconciler) reconcileActive(ctx context.Context, beadID string, meta ma
 
 	// active_wisp is empty — derive iteration from children and pour or
 	// adopt the next wisp.
-	children, err := r.Handler.Store.Children(beadID)
+	closedIter, err := r.Handler.deriveIterationCount(beadID)
 	if err != nil {
 		return ActionNoAction, fmt.Errorf("listing children: %w", err)
 	}
 
-	closedIter := childStats(children, beadID).ClosedCount
 	nextIter := closedIter + 1
 	nextKey := IdempotencyKey(beadID, nextIter)
 

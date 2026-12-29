@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/beads"
 )
 
 // IdempotencyKeyPrefix returns the prefix for all convergence wisp keys
@@ -93,6 +95,11 @@ type Store interface {
 	// closed wisp is an iteration the loop has had.
 	Children(parentID string) ([]BeadInfo, error)
 
+	// ChildrenInAnyTier returns what Children returns, and the ephemeral child
+	// beads too, which the listings of some stores leave out. The iterations of a
+	// loop are counted from it.
+	ChildrenInAnyTier(parentID string) ([]BeadInfo, error)
+
 	// ChildrenToDelete returns the child beads that go with parentID when it is
 	// deleted: those the store lists by default. That leaves out closed ones, and
 	// on a bd store also pinned ones and those in a custom status of the category
@@ -112,8 +119,14 @@ type Store interface {
 	// be activated after a nonterminal gate outcome adopts it.
 	PourSpeculativeWisp(parentID, formula, idempotencyKey string, vars map[string]string, evaluatePrompt string) (string, error)
 
-	// ActivateWisp publishes a previously speculative wisp for agent work.
+	// ActivateWisp publishes a previously speculative wisp for agent work, and
+	// takes a wisp off hold.
 	ActivateWisp(id string) error
+
+	// HoldWisp keeps a wisp, with all that lies below it, from being offered as
+	// ready work and from being claimed, until ActivateWisp. Nothing else of it
+	// changes. What somebody has in hand or has deferred is left alone.
+	HoldWisp(id string) error
 
 	// FindByIdempotencyKey looks up a wisp by its idempotency key.
 	FindByIdempotencyKey(key string) (string, bool, error)
@@ -172,6 +185,12 @@ type Handler struct {
 // the reconciler finds the speculative wisp via pending_next_wisp or
 // FindByIdempotencyKey and adopts it.
 func (h *Handler) HandleWispClosed(ctx context.Context, rootBeadID, wispID string) (HandlerResult, error) {
+	return h.handleWispClosed(ctx, rootBeadID, wispID, "")
+}
+
+// handleWispClosed is HandleWispClosed, except that it does not delete keep: see
+// standInWisp.
+func (h *Handler) handleWispClosed(ctx context.Context, rootBeadID, wispID, keep string) (HandlerResult, error) {
 	now := h.clock()
 
 	// Read root bead metadata.
@@ -213,6 +232,14 @@ func (h *Handler) HandleWispClosed(ctx context.Context, rootBeadID, wispID strin
 		return HandlerResult{Action: ActionSkipped}, nil
 	}
 
+	// Nobody works on keep unless the loop goes on with it, which takes it off
+	// hold. It is held first, so that no way out of here leaves it to a worker.
+	if keep != "" {
+		if err := h.Store.HoldWisp(keep); err != nil {
+			return HandlerResult{}, fmt.Errorf("holding pending wisp %q: %w", keep, err)
+		}
+	}
+
 	// Step 3: Derive iteration.
 	globalIteration, err := h.deriveIterationCount(rootBeadID)
 	if err != nil {
@@ -243,11 +270,20 @@ func (h *Handler) HandleWispClosed(ctx context.Context, rootBeadID, wispID strin
 	nextIteration := wispIteration + 1
 	nextKey := IdempotencyKey(rootBeadID, nextIteration)
 
+	// discard deletes a wisp of the next iteration that the loop does not go on
+	// to, unless it is keep, which the loop goes on naming.
+	discard := func(nextWispID string) error {
+		if keep != "" && nextWispID == keep {
+			return nil
+		}
+		return h.burnSpeculativeWisp(rootBeadID, nextWispID)
+	}
+
 	gateOutcomeWisp := meta[FieldGateOutcomeWisp]
 	skipGateEval := gateOutcomeWisp == wispID
 	if !skipGateEval && gateConfig.Mode == GateModeCondition && gateConfig.Condition == "" {
 		if pending := h.validPendingNextWisp(rootBeadID, nextKey, meta[FieldPendingNextWisp]); pending != "" {
-			if burnErr := h.burnSpeculativeWisp(rootBeadID, pending); burnErr != nil {
+			if burnErr := discard(pending); burnErr != nil {
 				return HandlerResult{}, fmt.Errorf("gate mode is %q but no condition path configured; additionally burning pending wisp: %w", GateModeCondition, burnErr)
 			}
 		}
@@ -279,7 +315,7 @@ func (h *Handler) HandleWispClosed(ctx context.Context, rootBeadID, wispID strin
 		}
 		if speculativeWispID != "" {
 			if err := h.Store.SetMetadata(rootBeadID, FieldPendingNextWisp, speculativeWispID); err != nil {
-				if burnErr := h.burnSpeculativeWisp(rootBeadID, speculativeWispID); burnErr != nil {
+				if burnErr := discard(speculativeWispID); burnErr != nil {
 					return HandlerResult{}, fmt.Errorf("setting pending next wisp: %w; additionally burning speculative wisp: %w", err, burnErr)
 				}
 				return HandlerResult{}, fmt.Errorf("setting pending next wisp: %w", err)
@@ -312,7 +348,7 @@ func (h *Handler) HandleWispClosed(ctx context.Context, rootBeadID, wispID strin
 	} else {
 		// Manual mode: no gate evaluation, transition to waiting_manual.
 		if gateConfig.Mode == GateModeManual {
-			if err := h.burnSpeculativeWisp(rootBeadID, speculativeWispID); err != nil {
+			if err := discard(speculativeWispID); err != nil {
 				return HandlerResult{}, fmt.Errorf("burning speculative wisp before waiting_manual: %w", err)
 			}
 			return h.transitionToWaitingManual(rootBeadID, wispID, wispIteration,
@@ -321,7 +357,7 @@ func (h *Handler) HandleWispClosed(ctx context.Context, rootBeadID, wispID strin
 
 		// Hybrid mode with no condition: fallback to manual.
 		if gateConfig.Mode == GateModeHybrid && HybridNeedsManual(gateConfig) {
-			if err := h.burnSpeculativeWisp(rootBeadID, speculativeWispID); err != nil {
+			if err := discard(speculativeWispID); err != nil {
 				return HandlerResult{}, fmt.Errorf("burning speculative wisp before waiting_manual: %w", err)
 			}
 			return h.transitionToWaitingManual(rootBeadID, wispID, wispIteration,
@@ -343,7 +379,7 @@ func (h *Handler) HandleWispClosed(ctx context.Context, rootBeadID, wispID strin
 	// Step 5: Persist gate outcome.
 	if !skipGateEval {
 		if err := h.persistGateOutcome(rootBeadID, wispID, gateResult); err != nil {
-			if burnErr := h.burnSpeculativeWisp(rootBeadID, speculativeWispID); burnErr != nil {
+			if burnErr := discard(speculativeWispID); burnErr != nil {
 				return HandlerResult{}, fmt.Errorf("persisting gate outcome: %w; additionally burning speculative wisp: %w", err, burnErr)
 			}
 			return HandlerResult{}, fmt.Errorf("persisting gate outcome: %w", err)
@@ -356,7 +392,7 @@ func (h *Handler) HandleWispClosed(ctx context.Context, rootBeadID, wispID strin
 	// Step 7: Prepare outcome.
 	// Check for timeout with manual action first.
 	if gateResult.Outcome == GateTimeout && gateConfig.TimeoutAction == TimeoutActionManual {
-		if err := h.burnSpeculativeWisp(rootBeadID, speculativeWispID); err != nil {
+		if err := discard(speculativeWispID); err != nil {
 			return HandlerResult{}, fmt.Errorf("burning speculative wisp before waiting_manual: %w", err)
 		}
 		return h.transitionToWaitingManual(rootBeadID, wispID, wispIteration,
@@ -395,7 +431,7 @@ func (h *Handler) HandleWispClosed(ctx context.Context, rootBeadID, wispID strin
 	}
 
 	// Terminal transition - burn the speculative wisp if one was poured.
-	if err := h.burnSpeculativeWisp(rootBeadID, speculativeWispID); err != nil {
+	if err := discard(speculativeWispID); err != nil {
 		return HandlerResult{}, fmt.Errorf("burning speculative wisp before terminal transition: %w", err)
 	}
 	return h.terminate(rootBeadID, wispID, wispIteration, gateConfig, gateResult,
@@ -848,9 +884,10 @@ func (h *Handler) persistGateOutcome(rootBeadID, wispID string, result GateResul
 }
 
 // deriveIterationCount counts closed child wisps with convergence idempotency
-// key prefix.
+// key prefix, ephemeral ones too: a loop can go on with a wisp that only its name
+// leads to.
 func (h *Handler) deriveIterationCount(rootBeadID string) (int, error) {
-	children, err := h.Store.Children(rootBeadID)
+	children, err := h.Store.ChildrenInAnyTier(rootBeadID)
 	if err != nil {
 		return 0, err
 	}
@@ -961,16 +998,68 @@ func (h *Handler) deleteBeadSubtree(id string) error {
 	return nil
 }
 
+// validPendingNextWisp is namedNextWisp for a loop that forgets a name which leads
+// to no such wisp, or to one that could not be read.
 func (h *Handler) validPendingNextWisp(rootBeadID, nextKey, pendingID string) string {
+	wispID, err := h.namedNextWisp(rootBeadID, nextKey, pendingID)
+	if pendingID != "" && (err != nil || wispID == "") {
+		_ = h.Store.SetMetadata(rootBeadID, FieldPendingNextWisp, "")
+	}
+	return wispID
+}
+
+// namedNextWisp returns pendingID, which the loop names as its pending wisp, if
+// that is its wisp of nextKey and not closed, and "" if it is not. It only reads.
+// The listings of a store may leave such a wisp out, so FindByIdempotencyKey does
+// not stand in for it, and a wisp that could not be read is an error.
+func (h *Handler) namedNextWisp(rootBeadID, nextKey, pendingID string) (string, error) {
 	if pendingID == "" {
-		return ""
+		return "", nil
 	}
 	info, err := h.Store.GetBead(pendingID)
-	if err != nil || info.ParentID != rootBeadID || info.IdempotencyKey != nextKey || info.Status == "closed" {
-		_ = h.Store.SetMetadata(rootBeadID, FieldPendingNextWisp, "")
-		return ""
+	switch {
+	case errors.Is(err, beads.ErrNotFound):
+		return "", nil
+	case err != nil:
+		return "", fmt.Errorf("reading pending wisp %q: %w", pendingID, err)
+	case info.ParentID != rootBeadID || info.IdempotencyKey != nextKey || info.Status == "closed":
+		return "", nil
 	}
-	return pendingID
+	return pendingID, nil
+}
+
+// takeUpNextWisp returns the wisp of nextKey, ready to be worked on, for a loop
+// that goes on after it has waited: the one that the loop names as pending, or
+// else the one that PourWisp finds or makes. It writes nothing on the loop.
+func (h *Handler) takeUpNextWisp(rootBeadID, nextKey string, meta map[string]string) (string, error) {
+	wispID, err := h.namedNextWisp(rootBeadID, nextKey, meta[FieldPendingNextWisp])
+	if err != nil {
+		return "", err
+	}
+	if wispID == "" {
+		wispID, err = h.Store.PourWisp(rootBeadID, meta[FieldFormula], nextKey, ExtractVars(meta), meta[FieldEvaluatePrompt])
+		if err != nil {
+			// Check if the wisp was created despite the error.
+			existingID, found, lookupErr := h.Store.FindByIdempotencyKey(nextKey)
+			if lookupErr != nil || !found {
+				return "", err
+			}
+			wispID = existingID
+		}
+	}
+	if err := h.Store.ActivateWisp(wispID); err != nil {
+		return "", fmt.Errorf("activating wisp %q: %w", wispID, err)
+	}
+	return wispID, nil
+}
+
+// clearPendingName has a loop no longer name activeWispID as pending, once it is
+// the active wisp. It is best effort: validPendingNextWisp clears a name that is
+// left behind.
+func (h *Handler) clearPendingName(rootBeadID, activeWispID string, meta map[string]string) {
+	if meta[FieldPendingNextWisp] == activeWispID {
+		_ = h.Store.SetMetadata(rootBeadID, FieldPendingNextWisp, "")
+	}
 }
 
 // CheckNestedConvergence validates that creating a new convergence loop

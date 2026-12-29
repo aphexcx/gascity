@@ -658,7 +658,7 @@ func newConvergeTestTriggerCmd(stdout, stderr io.Writer) *cobra.Command {
 // propagated rather than swallowed so the dry-run fails loudly instead of
 // silently reporting iteration 1, matching the live HandleTrigger path.
 func convergeClosedIterations(store beads.Store, beadID string) (int, error) {
-	children, err := store.Children(beadID, beads.IncludeClosed)
+	children, err := store.List(childrenInAnyTier(beadID))
 	if err != nil {
 		return 0, fmt.Errorf("listing children of %s: %w", beadID, err)
 	}

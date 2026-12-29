@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
@@ -436,24 +437,39 @@ func (s *convergenceSettling) end() {
 // Every command is first checked against what gc knows without its store, and
 // only one which that leaves open against the store too. The checks against the
 // store are waited for convergenceSettleBudget at most, and none is made in a
-// forced stop, after which the supervisor takes the store away. So a store that
+// forced stop, after which the supervisor takes the store away. A refusal that is
+// known by then stands, whatever the store was still to tell. So a store that
 // does not answer cannot hold up the sessions' stop; the check in flight then
 // holds up only the end of shutdown(), as the delta lanes' store calls do.
 func (cr *CityRuntime) settleConvergenceRequests(taken ...convergenceRequest) {
 	budget, cancel := context.WithTimeout(context.Background(), convergenceSettleBudget)
 	defer cancel()
 	settle := func(req convergenceRequest) {
-		err := cr.checkConvergenceRequest(req, false)
-		checked := make(chan error, 1)
-		if errors.Is(err, errConvergenceUnchecked) && budget.Err() == nil && !cr.forceStopRequested() &&
-			cr.convergenceSettling.begin(func() { checked <- cr.checkConvergenceRequest(req, true) }) {
-			select {
-			case err = <-checked:
-			case <-budget.Done():
+		var uncounted uncountedRefusal
+		err := cr.checkConvergenceRequest(req, checkCacheOnly, nil)
+		if errors.Is(err, errConvergenceUnchecked) && budget.Err() == nil && !cr.forceStopRequested() {
+			reads := checkAnyhow
+			if errors.As(err, &uncounted) {
+				reads = checkStrictly // it is refused already
 			}
+			var known atomic.Pointer[error]
+			known.Store(&err)
+			checked := make(chan struct{})
+			if cr.convergenceSettling.begin(func() {
+				defer close(checked)
+				refused := func(refusal error) { known.Store(&refusal) }
+				if err := cr.checkConvergenceRequest(req, reads, refused); !errors.Is(err, errConvergenceUnchecked) {
+					known.Store(&err)
+				}
+			}) {
+				select {
+				case <-checked:
+				case <-budget.Done():
+				}
+			}
+			err = *known.Load()
 		}
 		reply := convergenceReply{Error: convergenceStoppingReply}
-		var uncounted uncountedRefusal
 		if errors.Is(err, errConvergenceUnchecked) && !errors.As(err, &uncounted) {
 			reply.Error = convergenceUncheckedReply
 		} else if err != nil {
@@ -477,18 +493,21 @@ func (cr *CityRuntime) settleConvergenceRequests(taken ...convergenceRequest) {
 }
 
 // uncountedRefusal is what is wrong with a command that asks for a new loop,
-// while the loops of its agent were not counted because the store may not be
-// asked. It is an errConvergenceUnchecked: the store can still show that the
-// agent is at its limit, which goes before it. Where nobody asks, it stands.
+// while the loops of its agent are not counted, because the store may not be
+// asked or has not answered yet. It is an errConvergenceUnchecked: the store can
+// still show that the agent is at its limit, which goes before it. Where nobody
+// asks, or no answer comes in time, it stands.
 type uncountedRefusal struct{ error }
 
 func (uncountedRefusal) Is(target error) bool { return target == errConvergenceUnchecked }
 
 // checkConvergenceRequest returns an error handleConvergenceRequest refuses req
 // with, or nil for a command it would carry out. It changes nothing, and it
-// reads as convergenceCheckStore does. Without mayRead it does not ask the store
-// and returns an errConvergenceUnchecked where only the store can tell.
-func (cr *CityRuntime) checkConvergenceRequest(req convergenceRequest, mayRead bool) (err error) {
+// reads as convergenceCheckStore does. It returns an errConvergenceUnchecked
+// where only the store can tell and reads does not allow to ask it. refused, if
+// not nil, is given what is wrong with a new loop before the store counts those
+// of its agent.
+func (cr *CityRuntime) checkConvergenceRequest(req convergenceRequest, reads checkReads, refused func(error)) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("internal error (panic): %v", r)
@@ -504,10 +523,13 @@ func (cr *CityRuntime) checkConvergenceRequest(req convergenceRequest, mayRead b
 	if err != nil {
 		return err
 	}
-	handler := &convergence.Handler{Store: scope.adapter.forChecks(mayRead)}
+	if scope.adapter.indexReady.Load() {
+		refused = nil // gc counts the loops itself, so nothing waits for the store
+	}
+	handler := &convergence.Handler{Store: scope.adapter.forChecks(reads)}
 	switch req.Command {
 	case "create":
-		return cr.checkConvergenceCreate(handler, cr.convergenceCreateParams(req))
+		return cr.checkConvergenceCreate(handler, cr.convergenceCreateParams(req), refused)
 	case "approve":
 		return handler.CheckApprove(req.BeadID)
 	case "iterate":
@@ -515,7 +537,7 @@ func (cr *CityRuntime) checkConvergenceRequest(req convergenceRequest, mayRead b
 	case "stop":
 		return handler.CheckStop(req.BeadID)
 	case "retry":
-		_, err := cr.checkConvergenceRetry(handler, req)
+		_, err := cr.checkConvergenceRetry(handler, req, refused)
 		return err
 	default:
 		return unknownConvergenceCommandError(req.Command)
@@ -603,7 +625,7 @@ func (cr *CityRuntime) handleConvergenceCreate(ctx context.Context, req converge
 		return convergenceReply{Error: err.Error()}
 	}
 	params := cr.convergenceCreateParams(req)
-	if err := cr.checkConvergenceCreate(scope.handler, params); err != nil {
+	if err := cr.checkConvergenceCreate(scope.handler, params, nil); err != nil {
 		return convergenceReply{Error: err.Error()}
 	}
 	result, err := scope.handler.CreateHandler(ctx, params)
@@ -653,9 +675,10 @@ func (cr *CityRuntime) convergenceCreateParams(req convergenceRequest) convergen
 }
 
 // checkConvergenceCreate returns the error that keeps gc from creating the loop
-// params describe in the scope handler works on.
-func (cr *CityRuntime) checkConvergenceCreate(handler *convergence.Handler, params convergence.CreateParams) error {
-	return cr.checkNewConvergenceLoop(handler.Store, params.Target, func() error { return handler.CheckCreate(params) })
+// params describe in the scope handler works on. refused is as for
+// checkNewConvergenceLoop.
+func (cr *CityRuntime) checkConvergenceCreate(handler *convergence.Handler, params convergence.CreateParams, refused func(error)) error {
+	return cr.checkNewConvergenceLoop(handler.Store, params.Target, func() error { return handler.CheckCreate(params) }, refused)
 }
 
 // checkNewConvergenceLoop returns the error that keeps gc from making one more
@@ -664,7 +687,16 @@ func (cr *CityRuntime) checkConvergenceCreate(handler *convergence.Handler, para
 // count, so it is also the answer when the agent's loops cannot be counted. The
 // limits are the scope's own: each bead store accounts for its own active
 // convergence loops independently.
-func (cr *CityRuntime) checkNewConvergenceLoop(store convergence.Store, target string, checkCommand func() error) error {
+//
+// The count can take longer than the caller waits. With refused, checkCommand is
+// called before it, and refused is given what it finds, as an uncountedRefusal.
+func (cr *CityRuntime) checkNewConvergenceLoop(store convergence.Store, target string, checkCommand func() error, refused func(error)) error {
+	checkCommand = sync.OnceValue(checkCommand)
+	if refused != nil {
+		if err := checkCommand(); err != nil {
+			refused(uncountedRefusal{err})
+		}
+	}
 	limitErr := convergence.CheckConcurrencyLimits(store, target, cr.convergenceMaxPerAgent())
 	if errors.Is(limitErr, convergence.ErrAgentLimit) {
 		return limitErr
@@ -689,7 +721,7 @@ func (cr *CityRuntime) handleConvergenceRetry(ctx context.Context, req convergen
 	if err != nil {
 		return convergenceReply{Error: err.Error()}
 	}
-	maxIter, err := cr.checkConvergenceRetry(scope.handler, req)
+	maxIter, err := cr.checkConvergenceRetry(scope.handler, req, nil)
 	if err != nil {
 		return convergenceReply{Error: err.Error()}
 	}
@@ -708,8 +740,8 @@ func (cr *CityRuntime) handleConvergenceRetry(ctx context.Context, req convergen
 
 // checkConvergenceRetry returns the iteration limit of the loop that the retry
 // req asks for would get, or the error that keeps gc from creating that loop in
-// the scope handler works on.
-func (cr *CityRuntime) checkConvergenceRetry(handler *convergence.Handler, req convergenceRequest) (int, error) {
+// the scope handler works on. refused is as for checkNewConvergenceLoop.
+func (cr *CityRuntime) checkConvergenceRetry(handler *convergence.Handler, req convergenceRequest, refused func(error)) (int, error) {
 	maxIter := 0 // the source's own limit
 	if v, ok := convergence.DecodeInt(req.Params["max_iterations"]); ok && v > 0 {
 		maxIter = v
@@ -723,7 +755,7 @@ func (cr *CityRuntime) checkConvergenceRetry(handler *convergence.Handler, req c
 			return sourceErr
 		}
 		return handler.CheckCreate(params)
-	})
+	}, refused)
 }
 
 // convergenceStartupReconcile runs convergence bead reconciliation on

@@ -42,26 +42,40 @@ func newConvergenceStoreAdapter(store beads.Store, formulaSearchPaths []string, 
 
 // forChecks returns an adapter for the checks of a stopping city: the same scope
 // and the same loops in the index, read through a convergenceCheckStore.
-func (a *convergenceStoreAdapter) forChecks(mayRead bool) *convergenceStoreAdapter {
-	checks := newConvergenceStoreAdapter(convergenceCheckStore{Store: a.store, mayRead: mayRead}, a.formulaSearchPaths, a.relocated)
+func (a *convergenceStoreAdapter) forChecks(reads checkReads) *convergenceStoreAdapter {
+	checks := newConvergenceStoreAdapter(convergenceCheckStore{Store: a.store, reads: reads}, a.formulaSearchPaths, a.relocated)
 	checks.activeIndex = a.activeIndex
 	checks.indexReady.Store(a.indexReady.Load())
 	return checks
 }
+
+// checkReads is how far a check of a stopping city may go with the store.
+type checkReads int
+
+const (
+	// checkCacheOnly does not ask the store.
+	checkCacheOnly checkReads = iota
+	// checkStrictly asks it in bd's strict read-only mode, and not at all where a
+	// bd store has no such mode: any other bd command may do upkeep on the store.
+	checkStrictly
+	// checkAnyhow does so too, and where there is no such mode it asks as ever.
+	checkAnyhow
+)
 
 // errConvergenceUnchecked ends a check that only the store could answer, while
 // the store may not be asked.
 var errConvergenceUnchecked = errors.New("the store may not be asked")
 
 // convergenceCheckStore is a scope's store as the checks of a stopping city read
-// it. An open bead comes from gc's cache when that is up to date. Anything else
-// is read from the backing store, if mayRead, and past the cache: a cached read
-// refreshes the row and publishes the close it finds. One bead is read as a list
-// of one id, because on a bd store a Get is bd show, which moves
+// it. An open bead comes from gc's cache when that is up to date, and so do the
+// loops that have not ended when it holds every open bead. Anything else is read
+// from the backing store, as reads allows, and past the cache: a cached
+// read refreshes the row and publishes the close it finds. One bead is read as a
+// list of one id, because on a bd store a Get is bd show, which moves
 // .beads/last-touched, the bead a later bd command without an id acts on.
 type convergenceCheckStore struct {
 	beads.Store
-	mayRead bool
+	reads checkReads
 }
 
 func (s convergenceCheckStore) Get(id string) (beads.Bead, error) {
@@ -69,22 +83,43 @@ func (s convergenceCheckStore) Get(id string) (beads.Bead, error) {
 		// Such an id names no bead, and a bd store would read them all to say so.
 		return beads.Bead{}, fmt.Errorf("getting bead %q: %w", id, beads.ErrNotFound)
 	}
-	if cache, ok := storeLayer[*beads.CachingStore](s.Store); ok {
-		if rows, _ := cache.CachedList(beads.ListQuery{IDs: []string{id}, TierMode: beads.TierBoth}); len(rows) == 1 {
-			return rows[0], nil
-		}
+	if rows, _ := s.cachedList(beads.ListQuery{IDs: []string{id}}); len(rows) == 1 {
+		return rows[0], nil
 	}
-	if !s.mayRead {
-		return beads.Bead{}, errConvergenceUnchecked
+	return beads.ReadExactID(s, id)
+}
+
+// cachedList answers query from gc's cache, for both tiers. It reports false when
+// there is no cache, or none that can answer for the store.
+func (s convergenceCheckStore) cachedList(query beads.ListQuery) ([]beads.Bead, bool) {
+	cache, ok := storeLayer[*beads.CachingStore](s.Store)
+	if !ok {
+		return nil, false
 	}
-	return beads.ReadExactID(beads.HandlesFor(s.Store).Live, id)
+	query.TierMode = beads.TierBoth
+	return cache.CachedList(query)
 }
 
 func (s convergenceCheckStore) List(query beads.ListQuery) ([]beads.Bead, error) {
-	if !s.mayRead {
+	if query.Type == "convergence" {
+		if loops, ok := s.cachedList(query); ok {
+			return loops, nil
+		}
+	}
+	if s.reads == checkCacheOnly {
 		return nil, errConvergenceUnchecked
 	}
-	return beads.HandlesFor(s.Store).Live.List(query)
+	live := beads.HandlesFor(s.Store).Live
+	query.StrictReadOnly = true
+	rows, err := live.List(query)
+	if !errors.Is(err, beads.ErrStrictReadOnlyUnsupported) {
+		return rows, err
+	}
+	if s.reads == checkStrictly {
+		return nil, errConvergenceUnchecked
+	}
+	query.StrictReadOnly = false
+	return live.List(query)
 }
 
 // populateIndex performs a one-time scan of all beads to build the
@@ -212,6 +247,16 @@ func (a *convergenceStoreAdapter) Children(parentID string) ([]convergence.BeadI
 	return a.listInfo(beads.ListQuery{ParentID: parentID, IncludeClosed: true, Sort: beads.SortCreatedAsc})
 }
 
+func (a *convergenceStoreAdapter) ChildrenInAnyTier(parentID string) ([]convergence.BeadInfo, error) {
+	return a.listInfo(childrenInAnyTier(parentID))
+}
+
+// childrenInAnyTier asks for all that lies directly below a bead, closed ones and
+// ephemeral ones too. The Children of some stores knows no tiers.
+func childrenInAnyTier(parentID string) beads.ListQuery {
+	return beads.ListQuery{ParentID: parentID, IncludeClosed: true, Sort: beads.SortCreatedAsc, TierMode: beads.TierBoth}
+}
+
 func (a *convergenceStoreAdapter) ChildrenToDelete(parentID string) ([]convergence.BeadInfo, error) {
 	return a.listInfo(beads.ListQuery{ParentID: parentID, Sort: beads.SortCreatedAsc})
 }
@@ -311,6 +356,38 @@ func (a *convergenceStoreAdapter) wispRecipe(formulaName string, vars map[string
 	return recipe, cookVars, nil
 }
 
+// beadStatusDeferred is bd's status for work that is put off until somebody says
+// otherwise. No store offers such work as ready or lets a worker claim it.
+const beadStatusDeferred = "deferred"
+
+func (a *convergenceStoreAdapter) HoldWisp(id string) error {
+	b, err := a.store.Get(id)
+	if err != nil {
+		return err
+	}
+	// A worker can claim an open bead, and one in progress that nobody has.
+	if (b.Status == "open" && !b.IndefinitelyDeferred) || (b.Status == "in_progress" && b.Assignee == "") {
+		status := beadStatusDeferred
+		if err := a.store.Update(id, beads.UpdateOpts{
+			Status:   &status,
+			Metadata: map[string]string{convergence.FieldHeldStatus: b.Status},
+		}); err != nil {
+			return fmt.Errorf("deferring bead %q: %w", id, err)
+		}
+	}
+	// A closed bead may have open ones below it.
+	children, err := a.store.List(childrenInAnyTier(id))
+	if err != nil {
+		return fmt.Errorf("listing children to hold %q: %w", id, err)
+	}
+	for _, child := range children {
+		if err := a.HoldWisp(child.ID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (a *convergenceStoreAdapter) ActivateWisp(id string) error {
 	return a.activateDeferredAssignees(id)
 }
@@ -334,6 +411,12 @@ func (a *convergenceStoreAdapter) activateDeferredAssignees(id string) error {
 	if typ := b.Metadata[molecule.DeferredTypeMetadataKey]; typ != "" && b.Type != typ {
 		update.Type = &typ
 	}
+	if held := b.Metadata[convergence.FieldHeldStatus]; held != "" {
+		metadata[convergence.FieldHeldStatus] = ""
+		if b.Status == beadStatusDeferred || b.IndefinitelyDeferred {
+			update.Status = &held // else somebody has moved it on since
+		}
+	}
 	if len(metadata) > 0 {
 		update.Metadata = metadata
 	}
@@ -343,7 +426,7 @@ func (a *convergenceStoreAdapter) activateDeferredAssignees(id string) error {
 		}
 	}
 
-	children, err := a.store.Children(id, beads.IncludeClosed)
+	children, err := a.store.List(childrenInAnyTier(id))
 	if err != nil {
 		return fmt.Errorf("listing children for activation %q: %w", id, err)
 	}

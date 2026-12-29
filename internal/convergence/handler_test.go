@@ -32,6 +32,7 @@ type fakeStore struct {
 	PourSpeculativeWispFunc  func(parentID, formula, idempotencyKey string, vars map[string]string, evaluatePrompt string) (string, error)
 	FindByIdempotencyKeyFunc func(key string) (string, bool, error)
 	ActivateWispFunc         func(id string) error
+	HoldWispFunc             func(id string) error
 	GetBeadFunc              func(id string) (BeadInfo, error)
 
 	pourCounter int // auto-increment for wisp IDs
@@ -177,6 +178,10 @@ func (s *fakeStore) Children(parentID string) ([]BeadInfo, error) {
 	return result, nil
 }
 
+func (s *fakeStore) ChildrenInAnyTier(parentID string) ([]BeadInfo, error) {
+	return s.Children(parentID)
+}
+
 func (s *fakeStore) ChildrenToDelete(parentID string) ([]BeadInfo, error) {
 	children, err := s.Children(parentID)
 	return slices.DeleteFunc(children, func(c BeadInfo) bool { return c.Status == "closed" }), err
@@ -258,6 +263,14 @@ func (s *fakeStore) ActivateWisp(id string) error {
 	}
 	s.ActivatedWispIDs = append(s.ActivatedWispIDs, id)
 	return nil
+}
+
+func (s *fakeStore) HoldWisp(id string) error {
+	if s.HoldWispFunc != nil {
+		return s.HoldWispFunc(id)
+	}
+	_, err := s.GetBead(id)
+	return err
 }
 
 func (s *fakeStore) CountActiveConvergenceLoops(targetAgent string) (int, error) {

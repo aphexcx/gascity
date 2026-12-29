@@ -11,6 +11,10 @@ import (
 // Callers must opt into that behavior with ListQuery.AllowScan.
 var ErrQueryRequiresScan = errors.New("bead query requires scan")
 
+// ErrStrictReadOnlyUnsupported reports that a ListQuery.StrictReadOnly read was
+// not made, because the store is not known to have bd's --readonly mode.
+var ErrStrictReadOnlyUnsupported = errors.New("the store has no strict read-only mode")
+
 // SortOrder controls optional result ordering for List queries.
 type SortOrder string
 
@@ -183,6 +187,12 @@ type ListQuery struct {
 	// that count processes, such as the hooks a prompt waits for. Other stores
 	// ignore it.
 	BDListOnly bool
+	// StrictReadOnly has a bd-backed store run bd with --readonly, the one mode
+	// in which bd does no upkeep of its own: any other command may bring the
+	// store's version markers up to date, and migrate it. A store that cannot be
+	// read so runs nothing and returns ErrStrictReadOnlyUnsupported. Stores that
+	// do not run bd ignore it.
+	StrictReadOnly bool
 	// SeekAfter is an exclusive keyset boundary for cursor pagination: only
 	// rows STRICTLY AFTER the boundary in the query's sort order match. It
 	// requires an explicit Sort (Validate enforces this). Backends resolve the

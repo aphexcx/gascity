@@ -122,27 +122,15 @@ func TriggerConditionEnv(meta map[string]string, beadID, cityPath, storePath str
 	return env
 }
 
-// advanceFromTrigger pours and activates the next iteration's wisp after the
-// trigger condition passes, transitioning the loop back to the active state.
-// The next wisp's idempotency key makes the pour crash-safe: a re-pour after a
-// crash returns the existing wisp rather than duplicating it.
+// advanceFromTrigger takes up the next iteration's wisp, the one that the loop
+// names as pending or a new one, after the trigger condition passes, and
+// transitions the loop back to the active state. The next wisp's idempotency key
+// makes the pour crash-safe: a re-pour after a crash returns the existing wisp
+// rather than duplicating it.
 func (h *Handler) advanceFromTrigger(rootBeadID string, meta map[string]string, nextIteration int) (HandlerResult, error) {
-	nextKey := IdempotencyKey(rootBeadID, nextIteration)
-	formula := meta[FieldFormula]
-	vars := ExtractVars(meta)
-	evaluatePrompt := meta[FieldEvaluatePrompt]
-
-	nextWispID, err := h.Store.PourWisp(rootBeadID, formula, nextKey, vars, evaluatePrompt)
+	nextWispID, err := h.takeUpNextWisp(rootBeadID, IdempotencyKey(rootBeadID, nextIteration), meta)
 	if err != nil {
-		existingID, found, lookupErr := h.Store.FindByIdempotencyKey(nextKey)
-		if lookupErr == nil && found {
-			nextWispID = existingID
-		} else {
-			return HandlerResult{}, fmt.Errorf("pouring wisp for iteration %d: %w", nextIteration, err)
-		}
-	}
-	if err := h.Store.ActivateWisp(nextWispID); err != nil {
-		return HandlerResult{}, fmt.Errorf("activating wisp %q: %w", nextWispID, err)
+		return HandlerResult{}, fmt.Errorf("pouring wisp for iteration %d: %w", nextIteration, err)
 	}
 
 	if err := h.Store.SetMetadata(rootBeadID, FieldIteration, EncodeInt(nextIteration)); err != nil {
@@ -154,6 +142,7 @@ func (h *Handler) advanceFromTrigger(rootBeadID string, meta map[string]string, 
 	if err := h.Store.SetMetadata(rootBeadID, FieldState, StateActive); err != nil {
 		return HandlerResult{}, fmt.Errorf("setting state to active: %w", err)
 	}
+	h.clearPendingName(rootBeadID, nextWispID, meta)
 
 	// Emit a ConvergenceTriggerAdvance event recording the trigger-driven
 	// waiting_trigger -> active transition. This mirrors the manual_iterate
