@@ -31,6 +31,7 @@ type leasedStore struct {
 	clk     clock.Clock
 	mu      sync.Mutex
 	leases  map[string]time.Time // bead -> when its lease runs out
+	granted map[string]time.Time // bead -> when it was granted, if a later claim did
 	ttl     time.Duration
 	renewed []string
 	refuse  map[string]error
@@ -40,9 +41,8 @@ type leasedStore struct {
 	hang    bool          // listings end only with the caller's context
 	silent  chan struct{} // the sessions are listed only once it is closed
 	active  int
-	peak    int    // most listings at once
-	node    string // the replica that granted the leases
-	asked   int    // listings of the sessions of a silent store
+	peak    int // most listings at once
+	asked   int // listings of the sessions of a silent store
 }
 
 func (s *leasedStore) ClaimLeases(ctx context.Context) ([]beads.ClaimLease, error) {
@@ -73,7 +73,8 @@ func (s *leasedStore) ClaimLeases(ctx context.Context) ([]beads.ClaimLease, erro
 	var leases []beads.ClaimLease
 	for _, row := range rows {
 		if expires, ok := s.leases[row.ID]; ok {
-			leases = append(leases, beads.ClaimLease{BeadID: row.ID, Holder: row.Assignee, SessionID: row.Metadata[beadmeta.SessionIDMetadataKey], Labels: row.Labels, ExpiresAt: expires, GrantedNode: s.node})
+			claimedAt, _ := parseRFC3339Metadata(row.Metadata[beadmeta.ClaimedAtMetadataKey])
+			leases = append(leases, beads.ClaimLease{BeadID: row.ID, Holder: row.Assignee, SessionID: row.Metadata[beadmeta.SessionIDMetadataKey], ClaimedAt: claimedAt, Labels: row.Labels, ExpiresAt: expires})
 		}
 	}
 	return leases, err
@@ -90,9 +91,12 @@ func (s *leasedStore) List(q beads.ListQuery) ([]beads.Bead, error) {
 	return s.MemStore.List(q)
 }
 
-func (s *leasedStore) RenewClaimLease(_ context.Context, id, holder string) error {
+func (s *leasedStore) RenewClaimLease(_ context.Context, id, holder string, claimedAt time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !claimedAt.IsZero() && s.granted[id].After(claimedAt) {
+		return beads.ErrClaimLeaseNotHeld
+	}
 	if err := s.refuse[id]; err != nil {
 		return err
 	}
@@ -125,10 +129,6 @@ type claimLeaseFixture struct {
 	log     bytes.Buffer
 	session beads.Bead
 	name    string
-
-	node      string // the name of the city's replica of the store
-	nodeErr   error
-	nodeReads int
 }
 
 func newClaimLeaseFixture(t *testing.T) *claimLeaseFixture {
@@ -185,6 +185,7 @@ func (f *claimLeaseFixture) claimIn(store *leasedStore, assignee string, labels 
 	for _, info := range sessions {
 		if slices.Contains(sessionAssignmentIdentifiersForConfigInfo(info, f.cfg), assignee) {
 			stamp[beadmeta.SessionIDMetadataKey] = info.ID
+			stamp[beadmeta.ClaimedAtMetadataKey] = store.clk.Now().UTC().Format(time.RFC3339)
 		}
 	}
 	if err := store.Update(work.ID, beads.UpdateOpts{Status: &inProgress, Assignee: &assignee, Metadata: stamp}); err != nil {
@@ -211,10 +212,6 @@ func (f *claimLeaseFixture) city() claimLeaseCity {
 	return claimLeaseCity{
 		path: "/lease-city", cfg: f.cfg, sp: f.sp, store: f.store, sessions: f.store,
 		stores: map[string]beads.Store{dispatchCityScope: f.store},
-		node: func() (string, error) {
-			f.nodeReads++
-			return f.node, f.nodeErr
-		},
 	}
 }
 
@@ -370,66 +367,32 @@ func TestClaimLeaseRoundLeavesAnotherCitysClaimAlone(t *testing.T) {
 	f.wantRound("shared store", own+" by overseer", handed+" by overseer")
 }
 
-// A ledger that is copied between machines brings the leases of the others along. Only
-// the replica that granted one sees whether its holder lives.
-func TestClaimLeaseRoundLeavesALeaseOfAnotherReplicaAlone(t *testing.T) {
+// A release leaves the session that the hook wrote on the ticket. Whoever claims it next
+// past the hook, in another city and under the same name, does so without a word on it,
+// and the lease of that claim is not the first session's to keep alive.
+func TestClaimLeaseRoundLeavesALaterClaimAlone(t *testing.T) {
 	f := newClaimLeaseFixture(t)
-	f.cfg.Federation.Identity = "here"
-	id := f.claim(f.name, "owner:here")
-	namesSession := func(session string) {
-		t.Helper()
-		if err := f.store.SetMetadata(id, beadmeta.SessionIDMetadataKey, session); err != nil {
-			t.Fatal(err)
-		}
-	}
-	namesSession("")
+	id := f.claim(f.name)
 	renewed := id + " by " + f.name
-	grantedAt := func(node string) { f.store.node = node }
-
-	f.node = "mini"
-	f.wantRound("a lease without a name", renewed)
-	if f.nodeReads != 0 {
-		t.Fatalf("bd was asked %d times for a name nobody needs", f.nodeReads)
+	claimedAt := f.clk.Now().Format(time.RFC3339)
+	f.wantRound("its own claim", renewed)
+	f.clk.Advance(time.Minute)
+	f.store.granted = map[string]time.Time{id: f.clk.Now()}
+	f.wantRound("claimed again by somebody else")
+	if f.log.Len() != 0 {
+		t.Fatalf("log = %q, before a listing shows that the claim has not merely ended", f.log.String())
 	}
-	grantedAt("mini")
-	f.wantRound("granted here", renewed)
-	f.wantRound("granted here, again", renewed)
-	if f.nodeReads != 1 {
-		t.Fatalf("bd was asked %d times for one name", f.nodeReads)
+	for range 2 {
+		f.wantRound("still claimed by somebody else")
 	}
-	grantedAt("laptop")
-	f.wantRound("granted elsewhere")
-	f.wantRound("granted elsewhere, again")
-	if got := f.log.String(); strings.Count(got, "\n") != 1 || !strings.Contains(got, id) || !strings.Contains(got, "laptop") {
-		t.Fatalf("log = %q, want one line that names the claim and the replica", got)
-	}
-	f.node = "laptop"
-	f.wantRound("this replica has a new name", renewed)
-	f.node = ""
-	grantedAt("mini")
-	f.wantRound("this replica has no name", renewed)
-
-	f.log.Reset()
-	f.nodeErr = errors.New("bd is away")
-	f.wantRound("the name cannot be read, and the ticket is this city's own", renewed)
-	if !strings.Contains(f.log.String(), "bd is away") {
-		t.Fatalf("log = %q, want the failed read", f.log.String())
+	if got := f.log.String(); strings.Count(got, "\n") != 1 || !strings.Contains(got, id) || !strings.Contains(got, claimedAt) || !strings.Contains(got, f.session.ID) {
+		t.Fatalf("log = %q, want one line with the ticket, the time on it and the session", got)
 	}
 
-	// A release leaves the session on the ticket, so under a name even that does not
-	// outweigh the replica. Nobody else has a session's own id.
-	f.nodeErr, f.node, f.nodeReads = nil, "renamed", 0
-	namesSession(f.session.ID)
-	f.wantRound("a name, on a ticket that still names the session")
-	if err := f.store.Close(id); err != nil {
-		t.Fatal(err)
-	}
+	// Nobody else can claim under a session's own id, whatever is on the ticket.
 	own := f.claim(f.session.ID)
-	f.nodeReads = 0
+	f.store.granted[own] = f.clk.Now().Add(time.Hour)
 	f.wantRound("the session's own id", own+" by "+f.session.ID)
-	if f.nodeReads != 0 {
-		t.Fatalf("bd was asked %d times for a name that proves nothing more", f.nodeReads)
-	}
 }
 
 // While the other city renews its own claim, its lease runs low and does not, by turns.
@@ -535,6 +498,7 @@ func TestClaimLeaseRoundGoesOnPastARefusal(t *testing.T) {
 		t.Fatalf("a claim that merely ended was reported: %q", f.log.String())
 	}
 
+	delete(f.store.leases, lost) // the next listing is without it
 	f.store.refuse[broken] = errors.New("connection refused")
 	f.store.refuse[broken2] = errors.New("connection refused")
 	f.wantRound("the store refused two", good+" by "+f.name)
@@ -656,7 +620,7 @@ func TestTheEmittingClassStoreOnlyAdvertisesLeasesItsEngineKeeps(t *testing.T) {
 	if _, err := direct.ClaimLeases(context.Background()); !errors.Is(err, beads.ErrClaimLeaseUnsupported) {
 		t.Errorf("ClaimLeases: %v, want ErrClaimLeaseUnsupported", err)
 	}
-	if err := direct.RenewClaimLease(context.Background(), "gc-1", "worker-1"); !errors.Is(err, beads.ErrClaimLeaseUnsupported) {
+	if err := direct.RenewClaimLease(context.Background(), "gc-1", "worker-1", time.Time{}); !errors.Is(err, beads.ErrClaimLeaseUnsupported) {
 		t.Errorf("RenewClaimLease: %v, want ErrClaimLeaseUnsupported", err)
 	}
 
@@ -666,7 +630,7 @@ func TestTheEmittingClassStoreOnlyAdvertisesLeasesItsEngineKeeps(t *testing.T) {
 	if !ok {
 		t.Fatal("the wrapper hides the leases of its engine")
 	}
-	if err := renewer.RenewClaimLease(context.Background(), id, f.name); err != nil {
+	if err := renewer.RenewClaimLease(context.Background(), id, f.name, time.Time{}); err != nil {
 		t.Fatal(err)
 	}
 	if got, want := f.store.take(), []string{id + " by " + f.name}; !slices.Equal(got, want) {

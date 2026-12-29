@@ -5,8 +5,13 @@ package beads
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
+
+	beadslib "github.com/steveyegge/beads"
 )
 
 // TestNativeDoltStoreClaimLeasesAgainstRealDolt keeps the capability honest
@@ -16,12 +21,28 @@ import (
 // failed write.
 func TestNativeDoltStoreClaimLeasesAgainstRealDolt(t *testing.T) {
 	ctx := context.Background()
-	store := openRealNativeDoltStoreForCAS(t, "controller")
-	storage, release, err := store.acquireStorage()
-	if err != nil {
-		t.Fatalf("acquire storage: %v", err)
+	// gc opens the library on a server alone, and only there does it show its SQL handle.
+	beadsDir := filepath.Join(t.TempDir(), ".beads")
+	if err := os.MkdirAll(beadsDir, 0o755); err != nil {
+		t.Fatal(err)
 	}
-	defer release()
+	metadata := fmt.Sprintf(`{"backend":"dolt","database":"beads","dolt_mode":"server","dolt_server_host":"127.0.0.1","dolt_server_port":%d}`, startTestDoltServer(t))
+	if err := os.WriteFile(filepath.Join(beadsDir, "metadata.json"), []byte(metadata), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	storage, err := beadslib.OpenBestAvailable(ctx, beadsDir)
+	if err != nil {
+		t.Fatalf("opening the ledger: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := storage.Close(); err != nil {
+			t.Errorf("closing the ledger: %v", err)
+		}
+	})
+	if err := storage.SetConfig(ctx, "issue_prefix", "gc"); err != nil {
+		t.Fatalf("SetConfig: %v", err)
+	}
+	store := newNativeDoltStoreWithStorageAndPrefix(storage, "controller", "gc")
 	create := func(title string) string {
 		t.Helper()
 		bead, err := store.Create(Bead{Title: title, Type: "task", Labels: []string{"owner:here"}})
@@ -38,7 +59,7 @@ func TestNativeDoltStoreClaimLeasesAgainstRealDolt(t *testing.T) {
 		}
 	}
 	// The first heartbeat of a claim without a lease grants one, as bd's claim does.
-	if err := store.RenewClaimLease(ctx, claimed, holder); err != nil {
+	if err := store.RenewClaimLease(ctx, claimed, holder, time.Time{}); err != nil {
 		t.Fatalf("arming the lease: %v", err)
 	}
 
@@ -61,7 +82,7 @@ func TestNativeDoltStoreClaimLeasesAgainstRealDolt(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatalf("renewals for 30 s left the lease at %v", granted)
 		}
-		if err := store.RenewClaimLease(ctx, claimed, holder); err != nil {
+		if err := store.RenewClaimLease(ctx, claimed, holder, time.Time{}); err != nil {
 			t.Fatalf("RenewClaimLease: %v", err)
 		}
 		if leases, err = store.ClaimLeases(ctx); err != nil || len(leases) != 1 {
@@ -77,9 +98,18 @@ func TestNativeDoltStoreClaimLeasesAgainstRealDolt(t *testing.T) {
 			before.RowVersion, after.RowVersion, before.UpdatedAt, after.UpdatedAt)
 	}
 
+	// The lease was granted by the first heartbeat, and the later ones left that time.
+	claimedAt := time.Now()
+	if err := store.RenewClaimLease(ctx, claimed, holder, claimedAt); err != nil {
+		t.Fatalf("a claim that was there: %v", err)
+	}
+	if err := store.RenewClaimLease(ctx, claimed, holder, claimedAt.Add(-time.Hour)); !errors.Is(err, ErrClaimLeaseNotHeld) {
+		t.Fatalf("a claim made later: err = %v, want ErrClaimLeaseNotHeld", err)
+	}
+
 	refused := func(why, id, as string) {
 		t.Helper()
-		if err := store.RenewClaimLease(ctx, id, as); !errors.Is(err, ErrClaimLeaseNotHeld) {
+		if err := store.RenewClaimLease(ctx, id, as, time.Time{}); !errors.Is(err, ErrClaimLeaseNotHeld) {
 			t.Fatalf("%s: err = %v, want ErrClaimLeaseNotHeld", why, err)
 		}
 	}

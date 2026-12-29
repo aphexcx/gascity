@@ -132,7 +132,7 @@ func TestBdStoreClaimLeasesAgainstRealBd(t *testing.T) {
 	start := time.Now().UTC().Truncate(time.Second)
 	for deadline := time.Now().Add(30 * time.Second); ; {
 		// Within the second of the last renewal there is nothing to move.
-		if err := store.RenewClaimLease(ctx, other, holder); err != nil && !errors.Is(err, beads.ErrClaimLeaseNotHeld) {
+		if err := store.RenewClaimLease(ctx, other, holder, time.Time{}); err != nil && !errors.Is(err, beads.ErrClaimLeaseNotHeld) {
 			t.Fatalf("RenewClaimLease: %v", err)
 		}
 		if leases(store)[other].ExpiresAt.After(before[other].ExpiresAt) {
@@ -155,16 +155,114 @@ func TestBdStoreClaimLeasesAgainstRealBd(t *testing.T) {
 		t.Fatalf("bd heartbeat moves the lease to %v and a renewal to %v, %v apart in a run of %v", beat, renewed, beat.Sub(renewed), ran)
 	}
 
+	checkLaterClaim(t, bd, store, other, holder)
+
 	for why, tc := range map[string][2]string{
 		"somebody else's name": {other, "worker-2"},
 		"no such ticket":       {"tst-none", holder},
 	} {
-		if err := store.RenewClaimLease(ctx, tc[0], tc[1]); !errors.Is(err, beads.ErrClaimLeaseNotHeld) {
+		if err := store.RenewClaimLease(ctx, tc[0], tc[1], time.Time{}); !errors.Is(err, beads.ErrClaimLeaseNotHeld) {
 			t.Errorf("%s: %v, want ErrClaimLeaseNotHeld", why, err)
 		}
 	}
 	bd("close", other, "--force")
-	if err := store.RenewClaimLease(ctx, other, holder); !errors.Is(err, beads.ErrClaimLeaseNotHeld) {
+	if err := store.RenewClaimLease(ctx, other, holder, time.Time{}); !errors.Is(err, beads.ErrClaimLeaseNotHeld) {
 		t.Errorf("a closed ticket: %v, want ErrClaimLeaseNotHeld", err)
+	}
+}
+
+// TestBdStoreRenewClaimLeaseLeavesPendingEditsAlone holds a renewal on a proxied ledger,
+// gc's own default kind, to the lease row. Somebody who edits in batch mode leaves the
+// edits uncommitted until they commit them: a renewal in between makes no version of the
+// ledger, or it would take those edits into it.
+func TestBdStoreRenewClaimLeaseLeavesPendingEditsAlone(t *testing.T) {
+	ctx, dir := context.Background(), t.TempDir()
+	runner := newConditionalIntegrationRunner(dir)
+	bd := func(args ...string) []byte {
+		t.Helper()
+		out, err := runner(dir, "bd", args...)
+		if err != nil {
+			t.Fatalf("bd %q: %v\n%s", args, err, out)
+		}
+		return out
+	}
+	bd("init", "-p", "tst", "--proxied-server", "--proxied-server-idle-timeout", "30s", "--skip-hooks", "--skip-agents")
+	t.Cleanup(func() { bd("dolt", "stop") })
+	create := func(title string) string {
+		t.Helper()
+		var row struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(bd("create", title, "-t", "task", "--json"), &row); err != nil || row.ID == "" {
+			t.Fatalf("creating %q: id %q, %v", title, row.ID, err)
+		}
+		return row.ID
+	}
+	ledger := func() (version, pending string) {
+		t.Helper()
+		return string(bd("sql", "--json", "SELECT commit_hash FROM dolt_log LIMIT 1")), string(bd("sql", "--json", "SELECT table_name, staged FROM dolt_status"))
+	}
+	const holder = "worker-1"
+	held, edited := create("held"), create("edited")
+	bd("update", held, "--claim", "--actor", holder)
+	bd("--dolt-auto-commit", "batch", "update", edited, "--title", "edited, not committed")
+	version, pending := ledger()
+	if strings.TrimSpace(pending) == "[]" {
+		t.Log("this bd commits an edit in batch mode at once: nothing is pending, and only the version is checked")
+	}
+
+	store := beads.NewBdStore(dir, runner)
+	expires := func() time.Time {
+		t.Helper()
+		leases, err := store.ClaimLeases(ctx)
+		if err != nil || len(leases) != 1 || leases[0].BeadID != held {
+			t.Fatalf("ClaimLeases = %+v, %v; want the lease of %s", leases, err, held)
+		}
+		return leases[0].ExpiresAt
+	}
+	granted := expires()
+	for deadline := time.Now().Add(30 * time.Second); ; {
+		err := store.RenewClaimLease(ctx, held, holder, time.Time{})
+		if err == nil {
+			break
+		}
+		// Within the second of the claim there is nothing to move.
+		if !errors.Is(err, beads.ErrClaimLeaseNotHeld) || time.Now().After(deadline) {
+			t.Fatalf("RenewClaimLease: %v", err)
+		}
+	}
+	if renewed := expires(); !renewed.After(granted) {
+		t.Fatalf("a renewal left the lease at %v, it was %v", renewed, granted)
+	}
+	if v, p := ledger(); v != version || p != pending {
+		t.Fatalf("a renewal changed the ledger's version or what is pending:\nbefore %s%s\nafter %s%s", version, pending, v, p)
+	}
+	checkLaterClaim(t, bd, store, held, holder)
+}
+
+// checkLaterClaim releases a ticket and has it claimed again under the same name, past
+// gc's hook. The time of the first claim is then still on it, and must renew nothing.
+func checkLaterClaim(t *testing.T, bd func(...string) []byte, store *beads.BdStore, id, holder string) {
+	t.Helper()
+	for _, release := range [][]string{
+		{"unclaim", id, "--actor", holder},
+		{"update", id, "--status", "open", "--assignee", "", "--actor", holder},
+	} {
+		bd(release...)
+		earlier := time.Now().Add(-2 * time.Second)
+		bd("update", id, "--claim", "--actor", holder)
+		for deadline := time.Now().Add(30 * time.Second); ; {
+			if err := store.RenewClaimLease(context.Background(), id, holder, earlier); !errors.Is(err, beads.ErrClaimLeaseNotHeld) {
+				t.Fatalf("after bd %s a later claim was renewed for the earlier one: %v", release[0], err)
+			}
+			// Within the second of the claim there is nothing to move.
+			err := store.RenewClaimLease(context.Background(), id, holder, time.Now())
+			if err == nil {
+				break
+			}
+			if !errors.Is(err, beads.ErrClaimLeaseNotHeld) || time.Now().After(deadline) {
+				t.Fatalf("after bd %s its own claim: %v", release[0], err)
+			}
+		}
 	}
 }

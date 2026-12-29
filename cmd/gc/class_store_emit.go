@@ -80,6 +80,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
@@ -618,12 +619,12 @@ func (s *emittingClassStore) ClaimLeases(ctx context.Context) ([]beads.ClaimLeas
 }
 
 // RenewClaimLease emits nothing: a renewal changes no bead.
-func (s *emittingClassStore) RenewClaimLease(ctx context.Context, id, holder string) error {
+func (s *emittingClassStore) RenewClaimLease(ctx context.Context, id, holder string, claimedAt time.Time) error {
 	renewer, ok := beads.ClaimLeaseRenewerFor(s.Store)
 	if !ok {
 		return beads.ErrClaimLeaseUnsupported
 	}
-	return renewer.RenewClaimLease(ctx, id, holder)
+	return renewer.RenewClaimLease(ctx, id, holder, claimedAt)
 }
 
 // ClaimLeaseRenewerHandle keeps beads.ClaimLeaseRenewerFor honest over this

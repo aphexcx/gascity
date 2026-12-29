@@ -19,10 +19,10 @@ package main
 //
 // The store may be shared with another city, and then a holder's NAME says little:
 // both cities may run a session of that name. A claim is this city's when it is under a
-// session's own id, when the session that the hook wrote on it is this city's, or, for a
-// claim made past the hook, when something else shows it (claimLeaseHolder). A ticket
-// that another city owns is left alone all the same, and so is a claim under a name
-// whose lease another replica of the store granted.
+// session's own id, or when the session that the hook wrote on the ticket is this city's
+// and the claim is no later than that (claimLeaseHolder). A claim made past the hook
+// under a name alone is not renewed. A ticket that another city owns is left alone all
+// the same.
 //
 // # Off the tick
 //
@@ -78,7 +78,6 @@ type claimLeaseCity struct {
 	sessions beads.Store
 	rigs     map[string]beads.Store // the rigs in service
 	stores   map[string]beads.Store // those whose claims carry leases, by scope
-	node     func() (string, error) // the name that leases are granted under here
 }
 
 // claimLeaseLane renews the claim leases of one city. The zero value is ready to
@@ -86,7 +85,6 @@ type claimLeaseCity struct {
 type claimLeaseLane struct {
 	mu   sync.Mutex
 	busy map[string]bool // the work on a store that still runs
-	node string          // the name of this replica, as last read
 	// withheld remembers, by scope, why a ticket, a session's claims or the whole store
 	// were last not renewed, so a standing reason is logged once.
 	withheld map[string]map[string]string
@@ -98,6 +96,10 @@ const (
 	withheldSession = "session "
 	withheldStore   = "store"
 )
+
+// claimSeemsOver is the reason, not logged, of a claim that the store no longer has. When
+// it has merely ended, the next listing is without it.
+const claimSeemsOver = "over"
 
 // take marks name as at work, or reports that it still is.
 func (l *claimLeaseLane) take(name string) bool {
@@ -128,9 +130,6 @@ func (cr *CityRuntime) claimLeaseCity() claimLeaseCity {
 	city.store = cr.cityBeadStore()
 	city.sessions = resolveSessionStore(cr.storageRoutes, city.store, city.cfg, cr.cityPath, cr.rec)
 	city.rigs = cr.routeRecoveryRigStores(city.cfg)
-	city.node = func() (string, error) {
-		return beads.ClaimLeaseNode(bdCommandRunnerForCity(cr.cityPath), cr.cityPath)
-	}
 	add := func(scope string, store beads.Store) {
 		if _, ok := beads.ClaimLeaseRenewerFor(store); ok {
 			city.stores[scope] = store
@@ -261,30 +260,26 @@ func (l *claimLeaseLane) renewStore(ctx context.Context, city claimLeaseCity, sc
 		}
 		search.Bead = claimLeaseTicket(lease)
 		session, proof := claimLeaseHolder(search, known.sessions, lease)
+		var claimedAt time.Time // the claim under an id is that session's, whenever it was made
 		switch proof {
 		case claimOfNobodyHere:
 			unfound = append(unfound, lease.BeadID)
 			continue
 		case claimUnproven:
 			names := "no session"
-			if lease.SessionID != "" {
+			switch {
+			case lease.SessionID != "" && lease.ClaimedAt.IsZero():
+				names = "session " + lease.SessionID + " without a time"
+			case lease.SessionID != "":
 				names = "session " + lease.SessionID
 			}
-			withhold(withheldTicket+lease.BeadID, names, "%s is not renewed: it is claimed as %s, a name of %s, but it names %s, and nothing else shows that the claim is this city's",
+			withhold(withheldTicket+lease.BeadID, names, "%s is not renewed: it is claimed as %s, a name of %s, but it names %s, so nothing shows that the claim is this city's",
 				lease.BeadID, lease.Holder, session.SessionNameMetadata, names)
 			continue
 		case claimUnderAName:
-			elsewhere, err := l.grantedElsewhere(city, lease.GrantedNode)
-			if err != nil {
-				report("%s: %v", scope, err)
-			}
-			if elsewhere {
-				withhold(withheldTicket+lease.BeadID, "at "+lease.GrantedNode, "%s is not renewed: its lease was granted at %s", lease.BeadID, lease.GrantedNode)
-				continue
-			}
-		case claimUnderItsID: // whatever replica granted the lease, the session lives here
+			claimedAt = lease.ClaimedAt
+		case claimUnderItsID:
 		}
-		delete(said, withheldTicket+lease.BeadID)
 		key := withheldSession + session.scope + " " + session.ID
 		holder := holders[key]
 		if holder == nil {
@@ -296,10 +291,16 @@ func (l *claimLeaseLane) renewStore(ctx context.Context, city claimLeaseCity, sc
 			holder.held = append(holder.held, lease.BeadID)
 			continue
 		}
-		switch err := renewer.RenewClaimLease(ctx, lease.BeadID, lease.Holder); {
+		ticket := withheldTicket + lease.BeadID
+		switch err := renewer.RenewClaimLease(ctx, lease.BeadID, lease.Holder, claimedAt); {
 		case err == nil:
 			renewed++
+			delete(said, ticket)
+		case errors.Is(err, beads.ErrClaimLeaseNotHeld) && (proof == claimUnderItsID || said[ticket] == ""):
+			said[ticket] = claimSeemsOver
 		case errors.Is(err, beads.ErrClaimLeaseNotHeld):
+			withhold(ticket, "later", "%s is not renewed: it is claimed as %s, and its lease was granted after %s, the time on it beside session %s, so the claim can be another's",
+				lease.BeadID, lease.Holder, lease.ClaimedAt.Format(time.RFC3339), session.ID)
 		case errors.Is(err, beads.ErrClaimLeaseUnsupported):
 			withhold(withheldStore, "unsupported", "%s: its leases cannot be renewed from here: %v", scope, err)
 		default:
@@ -347,27 +348,6 @@ func leasesRunningLow(leases []beads.ClaimLease, identity string, now time.Time)
 		return a.ExpiresAt.Compare(b.ExpiresAt)
 	})
 	return low
-}
-
-// grantedElsewhere reports whether another replica of the store granted a lease: only
-// that one sees whether the holder lives. A lease or a city without a name for its
-// replica proves nothing, as in bd reclaim. The name is read again before a lease is
-// called another's, for it can change under a running city.
-func (l *claimLeaseLane) grantedElsewhere(city claimLeaseCity, node string) (bool, error) {
-	l.mu.Lock()
-	here := l.node
-	l.mu.Unlock()
-	if node == "" || node == here {
-		return false, nil
-	}
-	here, err := city.node()
-	if err != nil {
-		return false, err
-	}
-	l.mu.Lock()
-	l.node = here
-	l.mu.Unlock()
-	return here != "" && node != here, nil
 }
 
 // withheldIn returns a copy of the reasons that stand for a store.

@@ -12,7 +12,6 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/config"
-	"github.com/gastownhall/gascity/internal/federation"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
 
@@ -150,69 +149,39 @@ type claimProof int
 const (
 	claimOfNobodyHere claimProof = iota // no session of the city has the name on the claim
 	claimUnproven                       // one has it, and nothing shows that the claim is its own
-	claimUnderAName                     // the claim is its own, by all that the ticket and its record say
+	claimUnderAName                     // the ticket names it, so the claim is its own unless the lease is a later one
 	claimUnderItsID                     // the claim is under the session's own id, which nobody else has
 )
 
 // claimLeaseHolder finds the session that holds a claim, by the rules that dispatch
 // finds a ticket's holder by. A name alone proves nothing: the store may be shared, and
-// another city can have a session of that name.
+// another city can have a session of that name. Neither do the ticket's labels, which a
+// city without an identity claims past, nor the note of its last claim on a session's
+// record, which outlives the claim. What gc hook --claim wrote on the ticket does, for a
+// claim that was there at the time it wrote down.
 func claimLeaseHolder(search dispatchExplainInput, sessions []dispatchSession, lease beads.ClaimLease) (dispatchSession, claimProof) {
 	hasName := func(s dispatchSession) bool {
 		return slices.Contains(sessionConfigDriftAssignmentIdentifiers(s.Info, search.Cfg), lease.Holder)
 	}
-	// The hook writes the session on the ticket. A release leaves it there, and a claim
-	// made past the hook does not write another, so the holder's own id goes first.
+	// A release leaves the session that the hook wrote on the ticket, and a claim made
+	// past the hook does not write another, so the holder's own id goes first.
 	for _, id := range []string{lease.Holder, lease.SessionID} {
 		if !slices.ContainsFunc(sessions, func(s dispatchSession) bool { return s.ID == id && hasName(s) }) {
 			continue
 		}
-		if holder, _, ok := search.findHolder(sessions, id); ok && holder.ID == id && hasName(holder) {
-			if id == lease.Holder {
-				return holder, claimUnderItsID
-			}
+		holder, _, ok := search.findHolder(sessions, id)
+		switch {
+		case !ok || holder.ID != id || !hasName(holder):
+		case id == lease.Holder:
+			return holder, claimUnderItsID
+		case !lease.ClaimedAt.IsZero():
 			return holder, claimUnderAName
 		}
 	}
-	var named []dispatchSession
-	for _, s := range sessions {
-		if !hasName(s) {
-			continue
-		}
-		if search.claimOnTicket(s).holds(search) {
-			return s, claimUnderAName
-		}
-		// A name that it had once may be somebody else's by now.
-		if !slices.Contains(sessionAssignmentIdentifiersForConfigInfo(s.Info, search.Cfg), lease.Holder) {
-			continue
-		}
-		if found, _, ok := search.findHolder(sessions, s.ID); ok && found.ID == s.ID && found.scope == s.scope {
-			named = append(named, s)
-		}
+	if i := slices.IndexFunc(sessions, hasName); i >= 0 {
+		return sessions[i], claimUnproven
 	}
-	if len(named) != 1 {
-		return dispatchSession{}, claimOfNobodyHere
-	}
-	// The ticket's labels speak for the session, unless the ticket names one that the
-	// city has no record of: a city without an identity claims past every label.
-	if labeledForThisCity(lease.Labels, federationIdentity(search.Cfg)) &&
-		(lease.SessionID == "" || search.homeHasSession(dispatchCityScope, lease.SessionID)) {
-		return named[0], claimUnderAName
-	}
-	return named[0], claimUnproven
-}
-
-// labeledForThisCity reports whether a ticket's labels make it this city's own and hand
-// it to no other. A ticket that another city handed over is still that city's to claim
-// as well.
-func labeledForThisCity(labels []string, identity string) bool {
-	owners := federation.Owners(labels)
-	if identity == "" || len(owners) == 0 || slices.ContainsFunc(owners, func(owner string) bool { return owner != identity }) {
-		return false
-	}
-	return !slices.ContainsFunc(labels, func(label string) bool {
-		return strings.HasPrefix(label, federation.HandoffLabelPrefix) && label != federation.HandoffLabel(identity)
-	})
+	return dispatchSession{}, claimOfNobodyHere
 }
 
 // claimLeaseHolderLives reports whether a session's own agent is at work. why says what

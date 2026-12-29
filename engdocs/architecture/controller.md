@@ -122,7 +122,13 @@ Each tick of `controllerLoop()` (`cmd/gc/controller.go:268-320`) performs:
    this city, so workers need not. It finds the holder as dispatch does
    (`claimLeaseHolder()`): in the stores of the session census, by the session that
    the hook wrote on the ticket. A name alone is no proof, for a shared store can
-   hold the claim of another city's session of that name. The holder has to be alive
+   hold the claim of another city's session of that name. A release leaves what the
+   hook wrote, so under a name the lease is renewed only if it was granted no later
+   than the time beside that session (`gc.claimed_at`). The hook writes that time
+   only on a ticket that has none, so a ticket that was released and claimed again
+   under a name is not renewed, unless `gc sling --reassign` released it, which
+   clears the time. Neither is one whose lease a `bd heartbeat` granted anew. The
+   holder has to be alive
    (`claimLeaseHolderLives()`): its agent process runs, the runtime is its own, and
    it is not stuck (`sessionStuck()`), which is to say that its context window is not
    full and that it has not been quiet longer than `[session]

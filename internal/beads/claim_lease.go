@@ -2,10 +2,10 @@ package beads
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 
@@ -29,12 +29,11 @@ type ClaimLease struct {
 	Holder    string // the assignee, as the claim spells it
 	Labels    []string
 	ExpiresAt time.Time
-	// SessionID is the session that gc hook --claim wrote on the bead. It is empty
-	// for a claim made past the hook.
+	// SessionID and ClaimedAt are the session that gc hook --claim wrote on the bead and
+	// the time that it wrote there first. A release leaves both on it and a claim made
+	// past the hook writes neither, so they can be those of an earlier claim.
 	SessionID string
-	// GrantedNode names the replica of the store that granted the lease, the only one
-	// that can see whether its holder lives. It is empty where replicas have no names.
-	GrantedNode string
+	ClaimedAt time.Time
 }
 
 // ClaimLeaseRenewer is the optional capability of a store whose claims carry a
@@ -52,9 +51,13 @@ type ClaimLeaseRenewer interface {
 	// the holder, so the backend's own fence decides: a claim holder no longer
 	// has is ErrClaimLeaseNotHeld, never somebody else's lease renewed.
 	//
+	// Two holders can have one name. claimedAt, unless it is zero, is a time at which the
+	// claim that the caller means was there: one that was made later is
+	// ErrClaimLeaseNotHeld as well.
+	//
 	// Renew only what ClaimLeases names. For a claim without a lease the backend
 	// grants one, and records that as a change of the bead.
-	RenewClaimLease(ctx context.Context, id, holder string) error
+	RenewClaimLease(ctx context.Context, id, holder string, claimedAt time.Time) error
 }
 
 // ClaimLeaseRenewerHandleProvider is a store wrapper that answers for the store
@@ -111,12 +114,11 @@ func (s *BdStore) ClaimLeases(ctx context.Context) ([]ClaimLease, error) {
 	var unread error
 	for _, raw := range rows {
 		var row struct {
-			ID               string          `json:"id"`
-			Assignee         string          `json:"assignee"`
-			Labels           []string        `json:"labels"`
-			Metadata         json.RawMessage `json:"metadata"`
-			LeaseExpiresAt   *time.Time      `json:"lease_expires_at"`
-			LeaseGrantedNode string          `json:"lease_granted_node"`
+			ID             string          `json:"id"`
+			Assignee       string          `json:"assignee"`
+			Labels         []string        `json:"labels"`
+			Metadata       json.RawMessage `json:"metadata"`
+			LeaseExpiresAt *time.Time      `json:"lease_expires_at"`
 		}
 		if err := json.Unmarshal(raw, &row); err != nil {
 			unread = errors.Join(unread, fmt.Errorf("%s: %w", row.ID, err))
@@ -125,23 +127,30 @@ func (s *BdStore) ClaimLeases(ctx context.Context) ([]ClaimLease, error) {
 		if row.LeaseExpiresAt == nil {
 			continue
 		}
-		sessionID, err := claimSessionID(row.Metadata)
+		sessionID, claimedAt, err := claimStamp(row.Metadata)
 		if err != nil {
 			unread = errors.Join(unread, fmt.Errorf("%s: %w", row.ID, err))
 			continue
 		}
 		leases = append(leases, ClaimLease{
-			BeadID: row.ID, Holder: row.Assignee, SessionID: sessionID, Labels: row.Labels,
-			ExpiresAt: *row.LeaseExpiresAt, GrantedNode: row.LeaseGrantedNode,
+			BeadID: row.ID, Holder: row.Assignee, SessionID: sessionID, ClaimedAt: claimedAt,
+			Labels: row.Labels, ExpiresAt: *row.LeaseExpiresAt,
 		})
 	}
 	return leases, partialClaimLeases(unread)
 }
 
-// claimSessionID reads the session that a claim names from the bead's metadata.
-func claimSessionID(metadata json.RawMessage) (string, error) {
+// claimStamp reads what gc hook --claim wrote on a bead. A time that cannot be read is
+// zero, like one that is not there: neither shows which claim the session made.
+func claimStamp(metadata json.RawMessage) (sessionID string, claimedAt time.Time, err error) {
 	values, err := metadataMapFromNative(metadata)
-	return strings.TrimSpace(values[beadmeta.SessionIDMetadataKey]), err
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	if at, err := time.Parse(time.RFC3339, strings.TrimSpace(values[beadmeta.ClaimedAtMetadataKey])); err == nil {
+		claimedAt = at.UTC()
+	}
+	return strings.TrimSpace(values[beadmeta.SessionIDMetadataKey]), claimedAt, nil
 }
 
 // partialClaimLeases is the error of a listing in which some rows could not be read:
@@ -157,6 +166,13 @@ func partialClaimLeases(unread error) error {
 // neither the program nor the library lets a caller change or read).
 const bdLeaseTTL = 5 * time.Minute
 
+// latestGrant is the latest time that bd can have on the lease of a claim that was there
+// at claimedAt. bd rounds the time of a grant to a whole second, up as well, and gc hook
+// cuts the time that it writes down to one.
+func latestGrant(claimedAt time.Time) time.Time {
+	return claimedAt.UTC().Add(time.Second)
+}
+
 // RenewClaimLease implements ClaimLeaseRenewer with the statement bd heartbeat itself
 // runs for a claim that has a lease. The verb is not used because it also makes the
 // bead the one that a later bd update or bd close without an id changes, for whoever
@@ -166,7 +182,8 @@ const bdLeaseTTL = 5 * time.Minute
 // somebody else deletes the lease row too, so a row that is still there under a bead
 // in progress for holder is the lease of that claim. An update that changes nothing
 // matches no row in Dolt, so a second renewal within one second reads as not held.
-func (s *BdStore) RenewClaimLease(ctx context.Context, id, holder string) error {
+// Only a new claim, or a heartbeat that finds no lease, writes granted_at.
+func (s *BdStore) RenewClaimLease(ctx context.Context, id, holder string, claimedAt time.Time) error {
 	if err := validateClaimLeaseNames(id, holder); err != nil {
 		return err
 	}
@@ -176,10 +193,14 @@ func (s *BdStore) RenewClaimLease(ctx context.Context, id, holder string) error 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	granted := ""
+	if !claimedAt.IsZero() {
+		granted = " AND granted_at <= " + bdSQLStringLiteral(latestGrant(claimedAt).Format(time.DateTime))
+	}
 	now := time.Now().UTC().Round(time.Second) // the columns hold whole seconds
 	rows, err := s.updateClaimLease("UPDATE leases SET lease_expires_at = " + bdSQLStringLiteral(now.Add(bdLeaseTTL).Format(time.DateTime)) +
 		", heartbeat_at = " + bdSQLStringLiteral(now.Format(time.DateTime)) +
-		" WHERE issue_id = " + bdSQLStringLiteral(id) +
+		" WHERE issue_id = " + bdSQLStringLiteral(id) + granted +
 		" AND EXISTS (SELECT 1 FROM issues WHERE id = " + bdSQLStringLiteral(id) +
 		" AND status = 'in_progress' AND assignee = " + bdSQLStringLiteral(holder) + ")")
 	if err == nil && rows == 0 {
@@ -193,8 +214,12 @@ func (s *BdStore) RenewClaimLease(ctx context.Context, id, holder string) error 
 
 // updateClaimLease runs one update of the lease table and returns how many rows it
 // matched. bd sql refuses an embedded database, which dolt sql reaches in its folder.
+//
+// On a proxied ledger bd sql ends a write with a version commit of its own, which takes
+// in whatever anybody has left uncommitted there. With the auto-commit off it ends with
+// the plain SQL COMMIT that bd heartbeat ends with, and the lease table has no versions.
 func (s *BdStore) updateClaimLease(update string) (int, error) {
-	out, err := s.runner(s.dir, "bd", s.bdTransientWriteArgs([]string{"sql", "--json", update})...)
+	out, err := s.runner(s.dir, "bd", "--dolt-auto-commit", "off", "sql", "--json", update)
 	if isBdSQLUnsupportedInEmbeddedMode(err) {
 		doltDir, ok, dirErr := s.embeddedDoltDir()
 		if dirErr != nil {
@@ -236,14 +261,14 @@ func (s *NativeDoltStore) ClaimLeases(ctx context.Context) ([]ClaimLease, error)
 			if issue.LeaseExpiresAt == nil {
 				continue
 			}
-			sessionID, err := claimSessionID(issue.Metadata)
+			sessionID, claimedAt, err := claimStamp(issue.Metadata)
 			if err != nil {
 				unread = errors.Join(unread, fmt.Errorf("%s: %w", issue.ID, err))
 				continue
 			}
 			leases = append(leases, ClaimLease{
-				BeadID: issue.ID, Holder: issue.Assignee, SessionID: sessionID, Labels: issue.Labels,
-				ExpiresAt: *issue.LeaseExpiresAt, GrantedNode: issue.LeaseGrantedNode,
+				BeadID: issue.ID, Holder: issue.Assignee, SessionID: sessionID, ClaimedAt: claimedAt,
+				Labels: issue.Labels, ExpiresAt: *issue.LeaseExpiresAt,
 			})
 		}
 		return err
@@ -256,7 +281,7 @@ func (s *NativeDoltStore) ClaimLeases(ctx context.Context) ([]ClaimLease, error)
 
 // RenewClaimLease implements ClaimLeaseRenewer through the beads library, whose
 // heartbeat runs in one transaction and retries a lost Dolt merge itself.
-func (s *NativeDoltStore) RenewClaimLease(ctx context.Context, id, holder string) error {
+func (s *NativeDoltStore) RenewClaimLease(ctx context.Context, id, holder string, claimedAt time.Time) error {
 	if err := validateClaimLeaseNames(id, holder); err != nil {
 		return err
 	}
@@ -275,6 +300,11 @@ func (s *NativeDoltStore) RenewClaimLease(ctx context.Context, id, holder string
 	}
 	ctx, cancel := nativeDoltOperationContext(ctx)
 	defer cancel()
+	if !claimedAt.IsZero() {
+		if err := nativeClaimGrantedBy(ctx, storage, id, latestGrant(claimedAt)); err != nil {
+			return fmt.Errorf("renewing claim lease of %q for %q: %w", id, holder, err)
+		}
+	}
 	if _, err := heartbeater.Heartbeat(ctx, beadsops.HeartbeatRequest{Actor: holder, IssueID: id}); err != nil {
 		var conflict *beadsops.LeaseConflictError
 		if errors.As(err, &conflict) || errors.Is(nativeStoreError(id, err), ErrNotFound) {
@@ -285,32 +315,23 @@ func (s *NativeDoltStore) RenewClaimLease(ctx context.Context, id, holder string
 	return nil
 }
 
-// ClaimLeaseNode reads the name under which bd grants leases in dir, empty when the
-// replica has none. The environment goes before the user's configuration file, and the
-// bd program shows only the latter. The beads library shows neither.
-func ClaimLeaseNode(runner CommandRunner, dir string) (string, error) {
-	for _, key := range []string{"BEADS_NODE_ID", "BD_NODE_ID"} {
-		if node := strings.TrimSpace(os.Getenv(key)); node != "" {
-			return node, nil
-		}
+// nativeClaimGrantedBy reports ErrClaimLeaseNotHeld unless the bead has a lease that was
+// granted by then. The library's heartbeat takes no such condition, and its rows do not
+// show the time.
+func nativeClaimGrantedBy(ctx context.Context, storage beadslib.Storage, id string, then time.Time) error {
+	accessor, ok := storage.(interface{ DB() *sql.DB })
+	if !ok || accessor.DB() == nil {
+		return fmt.Errorf("%w: when a lease was granted cannot be read", ErrClaimLeaseUnsupported)
 	}
-	out, err := runner(dir, "bd", "config", "show", "--json")
+	var leases int
+	err := accessor.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM leases WHERE issue_id = ? AND granted_at <= ?", id, then).Scan(&leases)
 	if err != nil {
-		return "", fmt.Errorf("reading the name that leases are granted under: bd config show: %w", err)
+		return fmt.Errorf("reading when it was granted: %w", err)
 	}
-	var settings []struct {
-		Key   string `json:"key"`
-		Value string `json:"value"`
+	if leases == 0 {
+		return ErrClaimLeaseNotHeld
 	}
-	if err := json.Unmarshal(extractJSON(out), &settings); err != nil {
-		return "", fmt.Errorf("reading the name that leases are granted under: parsing bd config show: %w", err)
-	}
-	for _, setting := range settings {
-		if setting.Key == "node_id" {
-			return strings.TrimSpace(setting.Value), nil
-		}
-	}
-	return "", nil
+	return nil
 }
 
 // ClaimLeaseRenewerHandle implements ClaimLeaseRenewerHandleProvider: the backing

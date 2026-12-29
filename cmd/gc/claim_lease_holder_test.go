@@ -103,11 +103,11 @@ func leaseSession(id, name string, extra map[string]string) beads.Bead {
 }
 
 // leaseTicket is a ticket in progress. session is what gc hook --claim wrote on it,
-// empty for a claim made past the hook.
+// empty for a claim made past the hook, and with it the time.
 func leaseTicket(id, assignee, session string, labels ...string) beads.Bead {
 	b := beads.Bead{ID: id, Title: id, Type: "task", Status: "in_progress", Assignee: assignee, Labels: labels}
 	if session != "" {
-		b.Metadata = map[string]string{beadmeta.SessionIDMetadataKey: session}
+		b.Metadata = map[string]string{beadmeta.SessionIDMetadataKey: session, beadmeta.ClaimedAtMetadataKey: "2026-01-02T03:04:05Z"}
 	}
 	return b
 }
@@ -147,66 +147,52 @@ func TestClaimLeaseRoundGoesByTheSessionThatClaimed(t *testing.T) {
 	}
 }
 
-// A claim made past the hook names no session. A name that another city can have too
-// then needs something else that says whose claim it is.
-func TestClaimLeaseRoundWantsProofForANameAlone(t *testing.T) {
-	overseer := func(extra map[string]string) beads.Bead {
-		meta := map[string]string{"configured_named_identity": "overseer", "alias": "overseer"}
-		for k, v := range extra {
-			meta[k] = v
-		}
-		return leaseSession("gc-s1", "city--overseer", meta)
-	}
+// A claim made past the hook names no session. A name that another city can have too then
+// proves nothing, and neither does what an earlier claim left behind: the note on the
+// session's record, a session on the ticket that is not the holder, or the ticket's label.
+func TestClaimLeaseRoundWantsTheHooksWordForAName(t *testing.T) {
+	overseer := leaseSession("gc-s1", "city--overseer", map[string]string{
+		"configured_named_identity": "overseer", "alias": "overseer", "alias_history": "before", "current_claim_bead_id": "gc-1",
+	})
+	ended := beads.Bead{ID: "gc-s0", Title: "ended", Type: "session", Status: "closed", Labels: []string{sessionBeadLabel}}
+	noTime := leaseTicket("gc-1", "overseer", "gc-s1")
+	delete(noTime.Metadata, beadmeta.ClaimedAtMetadataKey)
+	badTime := leaseTicket("gc-1", "overseer", "gc-s1")
+	badTime.Metadata[beadmeta.ClaimedAtMetadataKey] = "at noon"
 	for name, tc := range map[string]struct {
-		identity, assignee string
-		session            beads.Bead
-		labels             []string
-		want               bool
+		identity string
+		ticket   beads.Bead
+		want     bool
+		logged   string
 	}{
-		"a name alone":                               {"here", "overseer", overseer(nil), nil, false},
-		"a name alone, no federation":                {"", "overseer", overseer(nil), nil, false},
-		"a name on another city's ticket":            {"", "overseer", overseer(nil), []string{"owner:there"}, false},
-		"the session's id":                           {"", "gc-s1", overseer(nil), nil, true},
-		"the city's own ticket":                      {"here", "overseer", overseer(nil), []string{"owner:here"}, true},
-		"the city's own ticket, handed to another":   {"here", "overseer", overseer(nil), []string{"owner:here", "handoff:there"}, false},
-		"another city's ticket, handed over":         {"here", "overseer", overseer(nil), []string{"owner:there", "handoff:here"}, false},
-		"the session's record names it":              {"", "overseer", overseer(map[string]string{"current_claim_bead_id": "gc-1"}), nil, true},
-		"the session's record names another":         {"", "overseer", overseer(map[string]string{"current_claim_bead_id": "gc-2"}), nil, false},
-		"a name it had, on the city's own ticket":    {"here", "before", overseer(map[string]string{"alias_history": "before"}), []string{"owner:here"}, false},
-		"a name it had, and its record names it":     {"", "before", overseer(map[string]string{"alias_history": "before", "current_claim_bead_id": "gc-1"}), nil, true},
-		"a name of nobody, on the city's own ticket": {"here", "nobody", overseer(nil), []string{"owner:here"}, false},
+		"its session, with the time":                  {"", leaseTicket("gc-1", "overseer", "gc-s1"), true, ""},
+		"its session, without the time":               {"", noTime, false, "gc-s1 without a time"},
+		"its session, with a time that is none":       {"", badTime, false, "gc-s1 without a time"},
+		"the session's id":                            {"", leaseTicket("gc-1", "gc-s1", ""), true, ""},
+		"a name alone":                                {"", leaseTicket("gc-1", "overseer", ""), false, "no session"},
+		"a name it had":                               {"", leaseTicket("gc-1", "before", ""), false, "no session"},
+		"a name on the city's own ticket":             {"here", leaseTicket("gc-1", "overseer", "", "owner:here"), false, "no session"},
+		"a name on a ticket handed over":              {"here", leaseTicket("gc-1", "overseer", "", "owner:there", "handoff:here"), false, "no session"},
+		"another city's session, on the city's own":   {"here", leaseTicket("gc-1", "overseer", "xy-s9", "owner:here"), false, "xy-s9"},
+		"a session that has ended, on the city's own": {"here", leaseTicket("gc-1", "overseer", "gc-s0", "owner:here"), false, "gc-s0"},
+		"a name of nobody, on the city's own ticket":  {"here", leaseTicket("gc-1", "nobody", "", "owner:here"), false, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := leaseConfig()
 			cfg.Federation.Identity = tc.identity
-			w := newLeaseWorld(t, cfg, []beads.Bead{tc.session, leaseTicket("gc-1", tc.assignee, "", tc.labels...)}, nil)
-			var want []string
+			w := newLeaseWorld(t, cfg, []beads.Bead{overseer, ended, tc.ticket}, nil)
 			if tc.want {
-				want = []string{"gc-1 by " + tc.assignee}
+				w.want("gc-1 by " + tc.ticket.Assignee)
+			} else {
+				w.want()
 			}
-			w.want(want...)
+			if tc.logged != "" {
+				w.wantLoggedOnce("gc-1", tc.ticket.Assignee, tc.logged)
+			} else if w.log.Len() != 0 {
+				t.Fatalf("log = %q, want nothing", w.log.String())
+			}
 		})
 	}
-
-	w := newLeaseWorld(t, leaseConfig(), []beads.Bead{overseer(nil), leaseTicket("gc-1", "overseer", "")}, nil)
-	w.want()
-	w.wantLoggedOnce("gc-1", "overseer", "no session")
-
-	w = newLeaseWorld(t, leaseConfig(), []beads.Bead{overseer(nil), leaseTicket("gc-1", "overseer", "xy-s9")}, nil)
-	w.want()
-	w.wantLoggedOnce("gc-1", "overseer", "xy-s9")
-
-	// A session that this city has a record of held its ticket earlier, and one that it
-	// knows nothing of is another city's, which may claim a ticket labeled for this one
-	// when it has no identity itself. The rig's store proves nothing: it is shared.
-	cfg := leaseConfig()
-	cfg.Federation.Identity = "here"
-	ended := beads.Bead{ID: "gc-s0", Title: "ended", Type: "session", Status: "closed", Labels: []string{sessionBeadLabel}}
-	ticket := leaseTicket("bt-1", "overseer", "gc-s0", "owner:here")
-	newLeaseWorld(t, cfg, []beads.Bead{overseer(nil), ended}, []beads.Bead{ticket}).want("beta bt-1 by overseer")
-	w = newLeaseWorld(t, cfg, []beads.Bead{overseer(nil)}, []beads.Bead{ticket, ended})
-	w.want()
-	w.wantLoggedOnce("bt-1", "overseer", "gc-s0")
 }
 
 // A pane outlives the agent in it, and a runtime's name can be taken by another

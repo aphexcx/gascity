@@ -35,9 +35,13 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   longer than `[session] claim_holder_stall_timeout` (3h when unset); a pinned,
   held, attached or waiting session may stay quiet. A ticket without a lease is
   given none. In a store shared between cities only this city's own claims are
-  renewed: the session that `gc hook --claim` wrote on the ticket decides. A claim
-  made past the hook, under a name that another city can have too, is renewed only
-  if something else shows whose it is, and the log says so when nothing does.
+  renewed: those under a session's own id, and those under a name where the session
+  and the time that `gc hook --claim` wrote on the ticket belong to the present
+  claim. A claim made past the hook under a name is not renewed, for another city
+  can have a session of that name. The hook writes that time only once, so neither
+  is a ticket that was released and claimed again through the hook under a name,
+  unless `gc sling --reassign` released it; such a worker still has to run
+  `gc bd heartbeat`. The log says so once.
 
 - Agents can set `mail_wake_from` to request reminders for local mail from
   selected senders. Set `mail_wake_start` to let those reminders start an
