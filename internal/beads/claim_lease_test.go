@@ -5,7 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -14,20 +18,85 @@ import (
 	beadsops "github.com/steveyegge/beads/issueops"
 )
 
-func TestBdStoreRenewClaimLeaseActsAsTheHolder(t *testing.T) {
-	var calls []string
-	s := NewBdStore("/city", func(_, name string, args ...string) ([]byte, error) {
-		calls = append(calls, name+" "+strings.Join(args, " "))
-		return []byte(`{"id":"bd-42","status":"heartbeat","owner":"worker-1"}`), nil
+// leaseUpdate is the one statement a renewal through bd may run: it moves the lease
+// of a ticket that the holder still has in progress, and nothing else.
+var leaseUpdate = regexp.MustCompile(`^UPDATE leases SET lease_expires_at = '([0-9: -]{19})', heartbeat_at = '([0-9: -]{19})'` +
+	` WHERE issue_id = '(.*)' AND EXISTS \(SELECT 1 FROM issues WHERE id = '(.*)' AND status = 'in_progress' AND assignee = '(.*)'\)$`)
+
+// bd heartbeat makes the ticket it renews the one that a later bd update without an
+// id changes, for whoever types it in that ledger. No verb that does may run here.
+func TestBdStoreRenewClaimLeaseWritesTheLeaseAlone(t *testing.T) {
+	var calls [][]string
+	s := NewBdStore("/city", func(dir, name string, args ...string) ([]byte, error) {
+		calls = append(calls, append([]string{dir, name}, args...))
+		return []byte(`{"rows_affected":1}`), nil
 	})
 
-	if err := s.RenewClaimLease(context.Background(), "bd-42", "worker-1"); err != nil {
+	before := time.Now().UTC().Add(-time.Second)
+	if err := s.RenewClaimLease(context.Background(), "bd-42", `o'worker\1`); err != nil {
 		t.Fatalf("RenewClaimLease: %v", err)
 	}
-	// Only the holder may renew, and the runner's own environment names the
-	// controller, so the actor has to be on the command line.
-	if want := []string{"bd heartbeat bd-42 --actor=worker-1 --json"}; !reflect.DeepEqual(calls, want) {
-		t.Fatalf("bd calls = %q, want %q", calls, want)
+	if len(calls) != 1 || len(calls[0]) != 5 || !reflect.DeepEqual(calls[0][:4], []string{"/city", "bd", "sql", "--json"}) {
+		t.Fatalf("calls = %q, want one bd sql --json with one statement", calls)
+	}
+	m := leaseUpdate.FindStringSubmatch(calls[0][4])
+	if m == nil {
+		t.Fatalf("statement = %s, want %s", calls[0][4], leaseUpdate)
+	}
+	if want := []string{"bd-42", "bd-42", `o''worker\\1`}; !reflect.DeepEqual(m[3:], want) {
+		t.Fatalf("ticket, ticket, holder = %q, want %q", m[3:], want)
+	}
+	expires, err := time.Parse(time.DateTime, m[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	beat, err := time.Parse(time.DateTime, m[2])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if beat.Before(before) || beat.After(time.Now().UTC().Add(time.Second)) || expires.Sub(beat) != 5*time.Minute {
+		t.Fatalf("heartbeat at %v, lease until %v; want now, and bd's five minutes from it", beat, expires)
+	}
+}
+
+// bd sql refuses an embedded database, and dolt sql on its folder is the way there.
+func TestBdStoreRenewClaimLeaseReachesAnEmbeddedDatabase(t *testing.T) {
+	refused := errors.New("exit status 1: Error: 'bd sql' is not yet supported in embedded mode")
+	dir, rows := t.TempDir(), "1"
+	var calls []string
+	s := NewBdStore(dir, func(at, name string, args ...string) ([]byte, error) {
+		calls = append(calls, name)
+		if name == "bd" {
+			return nil, refused
+		}
+		if want := filepath.Join(dir, ".beads", "embeddeddolt", "tst"); at != want {
+			t.Errorf("dolt ran in %s, want %s", at, want)
+		}
+		if len(args) != 5 || !reflect.DeepEqual(args[:4], []string{"sql", "-r", "json", "-q"}) || !strings.HasPrefix(args[4], "UPDATE leases SET ") {
+			t.Errorf("dolt %q, want the renewal", args)
+		}
+		return []byte(`{"rows":[{"rows_affected":` + rows + `}]}`), nil
+	})
+	renew := func() error {
+		calls = nil
+		return s.RenewClaimLease(context.Background(), "bd-42", "worker-1")
+	}
+	if err := renew(); !errors.Is(err, ErrClaimLeaseUnsupported) || !reflect.DeepEqual(calls, []string{"bd"}) {
+		t.Fatalf("without a folder: %v after %q, want ErrClaimLeaseUnsupported after bd alone", err, calls)
+	}
+
+	if err := os.MkdirAll(filepath.Join(dir, ".beads"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".beads", "metadata.json"), []byte(`{"backend":"dolt","dolt_mode":"embedded","dolt_database":"tst"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := renew(); err != nil || !reflect.DeepEqual(calls, []string{"bd", "dolt"}) {
+		t.Fatalf("RenewClaimLease: %v after %q, want a renewal by dolt", err, calls)
+	}
+	rows = "0"
+	if err := renew(); !errors.Is(err, ErrClaimLeaseNotHeld) {
+		t.Fatalf("RenewClaimLease: %v, want ErrClaimLeaseNotHeld", err)
 	}
 }
 
@@ -38,18 +107,18 @@ func TestBdStoreRenewClaimLeaseClassifiesRefusals(t *testing.T) {
 		err     error
 		notHeld bool
 	}{
-		"another holder":  {`{"error":"heartbeat bd-42: issue already claimed by worker-2"}`, exit1, true},
-		"closed":          {`{"error":"heartbeat bd-42: lease not held: issue not claimable: bd-42 status closed"}`, exit1, true},
-		"gone":            {`{"error":"issue bd-42 not found"}`, exit1, true},
-		"server is away":  {`{"error":"dial tcp 127.0.0.1:1: connect: connection refused"}`, exit1, false},
-		"no words at all": {``, exit1, false},
-		"bd is missing":   {``, errors.New(`exec: "bd": executable file not found in $PATH`), false},
+		"no such claim now": {`{"rows_affected":0}`, nil, true},
+		"server is away":    {`{"error":"exec error: dial tcp 127.0.0.1:1: connect: connection refused"}`, exit1, false},
+		"no words at all":   {``, exit1, false},
+		"no count":          {`{"status":"ok"}`, nil, false},
+		"no answer":         {``, nil, false},
+		"bd is missing":     {``, errors.New(`exec: "bd": executable file not found in $PATH`), false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := NewBdStore("/city", func(string, string, ...string) ([]byte, error) { return []byte(tc.out), tc.err })
 			err := s.RenewClaimLease(context.Background(), "bd-42", "worker-1")
 			if err == nil {
-				t.Fatal("a refused heartbeat was reported as a renewal")
+				t.Fatal("a refused renewal was reported as one")
 			}
 			if got := errors.Is(err, ErrClaimLeaseNotHeld); got != tc.notHeld {
 				t.Fatalf("errors.Is(%v, ErrClaimLeaseNotHeld) = %v, want %v", err, got, tc.notHeld)
@@ -58,14 +127,13 @@ func TestBdStoreRenewClaimLeaseClassifiesRefusals(t *testing.T) {
 	}
 }
 
-// A blank actor falls back to bd's own default actor, and a flag-shaped id is
-// read as a flag, so neither may reach the command line.
+// A ticket of a class that another store serves is none of this ledger's either.
 func TestBdStoreRenewClaimLeaseRunsNothingForAnUnusableName(t *testing.T) {
-	for _, tc := range [][2]string{{"", "worker-1"}, {"--all", "worker-1"}, {"bd-42", " "}} {
+	for _, tc := range [][2]string{{"", "worker-1"}, {"bd-42", " "}, {"gcg-1", "worker-1"}} {
 		s := NewBdStore("/city", func(string, string, ...string) ([]byte, error) {
 			t.Errorf("bd ran for id %q holder %q", tc[0], tc[1])
 			return nil, nil
-		})
+		}, WithBdStoreRelocatedClasses(RelocatedClass{Class: "graph", IDPrefix: "gcg"}))
 		if err := s.RenewClaimLease(context.Background(), tc[0], tc[1]); err == nil {
 			t.Errorf("RenewClaimLease(%q, %q) reported a renewal", tc[0], tc[1])
 		}
@@ -104,31 +172,93 @@ func TestBdStoreRenewClaimLeaseStopsWhenTheCallerIsDone(t *testing.T) {
 	}
 }
 
-func TestBdStoreClaimLeasesNamesOnlyClaimsWithALease(t *testing.T) {
-	var calls []string
-	out := `[{"id":"bd-1","status":"in_progress","assignee":"worker-1","labels":["owner:here"],"lease_expires_at":"2026-01-02T03:04:05Z"},{"id":"bd-2","status":"in_progress","assignee":"worker-1"}]`
-	s := NewBdStore("/city", func(_, name string, args ...string) ([]byte, error) {
-		calls = append(calls, name+" "+strings.Join(args, " "))
-		return []byte(out), nil
+// bd list leaves rows out on its own account: gates, templates, infrastructure types
+// and pinned tickets unless each is asked for, and whatever lacks the label that the
+// configuration gives the directory. A lease on any of them runs out all the same.
+func TestBdStoreClaimLeasesAsksForEveryRow(t *testing.T) {
+	var args []string
+	s := NewBdStore("/city", func(_, _ string, a ...string) ([]byte, error) {
+		args = a
+		return []byte(`[]`), nil
 	})
-	got, err := s.ClaimLeases(context.Background())
-	if err != nil {
-		t.Fatalf("ClaimLeases: %v", err)
+	if got, err := s.ClaimLeases(context.Background()); err != nil || len(got) != 0 {
+		t.Fatalf("ClaimLeases = %v, %v; want none", got, err)
 	}
-	if want := []ClaimLease{{BeadID: "bd-1", Holder: "worker-1", Labels: []string{"owner:here"}, ExpiresAt: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("leases = %v, want %v", got, want)
+	if len(args) == 0 || args[0] != "list" {
+		t.Fatalf("bd %q, want a list", args)
 	}
-	if want := []string{"bd list --json --limit 0 --status=in_progress"}; !reflect.DeepEqual(calls, want) {
-		t.Fatalf("bd calls = %q, want %q", calls, want)
+	for _, want := range []string{"--json", "--all", "--include-infra", "--include-gates", "--include-templates", "--limit", "0", "--status=in_progress"} {
+		if !slices.Contains(args, want) {
+			t.Errorf("bd %q lacks %s", args, want)
+		}
+	}
+	// It would take the labels off the rows as well, and they say whose a ticket is.
+	if slices.Contains(args, "--skip-labels") {
+		t.Errorf("bd %q strips the labels", args)
+	}
+	const key = "BD_DIRECTORY_LABELS"
+	env := execEnvFor("bd", []string{key + `={"city":"component-a"}`}, map[string]string{key: `{"rig":"component-b"}`}, args...)
+	if got := envValues(env, key); !reflect.DeepEqual(got, []string{"{}"}) {
+		t.Errorf("%s = %q, want the directory's labels lifted", key, got)
+	}
+}
+
+func TestClaimLeasesReportsAFailedListing(t *testing.T) {
+	failed := errors.New("exit status 1")
+	bd := func(out string, err error) *BdStore {
+		return NewBdStore("/city", func(string, string, ...string) ([]byte, error) { return []byte(out), err })
+	}
+	for name, store := range map[string]ClaimLeaseRenewer{
+		"bd answers no json": bd("not json", nil),
+		"bd fails":           bd("", failed),
+		"the library fails":  newNativeDoltStoreWithStorage(&leaseStorage{err: failed}, "controller"),
+	} {
+		if got, err := store.ClaimLeases(context.Background()); err == nil || len(got) != 0 || IsPartialResult(err) {
+			t.Errorf("%s: ClaimLeases = %v, %v; want a failure", name, got, err)
+		}
+	}
+}
+
+// Both roads to a ledger read the same leases from the same rows, with all that says
+// whose claim it is: which claims are kept alive must not hang on the road.
+func TestClaimLeasesReadTheSameThroughEitherRoad(t *testing.T) {
+	expires := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	issue := func(id, kind, metadata string) *beadslib.Issue {
+		return &beadslib.Issue{
+			ID: id, Title: id, Status: beadslib.StatusInProgress, IssueType: beadslib.IssueType(kind),
+			Assignee: "worker-1", Metadata: json.RawMessage(metadata), LeaseExpiresAt: &expires,
+		}
+	}
+	full, unleased := issue("gc-1", "task", `{"gc.session_id":"gc-s1","n":3}`), issue("gc-4", "task", `{}`)
+	full.Labels, full.LeaseGrantedNode = []string{"owner:here"}, "mini"
+	unleased.LeaseExpiresAt = nil
+	want := []ClaimLease{
+		{BeadID: "gc-1", Holder: "worker-1", SessionID: "gc-s1", Labels: []string{"owner:here"}, ExpiresAt: expires, GrantedNode: "mini"},
+		{BeadID: "gc-2", Holder: "worker-1", ExpiresAt: expires},
+		{BeadID: "gc-3", Holder: "worker-1", ExpiresAt: expires},
+	}
+	storage := &leaseStorage{issues: []*beadslib.Issue{full, issue("gc-2", "task", `{}`), issue("gc-3", "gate", ""), unleased}}
+	roads := map[string]ClaimLeaseRenewer{
+		"the bd program": NewBdStore("/city", func(string, string, ...string) ([]byte, error) { return json.Marshal(storage.issues) }),
+		"the library":    newNativeDoltStoreWithStorage(storage, "controller"),
+	}
+	for name, road := range roads {
+		if got, err := road.ClaimLeases(context.Background()); err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: leases = %+v, %v; want %+v", name, got, err, want)
+		}
+	}
+	inProgress := beadslib.StatusInProgress
+	if !reflect.DeepEqual(storage.filters, []beadslib.IssueFilter{{Status: &inProgress}}) {
+		t.Errorf("filters = %+v, want one listing by the status alone", storage.filters)
 	}
 
-	out = "not json"
-	if got, err := s.ClaimLeases(context.Background()); err == nil {
-		t.Fatalf("an unreadable answer was taken for %v", got)
-	}
-	s = NewBdStore("/city", func(string, string, ...string) ([]byte, error) { return nil, errors.New("exit status 1") })
-	if got, err := s.ClaimLeases(context.Background()); err == nil {
-		t.Fatalf("a failed listing was taken for %v", got)
+	// One row that nobody can read does not cost the others their leases.
+	storage.issues = []*beadslib.Issue{issue("gc-5", "task", `[]`), issue("gc-2", "task", `{}`)}
+	for name, road := range roads {
+		got, err := road.ClaimLeases(context.Background())
+		if !IsPartialResult(err) || !strings.Contains(err.Error(), "gc-5") || !reflect.DeepEqual(got, want[1:2]) {
+			t.Errorf("%s: leases = %+v, %v; want gc-2 and a partial result that names gc-5", name, got, err)
+		}
 	}
 }
 
@@ -190,26 +320,6 @@ func TestNativeDoltStoreRenewClaimLeaseClassifiesRefusals(t *testing.T) {
 				t.Fatalf("a failed write reads as a lost claim: %v", err)
 			}
 		})
-	}
-}
-
-func TestNativeDoltStoreClaimLeasesNamesOnlyClaimsWithALease(t *testing.T) {
-	expires := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-	storage := &leaseStorage{issues: []*beadslib.Issue{{ID: "gc-1", Assignee: "worker-1", Labels: []string{"owner:here"}, LeaseExpiresAt: &expires}, {ID: "gc-2", Assignee: "worker-1"}}}
-	got, err := newNativeDoltStoreWithStorage(storage, "controller").ClaimLeases(context.Background())
-	if err != nil {
-		t.Fatalf("ClaimLeases: %v", err)
-	}
-	if want := []ClaimLease{{BeadID: "gc-1", Holder: "worker-1", Labels: []string{"owner:here"}, ExpiresAt: expires}}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("leases = %v, want %v", got, want)
-	}
-	if len(storage.filters) != 1 || storage.filters[0].Status == nil || *storage.filters[0].Status != beadslib.StatusInProgress {
-		t.Fatalf("filters = %+v, want one listing of the claims in progress", storage.filters)
-	}
-
-	storage.err = errors.New("syntax error")
-	if got, err := newNativeDoltStoreWithStorage(storage, "controller").ClaimLeases(context.Background()); err == nil {
-		t.Fatalf("a failed listing was taken for %v", got)
 	}
 }
 
@@ -290,6 +400,46 @@ func TestClaimLeaseRenewerForLooksThroughTheWrappers(t *testing.T) {
 	} {
 		if renewer, ok := ClaimLeaseRenewerFor(tc.store); ok != tc.want || (renewer != nil) != tc.want {
 			t.Errorf("%s: ClaimLeaseRenewerFor = %T, %v; want %v", name, renewer, ok, tc.want)
+		}
+	}
+}
+
+func TestClaimLeaseNodeReadsTheNameBdGrantsUnder(t *testing.T) {
+	t.Setenv("BEADS_NODE_ID", "")
+	t.Setenv("BD_NODE_ID", "")
+	for name, tc := range map[string]struct {
+		out  string
+		err  error
+		want string
+		ok   bool
+	}{
+		"named":       {`[{"key":"actor","value":"x","source":"default"},{"key":"node_id","value":" mini ","source":"/home/u/.config/bd/config.yaml"}]`, nil, "mini", true},
+		"no name":     {`[{"key":"actor","value":"x"}]`, nil, "", true},
+		"bd fails":    {``, errors.New("exit status 1"), "", false},
+		"not a list":  {`{"error":"no"}`, nil, "", false},
+		"no answer":   {``, nil, "", false},
+		"with a word": {"warning: old config\n" + `[{"key":"node_id","value":"mini"}]`, nil, "mini", true},
+	} {
+		got, err := ClaimLeaseNode(func(dir, name string, args ...string) ([]byte, error) {
+			if call := dir + " " + name + " " + strings.Join(args, " "); call != "/city bd config show --json" {
+				t.Errorf("ran %q", call)
+			}
+			return []byte(tc.out), tc.err
+		}, "/city")
+		if got != tc.want || (err == nil) != tc.ok {
+			t.Errorf("%s: ClaimLeaseNode = %q, %v; want %q, ok %v", name, got, err, tc.want, tc.ok)
+		}
+	}
+
+	// bd config show names only what the user's own file says, but bd grants under the
+	// name in its environment first.
+	home := func(string, string, ...string) ([]byte, error) {
+		return []byte(`[{"key":"node_id","value":"home"}]`), nil
+	}
+	for _, key := range []string{"BD_NODE_ID", "BEADS_NODE_ID"} { // the second goes before the first
+		t.Setenv(key, "by "+key)
+		if got, err := ClaimLeaseNode(home, "/city"); err != nil || got != "by "+key {
+			t.Errorf("with %s: ClaimLeaseNode = %q, %v", key, got, err)
 		}
 	}
 }

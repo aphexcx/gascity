@@ -814,9 +814,10 @@ func execEnvFor(name string, baseEnv []string, overrides map[string]string, args
 		baseEnv = append(envWithout(baseEnv, bdAutoBackupOptOutEnvKey), bdAutoBackupOptOutEnvKey+"=false")
 	}
 	env := mergeEnv(baseEnv, overrides)
-	if name == "bd" && bdListHasIDFlag(args) {
-		// bd applies directory.labels even to --id. Clear just that config
-		// map for this child. --skip-labels would also strip returned labels.
+	if name == "bd" && (bdListHasIDFlag(args) || slices.Equal(args, bdClaimLeaseListArgs)) {
+		// bd applies directory.labels even to --id, and to the listing that has to
+		// name every claim lease. Clear just that config map for this child.
+		// --skip-labels would also strip returned labels.
 		env = append(envWithout(env, "BD_DIRECTORY_LABELS"), "BD_DIRECTORY_LABELS={}")
 	}
 	return env

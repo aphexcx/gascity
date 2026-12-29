@@ -17,10 +17,12 @@ package main
 //
 // # Whose claim it is
 //
-// The store may be shared with another city. Leases themselves are not: bd keeps
-// them in a table that is never synced, so each city sees and reclaims only what
-// its own replica granted. What two cities can share is a holder's NAME, so a
-// ticket that another city owns is left alone all the same (federation.MayClaim).
+// The store may be shared with another city, and then a holder's NAME says little:
+// both cities may run a session of that name. A claim is this city's when it is under a
+// session's own id, when the session that the hook wrote on it is this city's, or, for a
+// claim made past the hook, when something else shows it (claimLeaseHolder). A ticket
+// that another city owns is left alone all the same, and so is a claim under a name
+// whose lease another replica of the store granted.
 //
 // # Off the tick
 //
@@ -33,6 +35,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -67,39 +71,75 @@ const (
 
 // claimLeaseCity is the city as one round sees it.
 type claimLeaseCity struct {
+	path     string
 	cfg      *config.City
 	sp       runtime.Provider
+	store    beads.Store // the city's own tickets
 	sessions beads.Store
-	stores   map[string]beads.Store // by the name a log line gives the store
+	rigs     map[string]beads.Store // the rigs in service
+	stores   map[string]beads.Store // those whose claims carry leases, by scope
+	node     func() (string, error) // the name that leases are granted under here
 }
 
 // claimLeaseLane renews the claim leases of one city. The zero value is ready to
 // use.
 type claimLeaseLane struct {
 	mu   sync.Mutex
-	busy map[string]bool // stores whose round still runs
-	// withheld remembers, by store and session name, why a session's leases were
-	// last not renewed, so a standing reason is logged once.
-	withheld map[string]map[string]sessionStuckReason
+	busy map[string]bool // the work on a store that still runs
+	node string          // the name of this replica, as last read
+	// withheld remembers, by scope, why a ticket, a session's claims or the whole store
+	// were last not renewed, so a standing reason is logged once.
+	withheld map[string]map[string]string
 }
 
-// claimLeaseCity reads the city for one round, with the stores whose claims carry
-// leases: the city's own and those of the rigs in service. It is read afresh each
-// time, because a config edit closes the stores and opens new ones.
+// What a withheld reason is about: the kind, and behind it which one.
+const (
+	withheldTicket  = "ticket "
+	withheldSession = "session "
+	withheldStore   = "store"
+)
+
+// take marks name as at work, or reports that it still is.
+func (l *claimLeaseLane) take(name string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.busy[name] {
+		return false
+	}
+	if l.busy == nil {
+		l.busy = make(map[string]bool)
+	}
+	l.busy[name] = true
+	return true
+}
+
+func (l *claimLeaseLane) release(name string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.busy, name)
+}
+
+// claimLeaseCity reads the city for one round. It is read afresh each time, because a
+// config edit closes the stores and opens new ones.
 func (cr *CityRuntime) claimLeaseCity() claimLeaseCity {
 	cr.serviceStateMu.RLock()
-	city := claimLeaseCity{cfg: cr.cfg, sp: cr.sp, stores: make(map[string]beads.Store)}
+	city := claimLeaseCity{path: cr.cityPath, cfg: cr.cfg, sp: cr.sp, stores: make(map[string]beads.Store)}
 	cr.serviceStateMu.RUnlock()
-	city.sessions = resolveSessionStore(cr.storageRoutes, cr.cityBeadStore(), city.cfg, cr.cityPath, cr.rec)
-	add := func(name string, store beads.Store) {
+	city.store = cr.cityBeadStore()
+	city.sessions = resolveSessionStore(cr.storageRoutes, city.store, city.cfg, cr.cityPath, cr.rec)
+	city.rigs = cr.routeRecoveryRigStores(city.cfg)
+	city.node = func() (string, error) {
+		return beads.ClaimLeaseNode(bdCommandRunnerForCity(cr.cityPath), cr.cityPath)
+	}
+	add := func(scope string, store beads.Store) {
 		if _, ok := beads.ClaimLeaseRenewerFor(store); ok {
-			city.stores[name] = store
+			city.stores[scope] = store
 		}
 	}
-	for name, store := range cr.routeRecoveryRigStores(city.cfg) {
+	for name, store := range city.rigs {
 		add("rig "+name, store)
 	}
-	add("the city", cr.cityBeadStore())
+	add(dispatchCityScope, city.store)
 	return city
 }
 
@@ -127,39 +167,33 @@ func (cr *CityRuntime) runClaimLeaseLoop(ctx context.Context) {
 // round looks at every store's leases, each on its own through inBackground, and
 // leaves out a store whose last round still runs.
 func (l *claimLeaseLane) round(ctx context.Context, city claimLeaseCity, inBackground func(func()), logf func(string, ...any)) {
-	l.mu.Lock()
-	var free []string
-	for name := range city.stores {
-		if !l.busy[name] {
-			free = append(free, name)
+	census := l.census(ctx, city, inBackground)
+	for scope := range city.stores {
+		if !l.take(scope) {
+			continue
 		}
-	}
-	if l.busy == nil {
-		l.busy = make(map[string]bool)
-	}
-	for _, name := range free {
-		l.busy[name] = true
-	}
-	l.mu.Unlock()
-	for _, name := range free {
 		inBackground(func() {
-			defer func() {
-				l.mu.Lock()
-				defer l.mu.Unlock()
-				delete(l.busy, name)
-			}()
+			defer l.release(scope)
 			ctx, cancel := context.WithTimeout(ctx, claimLeaseRoundTimeout)
 			defer cancel()
-			l.renewStore(ctx, city, name, clock.Real{}, logf)
+			l.renewStore(ctx, city, scope, census, clock.Real{}, logf)
 		})
 	}
+}
+
+// leaseHolder is a session whose claims' leases run low, as one round found it.
+type leaseHolder struct {
+	session dispatchSession
+	alive   bool
+	why     string   // what stands against it
+	held    []string // the claims not renewed for that
 }
 
 // renewStore renews the leases in one store that run low and whose holder is a live
 // session. A claim that ended since the listing is no failure; every other refusal
 // is counted and reported in one line.
-func (l *claimLeaseLane) renewStore(ctx context.Context, city claimLeaseCity, name string, clk clock.Clock, logf func(string, ...any)) {
-	renewer, ok := beads.ClaimLeaseRenewerFor(city.stores[name])
+func (l *claimLeaseLane) renewStore(ctx context.Context, city claimLeaseCity, scope string, census func() claimLeaseCensus, clk clock.Clock, logf func(string, ...any)) {
+	renewer, ok := beads.ClaimLeaseRenewerFor(city.stores[scope])
 	if !ok {
 		return
 	}
@@ -170,99 +204,186 @@ func (l *claimLeaseLane) renewStore(ctx context.Context, city claimLeaseCity, na
 	}
 	leases, err := renewer.ClaimLeases(ctx)
 	if err != nil {
-		report("%s: %v", name, err)
-		return
-	}
-	low := make(map[string][]string) // holder -> beads
-	for _, lease := range leases {
-		if lease.ExpiresAt.Sub(clk.Now()) >= claimLeaseRenewBelow {
-			continue
-		}
-		if ours, _ := federation.MayClaim(lease.Labels, federationIdentity(city.cfg)); ours {
-			low[lease.Holder] = append(low[lease.Holder], lease.BeadID)
+		report("%s: %v", scope, err)
+		if !beads.IsPartialResult(err) {
+			return
 		}
 	}
+	said := l.withheldIn(scope)
+	defer func() { l.setWithheld(scope, said) }()
+	withhold := func(whose, reason, format string, args ...any) {
+		if said[whose] != reason {
+			said[whose] = reason
+			report(format, args...)
+		}
+	}
+	forgetGone := func(kind string, here []string) {
+		maps.DeleteFunc(said, func(whose, _ string) bool {
+			return strings.HasPrefix(whose, kind) && !slices.Contains(here, strings.TrimPrefix(whose, kind))
+		})
+	}
+	if err == nil {
+		listed := make([]string, 0, len(leases))
+		for _, lease := range leases {
+			listed = append(listed, lease.BeadID)
+		}
+		forgetGone(withheldTicket, listed)
+	}
+	low := leasesRunningLow(leases, federationIdentity(city.cfg), clk.Now())
 	if len(low) == 0 {
-		l.setWithheld(name, nil)
 		return
 	}
-	sessions, err := loadOpenSessionInfos(city.sessions)
-	if err != nil {
-		report("%s: %v", name, err)
+	known := census()
+	open := make([]string, 0, len(known.sessions))
+	for _, s := range known.sessions {
+		open = append(open, s.scope+" "+s.ID)
+	}
+	forgetGone(withheldSession, open)
+	if err := known.unread[dispatchHome(scope)]; err != nil {
+		report("%s: %d leases run low, and its sessions could not be read: %v", scope, len(low), err)
 		return
 	}
-	withheld := make(map[string]sessionStuckReason)
-	defer func() { l.setWithheld(name, withheld) }()
-	limit := claimLeaseQuietLimit(city.cfg)
+	search, ok := known.holderSearch(city, scope, leases)
+	if !ok {
+		report("%s: %d leases run low in a store that is not among the city's stores of tickets", scope, len(low))
+		return
+	}
 	renewed, failed := 0, 0
 	var firstErr error
-	for _, info := range sessions {
-		sessionName := strings.TrimSpace(info.SessionNameMetadata)
-		holders := sessionAssignmentIdentifiersInfo(info)
-		if alias := stableAssignmentAliasForConfigInfo(info, city.cfg); alias != "" {
-			holders = append(holders, alias)
+	var unfound []string
+	holders := make(map[string]*leaseHolder)
+	// Finding a holder reads the store, so each lease is renewed before the next holder
+	// is looked for: a round that ends early has then renewed the most urgent ones.
+	for i, lease := range low {
+		if ctx.Err() != nil {
+			report("%s: %d of %d leases that run low were not looked at: %v", scope, len(low)-i, len(low), ctx.Err())
+			break
 		}
-		var held []string
-		for _, holder := range holders {
-			held = append(held, low[holder]...)
-		}
-		if sessionName == "" || len(held) == 0 || !city.sp.IsRunning(sessionName) {
+		search.Bead = claimLeaseTicket(lease)
+		session, proof := claimLeaseHolder(search, known.sessions, lease)
+		switch proof {
+		case claimOfNobodyHere:
+			unfound = append(unfound, lease.BeadID)
 			continue
-		}
-		reason, detail := sessionStuck(city.sp, info, limit, clk)
-		if reason != "" {
-			withheld[sessionName] = reason
-			if l.lastWithheld(name, sessionName) != reason {
-				report("%s holds %s, no longer renewed: %s%s", sessionName, strings.Join(held, ", "), reason, detail)
+		case claimUnproven:
+			names := "no session"
+			if lease.SessionID != "" {
+				names = "session " + lease.SessionID
 			}
-		}
-		for _, holder := range holders {
-			ids := low[holder]
-			delete(low, holder) // seen to, under whichever name comes first
-			if reason != "" {
+			withhold(withheldTicket+lease.BeadID, names, "%s is not renewed: it is claimed as %s, a name of %s, but it names %s, and nothing else shows that the claim is this city's",
+				lease.BeadID, lease.Holder, session.SessionNameMetadata, names)
+			continue
+		case claimUnderAName:
+			elsewhere, err := l.grantedElsewhere(city, lease.GrantedNode)
+			if err != nil {
+				report("%s: %v", scope, err)
+			}
+			if elsewhere {
+				withhold(withheldTicket+lease.BeadID, "at "+lease.GrantedNode, "%s is not renewed: its lease was granted at %s", lease.BeadID, lease.GrantedNode)
 				continue
 			}
-			for _, id := range ids {
-				switch err := renewer.RenewClaimLease(ctx, id, holder); {
-				case err == nil:
-					renewed++
-				case errors.Is(err, beads.ErrClaimLeaseNotHeld), errors.Is(err, beads.ErrClaimLeaseUnsupported):
-				default:
-					failed++
-					if firstErr == nil {
-						firstErr = err
-					}
-				}
+		case claimUnderItsID: // whatever replica granted the lease, the session lives here
+		}
+		delete(said, withheldTicket+lease.BeadID)
+		key := withheldSession + session.scope + " " + session.ID
+		holder := holders[key]
+		if holder == nil {
+			holder = &leaseHolder{session: session}
+			holder.alive, holder.why = claimLeaseHolderLives(city, session, clk)
+			holders[key] = holder
+		}
+		if !holder.alive {
+			holder.held = append(holder.held, lease.BeadID)
+			continue
+		}
+		switch err := renewer.RenewClaimLease(ctx, lease.BeadID, lease.Holder); {
+		case err == nil:
+			renewed++
+		case errors.Is(err, beads.ErrClaimLeaseNotHeld):
+		case errors.Is(err, beads.ErrClaimLeaseUnsupported):
+			withhold(withheldStore, "unsupported", "%s: its leases cannot be renewed from here: %v", scope, err)
+		default:
+			failed++
+			if firstErr == nil {
+				firstErr = err
 			}
 		}
 	}
+	for _, key := range slices.Sorted(maps.Keys(holders)) {
+		holder := holders[key]
+		if holder.why == "" {
+			delete(said, key)
+			continue
+		}
+		withhold(key, holder.why, "%s holds %s, no longer renewed: %s", holder.session.SessionNameMetadata, strings.Join(holder.held, ", "), holder.why)
+	}
+	if len(unfound) > 0 && len(known.unread) > 0 {
+		report("%s: found no holder of %s, but not every session could be read: %v", scope, strings.Join(unfound, ", "), known.unread)
+	}
 	if failed > 0 {
-		report("%s: %d of %d not renewed: %v", name, failed, failed+renewed, firstErr)
+		report("%s: %d of %d not renewed: %v", scope, failed, failed+renewed, firstErr)
 	}
 }
 
-func (l *claimLeaseLane) lastWithheld(store, session string) sessionStuckReason {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.withheld[store][session]
+// leasesRunningLow are the leases to renew by their time, without those on a ticket that
+// another city owns: the one that ends first before the others, and then those that have
+// run out, the last one first.
+func leasesRunningLow(leases []beads.ClaimLease, identity string, now time.Time) []beads.ClaimLease {
+	var low []beads.ClaimLease
+	for _, lease := range leases {
+		if ours, _ := federation.MayClaim(lease.Labels, identity); ours && lease.ExpiresAt.Sub(now) < claimLeaseRenewBelow {
+			low = append(low, lease)
+		}
+	}
+	slices.SortStableFunc(low, func(a, b beads.ClaimLease) int {
+		switch overA, overB := !a.ExpiresAt.After(now), !b.ExpiresAt.After(now); {
+		case overA && overB:
+			return b.ExpiresAt.Compare(a.ExpiresAt)
+		case overA:
+			return 1
+		case overB:
+			return -1
+		}
+		return a.ExpiresAt.Compare(b.ExpiresAt)
+	})
+	return low
 }
 
-func (l *claimLeaseLane) setWithheld(store string, reasons map[string]sessionStuckReason) {
+// grantedElsewhere reports whether another replica of the store granted a lease: only
+// that one sees whether the holder lives. A lease or a city without a name for its
+// replica proves nothing, as in bd reclaim. The name is read again before a lease is
+// called another's, for it can change under a running city.
+func (l *claimLeaseLane) grantedElsewhere(city claimLeaseCity, node string) (bool, error) {
+	l.mu.Lock()
+	here := l.node
+	l.mu.Unlock()
+	if node == "" || node == here {
+		return false, nil
+	}
+	here, err := city.node()
+	if err != nil {
+		return false, err
+	}
+	l.mu.Lock()
+	l.node = here
+	l.mu.Unlock()
+	return here != "" && node != here, nil
+}
+
+// withheldIn returns a copy of the reasons that stand for a store.
+func (l *claimLeaseLane) withheldIn(scope string) map[string]string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	reasons := make(map[string]string, len(l.withheld[scope]))
+	maps.Copy(reasons, l.withheld[scope])
+	return reasons
+}
+
+func (l *claimLeaseLane) setWithheld(scope string, reasons map[string]string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.withheld == nil {
-		l.withheld = make(map[string]map[string]sessionStuckReason)
+		l.withheld = make(map[string]map[string]string)
 	}
-	l.withheld[store] = reasons
-}
-
-// claimLeaseQuietLimit is the city's own limit for a claim holder that has
-// stalled, or the default when the city sets none.
-func claimLeaseQuietLimit(cfg *config.City) time.Duration {
-	if cfg != nil {
-		if limit := cfg.Session.ClaimHolderStallTimeoutDuration(); limit > 0 {
-			return limit
-		}
-	}
-	return defaultClaimLeaseQuietLimit
+	l.withheld[scope] = reasons
 }

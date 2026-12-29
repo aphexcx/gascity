@@ -66,16 +66,14 @@ func readDispatchScan(opts dispatchScanOptions) (dispatchScan, error) {
 		return scan, fmt.Errorf("listing sessions: %w", err)
 	}
 	for _, leg := range sessionStores {
-		infos, err := sessionFrontDoor(leg.store).List("", "")
+		sessions, err := listDispatchSessions(leg)
 		if err != nil {
 			if skips(leg) {
 				continue
 			}
 			return scan, fmt.Errorf("listing sessions: %w", err)
 		}
-		for _, info := range infos {
-			scan.sessions = append(scan.sessions, dispatchSession{Info: info, scope: dispatchScope(leg.ref), store: leg.store})
-		}
+		scan.sessions = append(scan.sessions, sessions...)
 	}
 
 	workStores, err := dispatchWorkStoreCandidates(opts.CityPath, opts.Cfg, opts.CityStore, opts.RigStores)
@@ -105,9 +103,29 @@ func readDispatchScan(opts dispatchScanOptions) (dispatchScan, error) {
 		scan.work = append(scan.work, read)
 	}
 
-	seen := make(map[string][]dispatchSession, len(scan.sessions))
-	scan.sessions = slices.DeleteFunc(scan.sessions, func(s dispatchSession) bool {
-		if slices.Contains(scan.skipped, s.scope) || slices.ContainsFunc(seen[s.ID], func(have dispatchSession) bool {
+	scan.sessions = distinctDispatchSessions(scan.sessions, scan.skipped)
+	return scan, nil
+}
+
+// listDispatchSessions reads the open sessions of one store of the session census.
+func listDispatchSessions(leg classStoreCandidate) ([]dispatchSession, error) {
+	infos, err := sessionFrontDoor(leg.store).List("", "")
+	if err != nil {
+		return nil, err
+	}
+	sessions := make([]dispatchSession, 0, len(infos))
+	for _, info := range infos {
+		sessions = append(sessions, dispatchSession{Info: info, scope: dispatchScope(leg.ref), store: leg.store})
+	}
+	return sessions, nil
+}
+
+// distinctDispatchSessions leaves out the sessions of the skipped scopes, and every
+// copy but the first of a session that more than one store shows. It reuses the slice.
+func distinctDispatchSessions(sessions []dispatchSession, skipped []string) []dispatchSession {
+	seen := make(map[string][]dispatchSession, len(sessions))
+	return slices.DeleteFunc(sessions, func(s dispatchSession) bool {
+		if slices.Contains(skipped, s.scope) || slices.ContainsFunc(seen[s.ID], func(have dispatchSession) bool {
 			return dispatchIsCopy(have.scope, have.CreatedAt, s.scope, s.CreatedAt)
 		}) {
 			return true
@@ -115,7 +133,6 @@ func readDispatchScan(opts dispatchScanOptions) (dispatchScan, error) {
 		seen[s.ID] = append(seen[s.ID], s)
 		return false
 	})
-	return scan, nil
 }
 
 func listDispatchWork(store beads.Store) ([]beads.Bead, error) {
