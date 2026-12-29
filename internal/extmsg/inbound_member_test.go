@@ -59,6 +59,12 @@ func TestClassifyInboundMemberTable(t *testing.T) {
 			status:   InboundDeliveryPending,
 			reason:   "queued for the replacement session; do not resend",
 		},
+		{
+			name:     "the queue keeps it until a suspended agent is resumed",
+			evidence: InboundMemberEvidence{ExpectedBytes: expected, NudgeDelivery: runtime.NudgeDelivery{Queued: true}, Suspended: true},
+			status:   InboundDeliveryPending,
+			reason:   "held: its agent, rig or city is suspended",
+		},
 		// ---- nothing landed: failed, and the error or downgrade reason is why
 		{
 			name:     "send path errored before anything landed: a redelivery is clean",

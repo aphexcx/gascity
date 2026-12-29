@@ -336,7 +336,7 @@ func slingConfirmAfterRoute(
 	postExp, postBead := readExplain(dispatchedAt, false, nil)
 	wasAsleep := pre.wasAsleep || postExp.Reason == dispatchReasonLaneAsleep
 	if postExp.Reason == dispatchReasonLaneAsleep && postExp.SessionID != "" && sessStore != nil {
-		wakeRes, err := sessionpkg.NewStore(beads.SessionStore{Store: sessStore}).RequestWakeOnly(postExp.SessionID, dispatchedAt)
+		wakeRes, err := sessionpkg.NewStore(beads.SessionStore{Store: sessStore}).RequestWakeOnly(postExp.SessionID, time.Now().UTC())
 		if err == nil && (wakeRes.Recorded || wakeRes.AlreadyRequested) {
 			wakeRequested = true
 		}

@@ -1142,6 +1142,7 @@ func TestAgentConfigFromAgentCoversPersistedFields(t *testing.T) {
 		WorkQuery:              "bd ready",
 		SlingQuery:             "bd update {}",
 		IdleTimeout:            "15m",
+		SetupTimeout:           "45s",
 		MaxSessionAge:          "5h",
 		MaxSessionAgeJitter:    "15m",
 		SleepAfterIdle:         "30s",

@@ -27,7 +27,7 @@ func (s *Server) admitInbound(ctx context.Context, deps extmsg.InboundDeps, msg 
 		return nil, inboundRoutingError(err)
 	}
 	if turn == nil {
-		out := inboundReceiptResponse(st, msg, true)
+		out := inboundReceiptResponse(st, msg, nil, true)
 		extmsg.EmitInboundDuplicate(deps, out.Body)
 		return out, nil
 	}
@@ -47,7 +47,9 @@ func (s *Server) admitInbound(ctx context.Context, deps extmsg.InboundDeps, msg 
 		if routeErr != nil {
 			log.Printf("extmsg: inbound routing failed (receipt=%s): %v", st.ReceiptID, routeErr)
 			delivery = extmsg.FailedInboundDelivery(st.ReceiptID, routeErr.Error())
+			s.announceUndelivered(msg.Conversation, msg.ProviderMessageID, turn.QueuedAt(), delivery.Members[0])
 		} else {
+			turn.Target = result.TargetSessionID
 			members, err := s.extmsgNotifyInboundMembers(context.Background(), msg, turn)
 			if err != nil {
 				log.Printf("extmsg: inbound fan-out failed (receipt=%s): %v", st.ReceiptID, err)
@@ -84,10 +86,12 @@ func (s *Server) admitInbound(ctx context.Context, deps extmsg.InboundDeps, msg 
 		log.Printf("extmsg: refresh pending receipt %s: %v", st.ReceiptID, err)
 		current = st
 	}
-	return inboundReceiptResponse(current, msg, false), nil
+	return inboundReceiptResponse(current, msg, turn.Settled(), false), nil
 }
 
-func inboundReceiptResponse(st extmsg.InboundReceiptStatus, msg extmsg.ExternalInboundMessage, duplicate bool) *ExtMsgInboundOutput {
+// inboundReceiptResponse answers a post from its receipt. While the receipt is
+// pending, settled has the members that are done with the message already.
+func inboundReceiptResponse(st extmsg.InboundReceiptStatus, msg extmsg.ExternalInboundMessage, settled map[string]extmsg.InboundDeliveryMember, duplicate bool) *ExtMsgInboundOutput {
 	result := extmsg.InboundResult{Message: msg, Duplicate: duplicate, Delivery: st.Delivery}
 	if len(st.SessionIDs) > 0 {
 		result.TargetSessionID = st.SessionIDs[0]
@@ -95,7 +99,11 @@ func inboundReceiptResponse(st extmsg.InboundReceiptStatus, msg extmsg.ExternalI
 	if result.Delivery == nil {
 		d := extmsg.PendingInboundDelivery(st.ReceiptID)
 		for _, id := range st.SessionIDs {
-			d.Members = append(d.Members, extmsg.InboundDeliveryMember{SessionID: id, Status: extmsg.InboundDeliveryPending, QueuedAt: &st.BegunAt})
+			m, done := settled[id]
+			if !done {
+				m = extmsg.InboundDeliveryMember{SessionID: id, Status: extmsg.InboundDeliveryPending, QueuedAt: &st.BegunAt}
+			}
+			d.Members = append(d.Members, m)
 		}
 		result.Delivery = &d
 	}

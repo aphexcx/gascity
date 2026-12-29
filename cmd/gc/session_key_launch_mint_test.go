@@ -515,6 +515,21 @@ func TestLaunchDriftRelaunchThatFailsLeavesNoKeyItCarried(t *testing.T) {
 	}
 }
 
+// TestLaunchDriftRelaunchFailureIsLoggedInOneLine: a relaunch runs pre_start
+// too, so its error can carry a command's output with line ends.
+func TestLaunchDriftRelaunchFailureIsLoggedInOneLine(t *testing.T) {
+	env, tp, session, hashes := relaunchWithStaleKeyEnv(t, "00000000-0000-4000-8000-0000000000d3")
+	env.sp.RelaunchErrors["worker"] = errors.New("relaunch: running pre_start: pre_start[0]: setup command timed out after 35s limit; stdout: step one\nstep two")
+
+	if relaunched, _ := callLaunchDriftRelaunch(env, tp, env.sessionInfo(session.ID), hashes); relaunched {
+		t.Fatal("relaunched = true, want false for a failed relaunch")
+	}
+	log := strings.TrimSuffix(env.stderr.String(), "\n")
+	if !strings.Contains(log, "step two") || strings.Contains(log, "\n") {
+		t.Fatalf("log = %q, want the whole failure in one line", log)
+	}
+}
+
 // TestLaunchDriftRelaunchAbortLeavesAKeyItDidNotStore: a relaunch decided from
 // a snapshot that shows no key generates one, so it is refused as a
 // speculative resume and falls back to the full restart. That generated key

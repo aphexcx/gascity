@@ -1,7 +1,11 @@
 // Package agent defines agent-level types shared across Gas City subsystems.
 package agent
 
-import "github.com/gastownhall/gascity/internal/runtime"
+import (
+	"time"
+
+	"github.com/gastownhall/gascity/internal/runtime"
+)
 
 // StartupHints carries provider startup behavior from config resolution
 // through to runtime.Config. All fields are optional — zero values mean
@@ -22,6 +26,10 @@ type StartupHints struct {
 	// PreStart is a list of shell commands run before session creation.
 	// Already template-expanded by the caller. Failures abort startup.
 	PreStart []string
+	// SetupTimeout overrides [session] setup_timeout for this agent's setup
+	// commands (pre_start, session_setup, session_setup_script, session_live).
+	// Zero inherits [session] setup_timeout.
+	SetupTimeout time.Duration
 	// SessionSetup is a list of shell commands run after session creation.
 	// Already template-expanded by the caller.
 	SessionSetup []string
@@ -72,6 +80,7 @@ func (h StartupHints) ToRuntimeConfig() runtime.Config {
 		MouseOn:                h.MouseOn,
 		Nudge:                  h.Nudge,
 		PreStart:               h.PreStart,
+		SetupTimeout:           h.SetupTimeout,
 		SessionSetup:           h.SessionSetup,
 		SessionSetupScript:     h.SessionSetupScript,
 		SessionLive:            h.SessionLive,

@@ -24,12 +24,18 @@ import (
 
 type providerMessageResultEvents struct {
 	*events.Fake
-	done chan events.Event
+	done      chan events.Event
+	onStopped func() // runs once, inside the pass that records the end of a session
 }
 
 func (e *providerMessageResultEvents) Record(event events.Event) {
 	e.Fake.Record(event)
 	switch event.Type {
+	case events.SessionStopped:
+		if ask := e.onStopped; ask != nil {
+			e.onStopped = nil
+			ask()
+		}
 	case events.RequestResultSessionCreate, events.RequestResultSessionSubmit, events.RequestFailed:
 		e.done <- event
 	}

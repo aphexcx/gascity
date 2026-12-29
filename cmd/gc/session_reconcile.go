@@ -596,14 +596,20 @@ func sessionHasProviderTerminalErrorInfo(info sessionpkg.Info) bool {
 // keyed transcript qualifies; everything else (no key, no work dir, provider we
 // cannot probe, transcript gone) returns false and keeps the unconditional
 // reset that recovery depends on.
-func wakeFailureKeepsConversation(info sessionpkg.Info) bool {
+//
+// When it returns false, rule says why, for the log.
+func wakeFailureKeepsConversation(info sessionpkg.Info) (keeps bool, rule string) {
 	sessionKey := strings.TrimSpace(info.SessionKey)
 	workDir := strings.TrimSpace(info.WorkDir)
 	if sessionKey == "" || workDir == "" {
-		return false
+		return false, sessionpkg.ConversationFileGone
 	}
-	present, probeable := staleResumeKeyProbe(sessionTranscriptProvider(nil, info), workDir, sessionKey)
-	return probeable && present
+	provider := sessionTranscriptProvider(nil, info)
+	present, probeable := staleResumeKeyProbe(provider, workDir, sessionKey)
+	if !probeable {
+		return false, "it is dropped at the first such end with " + provider
+	}
+	return present, sessionpkg.ConversationFileGone
 }
 
 func recordWakeFailure(info sessionpkg.Info, sessFront *sessionpkg.Store, clk clock.Clock, agentIdentity string, pending bool) sessionpkg.Info {
@@ -629,7 +635,10 @@ func recordWakeFailure(info sessionpkg.Info, sessFront *sessionpkg.Store, clk cl
 	// existing unconditional behavior. Attempt accrual and quarantine below are
 	// untouched either way, so a genuinely broken session still escalates.
 	if info.SessionKey != "" || info.StartedConfigHash != "" {
-		if !wakeFailureKeepsConversation(info) {
+		if keeps, rule := wakeFailureKeepsConversation(info); !keeps {
+			if info.SessionKey != "" && info.StartedConfigHash != "" {
+				sessionpkg.LogDroppedConversation(info.SessionNameMetadata, sessionpkg.FailedResumes(info)+1, rule, info.SessionKey)
+			}
 			reset := sessionpkg.ConversationResetPatch(true)
 			_ = sessFront.ApplyPatch(info.ID, reset)
 			info = info.ApplyPatch(reset)
@@ -639,17 +648,6 @@ func recordWakeFailure(info sessionpkg.Info, sessFront *sessionpkg.Store, clk cl
 		return info
 	}
 	return accrueWakeFailure(info, sessFront, clk, agentIdentity)
-}
-
-// failedResumes returns how many starts in a row ended at once on the
-// conversation the session has now.
-func failedResumes(info sessionpkg.Info) int {
-	count, found := strings.CutPrefix(info.FailedResumes, info.SessionKey+":")
-	if !found || info.SessionKey == "" {
-		return 0
-	}
-	n, _ := strconv.Atoi(count)
-	return n
 }
 
 // startCameUp reports whether the session's last wake brought its provider up. A
@@ -662,28 +660,25 @@ func startCameUp(info sessionpkg.Info) bool {
 
 // countFailedResume counts a start that brought the provider of a configured
 // named session up on its stored conversation and saw it end at once. At the
-// maxFailedResumes-th in a row it drops the conversation, although its file lies
-// on disk: the session would try it for good, through every quarantine. The same
-// write adds the old key to given_up_conversations. The caller has recorded the
-// failure with recordWakeFailure, which leaves a key only where the file is.
+// MaxFailedResumes-th in a row it drops the conversation, although its file lies
+// on disk: the session would try it for good, through every quarantine. The
+// caller has recorded the failure with recordWakeFailure, which leaves a key only
+// where the file is.
 func countFailedResume(info sessionpkg.Info, sessFront *sessionpkg.Store, name string, clk clock.Clock, stderr io.Writer) sessionpkg.Info {
 	if !isNamedSessionInfo(info) || info.SessionKey == "" {
 		return info
 	}
-	failed := failedResumes(info) + 1
-	patch := sessionpkg.MetadataPatch{sessionpkg.FailedResumesMetadataKey: info.SessionKey + ":" + strconv.Itoa(failed)}
-	if failed >= maxFailedResumes {
-		patch = sessionpkg.ConversationResetPatch(true)
-		patch[sessionpkg.FailedResumesMetadataKey] = ""
-		line := fmt.Sprintf("%s session_key=%q started_config_hash=%q", clk.Now().UTC().Format(time.RFC3339), info.SessionKey, info.StartedConfigHash)
-		patch[sessionpkg.GivenUpConversationsMetadataKey] = strings.TrimPrefix(info.GivenUpConversations+"\n"+line, "\n")
+	failed := sessionpkg.FailedResumes(info) + 1
+	patch := sessionpkg.FailedResumesPatch(info, failed)
+	if failed >= sessionpkg.MaxFailedResumes {
+		patch = sessionpkg.GiveUpConversationPatch(info, clk.Now())
 	}
 	next, err := sessFront.UpdateMetadataInfo(info, patch)
 	if err != nil {
 		fmt.Fprintf(stderr, "session reconciler: counting a failed start of the conversation of %s: %v\n", name, err) //nolint:errcheck
 		return info
 	}
-	if failed >= maxFailedResumes {
+	if failed >= sessionpkg.MaxFailedResumes {
 		fmt.Fprintf(stderr, "session reconciler: gave up the conversation of %s after %d failed starts in a row; the next start makes a new one (old=%s)\n", name, failed, info.SessionKey) //nolint:errcheck
 	}
 	return next
@@ -760,6 +755,7 @@ func recordChurn(info sessionpkg.Info, sessFront *sessionpkg.Store, clk clock.Cl
 	// re-hitting the same wall. Best-effort store write (error ignored, as
 	// before) with an unconditional Info fold.
 	if info.SessionKey != "" {
+		sessionpkg.LogDroppedConversation(info.SessionNameMetadata, sessionpkg.FailedResumes(info), "the session ended before it had worked for a while", info.SessionKey)
 		reset := sessionpkg.ConversationResetPatch(false)
 		_ = sessFront.ApplyPatch(info.ID, reset)
 		info = info.ApplyPatch(reset)
@@ -919,7 +915,7 @@ func healStatePatchWithRollbackInfo(info sessionpkg.Info, alive bool, observed b
 		}
 	}
 	stalePendingCreateRollback := false
-	resetContinuation := view.ResetContinuation && !startLaunchedNothingInfo(info)
+	resetContinuation := view.ResetContinuation && !startLaunchedNothingInfo(info) && !startKeptConversationInfo(info)
 	if !alive && strings.TrimSpace(info.MetadataState) == "failed-create" {
 		if info.PendingCreateClaim && pendingCreateLeaseActiveInfo(info, clk, 0) {
 			return nil
@@ -998,6 +994,20 @@ func startLaunchedNothingInfo(info sessionpkg.Info) bool {
 		info.StateReason == unlaunchedStartReason(info.Generation)
 }
 
+// keptConversationReason is the state_reason of a row in creating whose start
+// died on the stored conversation and left it in place. It names the start by its
+// generation, as unlaunchedStartReason does.
+func keptConversationReason(generation string) string {
+	return "conversation-kept:" + strings.TrimSpace(generation)
+}
+
+// startKeptConversationInfo reports whether the start that left the row in
+// creating died on a conversation that the next start takes up again.
+func startKeptConversationInfo(info sessionpkg.Info) bool {
+	return strings.TrimSpace(info.MetadataState) == string(sessionpkg.StateCreating) &&
+		info.StateReason == keptConversationReason(info.Generation)
+}
+
 // healStateWithRollbackInfo computes and persists an advisory-state heal.
 // Callers may fold the returned patch only when err is nil; an error leaves
 // their current projection authoritative for the rest of the pass. A nil patch
@@ -1038,6 +1048,13 @@ func healStateWithRollbackInfo(info sessionpkg.Info, alive bool, observed bool, 
 	// write so a pure builder (healStatePatchWithRollbackInfo) invoked only for
 	// inspection never records a write that never happened.
 	recordLegacyCompareWrites(info.ID, "healStateWithRollback", batch)
+	if key, cleared := batch["session_key"]; cleared && key == "" && info.SessionKey != "" && info.StartedConfigHash != "" {
+		failed := sessionpkg.FailedResumes(info)
+		if clk == nil || !stableLongEnoughInfo(info, clk) {
+			failed++ // its last start did not hold
+		}
+		sessionpkg.LogDroppedConversation(info.SessionNameMetadata, failed, "the session ended and nobody had stopped it", info.SessionKey)
+	}
 	return batch, nil
 }
 
