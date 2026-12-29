@@ -6668,7 +6668,9 @@ func namedSessionActiveUseReasonInfo(info sessionpkg.Info, sp runtime.Provider, 
 // treated alike, for nothing shows then that a resume would work.
 //
 // A conversation that ended right after its last start is not tried again under a
-// new configuration. A start that failed before its launch does not count.
+// new configuration. A start that failed before its launch does not count. Nor does
+// one that died and left its conversation to the next start: the changed
+// configuration can be the one that it died on, and the count of such starts goes on.
 func conversationLostReason(info sessionpkg.Info, tp TemplateParams, cfg *config.City, driftedFields []string, cityPath string) string {
 	key := strings.TrimSpace(info.SessionKey)
 	provider := tp.ResolvedProvider
@@ -6677,7 +6679,7 @@ func conversationLostReason(info sessionpkg.Info, tp TemplateParams, cfg *config
 		return "no_conversation"
 	case info.WakeMode == "fresh":
 		return "wake_mode_fresh"
-	case sessionpkg.FailedResumes(info) > 0:
+	case sessionpkg.FailedResumes(info) > 0 && info.StateReason != keptConversationReason(info.Generation):
 		return "last_start_died"
 	case startedOnOtherTemplate(info, tp, cfg, driftedFields):
 		return "template_changed"

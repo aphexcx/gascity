@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -232,6 +233,8 @@ type hookRollCity struct {
 	name    string
 	id      string
 	runtime runtime.Provider // what the passes start sessions on, env.sp when nil
+	async   bool             // the starts run beside the passes, as in the controller
+	ctx     context.Context  // the controller's own, the test's when nil
 }
 
 const hookRollConversation = "conversation-1"
@@ -323,8 +326,12 @@ func (c *hookRollCity) metadata(key string) string {
 // change is made to the desired session between the probe and the comparison.
 func (c *hookRollCity) pass(changes ...func(*TemplateParams)) string {
 	c.t.Helper()
-	var stderr bytes.Buffer
+	var stderr synchronizedBuffer
 	env := c.env
+	options, starts := env.startOptions, &asyncStartTracker{}
+	if c.async {
+		options = append(slices.Clone(options), withAsyncStartExecution(), withAsyncStartTracker(starts))
+	}
 	sp := c.runtime
 	if sp == nil {
 		sp = env.sp
@@ -341,8 +348,15 @@ func (c *hookRollCity) pass(changes ...func(*TemplateParams)) string {
 	if err != nil {
 		c.t.Fatal(err)
 	}
-	reconcileSessionBeadsAtPath(c.t.Context(), c.path, rows, c.desired, names, env.cfg, sp, env.store, newDrainOps(sp), nil, nil, nil, env.dt,
-		nil, false, nil, "test-city", nil, env.clk, env.rec, 0, 0, io.Discard, &stderr, env.startOptions...)
+	ctx := c.ctx
+	if ctx == nil {
+		ctx = c.t.Context()
+	}
+	reconcileSessionBeadsAtPath(ctx, c.path, rows, c.desired, names, env.cfg, sp, env.store, newDrainOps(sp), nil, nil, nil, env.dt,
+		nil, false, nil, "test-city", nil, env.clk, env.rec, 0, 0, io.Discard, &stderr, options...)
+	if !starts.wait(time.Minute) {
+		c.t.Fatalf("a start did not end: %s", stderr.String())
+	}
 	env.clk.Time = env.clk.Now().Add(10 * time.Second)
 	return stderr.String()
 }

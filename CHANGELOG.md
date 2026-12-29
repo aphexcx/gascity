@@ -164,6 +164,14 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   or Codex refuses, is replaced in the same start, as before. The log names the
   rule and the number of failed starts for each conversation that is dropped.
 
+- **A named session that is woken on demand comes up after a start that failed
+  before its launch.** Such a start, for example on a full disk or in `pre_start`,
+  used up the wake, and the session stayed down until somebody asked again. A
+  program that was gone by the end of its start could also be reported as a good
+  wake, because tmux keeps the session's names with the dead pane. And when changed
+  settings had started a session anew, one start that died cost it its
+  conversation. That start now counts as one of three, as any other.
+
 - **`gc-mail-relay` leaves a dead connection to the relay at once.** All
   requests share one HTTP/2 connection. When it went dead without closing,
   every read and every publish ran into its limit on that same connection for

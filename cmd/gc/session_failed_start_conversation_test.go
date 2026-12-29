@@ -7,11 +7,14 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/clock"
+	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
@@ -32,17 +35,34 @@ const (
 type dyingRuntime struct {
 	*runtime.Fake
 	rightAfter bool
+	atLook     bool // it dies later still: the test's last look at the start ends it
+	doomed     bool // it is to die at the last look
 	dies       func(start int, command string) (dead bool, words string)
+	refuses    func(start int) error // why a start ends before its launch
 	commands   []string
 }
 
 func (d *dyingRuntime) Start(ctx context.Context, name string, cfg runtime.Config) error {
 	d.commands = append(d.commands, cfg.Command)
+	if d.refuses != nil {
+		if err := d.refuses(len(d.commands)); err != nil {
+			return err
+		}
+	}
 	dead, words := d.dies(len(d.commands), cfg.Command)
-	if err := d.Fake.Start(ctx, name, cfg); err != nil || !dead {
+	if err := d.Fake.Start(ctx, name, cfg); err != nil {
 		return err
 	}
-	if err := d.Stop(name); err != nil {
+	// tmux keeps these with the pane, also with a dead one.
+	for _, key := range []string{"GC_SESSION_ID", "GC_INSTANCE_TOKEN"} {
+		if err := d.SetMeta(name, key, cfg.Env[key]); err != nil {
+			return err
+		}
+	}
+	if d.doomed = dead && d.atLook; d.doomed || !dead {
+		return nil
+	}
+	if err := d.Fake.Stop(name); err != nil {
 		return err
 	}
 	if d.rightAfter {
@@ -51,6 +71,11 @@ func (d *dyingRuntime) Start(ctx context.Context, name string, cfg runtime.Confi
 	}
 	// tmux blacks the key out in the error, as it does with every value of the environment.
 	return fmt.Errorf("%w: session %q; last pane output:\n%s", runtime.ErrSessionDiedDuringStartup, name, strings.ReplaceAll(words, hookRollConversation, runtime.RedactedValue))
+}
+
+// Stop ends the session with its pane, and the names go with it.
+func (d *dyingRuntime) Stop(name string) error {
+	return errors.Join(d.Fake.Stop(name), d.RemoveMeta(name, "GC_SESSION_ID"), d.RemoveMeta(name, "GC_INSTANCE_TOKEN"))
 }
 
 func (d *dyingRuntime) resumed() (n int) {
@@ -475,32 +500,6 @@ func TestLastWordsHoldASessionBackOnlyAfterANewConversationDied(t *testing.T) {
 	}
 }
 
-// A session that is woken on demand can lie for a while after a start that
-// failed. Its conversation is there when it is wanted again, and the count of a
-// bad one goes on.
-func TestOnDemandSessionKeepsItsConversationUntilItIsWantedAgain(t *testing.T) {
-	onDemand := func(t *testing.T, provider string) *updatedCity {
-		c := newUpdatedCity(t, provider)
-		c.env.cfg.NamedSessions[0].Mode = "on_demand"
-		return c
-	}
-	for _, provider := range []string{"claude", "codex"} {
-		t.Run("it failed before the launch/"+provider, func(t *testing.T) {
-			c := onDemand(t, provider)
-			d := c.dying(false, func(int, string) (bool, string) { return false, "" })
-			c.env.sp.StartErrors[c.name] = errsBeforeLaunch["a full disk"]
-			c.set(map[string]string{"wake_request": "explicit"})
-			log, _, _ := c.passes(3)
-			if len(d.commands) != 1 || c.metadata("session_key") != hookRollConversation {
-				t.Fatalf("starts = %q, session_key = %q, want one start and the conversation: %s", d.commands, c.metadata("session_key"), log)
-			}
-			delete(c.env.sp.StartErrors, c.name)
-			c.set(map[string]string{"wake_request": "explicit"})
-			c.wantRunning(t, d, true, log+c.pass())
-		})
-	}
-}
-
 // A start can fail before it reaches the provider: an old process of the session
 // cannot be ended. That says nothing about the conversation either.
 func TestConversationOutlivesAStartThatNeverReachedTheProvider(t *testing.T) {
@@ -577,5 +576,319 @@ func TestCodexConversationIsNotTriedForGoodOnAnUnknownError(t *testing.T) {
 	resumed, fresh, log := c.starts(t, 4, errors.New("sending startup nudge: target pane has exited"), false)
 	if resumed != 1 || fresh == nil {
 		t.Errorf("%d starts resumed, then %+v, want one and then a new conversation: %s", resumed, fresh, log)
+	}
+}
+
+// after is a road by which one start of a session dies on its conversation.
+type after string
+
+const (
+	duringTheStart after = "during the start"
+	rightAfterIt   after = "right after it"
+	atTheLastLook  after = "at the last look" // gc has the start in hand still and looks once more
+)
+
+// quietSession is a session that runs in its conversation and has nothing to do,
+// and starts on the runtime d. How its starts die is up to the test.
+func quietSession(t *testing.T, provider, mode string, dies after) (*updatedCity, *dyingRuntime) {
+	t.Helper()
+	c := newUpdatedCity(t, provider)
+	c.env.cfg.NamedSessions[0].Mode = mode
+	d := c.dying(dies == rightAfterIt, func(int, string) (bool, string) { return false, "" })
+	d.atLook = dies == atTheLastLook
+	c.env.startOptions = append(slices.Clone(c.env.startOptions), withStartStabilityWaiter(func(context.Context, string) bool {
+		if d.doomed {
+			d.doomed = false
+			if err := d.Fake.Stop(c.name); err != nil {
+				t.Error(err)
+			}
+		}
+		return true
+	}))
+	c.set(map[string]string{"wake_request": "explicit"})
+	c.wantRunning(t, d, true, c.pass())
+	d.commands = nil
+	return c, d
+}
+
+// A session that is woken on demand and whose start ends before its launch is
+// wanted as before: that start had used up what asked for it. It comes up when the
+// cause is over, also after a quarantine, and nobody has to ask again. A session
+// without a conversation to go on with is no different.
+func TestOnDemandSessionKeepsItsWakeOverAStartThatLaunchedNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		refusal  error
+		failures int
+		passes   int
+		fresh    bool // every wake of the session starts a new conversation
+	}{
+		{name: "a full disk", refusal: errsBeforeLaunch["a full disk"], failures: 1, passes: 3},
+		{name: "refused in pre_start", refusal: errsBeforeLaunch["refused in pre_start"], failures: 3, passes: 5},
+		{name: "a preparation takes long", refusal: runtime.PreStartFailed(fmt.Errorf("%w: exit status 75", runtime.ErrPreStartPending)), failures: 1, passes: 3},
+		{name: "a full disk until a quarantine", refusal: errsBeforeLaunch["a full disk"], failures: 6, passes: 14},
+		{name: "a full disk and a new conversation at every wake", refusal: errsBeforeLaunch["a full disk"], failures: 3, passes: 5, fresh: true},
+	} {
+		for _, provider := range []string{"claude", "codex"} {
+			for _, asked := range []string{"its settings changed", "woken by hand"} {
+				t.Run(fmt.Sprintf("%s/%s/%s", tc.name, provider, asked), func(t *testing.T) {
+					c, d := quietSession(t, provider, "on_demand", duringTheStart)
+					if tc.fresh {
+						c.env.cfg.Agents[0].WakeMode = "fresh"
+					}
+					d.refuses = func(start int) error {
+						if start <= tc.failures {
+							return tc.refusal
+						}
+						return nil
+					}
+					if asked == "its settings changed" {
+						c.changeSkill(t)
+					} else {
+						c.sleep()
+						c.set(map[string]string{"wake_request": "explicit"})
+					}
+					log, _, _ := c.passes(tc.passes)
+					c.wantRunning(t, d, !tc.fresh, log)
+					if len(d.commands) != tc.failures+1 || c.metadata("failed_resumes") != "" {
+						t.Errorf("starts = %q, failed_resumes = %q, want %d that launched nothing, one that lives and no count: %s", d.commands, c.metadata("failed_resumes"), tc.failures, log)
+					}
+					if c.metadata("wake_request") != "" || c.metadata("pending_create_claim") != "" {
+						t.Errorf("wake_request = %q, pending_create_claim = %q, want the wake used up: %s", c.metadata("wake_request"), c.metadata("pending_create_claim"), log)
+					}
+				})
+			}
+		}
+	}
+}
+
+// A session whose row names no conversation has only the wish to start, and keeps
+// it as well.
+func TestStartWithoutAConversationIsTriedAgainAfterAFullDisk(t *testing.T) {
+	c, d := quietSession(t, "codex", "on_demand", duringTheStart)
+	c.sleep()
+	c.set(map[string]string{"session_key": "", "started_config_hash": "", "wake_request": "explicit"})
+	d.refuses = func(start int) error {
+		if start == 1 {
+			return errsBeforeLaunch["a full disk"]
+		}
+		return nil
+	}
+	log, _, _ := c.passes(3)
+	c.wantRunning(t, d, false, log)
+	if len(d.commands) != 2 {
+		t.Errorf("starts = %q, want two: %s", d.commands, log)
+	}
+}
+
+// The controller stops while a session that somebody woke is made ready for its
+// start. The next controller brings it up in its conversation.
+func TestWakeByHandOutlivesTheEndOfTheController(t *testing.T) {
+	for _, provider := range []string{"claude", "codex"} {
+		t.Run(provider, func(t *testing.T) {
+			c, d := quietSession(t, provider, "on_demand", duringTheStart)
+			c.sleep()
+			c.set(map[string]string{"wake_request": "explicit"})
+			ctx, stop := context.WithCancel(t.Context())
+			c.async, c.ctx = true, ctx
+			d.refuses = func(int) error {
+				stop()
+				return runtime.PreStartFailed(context.Canceled)
+			}
+			log := c.pass()
+			if len(d.commands) != 1 {
+				t.Fatalf("starts = %q, want one that was cut off: %s", d.commands, log)
+			}
+			c.ctx, d.refuses = nil, nil
+			c.env.clk.Time = c.env.clk.Time.Add(2 * time.Minute)
+			more, _, _ := c.passes(2)
+			c.wantRunning(t, d, true, log+more)
+		})
+	}
+}
+
+// A program that is gone by the end of its start leaves its pane with the names of
+// the session on it. That is no session that came up: gc announces no wake for it,
+// and the next start is the one that counts.
+func TestDeadPaneIsNoWake(t *testing.T) {
+	for _, provider := range []string{"claude", "codex"} {
+		for _, dies := range []after{duringTheStart, rightAfterIt, atTheLastLook} {
+			for _, async := range []bool{false, true} {
+				if provider == "codex" && dies == atTheLastLook {
+					continue // Codex loses its conversation at the first such end
+				}
+				t.Run(fmt.Sprintf("%s/%s/async=%v", provider, dies, async), func(t *testing.T) {
+					c, d := quietSession(t, provider, "on_demand", dies)
+					d.dies = func(start int, _ string) (bool, string) { return start == 1, "" }
+					rec := events.NewFake()
+					c.env.rec = rec
+					woke := func() (n int) {
+						for _, e := range rec.Events {
+							if e.Type == events.SessionWoke {
+								n++
+							}
+						}
+						return n
+					}
+					c.async = async
+					came := c.metadata("creation_complete_at")
+					c.changeSkill(t)
+					log := said(t, func() string { return c.pass() })
+					if len(d.commands) != 1 || c.env.sp.IsRunning(c.name) {
+						t.Fatalf("starts = %q, want one that died: %s", d.commands, log)
+					}
+					if woke() != 0 || c.metadata("creation_complete_at") != came || c.metadata("state") == "active" {
+						t.Errorf("%d wakes announced, creation_complete_at = %q, state = %q, want no wake for a dead pane: %s", woke(), c.metadata("creation_complete_at"), c.metadata("state"), log)
+					}
+					for range 3 {
+						log += said(t, func() string { return c.pass() })
+					}
+					c.wantRunning(t, d, true, log)
+					if len(d.commands) != 2 || woke() != 1 {
+						t.Errorf("starts = %q, %d wakes announced, want a second start and its wake: %s", d.commands, woke(), log)
+					}
+				})
+			}
+		}
+	}
+}
+
+// Somebody woke the session by hand, and the program was gone at the last look at
+// its start. The session comes up without a second request: in its conversation, or
+// in a new one with Codex, which loses it at such an end.
+func TestWakeByHandOutlivesADeathAtTheLastLook(t *testing.T) {
+	for _, provider := range []string{"claude", "codex"} {
+		t.Run(provider, func(t *testing.T) {
+			c, d := quietSession(t, provider, "on_demand", atTheLastLook)
+			c.sleep()
+			d.dies = func(start int, _ string) (bool, string) { return start == 1, "" }
+			c.set(map[string]string{"wake_request": "explicit"})
+			log := said(t, func() string { log, _, _ := c.passes(3); return log })
+			c.wantRunning(t, d, provider == "claude", log)
+			if len(d.commands) != 2 {
+				t.Errorf("starts = %q, want two: %s", d.commands, log)
+			}
+		})
+	}
+}
+
+// blindRuntime cannot tell for a while whether a program lives.
+type blindRuntime struct {
+	*dyingRuntime
+	blind bool
+}
+
+func (b *blindRuntime) ObserveLivenessWithError(name string, processNames []string) (runtime.Liveness, error) {
+	if b.blind {
+		return runtime.Liveness{}, runtime.ErrRuntimeUnavailable
+	}
+	return runtime.ObserveLiveness(b.dyingRuntime, name, processNames), nil
+}
+
+// When nobody can tell whether the program of a failed start lives, gc neither
+// announces a wake nor rolls the start back. The next pass looks again.
+func TestFailedStartThatNobodyCanJudgeIsTriedAgain(t *testing.T) {
+	for _, async := range []bool{false, true} {
+		t.Run(fmt.Sprintf("async=%v", async), func(t *testing.T) {
+			c, d := quietSession(t, "claude", "on_demand", rightAfterIt)
+			c.async = async
+			b := &blindRuntime{dyingRuntime: d}
+			c.runtime = b
+			d.dies = func(start int, _ string) (bool, string) {
+				b.blind = start == 1
+				return start == 1, ""
+			}
+			came := c.metadata("creation_complete_at")
+			c.changeSkill(t)
+			log := said(t, func() string { return c.pass() })
+			if len(d.commands) != 1 || c.metadata("creation_complete_at") != came || c.metadata("pending_create_claim") != "true" {
+				t.Fatalf("starts = %q, creation_complete_at = %q, pending_create_claim = %q, want one start and its claim as before: %s",
+					d.commands, c.metadata("creation_complete_at"), c.metadata("pending_create_claim"), log)
+			}
+			b.blind = false
+			log += said(t, func() string { log, _, _ := c.passes(2); return log })
+			c.wantRunning(t, d, true, log)
+			if len(d.commands) != 2 {
+				t.Errorf("starts = %q, want two: %s", d.commands, log)
+			}
+		})
+	}
+}
+
+// Changed settings start a quiet session anew. The start that dies on them is one
+// failed try of three, as any other, and the passes after it do not take the same
+// settings for a further change. Codex alone loses its conversation when a program
+// ends at the last look, and the session is up in a new one.
+func TestChangedSettingsLeaveTheConversationItsThreeTries(t *testing.T) {
+	for _, provider := range []string{"claude", "codex"} {
+		for _, mode := range []string{"always", "on_demand"} {
+			for _, dies := range []after{duringTheStart, rightAfterIt, atTheLastLook} {
+				for deaths, again := range map[int]bool{1: false, 3: true} {
+					kept, tries := deaths < 3, min(deaths+1, 3)
+					if provider == "codex" && dies == atTheLastLook {
+						kept, tries = false, 1
+					}
+					t.Run(fmt.Sprintf("%s/%s/%s/%d deaths/changed again=%v", provider, mode, dies, deaths, again), func(t *testing.T) {
+						c, d := quietSession(t, provider, mode, dies)
+						d.dies = func(start int, command string) (bool, string) {
+							return start <= deaths && strings.Contains(command, hookRollConversation), ""
+						}
+						c.changeSkill(t)
+						log := said(t, func() string { log, _, _ := c.passes(1); return log })
+						if again {
+							c.changeSkill(t)
+						}
+						log += said(t, func() string { log, _, _ := c.passes(8); return log })
+						c.wantRunning(t, d, kept, log)
+						if d.resumed() != tries {
+							t.Errorf("starts = %q, want %d in the old conversation: %s", d.commands, tries, log)
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+// refusingStore takes no write of a row's metadata.
+type refusingStore struct{ beads.Store }
+
+func (refusingStore) SetMetadataBatch(string, map[string]string) error {
+	return errors.New("the store is away")
+}
+
+// The log names a dropped conversation when the row has lost it, not when the
+// write failed and the row still holds it.
+func TestConversationThatStaysOnTheRowIsNotCalledDropped(t *testing.T) {
+	for name, drop := range map[string]func(sessionpkg.Info, *sessionpkg.Store){
+		"a failed wake": func(info sessionpkg.Info, front *sessionpkg.Store) {
+			recordWakeFailure(info, front, &clock.Fake{}, "worker", false)
+		},
+		"a session that ended early": func(info sessionpkg.Info, front *sessionpkg.Store) {
+			recordChurn(info, front, &clock.Fake{}, "worker")
+		},
+	} {
+		for _, refused := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/the write failed=%v", name, refused), func(t *testing.T) {
+				var store beads.Store = beads.NewMemStore()
+				row, err := store.Create(beads.Bead{Type: sessionpkg.BeadType, Labels: []string{sessionpkg.LabelSession}, Metadata: map[string]string{
+					"session_name": "worker", "session_key": "key-1", "started_config_hash": "hash-1",
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				info, err := sessionFrontDoor(store).Get(row.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if refused {
+					store = refusingStore{store}
+				}
+				log := said(t, func() string { drop(info, sessionFrontDoor(store)); return "" })
+				if got := strings.Contains(log, "dropped the conversation of worker"); got == refused {
+					t.Errorf("gc called the conversation dropped: %v, the write failed: %v: %s", got, refused, log)
+				}
+			})
+		}
 	}
 }

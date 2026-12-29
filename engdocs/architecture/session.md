@@ -269,7 +269,7 @@ one cannot be taken up again:
 | Reason in the log | Case |
 | --- | --- |
 | `conversation_not_found` | The provider wanted now has no conversation file under the stored key: the file is gone, or the provider family changed |
-| `last_start_died` | The conversation ended right after its last start. A start that failed before its launch does not count |
+| `last_start_died` | The conversation ended right after its last start. A start that failed before its launch does not count, nor does one that died and left the conversation to the next start (below) |
 | `template_changed` | Another agent definition stands behind the name since the last start |
 | `wake_mode_fresh` | The agent starts a new conversation at every wake |
 | `provider_cannot_resume` | The provider has no resume command, or runs over ACP |
@@ -293,7 +293,11 @@ session. Two places count, on one number:
   (`mode = "always"`) ends within 30 seconds after its start. At the third it logs
   one `gave up the conversation of NAME` line, and the next start makes a new
   conversation. A Codex conversation goes at the first such end, and so does the
-  one of a session that is woken on demand.
+  one of a session that is woken on demand. The last look at a start, about two
+  seconds after the session layer's own, counts here too, for every named session.
+
+A changed configuration that starts a running session anew does not cut these tries
+short: the start that dies on it is one of the three.
 
 A conversation goes at once, in the same start, when its file is gone or when the
 program refuses it by name. Claude Code and Codex say the same words for a file
@@ -304,7 +308,18 @@ by hand have no count, so their first failed start makes a new conversation.
 A start that fails before its launch, for example on a full disk, says nothing
 about the conversation and uses up no try. Such an error carries a mark
 (`runtime.ErrNotLaunched`, `runtime.ErrPreStartFailed`). An error without the mark
-can come from a program that ran. The count stands in `failed_resumes`
+can come from a program that ran.
+
+A failed start uses up what asked for it, a wake or a create claim. For a named
+session that is not `always` the row therefore asks for the next start itself
+(`wake_request`): after a start that failed before its launch, with a conversation or
+without one, and after one that died on its conversation, whether that is tried again
+or was dropped at that death. It does not ask when a new conversation has died. The
+pace is that of any failed wake, with a quarantine after five in a row. When the
+program of a failed start is gone, the names that tmux keeps with its dead pane do not
+make it a wake.
+
+The count stands in `failed_resumes`
 with the key it belongs to, so it outlives a quarantine and ends with the
 conversation or with a start that lives: two seconds for a start by hand or by a
 message, 30 seconds for one by the reconciler. The write that gives a conversation up

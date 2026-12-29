@@ -166,7 +166,8 @@ func TestStartByAMessageOfAnUnnamedSessionStartsAfresh(t *testing.T) {
 // before the swap that puts the old one back.
 type lateHookStore struct {
 	*beads.MemStore
-	late func()
+	late  func()
+	later func() // right after the swap
 }
 
 func (s *lateHookStore) CompareAndSetMetadataKey(id, key, expected, next string) (bool, error) {
@@ -174,7 +175,33 @@ func (s *lateHookStore) CompareAndSetMetadataKey(id, key, expected, next string)
 		s.late = nil
 		late()
 	}
-	return s.MemStore.CompareAndSetMetadataKey(id, key, expected, next)
+	swapped, err := s.MemStore.CompareAndSetMetadataKey(id, key, expected, next)
+	if later := s.later; later != nil && swapped {
+		s.later = nil
+		later()
+	}
+	return swapped, err
+}
+
+// The key goes back in one swap. What another writer stores after it stands, and
+// the rest of the row is put back beside it.
+func TestKeyThatComesAfterTheOldOneIsBackStands(t *testing.T) {
+	s := newKeptSession(t, true)
+	if err := s.store.SetMetadata(s.info.ID, "failed_resumes", s.key+":2"); err != nil {
+		t.Fatal(err)
+	}
+	s.mgr.store = &lateHookStore{MemStore: s.store, later: func() {
+		if err := s.store.SetMetadata(s.info.ID, "session_key", "key-of-the-newer"); err != nil {
+			t.Error(err)
+		}
+	}}
+	s.dies = func(string) bool { return true }
+	if err := s.send(); !errors.Is(err, ErrConversationKept) {
+		t.Fatalf("the start ended with %v, want a kept conversation", err)
+	}
+	if row := s.metadata(t); row["session_key"] != "key-of-the-newer" || row["started_config_hash"] != "hash-1" {
+		t.Errorf("session_key = %q, started_config_hash = %q, want the newer key and the rest as before", row["session_key"], row["started_config_hash"])
+	}
 }
 
 // The new program can have stored a key of its own before it died. That key goes

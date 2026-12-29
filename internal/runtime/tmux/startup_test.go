@@ -2323,6 +2323,19 @@ func checkStartThatNeverLaunchedSaysSo(t *testing.T) {
 			}
 		})
 	}
+	for name, preStart := range map[string][]string{"its time is over": nil, "its time ends with pre_start": {"make-ready"}} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			ops := &fakeStartOps{runSetupCommandHook: func(string) { cancel() }}
+			if preStart == nil {
+				cancel()
+			}
+			err := doStartSession(ctx, ops, "s", runtime.Config{Command: "claude", WorkDir: workDir, PreStart: preStart}, time.Minute)
+			if !errors.Is(err, runtime.ErrNotLaunched) || !errors.Is(err, context.Canceled) || slices.Contains(ops.callMethods(), "createSession") {
+				t.Fatalf("doStartSession = %v after %v, want ErrNotLaunched and no session", err, ops.callMethods())
+			}
+		})
+	}
 }
 
 func TestDoStartSession_PreStartFailureIsFatal(t *testing.T) {

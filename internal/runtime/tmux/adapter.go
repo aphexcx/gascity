@@ -1808,7 +1808,7 @@ func failIfSessionDiedDuringStartupProbe(ops startOps, name string) error {
 // session_setup, session_setup_script, and pre_start commands.
 func doStartSession(ctx context.Context, ops startOps, name string, cfg runtime.Config, setupTimeout time.Duration) error {
 	if err := ctx.Err(); err != nil {
-		return err
+		return runtime.NotLaunched(err)
 	}
 	if cfg.SetupTimeout > 0 {
 		setupTimeout = cfg.SetupTimeout
@@ -1819,7 +1819,7 @@ func doStartSession(ctx context.Context, ops startOps, name string, cfg runtime.
 		return fmt.Errorf("running pre_start: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return runtime.NotLaunched(err)
 	}
 
 	// Step 1: Ensure fresh session (zombie detection).
