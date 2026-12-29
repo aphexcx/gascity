@@ -427,7 +427,8 @@ lint-new: $(GOLANGCI_LINT)
 
 ## check-range: run every pre-commit check over the committed change BASE..HEAD (BASE: a full commit sha)
 ## This is .githooks/pre-commit itself, aimed at commits instead of at the index.
-## The last line gives the result with the commit and tree it is about.
+## The result, with the commit and tree it is about, is the line that begins with
+## `check-range: result=`. Make can add lines of its own after it.
 check-range:
 	@.githooks/pre-commit --range '$(subst ','"'"',$(value BASE))'
 
@@ -1349,7 +1350,7 @@ k8s-secret:
 
 ## help: show this help
 help:
-	@grep -E '^## ' $(MAKEFILE_LIST) | sed 's/## //' | column -t -s ':'
+	@tab="$$(printf '\t')"; grep -hE '^## ' $(MAKEFILE_LIST) | sed -E "s/^## (([a-z0-9-]+): )?/\2$$tab/; s/^$$tab//" | column -t -s "$$tab"
 
 ## check-inventories: check BUILD generation, integration shard routing, and the resource census without running test shards
 .PHONY: check-inventories

@@ -1,14 +1,51 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"os/exec"
 	"strconv"
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/api"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 )
+
+// unreadTiersError is the failure of a generated work query that found nothing
+// while bd failed for the named tiers (config.WorkQueryUnreadExitCode). Unlike any
+// other failure it can be a store's normal state: a bd without one of the query's
+// flags, or a store that bd cannot open, fails so every time. A worker must be
+// able to drain on it.
+type unreadTiersError struct {
+	tiers string
+	err   error
+}
+
+func (e *unreadTiersError) Error() string { return e.err.Error() }
+func (e *unreadTiersError) Unwrap() error { return e.err }
+
+// line says what happened without the query's text, which Error carries.
+func (e *unreadTiersError) line() string {
+	return "found no work, and bd failed for these parts of the search: " + e.tiers
+}
+
+// asUnreadTiersError returns failed as an unreadTiersError when exit and stderr
+// are those of a query with unread tiers. A custom work_query that merely ends
+// with the same status prints no such line and stays an ordinary failure.
+func asUnreadTiersError(failed, exit error, stderr string) error {
+	var exited *exec.ExitError
+	if !errors.As(exit, &exited) || exited.ExitCode() != config.WorkQueryUnreadExitCode {
+		return failed
+	}
+	for _, line := range strings.Split(stderr, "\n") {
+		if tiers, ok := strings.CutPrefix(line, config.WorkQueryUnreadPrefix); ok {
+			return &unreadTiersError{tiers: strings.TrimSpace(tiers), err: failed}
+		}
+	}
+	return failed
+}
 
 // classifyWorkQueryFailure inspects a work-query runner error and reports the
 // reason to record, or recordable=false when there is nothing to record.
@@ -26,6 +63,10 @@ import (
 func classifyWorkQueryFailure(err error) (reason string, recordable bool) {
 	if err == nil {
 		return "", false
+	}
+	var unread *unreadTiersError
+	if errors.As(err, &unread) {
+		return "work query failed: " + unread.line(), true
 	}
 	if reason, killed := classifyWorkQueryKill(err); killed {
 		return reason, true

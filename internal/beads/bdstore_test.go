@@ -408,6 +408,48 @@ func TestBdStoreGet(t *testing.T) {
 	}
 }
 
+// Only an edge that proves by itself that the bead waits counts as a blocker, and
+// Get goes on saying nothing about it.
+func TestBdStoreGetWithBlockers(t *testing.T) {
+	for _, tc := range []struct {
+		name, edges string
+		want        bool
+	}{
+		{name: "no edge", edges: ``},
+		{name: "open blocker", edges: `{"id":"bd-2","status":"open","dependency_type":"blocks"}`, want: true},
+		{name: "blocker in progress behind a closed one", edges: `{"id":"bd-2","status":"closed","dependency_type":"blocks"},{"id":"bd-3","status":"in_progress","dependency_type":"blocks"}`, want: true},
+		{name: "closed blocker", edges: `{"id":"bd-2","status":"closed","dependency_type":"blocks"}`},
+		{name: "pinned blocker", edges: `{"id":"bd-2","status":"pinned","dependency_type":"blocks"}`},
+		{name: "open target of a conditional edge", edges: `{"id":"bd-2","status":"open","dependency_type":"conditional-blocks"}`, want: true},
+		{name: "closed target of a conditional edge", edges: `{"id":"bd-2","status":"closed","dependency_type":"conditional-blocks"}`},
+		{name: "pinned target of a conditional edge", edges: `{"id":"bd-2","status":"pinned","dependency_type":"conditional-blocks"}`},
+		{name: "open target of a waits-for edge", edges: `{"id":"bd-2","status":"open","dependency_type":"waits-for"}`},
+		{name: "open parent", edges: `{"id":"bd-2","status":"open","dependency_type":"parent-child"}`},
+		{name: "blocker without a status", edges: `{"id":"bd-2","dependency_type":"blocks"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			s := beads.NewBdStore("/city", func(_, _ string, _ ...string) ([]byte, error) {
+				calls++
+				return []byte(`[{"id":"bd-1","status":"open","dependencies":[` + tc.edges + `]}]`), nil
+			})
+			b, err := s.GetWithBlockers("bd-1")
+			if err != nil || calls != 1 {
+				t.Fatalf("GetWithBlockers = %v after %d bd calls, want one call and no error", err, calls)
+			}
+			if got := b.IsBlocked != nil && *b.IsBlocked; got != tc.want {
+				t.Errorf("blocked = %v, want %v", got, tc.want)
+			}
+			if !tc.want && b.IsBlocked != nil {
+				t.Errorf("IsBlocked = false, want nil: the call cannot prove that nothing blocks the bead")
+			}
+			if b, err := s.Get("bd-1"); err != nil || b.IsBlocked != nil {
+				t.Errorf("Get = %v, %v, want no word on blockers", b.IsBlocked, err)
+			}
+		})
+	}
+}
+
 func TestBdStoreGetFallsBackToEphemeralForWisps(t *testing.T) {
 	// bd show does not query the wisps table, so Get for a wisp ID returns
 	// ErrNotFound from bd show. Get must fall back to bd query with
@@ -578,7 +620,11 @@ func TestBdStoreListUsesDecodedUpdatedAtForUpdatedBefore(t *testing.T) {
 		if name != "bd" {
 			return nil, fmt.Errorf("unexpected command name %q", name)
 		}
-		if strings.Join(args, " ") != "list --json --label=stale --include-infra --include-gates --limit 0" {
+		switch strings.Join(args, " ") {
+		case "sql SELECT w.id FROM wisps w JOIN issues i ON i.id = w.id --json":
+			return []byte("[]"), nil
+		case "list --json --label=stale --updated-before 2026-01-03T00:00:00Z --include-infra --include-gates --limit 0":
+		default:
 			return nil, fmt.Errorf("unexpected command: bd %s", strings.Join(args, " "))
 		}
 		return []byte(`[
@@ -1157,6 +1203,24 @@ func TestBdStoreClaimConflictReturnsFalse(t *testing.T) {
 	}
 	if ok {
 		t.Fatalf("Claim ok = true, want false; claimed=%+v", claimed)
+	}
+}
+
+// bd refuses a claim of a ticket whose status left the claimable ones. That is an
+// answer about the ticket, not a failed write, as SQLiteStore.Claim has it. A
+// ticket that is still open is no such answer: the claim lost to another write
+// and is worth another try.
+func TestBdStoreClaimOfANotClaimableBead(t *testing.T) {
+	for status, wantErr := range map[string]bool{"closed": false, "blocked": false, "deferred": false, "open": true} {
+		t.Run(status, func(t *testing.T) {
+			runner := func(_, _ string, _ ...string) ([]byte, error) {
+				return nil, fmt.Errorf("exit status 1: Error claiming bd-42: issue not claimable: status %s", status)
+			}
+			claimed, ok, err := beads.NewBdStore("/city", runner).Claim("bd-42")
+			if ok || (err != nil) != wantErr {
+				t.Fatalf("Claim = %+v, %v, %v, want no claim and an error: %v", claimed, ok, err, wantErr)
+			}
+		})
 	}
 }
 

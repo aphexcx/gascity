@@ -56,6 +56,26 @@ func PreStartFailed(err error) error {
 	return &preStartFailure{err: err}
 }
 
+// ErrNotLaunched reports that a start failed while it made ready or created the
+// session, so the agent never ran. Only failures that are sure of it carry the
+// mark: an error without it can come from a running agent.
+var ErrNotLaunched = errors.New("the agent was not launched")
+
+// notLaunchedFailure adds ErrNotLaunched to an error and keeps its text.
+type notLaunchedFailure struct{ err error }
+
+func (f *notLaunchedFailure) Error() string   { return f.err.Error() }
+func (f *notLaunchedFailure) Unwrap() []error { return []error{ErrNotLaunched, f.err} }
+
+// NotLaunched marks err as ErrNotLaunched. The text stays as it is, and nil stays
+// nil.
+func NotLaunched(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &notLaunchedFailure{err: err}
+}
+
 // PreStartCommandError classifies a local pre_start error after the provider
 // has ruled out its own timeouts: it is ErrPreStartFailed, and ErrPreStartPending
 // too when the command asked for more time. A shell trap can exit 75 on
@@ -351,6 +371,41 @@ type IdleWaitProvider interface {
 // idle.
 type IdleSnapshotProvider interface {
 	SnapshotIdle(name string) (idle bool, err error)
+}
+
+// InputState is what one look found at a session's input line.
+type InputState int
+
+const (
+	// InputNotShown means that no input line is on the screen.
+	InputNotShown InputState = iota
+	// InputAtRest means that no turn runs, and that the line is empty or holds a
+	// paste of gc's own that still waits for its submit.
+	InputAtRest
+	// InputTurnRuns means that a turn runs.
+	InputTurnRuns
+	// InputStopHooksRun means that the answer is there and the turn's stop hooks
+	// run.
+	InputStopHooksRun
+	// InputPermissionPrompt means that a permission prompt waits for an answer.
+	InputPermissionPrompt
+	// InputHoldsText means that the line holds text that is no paste of gc's own.
+	InputHoldsText
+)
+
+// InputRestProvider is an optional extension for runtimes that can report, in
+// one look, whether a session waits at its input line, and if not, what it does.
+//
+// The queue's poller asks it about a session whose last activity never grows
+// old. A client at rest goes on drawing while a background agent's row counts
+// its seconds or a status line refreshes, and by its activity alone it would
+// never be reached.
+//
+// It is stricter than [IdleSnapshotProvider], for a caller that is about to
+// type: a line that somebody has begun to write is not at rest. A non-nil err
+// means the look could not be taken, and the state is then [InputNotShown].
+type InputRestProvider interface {
+	InputState(name string) (InputState, error)
 }
 
 // ExecProvider is an optional extension for runtimes that expose the RPP
@@ -845,6 +900,15 @@ type Config struct {
 	// on the target filesystem. Used for directory/worktree preparation.
 	// Failures abort startup so agents never launch into an unprepared workDir.
 	PreStart []string
+
+	// SetupTimeout overrides the provider's per-command timeout for pre_start,
+	// session_setup, session_setup_script, and session_live commands for this
+	// session. Zero inherits the city-wide [session] setup_timeout. Excluded
+	// from fingerprints so changing the timeout never triggers config-drift
+	// restarts of already-running sessions. Omitted from JSON when zero, so a
+	// session without an override keeps the launch configuration it had before
+	// the field existed.
+	SetupTimeout time.Duration `json:",omitempty"`
 
 	// SessionSetup is a list of shell commands run after session creation,
 	// between verify-alive and nudge. Commands run in gc's process via sh -c.

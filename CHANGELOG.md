@@ -95,8 +95,72 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   2026-06-05). The wide-filesystem-search guard, the ordered lifecycle,
   Escalation and Context Exhaustion are unchanged. Fable 5.1 prompt audit
   hunks M1–M5 (citadel) / F-1–F-5 (jadegate).
+- **A city on the file store offers ready work by priority.** The file and memory
+  stores listed ready tickets in the order they were created and cut a limited
+  read before they had looked at the rest. They now sort by priority, creation
+  time and ID and cut after that. A cached answer over them also holds back a
+  ticket whose blocker is missing, lies in another store or closed as blocked, as
+  the direct answer already did. A ticket in progress that waits for a blocker
+  now reads as blocked there too, so the controller wakes no session for it, as
+  in a city on bd. Upstream #10209.
 
 ### Fixed
+
+- **A session that fell asleep by its own idle sleep starts again when somebody
+  asks for it.** With `sleep_after_idle`, or a city-wide `[session_sleep]`, a chat
+  post, `gc mail send --notify`, `gc session nudge` and `gc session wake` recorded
+  a wake that the sleep then held back: the message waited and the session slept
+  on. The idle sleep now holds back only the wakes that the configuration alone
+  would give. When and how long a session sleeps does not change. What a person
+  suspended stays down: a suspended agent, rig or city admits no such wake, and
+  suspending one session withdraws the wakes asked for before. gc keeps a message
+  for a suspended agent until the resume, 24 hours at most, and the answers to a
+  chat message, `gc session nudge`, `gc mail send --notify` and `gc session wake`
+  now say so.
+
+- **Claude sessions start again in a folder that is new to Claude Code
+  2.1.358.** That version asks "Trust this folder?" or "Trust this
+  repository?" where older ones showed "Quick safety check". gc read the new
+  screen from the wrong line or did not know it, pressed nothing, and reported
+  a good start, so the session never took a turn. gc now answers the new
+  wordings the way it answers the old one: it reads which row is chosen, moves
+  to "Yes, I trust this ...", and presses Enter only once that row is chosen.
+  It does not answer "Trust this repository and your home folder?": that start
+  fails and names the question, until a person has said yes to it once by hand.
+
+- **A Claude session that still waits at a trust question is a failed start.**
+  This holds for a question in words gc does not know, and for a known one that
+  does not take gc's answer, which was a warning before. The start error quotes
+  how the screen begins, and the session is taken down like after any failed
+  start. Other programs start as before.
+
+- **An idle Claude session whose screen goes on changing gets its queued
+  nudges.** The poller waited for three seconds without output. A background
+  agent's row that counts its seconds, or a status line that refreshes, writes
+  every second, so the queue of such a session lay until the agent ended. The
+  poller now also looks at the input line: no turn runs, and the line is empty
+  or holds gc's own unsent paste, for those three seconds.
+
+- **The second of two quick chat messages is no longer lost.** While the first
+  one's prompt hooks ran, gc turned the second away and ended it as `failed`,
+  and an adapter that reads the HTTP status alone never sent it again. The
+  message now waits in its place of the conversation's queue, for up to two
+  minutes from its arrival, and is typed when the session takes input. The same
+  goes for a message that meets a permission prompt. Its receipt stays `pending`
+  meanwhile. One that could not be typed ends as `failed` with the reason in
+  `refusal`, and gc records `extmsg.inbound_undelivered`. If gc ends while a
+  message waits, it takes the sender's next post of it.
+
+- **A session that takes no input no longer holds up a whole conversation.** Each
+  member session has its own queue for the conversation's messages, so the other
+  members get the next message without waiting for it.
+
+- **`gc nudge status` says whether anybody tried.** A pending nudge shows how
+  often the session refused it, with the time and reason of the last refusal or
+  of a later look that found the session at work (`refused_tries`,
+  `last_refused_at` and `last_refusal` with `--json`). The reason is one of a few
+  fixed phrases and holds nothing from the session's screen. None of it brings
+  the dead letter nearer.
 
 - **A named session keeps its conversation over an update that changed its
   configuration.** When a city came back with other skills or another model, a
@@ -107,6 +171,15 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   case it was. A named session whose conversation ends right after three starts in
   a row gets a new one too. It was tried again without end before.
 
+- **One failed start no longer costs a named session its conversation.** When the
+  program ended during its start or right after it, for example on a full disk, gc
+  dropped the conversation and started a new one, although the old one's file was
+  still there. The next start now takes the same conversation up again. After
+  three such starts in a row a new conversation is started, and the old one comes
+  back if that one dies too. A conversation whose file is gone, or that Claude Code
+  or Codex refuses, is replaced in the same start, as before. The log names the
+  rule and the number of failed starts for each conversation that is dropped.
+
 - **`gc-mail-relay` leaves a dead connection to the relay at once.** All
   requests share one HTTP/2 connection. When it went dead without closing,
   every read and every publish ran into its limit on that same connection for
@@ -115,6 +188,41 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   comes within 5, and it opens a new one after any request that ran out of
   time. The log says so: `relay-connection given-up reason=...`, then
   `relay-connection opened`.
+
+- **Old mail no longer hides a pool's tickets from its next worker.** A mail
+  stays at its address when the worker it was written to is gone, and the next
+  worker of the same place has that address. Its search for work found the mail
+  among its own records and ended there; `gc hook --claim` does not take a mail
+  as work, so the worker drained with `no_work` while the ticket waited, and the
+  next one did the same until somebody archived the mail. The search now leaves
+  mail out. The mail stays unread, and `gc mail check` shows it as before. A
+  plain `gc hook` no longer prints a mail as work either, so it exits 1 when mail
+  is all there is.
+
+- **`gc hook` asks a city's stores side by side.** An
+  agent of the city asked its own store and then every rig's, one after the
+  other, and `gc hook --claim` asked the chosen store a second time. On a city
+  with eight stores and a `bd` that takes a second a call, a claim now takes 23
+  seconds instead of 81. The agent's own store is still asked first and alone, so
+  a worker that comes back to its own ticket starts nothing in the rig stores,
+  and the choice between the stores is the same as before. Right before the claim
+  the one ticket is looked at again: a ticket that was closed, blocked, put on
+  hold or routed elsewhere since its store answered is left alone. When the
+  ticket is lost, only its store is asked once more, so the next ticket there is
+  not left lying. And when the query of the agent's own store runs into its
+  time-out, that store gets a second try before another store's ticket is taken.
+
+- **A `bd` that fails inside the work query no longer passes for a store without
+  tickets.** The query went on past the failure and answered "nothing", so a
+  worker could take another store's ticket while its own waited. A query that
+  finds nothing after a failed `bd` now exits 75 and names what it could not
+  read. The agent's own store then gets a second try. If that fails too and there
+  is no other ticket, the session still drains, and a `session.work_query_failed`
+  event says why. The query of a city with a federated store is unchanged.
+
+- **A ticket with the words "No ready work found" in its text no longer hides
+  the other tickets of its store.** gc took them for `bd`'s own line, and the
+  worker drained.
 
 - **A repair of the managed Dolt server no longer ends the healthy server it has
   just started.** gc took a warning of the dolt client for a part of its answer.

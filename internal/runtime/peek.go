@@ -154,14 +154,19 @@ func ComposerHintCandidate(capture string) (string, int) {
 			return text, strings.Count(text[:start], "\n")
 		}
 	}
-	// The unframed Codex placeholder is a faint run above a blank row
-	// and its footer. Keep faint drafts in framed prompts intact.
+	// The Codex placeholder is a faint run above a blank row and its footer
+	// or, since CLI 0.177, between the two borders of a frame. Keep faint
+	// drafts in Claude's framed prompts intact.
 	if start := strings.LastIndex("\n"+text, "\n› "); start >= 0 {
 		first := start + len("› ")
 		line, rest, _ := strings.Cut(text[first:], "\n")
-		blank, footer, ok := strings.Cut(rest, "\n")
-		if ok && strings.TrimSpace(blank) == "" && strings.TrimSpace(footer) != "" && line != "" &&
-			styles[first].faint && hintRun(line, styles[first:first+len(line)]) {
+		below, footer, ok := strings.Cut(rest, "\n")
+		closed := ok && strings.TrimSpace(below) == "" && strings.TrimSpace(footer) != ""
+		if composerBorder(below) {
+			above := strings.TrimSuffix(text[:start], "\n")
+			closed = composerBorder(above[strings.LastIndexByte(above, '\n')+1:])
+		}
+		if closed && line != "" && styles[first].faint && hintRun(line, styles[first:first+len(line)]) {
 			return text, strings.Count(text[:start], "\n")
 		}
 	}
@@ -263,6 +268,13 @@ func RenderPeek(capture string) PeekView {
 	return view
 }
 
+// composerBorder reports whether line is a border of the frame that Claude
+// Code and Codex draw around their input.
+func composerBorder(line string) bool {
+	border := strings.TrimSpace(line)
+	return len([]rune(border)) >= 4 && strings.Trim(border, "─") == ""
+}
+
 func framedComposerBounds(text string) (start, end int, ok bool) {
 	lines := strings.Split(text, "\n")
 	starts := make([]int, len(lines))
@@ -271,8 +283,7 @@ func framedComposerBounds(text string) (start, end int, ok bool) {
 		if i > 0 {
 			starts[i] = starts[i-1] + len(lines[i-1]) + 1
 		}
-		border := strings.TrimSpace(line)
-		if len([]rune(border)) >= 4 && strings.Trim(border, "─") == "" {
+		if composerBorder(line) {
 			top, bottom = bottom, i
 		}
 	}

@@ -989,6 +989,18 @@ type bdIssueDep struct {
 	Type           string `json:"type"`
 	ID             string `json:"id"`
 	DependencyType string `json:"dependency_type"`
+	// Status is the state of the bead the edge ends at. Only bd show has it.
+	Status string `json:"status"`
+}
+
+// holdsBack reports whether the edge alone proves that its bead is blocked, by
+// bd's own rule: a "blocks" or a "conditional-blocks" edge onto a bead that is
+// neither closed nor pinned. A "waits-for" edge asks for the children of the bead
+// it ends at, which the edge does not carry.
+func (d bdIssueDep) holdsBack() bool {
+	status := strings.ToLower(strings.TrimSpace(d.Status))
+	return (d.DependencyType == "blocks" || d.DependencyType == "conditional-blocks") &&
+		status != "" && status != "closed" && status != bdStatusPinned
 }
 
 // PartialResultError indicates that a list-style read omitted entries because
@@ -1294,7 +1306,11 @@ func isBdOperationUnsupported(err error) bool {
 
 func isBdClaimConflictMessage(msg string) bool {
 	msg = strings.ToLower(msg)
-	return strings.Contains(msg, "already assigned") ||
+	// "status open" names a bead that lost only to another write of the same
+	// moment and can still be claimed.
+	gone := strings.Contains(msg, "not claimable") && !strings.Contains(msg, "not claimable: status open")
+	return gone ||
+		strings.Contains(msg, "already assigned") ||
 		strings.Contains(msg, "already claimed") ||
 		strings.Contains(msg, "claimed by") ||
 		strings.Contains(msg, "claim conflict")
@@ -1539,6 +1555,26 @@ func effectiveStorageFlags(b Bead, storage StorageClass) (ephemeral bool, noHist
 
 // Get retrieves a bead by ID via bd show.
 func (s *BdStore) Get(id string) (Bead, error) {
+	bead, _, err := s.show(id)
+	return bead, err
+}
+
+// GetWithBlockers is Get that keeps what the same bd call says about the bead's
+// blockers: IsBlocked is true when a bead it waits for by a "blocks" or a
+// "conditional-blocks" edge is still open. Nil is no answer. The call names no
+// blocker handed down by a parent, and does not say whether a waits-for edge is
+// satisfied.
+func (s *BdStore) GetWithBlockers(id string) (Bead, error) {
+	bead, deps, err := s.show(id)
+	if err == nil && bead.IsBlocked == nil && slices.ContainsFunc(deps, bdIssueDep.holdsBack) {
+		blocked := true
+		bead.IsBlocked = &blocked
+	}
+	return bead, err
+}
+
+// show reads one bead, and its edges as bd show prints them.
+func (s *BdStore) show(id string) (Bead, []bdIssueDep, error) {
 	// Read via the transient-retry wrapper so a Get that races a managed-Dolt
 	// restart (SIGKILL + port rebind) recovers instead of surfacing a one-shot
 	// "invalid connection"/"i/o timeout" transport error. The runner performs a
@@ -1552,7 +1588,7 @@ func (s *BdStore) Get(id string) (Bead, error) {
 		// SIGTERMs a live runtime on it), so an infrastructure failure whose
 		// text happens to say "not found" must surface as itself.
 		if !isBdBeadNotFound(err) {
-			return Bead{}, fmt.Errorf("getting bead %q: %w", id, err)
+			return Bead{}, nil, fmt.Errorf("getting bead %q: %w", id, err)
 		}
 		// bd show only queries the issues table; ephemeral beads live in the
 		// wisps table and are invisible to it. Fall back to bd query with
@@ -1565,24 +1601,24 @@ func (s *BdStore) Get(id string) (Bead, error) {
 			wisps, queryErr := s.getEphemeralByID(id)
 			for _, b := range wisps {
 				if b.ID == id {
-					return b, nil
+					return b, nil, nil
 				}
 			}
 			// The wisp lookup is half of the "absent" verdict: if it failed,
 			// absence is unproven. Return the real error so callers can tell
 			// a transient read failure from a missing bead.
 			if queryErr != nil && !isBdBeadNotFound(queryErr) {
-				return Bead{}, fmt.Errorf("getting bead %q: %w", id, queryErr)
+				return Bead{}, nil, fmt.Errorf("getting bead %q: %w", id, queryErr)
 			}
 		}
-		return Bead{}, fmt.Errorf("getting bead %q: %w", id, ErrNotFound)
+		return Bead{}, nil, fmt.Errorf("getting bead %q: %w", id, ErrNotFound)
 	}
 	var issues []bdIssue
 	if err := json.Unmarshal(extractJSON(out), &issues); err != nil {
-		return Bead{}, fmt.Errorf("bd show: parsing JSON: %w", err)
+		return Bead{}, nil, fmt.Errorf("bd show: parsing JSON: %w", err)
 	}
 	if len(issues) == 0 {
-		return Bead{}, fmt.Errorf("getting bead %q: %w", id, ErrNotFound)
+		return Bead{}, nil, fmt.Errorf("getting bead %q: %w", id, ErrNotFound)
 	}
 	bead := issues[0].toBead()
 	// Guard against bd's fuzzy/substring ID resolution silently returning a
@@ -1596,9 +1632,9 @@ func (s *BdStore) Get(id string) (Bead, error) {
 		// Return ErrIDCollision so mutation guards can distinguish this from a
 		// plain absent bead. ErrIDCollision wraps ErrNotFound so existing
 		// errors.Is(err, ErrNotFound) callers remain unaffected.
-		return Bead{}, &IDCollisionError{Requested: id, Resolved: bead.ID}
+		return Bead{}, nil, &IDCollisionError{Requested: id, Resolved: bead.ID}
 	}
-	return bead, nil
+	return bead, issues[0].Dependencies, nil
 }
 
 // bdUpdateArgs builds the `bd update` argv for opts, fanning each set field to
@@ -1959,7 +1995,8 @@ func bdSQLStringLiteral(value string) string {
 
 // Claim atomically claims an open bead through bd update --claim.
 //
-// It returns ok=false when bd reports that another actor won the claim race.
+// It returns ok=false when bd reports that another actor won the claim race, or
+// that the bead is closed or in another status nobody can claim from.
 // The caller controls the claim actor through the store's CommandRunner
 // environment, typically BEADS_ACTOR.
 func (s *BdStore) Claim(id string) (Bead, bool, error) {
@@ -3021,11 +3058,21 @@ func (s *BdStore) DeleteBatch(ids []string) error {
 
 // List returns beads matching the query via bd list and bd query.
 func (s *BdStore) List(query ListQuery) ([]Bead, error) {
+	if query.BDBothPlanes {
+		return s.listBothPlanes()
+	}
 	if !query.HasFilter() && !query.AllowScan {
 		return nil, fmt.Errorf("bd list: %w", ErrQueryRequiresScan)
 	}
 
+	var proof *SinglePlaneProof
+	if !query.UpdatedBefore.IsZero() {
+		proof = StartSinglePlaneProof(s)
+	}
 	found, err := s.listByTier(query)
+	if proof != nil && (err == nil || IsPartialResult(err)) && !proof.Holds(found) {
+		found, err = s.listThenFilterUpdatedBefore(query)
+	}
 	// An unfiltered scan that came back empty is the one List shape whose
 	// emptiness is a claim about the STORE rather than about a predicate, so it
 	// is the only one that can reach the unread-store notice. The result is
@@ -3035,6 +3082,48 @@ func (s *BdStore) List(query ListQuery) ([]Bead, error) {
 		s.noticeIfStoreCannotSeeItsLedger("bd list")
 	}
 	return found, err
+}
+
+// listThenFilterUpdatedBefore asks bd without the date and applies it to the
+// merged answer. bd applies a date to each of its two planes before it merges
+// them, so for an ID in both the date can hide the recent copy and bring up the
+// old one. The date saves rows; it must not choose them.
+func (s *BdStore) listThenFilterUpdatedBefore(query ListQuery) ([]Bead, error) {
+	undated := query
+	undated.UpdatedBefore, undated.Limit = time.Time{}, 0
+	all, err := s.listByTier(undated)
+	found := applyListQuery(all, query)
+	if len(found) == 0 && IsPartialResult(err) {
+		// No usable row is a failed read, not a partial one.
+		return nil, fmt.Errorf("reading the rows updated before %s: %s", query.UpdatedBefore.Format(time.RFC3339Nano), err.Error())
+	}
+	return found, err
+}
+
+// listBothPlanes returns, as rows that hold nothing but an ID, the IDs that are in
+// both of bd's tables. A sound store has none.
+func (s *BdStore) listBothPlanes() ([]Bead, error) {
+	out, err := s.runBDTransientRead("sql", "SELECT w.id FROM wisps w JOIN issues i ON i.id = w.id", "--json")
+	if err != nil {
+		return nil, fmt.Errorf("bd sql (IDs in both planes): %w", err)
+	}
+	var rows []struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(extractJSON(out), &rows); err != nil {
+		return nil, fmt.Errorf("bd sql (IDs in both planes): parsing JSON: %w", err)
+	}
+	if rows == nil {
+		return nil, errors.New("bd sql (IDs in both planes): no list of rows")
+	}
+	both := make([]Bead, len(rows))
+	for i, row := range rows {
+		if row.ID == "" {
+			return nil, errors.New("bd sql (IDs in both planes): a row without an ID")
+		}
+		both[i].ID = row.ID
+	}
+	return both, nil
 }
 
 // listByTier runs the query against bd. It is the body List wraps, so the
@@ -3207,6 +3296,16 @@ func (s *BdStore) listViaBDList(query ListQuery) ([]Bead, error) {
 	if !serverQuery.CreatedBefore.IsZero() {
 		args = append(args, "--created-before", serverQuery.CreatedBefore.Format(time.RFC3339Nano))
 	}
+	if !serverQuery.UpdatedBefore.IsZero() {
+		args = append(args, "--updated-before", bdUpdatedBefore(serverQuery.UpdatedBefore))
+	}
+	if acceptsBdCut(query) {
+		for _, label := range serverQuery.ExcludeLabels {
+			if bdFlagNamesLabel(label) {
+				args = append(args, "--exclude-label="+label)
+			}
+		}
+	}
 	args = append(args, "--include-infra", "--include-gates")
 	if bdListShouldIncludeTemplates(query) {
 		args = append(args, "--include-templates")
@@ -3267,8 +3366,14 @@ func bdListRequiresClientLimit(query, serverQuery ListQuery, clientFilteredAssig
 	if query.TierMode == TierWisps {
 		return true
 	}
-	if serverQuery.Sort == SortCreatedAsc || serverQuery.Sort == SortCreatedDescIDAsc || len(serverQuery.ExcludeLabels) > 0 || clientFilteredAssignees {
+	if serverQuery.Sort == SortCreatedAsc || serverQuery.Sort == SortCreatedDescIDAsc || clientFilteredAssignees {
 		return true
+	}
+	// An exclusion bd is not told of applies Go-side, after bd's cut.
+	for _, label := range serverQuery.ExcludeLabels {
+		if !acceptsBdCut(query) || !bdFlagNamesLabel(label) {
+			return true
+		}
 	}
 	if len(serverQuery.Metadata) > 0 || serverQuery.EmptyType || !serverQuery.CreatedBefore.IsZero() || !serverQuery.UpdatedBefore.IsZero() {
 		return true
@@ -3287,6 +3392,32 @@ func bdListRequiresClientLimit(query, serverQuery ListQuery, clientFilteredAssig
 		return true
 	}
 	return false
+}
+
+// acceptsBdCut reports whether the caller takes one bd list as bd cuts it: in
+// bd's order, and per plane, so that a row of the answer need not be the copy
+// another question brings up. Such a caller checks what it uses with a SinglePlaneProof.
+func acceptsBdCut(query ListQuery) bool {
+	return query.AllowBackingCreatedLimit && query.TierMode == TierBoth && query.BDListOnly
+}
+
+// bdUpdatedBefore spells an UpdatedBefore bound for bd, in UTC and rounded up
+// to a whole second. bd drops a bound's fraction and compares strictly, so the
+// exact bound would lose the rows of its own second. Rounded up, bd sends every
+// row Matches keeps, and Matches still has the last word.
+func bdUpdatedBefore(bound time.Time) string {
+	second := bound.UTC().Truncate(time.Second)
+	if second.Before(bound) {
+		second = second.Add(time.Second)
+	}
+	return second.Format(time.RFC3339)
+}
+
+// bdFlagNamesLabel reports whether --label and --exclude-label can name label
+// exactly. bd splits the value of either flag as a CSV record and trims each
+// part, so any other label would select or exclude different rows.
+func bdFlagNamesLabel(label string) bool {
+	return label != "" && label == strings.TrimSpace(label) && !strings.ContainsAny(label, ",\"\r\n")
 }
 
 func bdListShouldIncludeTemplates(query ListQuery) bool {
@@ -3336,6 +3467,9 @@ func (s *BdStore) listEphemeral(query ListQuery) ([]Bead, error) {
 	clauses, serverFilteredOnly = appendBdQueryClause(clauses, serverFilteredOnly, "type", serverQuery.Type)
 	clauses, serverFilteredOnly = appendBdQueryClause(clauses, serverFilteredOnly, "assignee", serverQuery.Assignee)
 	clauses, serverFilteredOnly = appendBdQueryClause(clauses, serverFilteredOnly, "parent", serverQuery.ParentID)
+	if !serverQuery.UpdatedBefore.IsZero() {
+		clauses = append(clauses, "updated<"+bdUpdatedBefore(serverQuery.UpdatedBefore))
+	}
 
 	args := []string{"query", "--json", strings.Join(clauses, " AND ")}
 	if serverQuery.IncludeClosed || serverQuery.Status == "closed" {

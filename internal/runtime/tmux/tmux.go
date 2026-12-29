@@ -172,10 +172,10 @@ type Config struct {
 	NudgeReceiptSink runtime.NudgeReceiptSink
 }
 
-// DefaultConfig returns a Config with the original hardcoded values.
+// DefaultConfig returns a Config with the default timeouts and intervals.
 func DefaultConfig() Config {
 	return Config{
-		SetupTimeout:        10 * time.Second,
+		SetupTimeout:        35 * time.Second,
 		NudgeReadyTimeout:   10 * time.Second,
 		NudgeRetryInterval:  500 * time.Millisecond,
 		NudgeLockTimeout:    30 * time.Second,
@@ -265,9 +265,9 @@ var (
 	// consumer of delivery evidence ([runtime.NudgeDelivery]) translates to
 	// the same error; this name is kept for existing errors.Is callers.
 	ErrNudgeSubmitUnconfirmed = runtime.ErrNudgeSubmitUnconfirmed
-	// ErrNudgeDraftDeferred means the composer could not safely accept a paste.
-	// Startup preserves the live session and records the unresolved nudge.
-	ErrNudgeDraftDeferred = errors.New("nudge: preserved draft deferred delivery")
+	// ErrNudgeDraftDeferred is [runtime.ErrNudgeDraftDeferred]. Startup
+	// preserves the live session and records the unresolved nudge.
+	ErrNudgeDraftDeferred = runtime.ErrNudgeDraftDeferred
 	// errPartialPasteDelivery means one or more chunks reached the provider
 	// before a later chunk failed. Startup callers must discard that session so
 	// reconciliation cannot accept an agent with a truncated role prompt.
@@ -856,7 +856,7 @@ func (t *Tmux) NewSessionWithCommandAndEnv(name, workDir, command string, env ma
 		return err
 	}
 	if err := t.probeServerAlive(); err != nil {
-		return err
+		return runtime.NotLaunched(err)
 	}
 	args := []string{"new-session", "-d", "-s", name}
 	if workDir != "" {
@@ -887,7 +887,7 @@ func (t *Tmux) NewSessionWithCommandAndEnv(name, workDir, command string, env ma
 	// Add the command as the last argument
 	args = append(args, t.wrapPaneCommand(command))
 	if err := t.runNewSession(args, env); err != nil {
-		return err
+		return runtime.NotLaunched(err)
 	}
 	// Carry the CREDENTIAL withholding into the session environment, so it
 	// survives into every later process — above all respawn-pane, which the
@@ -5772,12 +5772,8 @@ func codexTranscriptTailContainsTurnAborted(tail string) bool {
 // "(main)", "⏱️ Jun 4 02:57:04", or the "✻ Worked for 3m 38s" done marker.
 var claudeBusySpinnerRe = regexp.MustCompile(`\([0-9]+[ms][^)]*[·•]`)
 
-// ErrNudgePromptHookPhase is a plain deferral: the pane showed a prompt's
-// UserPromptSubmit hooks running, so this attempt pasted and submitted
-// nothing. Like every plain [ErrNudgeDraftDeferred] the queue requeues it
-// with no attempt spent. It carries no draft-hold error: a hook phase is a
-// few seconds of an ordinary turn, not input preserved for an operator.
-var ErrNudgePromptHookPhase = fmt.Errorf("%w: the pane shows a prompt's UserPromptSubmit hooks running", ErrNudgeDraftDeferred)
+// ErrNudgePromptHookPhase is [runtime.ErrNudgePromptHookPhase].
+var ErrNudgePromptHookPhase = runtime.ErrNudgePromptHookPhase
 
 // claudePromptHookPhase is what Claude Code's spinner shows while a prompt's
 // UserPromptSubmit hooks run: "(running UserPromptSubmit hook · 5s)" for one
@@ -5787,6 +5783,11 @@ var ErrNudgePromptHookPhase = fmt.Errorf("%w: the pane shows a prompt's UserProm
 // same words show while a mid-turn prompt's hooks run, where the window is
 // harmless; the pane does not tell the two apart.
 const claudePromptHookPhase = "(running UserPromptSubmit hook"
+
+// claudeStopHookPhase is what the spinner shows while a turn's Stop hooks run:
+// "(running Stop hook · 22s · ↓ 3 tokens)" for one hook, "(running Stop hooks…
+// 0/2 · 1m 15s · ↓ 700 tokens)" for two.
+const claudeStopHookPhase = "(running Stop hook"
 
 // claudeStatusRows bounds how far above the composer the status row is read:
 // the spinner, a tip under it and the effort hint.
@@ -5825,11 +5826,10 @@ func paneShowsRunningTurn(lines []string) bool {
 	return paneContainsBusyIndicator(footer) || claudeSpinnerRe.MatchString(status)
 }
 
-// claudeLiveRows returns the spinner row just above the composer of a Claude
-// Code pane, if there is one, and the footer rows under it. Both are empty when
-// the composer's frame is not on screen.
-func claudeLiveRows(lines []string) (status string, footer []string) {
-	top, bottom := -1, -1
+// claudeInputFrame returns the two rows that frame the composer of a Claude Code
+// pane, the last two on screen. top is -1 when the frame is not on screen.
+func claudeInputFrame(lines []string) (top, bottom int) {
+	top, bottom = -1, -1
 	for i := len(lines) - 1; i >= 0 && top < 0; i-- {
 		if !composerFrameBoundary(lines[i]) {
 			continue
@@ -5840,6 +5840,14 @@ func claudeLiveRows(lines []string) (status string, footer []string) {
 			top = i
 		}
 	}
+	return top, bottom
+}
+
+// claudeLiveRows returns the spinner row just above the composer of a Claude
+// Code pane, if there is one, and the footer rows under it. Both are empty when
+// the composer's frame is not on screen.
+func claudeLiveRows(lines []string) (status string, footer []string) {
+	top, bottom := claudeInputFrame(lines)
 	if top < 0 {
 		return "", nil
 	}

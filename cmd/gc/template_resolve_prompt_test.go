@@ -540,6 +540,52 @@ func TestResolveTemplateCarriesMouseModeToRuntimeConfig(t *testing.T) {
 	}
 }
 
+func TestResolveTemplateCarriesSetupTimeoutWithoutMovingFingerprints(t *testing.T) {
+	cityPath := t.TempDir()
+	params := &agentBuildParams{
+		fs:         fsys.NewFake(),
+		cityName:   "bright-lights",
+		cityPath:   cityPath,
+		workspace:  &config.Workspace{Name: "bright-lights"},
+		beaconTime: testBeaconTime,
+		beadNames:  make(map[string]string),
+		stderr:     io.Discard,
+	}
+	baseAgent := &config.Agent{
+		Name:         "mayor",
+		StartCommand: "codex",
+		PreStart:     []string{"echo prepare"},
+	}
+	overrideAgent := baseAgent.Clone()
+	overrideAgent.SetupTimeout = "45s"
+
+	tpBase, err := resolveTemplate(params, baseAgent, baseAgent.QualifiedName(), nil)
+	if err != nil {
+		t.Fatalf("resolveTemplate(base): %v", err)
+	}
+	tpOverride, err := resolveTemplate(params, &overrideAgent, overrideAgent.QualifiedName(), nil)
+	if err != nil {
+		t.Fatalf("resolveTemplate(override): %v", err)
+	}
+	if tpBase.Hints.SetupTimeout != 0 {
+		t.Fatalf("base SetupTimeout = %v, want 0 (inherit city)", tpBase.Hints.SetupTimeout)
+	}
+	if tpOverride.Hints.SetupTimeout != 45*time.Second {
+		t.Fatalf("override Hints.SetupTimeout = %v, want 45s", tpOverride.Hints.SetupTimeout)
+	}
+	cfgBase := templateParamsToConfig(tpBase)
+	cfgOverride := templateParamsToConfig(tpOverride)
+	if cfgOverride.SetupTimeout != 45*time.Second {
+		t.Fatalf("override runtime.Config.SetupTimeout = %v, want 45s", cfgOverride.SetupTimeout)
+	}
+	if gotBase, gotOverride := canonicalConfigHash(tpBase, nil), canonicalConfigHash(tpOverride, nil); gotBase != gotOverride {
+		t.Fatalf("canonicalConfigHash moved on setup_timeout change: %s vs %s (would restart running sessions)", gotBase, gotOverride)
+	}
+	if gotBase, gotOverride := runtime.CoreFingerprint(cfgBase), runtime.CoreFingerprint(cfgOverride); gotBase != gotOverride {
+		t.Fatalf("CoreFingerprint moved on setup_timeout change: %s vs %s (would restart running sessions)", gotBase, gotOverride)
+	}
+}
+
 // TestResolveTemplateHeadlessAgentStaysMouseOff is the ga-c4w guard for
 // acceptance #2/#4: the new interactive mouse-on default (sessionCreateHints
 // in internal/api) must NOT bleed into the headless agent path. An agent with
