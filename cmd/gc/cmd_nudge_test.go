@@ -3515,6 +3515,9 @@ func TestCmdNudgePollRecordsDispatchSkipForBusyTarget(t *testing.T) {
 	if observeCalls <= busyTicks {
 		t.Fatalf("observe calls = %d, want more than %d busy ticks", observeCalls, busyTicks)
 	}
+	if strings.Contains(stderr.String(), errNudgeSessionAtWork.Error()) {
+		t.Fatalf("the poller reports a session at work as an error: %s", stderr.String())
+	}
 
 	var jsonOut, jsonErr bytes.Buffer
 	if code := cmdNudgeStatus([]string{created.ID}, true, &jsonOut, &jsonErr); code != 0 {

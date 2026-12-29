@@ -3342,6 +3342,12 @@ gc nudge replay ITEM [flags]
 
 Show queued and dead-letter nudges for a session.
 
+A pending nudge shows its attempts, how many tries were refused, and the time
+and reason of the last refusal. Refused tries do not count towards the dead
+letter. A look that found the session at work changes the time and reason, not
+the count. A due nudge without attempts and without a last refusal has not been
+tried from the queue, or its text is pasted already and waits in the input line.
+
 Defaults to $GC_ALIAS or $GC_SESSION_ID when run inside a session.
 
 ```
