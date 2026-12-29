@@ -95,7 +95,7 @@ func readyReaderStderrSink(federated bool) string {
 }
 
 // readyReaderFailurePropagation returns the failure clause a probe tier appends
-// to a federated ready read.
+// to its ready read.
 //
 // This is the load-bearing half of the swap. `gc ready` fails LOUD by design —
 // a leg it could not open or read is a non-zero exit naming the rig, never a
@@ -111,13 +111,74 @@ func readyReaderStderrSink(federated bool) string {
 // failure reaches a human instead of being spent as an idle signal.
 //
 // The single-store tiers keep their fall-through: `bd ready` failing in one work
-// directory says nothing about the tiers after it, and changing that would not
-// be byte-identical.
-func readyReaderFailurePropagation(federated bool) string {
+// directory says nothing about the tiers after it. They note the tier as unread
+// instead, and a query that finds nothing says so at its end
+// (reportUnreadTiersShell). An empty tier is for a read whose failure cannot lead
+// to an empty answer.
+func readyReaderFailurePropagation(federated bool, tier string) string {
 	if federated {
 		return ` || exit $?`
 	}
-	return ""
+	return noteUnreadTierShell(federated, tier)
+}
+
+// WorkQueryUnreadExitCode is the exit status of a generated single-store work
+// query that found nothing while bd failed for one of its tiers, so that a failed
+// read does not pass for a store without tickets. It is EX_TEMPFAIL of
+// sysexits.h: the same query may well answer a moment later.
+const WorkQueryUnreadExitCode = 75
+
+// WorkQueryUnreadPrefix begins the one line on stderr that goes with
+// WorkQueryUnreadExitCode. The unread tiers follow, separated by ", ".
+const WorkQueryUnreadPrefix = "gc work query: found nothing, and bd failed for: "
+
+// The tiers of a single-store work query, as WorkQueryUnreadPrefix's line names
+// them.
+const (
+	tierInProgress          = "in-progress"
+	tierInProgressEphemeral = "in-progress-ephemeral"
+	tierAssigned            = "assigned"
+	tierAssignedEphemeral   = "assigned-ephemeral"
+	tierRouted              = "routed"
+	tierRoutedWorkflowRoot  = "routed-workflow-root"
+	tierRoutedEphemeral     = "routed-ephemeral"
+)
+
+// noteUnreadTierShell returns the clause that notes tier when the bd read before
+// it fails. It is empty in the federated form, whose ready readers exit at once.
+func noteUnreadTierShell(federated bool, tier string) string {
+	if federated || tier == "" {
+		return ""
+	}
+	return ` || gc_note_unread ` + tier
+}
+
+// unreadTiersFunctionsScript opens a single-store query and defines what its
+// tiers note a failure with. The identity loops read a tier up to three times; it
+// is named once.
+//
+// gc_note_unread also empties r, where the tiers keep their candidates: "bd ready
+// --json" reports a failed read as an object on stdout, which the tier would
+// serve as a ticket.
+func unreadTiersFunctionsScript(topo QueryTopology) string {
+	if topo.FederatedReady {
+		return ""
+	}
+	return `gc_unread_tiers=""; ` +
+		`gc_note_unread() { r=""; case ", $gc_unread_tiers, " in *", $1, "*) ;; ` +
+		`*) gc_unread_tiers="${gc_unread_tiers:+$gc_unread_tiers, }$1" ;; esac; }; ` +
+		`gc_report_unread() { [ -z "$gc_unread_tiers" ] && return 0; ` +
+		`printf "%s%s\n" "` + WorkQueryUnreadPrefix + `" "$gc_unread_tiers" >&2; ` +
+		`exit ` + strconv.Itoa(WorkQueryUnreadExitCode) + `; }; `
+}
+
+// reportUnreadTiersShell stands where a single-store query ends without a ticket.
+// It ends the query with WorkQueryUnreadExitCode when a tier was not read.
+func reportUnreadTiersShell(topo QueryTopology) string {
+	if topo.FederatedReady {
+		return ""
+	}
+	return `gc_report_unread; `
 }
 
 // bdReadyPoolDemandShell returns the canonical bd ready predicate for
@@ -373,9 +434,13 @@ func bdQueryEphemeralStatusQuietShell(status string) string {
 // instead of a fresh one. That is the same trade ephemeralAssignedReadyProbeScript
 // already makes internally between its fast and slow filters, and a work query
 // is a point-in-time probe the caller re-runs regardless.
-func ephemeralStatusSnapshotShell(shellVar, status string) string {
+//
+// tier is what a failed scan is noted as in the single-store form. The scan is
+// not repeated after a failure either.
+func ephemeralStatusSnapshotShell(shellVar, status string, federated bool, tier string) string {
 	return `[ -n "${` + shellVar + `_set:-}" ] || { ` + shellVar + `=$(` +
-		bdQueryEphemeralStatusQuietShell(status) + `); ` + shellVar + `_set=1; }; `
+		bdQueryEphemeralStatusQuietShell(status) + `)` + noteUnreadTierShell(federated, tier) + `; ` +
+		shellVar + `_set=1; }; `
 }
 
 // ephemeralReadyBaseSelectorJQ composes the selector clauses shared by every
@@ -473,6 +538,12 @@ func legacyEphemeralPoolDemandShell(limit int, topo QueryTopology, quiet bool) s
 	if quiet {
 		jqStderr = ` 2>/dev/null`
 	}
+	if quiet && !topo.FederatedReady {
+		// The work query's own form. A pipeline ends with jq's status, which
+		// hides a failed bd.
+		return `gc_open_ephemeral=$(` + query + `) || exit $?; ` +
+			`printf "%s" "$gc_open_ephemeral" | jq --arg target "$target" ` + shellquote.Quote(filter) + jqStderr + ` || printf "[]"`
+	}
 	return `{ ` + query + ` | jq --arg target "$target" ` + shellquote.Quote(filter) + jqStderr + `; } || printf "[]"`
 }
 
@@ -485,13 +556,13 @@ func poolDemandFirstRowFunctionScript(topo QueryTopology) string {
 	return `probe_pool_demand() { ` +
 		`target="$1"; ` +
 		`[ -z "$target" ] && return 1; ` +
-		`r=$(` + routedReadyTierCommand(topo) + `)` + readyReaderFailurePropagation(fed) + `; ` +
+		`r=$(` + routedReadyTierCommand(topo) + `)` + readyReaderFailurePropagation(fed, tierRouted) + `; ` +
 		preferExecutablePoolDemandScript() +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +
-		`legacy_candidates=$(` + bdReadyPoolDemandMigrationShell(20, topo) + readyReaderStderrSink(fed) + `)` + readyReaderFailurePropagation(fed) + `; ` +
+		`legacy_candidates=$(` + bdReadyPoolDemandMigrationShell(20, topo) + readyReaderStderrSink(fed) + `)` + readyReaderFailurePropagation(fed, tierRoutedWorkflowRoot) + `; ` +
 		`r=$(printf "%s" "$legacy_candidates" | ` + poolDemandMigrationFilterJQ(1) + ` 2>/dev/null); ` +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +
-		`legacy_ephemeral_candidates=$(` + legacyEphemeralPoolDemandShell(20, topo, true) + `); ` +
+		`legacy_ephemeral_candidates=$(` + legacyEphemeralPoolDemandShell(20, topo, true) + `)` + noteUnreadTierShell(fed, tierRoutedEphemeral) + `; ` +
 		`r=$(printf "%s" "$legacy_ephemeral_candidates" | jq '.[0:1]' 2>/dev/null); ` +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +
 		`return 1; ` +
@@ -631,18 +702,19 @@ func standardAssignedInProgressWorkQueryScriptDeferringGraphAnchor(topo QueryTop
 //     the claim-time metadata stamp already routes through the binding.
 //     on_death/on_boot stay single-store; those remain ga-601v2's slice.
 func assignedInProgressTierCommand(shellVar string, topo QueryTopology) string {
-	return assignedInProgressTierCommandWithLimit(shellVar, topo, 1)
+	return assignedInProgressTierCommandWithLimit(shellVar, topo, 1, tierInProgress)
 }
 
 // assignedInProgressCandidatesTierCommand is the bounded second read used only
 // after the stock one-row recovery tier has identified a graph workflow root.
 // This preserves that tier's byte and fail-open contracts while preventing the
-// root from hiding another in-progress step owned by the same session.
+// root from hiding another in-progress step owned by the same session. A failure
+// is not noted: the query then serves the root it holds.
 func assignedInProgressCandidatesTierCommand(shellVar string, topo QueryTopology) string {
-	return assignedInProgressTierCommandWithLimit(shellVar, topo, 20)
+	return assignedInProgressTierCommandWithLimit(shellVar, topo, 20, "")
 }
 
-func assignedInProgressTierCommandWithLimit(shellVar string, topo QueryTopology, limit int) string {
+func assignedInProgressTierCommandWithLimit(shellVar string, topo QueryTopology, limit int, tier string) string {
 	fed := topo.FederatedReady
 	reader := bdListInProgressCommand
 	if fed {
@@ -650,7 +722,7 @@ func assignedInProgressTierCommandWithLimit(shellVar string, topo QueryTopology,
 		reader = gcReadyCommand + ` --status in_progress --exclude-type=message`
 	}
 	return `r=$(` + reader + ` --assignee="$` + shellVar + `" --json --limit=` + strconv.Itoa(limit) +
-		readyReaderStderrSink(fed) + `)` + readyReaderFailurePropagation(fed) + `; `
+		readyReaderStderrSink(fed) + `)` + readyReaderFailurePropagation(fed, tier) + `; `
 }
 
 // standardAssignedInProgressWorkQueryScript is the crash-recovery tier.
@@ -823,7 +895,7 @@ func assignedReadyTierCommand(shellVar string, topo QueryTopology) string {
 	fed := topo.FederatedReady
 	return `r=$(` + readyReaderCommand(fed) + bdReadyIncludeEphemeralArg(topo.includeEphemeralReady()) +
 		` --assignee="$` + shellVar + `" --json --limit=1` + readyReaderStderrSink(fed) + `)` +
-		readyReaderFailurePropagation(fed) + `; `
+		readyReaderFailurePropagation(fed, tierAssigned) + `; `
 }
 
 func standardAssignedReadyWorkQueryScript(topo QueryTopology) string {
@@ -911,14 +983,13 @@ func legacyControlAssignedReadyWorkQueryScript(topo QueryTopology) string {
 // serving a surviving candidate, or a blocked in_progress wisp step is
 // re-served on every hook tick (ga-qjozkw).
 func ephemeralAssignedInProgressProbeScript(shellVar string, topo QueryTopology) string {
-	_ = topo
 	filter := `[.[] | select((.assignee // "") == $id)` + excludeMailJQClause() + excludeHoldLabelsJQClause() + `] | .[:1]`
 	// federated=false: this row comes from `bd query`, which never carries a
 	// resolved blocked_by, so the carried-lookup branch would only ever fall
 	// through to bd show — skip straight to it. checkHold=false: the filter
 	// above already excludes held candidates before the `.[:1]` truncation, so
 	// the post-truncation nheld check here would always read zero.
-	return ephemeralStatusSnapshotShell("in_progress_ephemeral", "in_progress") +
+	return ephemeralStatusSnapshotShell("in_progress_ephemeral", "in_progress", topo.FederatedReady, tierInProgressEphemeral) +
 		`r=$(printf "%s" "$in_progress_ephemeral" | ` +
 		`jq --arg id "$` + shellVar + `" ` + shellquote.Quote(filter) + ` 2>/dev/null); ` +
 		`if [ -n "$r" ] && [ "$r" != "[]" ]; then ` +
@@ -927,9 +998,8 @@ func ephemeralAssignedInProgressProbeScript(shellVar string, topo QueryTopology)
 }
 
 func ephemeralAssignedInProgressProbeScriptDeferringGraphAnchor(shellVar string, topo QueryTopology) string {
-	_ = topo
 	baseFilter := `[.[] | select((.assignee // "") == $id)` + excludeMailJQClause() + excludeHoldLabelsJQClause() + `]`
-	return ephemeralStatusSnapshotShell("gc_open_ephemeral_in_progress", "in_progress") +
+	return ephemeralStatusSnapshotShell("gc_open_ephemeral_in_progress", "in_progress", topo.FederatedReady, tierInProgressEphemeral) +
 		`r=$(printf "%s" "$gc_open_ephemeral_in_progress" | jq --arg id "$` + shellVar + `" ` + shellquote.Quote(baseFilter+` | .[:1]`) + ` 2>/dev/null); ` +
 		`if [ -n "$r" ] && [ "$r" != "[]" ]; then ` +
 		inProgressBlockedByEnrichmentScriptDeferringGraphAnchor(false, false) +
@@ -964,7 +1034,7 @@ func ephemeralAssignedReadyProbeScript(shellVar string, topo QueryTopology) stri
 	selector := `select((.assignee // "") == $id)` + excludeMailJQClause()
 	fastFilter := legacyEphemeralReadyFilterJQ(selector, 1, false)
 	slowFilter := ephemeralReadyDependencyCandidateFilterJQ(selector, 1, false)
-	return ephemeralStatusSnapshotShell("open_ephemeral", "open") +
+	return ephemeralStatusSnapshotShell("open_ephemeral", "open", topo.FederatedReady, tierAssignedEphemeral) +
 		`r=$(printf "%s" "$open_ephemeral" | jq --arg id "$` + shellVar + `" ` + shellquote.Quote(fastFilter) + ` 2>/dev/null); ` +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +
 		`r=$(printf "%s" "$open_ephemeral" | jq --arg id "$` + shellVar + `" ` + shellquote.Quote(slowFilter) + ` 2>/dev/null); ` +
@@ -1015,11 +1085,16 @@ func poolDemandOriginGateScript() string {
 // poolDemandOriginGateScriptWithGraphAnchorFallback emits the origin gate used by
 // the combined work query, which flushes a remembered assigned workflow anchor
 // before short-circuiting. Like the plain gate it is valid only at `sh -c` script
-// top level, where $1 is the probe target baked in after `--`.
-func poolDemandOriginGateScriptWithGraphAnchorFallback() string {
+// top level, where $1 is the probe target baked in after `--`. A single-store
+// query that leaves here without a ticket reports its unread tiers.
+func poolDemandOriginGateScriptWithGraphAnchorFallback(topo QueryTopology) string {
+	reportUnread := ""
+	if !topo.FederatedReady {
+		reportUnread = `[ -n "$gc_assigned_workflow_anchor_json" ] || ` + reportUnreadTiersShell(topo)
+	}
 	return `case "$GC_SESSION_ORIGIN" in ` +
 		`ephemeral|"") ;; ` +
-		`*) ` + namedSelfTargetAdmit + ` || { [ -z "$gc_assigned_workflow_anchor_json" ] || printf "%s" "$gc_assigned_workflow_anchor_json"; exit 0; } ;; ` +
+		`*) ` + namedSelfTargetAdmit + ` || { ` + reportUnread + `[ -z "$gc_assigned_workflow_anchor_json" ] || printf "%s" "$gc_assigned_workflow_anchor_json"; exit 0; } ;; ` +
 		`esac; `
 }
 
@@ -1036,7 +1111,8 @@ func assignedGraphWorkflowAnchorReadyFunctionScript(topo QueryTopology) string {
 		`[ -z "$gc_assigned_workflow_anchor_json" ] && return 1; ` +
 		`graph_anchor_id=$(printf "%s" "$gc_assigned_workflow_anchor_json" | jq -r ".[0].id // empty" 2>/dev/null); ` +
 		`[ -z "$graph_anchor_id" ] && return 1; ` +
-		`r=$(` + readyCommand + `)` + readyReaderFailurePropagation(fed) + `; ` +
+		// A failure is not noted: the query then serves the workflow root it holds.
+		`r=$(` + readyCommand + `)` + readyReaderFailurePropagation(fed, "") + `; ` +
 		`[ -n "$r" ] && [ "$r" != "[]" ] && printf "%s" "$r" && exit 0; ` +
 		`return 1; ` +
 		`}; `
@@ -1052,7 +1128,12 @@ func routedPoolWorkQueryProbeScript(topo QueryTopology, targetCount int) string 
 	for i := 1; i <= targetCount; i++ {
 		script += fmt.Sprintf(`probe_pool_demand "$%d"; `, i)
 	}
-	return script + `printf "[]"`
+	return wholeQueryScript(topo, script)
+}
+
+// wholeQueryScript makes a query of its tiers, which exit once they serve work.
+func wholeQueryScript(topo QueryTopology, tiers string) string {
+	return unreadTiersFunctionsScript(topo) + tiers + reportUnreadTiersShell(topo) + `printf "[]"`
 }
 
 func routedPoolWorkQueryCommand(topo QueryTopology, targets ...string) string {
@@ -1165,7 +1246,7 @@ func buildWorkQuery(a *Agent, topo QueryTopology) string {
 	legacyTarget := legacyWorkflowControlQualifiedName(target)
 	if legacyTarget == "" {
 		script := standardAssignedWorkQueryScript(topo) +
-			poolDemandOriginGateScriptWithGraphAnchorFallback() +
+			poolDemandOriginGateScriptWithGraphAnchorFallback(topo) +
 			// Define the ordinary pool reader before the narrower anchor reader.
 			// Besides keeping the generated tiers easy to identify mechanically,
 			// function definition order does not change their invocation order:
@@ -1174,21 +1255,19 @@ func buildWorkQuery(a *Agent, topo QueryTopology) string {
 			assignedGraphWorkflowAnchorReadyFunctionScript(topo) +
 			`probe_assigned_graph_anchor_ready "$1"; ` +
 			graphWorkflowAnchorFallbackBeforeFreshPoolScript() +
-			`probe_pool_demand "$1"; ` +
-			`printf "[]"`
-		return shellquote.Join([]string{"sh", "-c", script, "--", target})
+			`probe_pool_demand "$1"; `
+		return shellquote.Join([]string{"sh", "-c", wholeQueryScript(topo, script), "--", target})
 	}
 	script := legacyControlAssignedWorkQueryScript(topo) +
-		poolDemandOriginGateScriptWithGraphAnchorFallback() +
+		poolDemandOriginGateScriptWithGraphAnchorFallback(topo) +
 		poolDemandFirstRowFunctionScript(topo) +
 		assignedGraphWorkflowAnchorReadyFunctionScript(topo) +
 		`probe_assigned_graph_anchor_ready "$1"; ` +
 		`probe_assigned_graph_anchor_ready "$2"; ` +
 		graphWorkflowAnchorFallbackBeforeFreshPoolScript() +
 		`probe_pool_demand "$1"; ` +
-		`probe_pool_demand "$2"; ` +
-		`printf "[]"`
-	return shellquote.Join([]string{"sh", "-c", script, "--", target, legacyTarget})
+		`probe_pool_demand "$2"; `
+	return shellquote.Join([]string{"sh", "-c", wholeQueryScript(topo, script), "--", target, legacyTarget})
 }
 
 // EffectiveAssignedInProgressQuery returns the assigned-in-progress-only command
@@ -1211,9 +1290,9 @@ func (a *Agent) EffectiveAssignedInProgressQueryFor(topo QueryTopology) string {
 func buildAssignedInProgressQuery(a *Agent, topo QueryTopology) string {
 	target := a.poolDemandTarget()
 	if legacyWorkflowControlQualifiedName(target) != "" {
-		return shellquote.Join([]string{"sh", "-c", legacyControlAssignedInProgressWorkQueryScript(topo) + `printf "[]"`})
+		return shellquote.Join([]string{"sh", "-c", wholeQueryScript(topo, legacyControlAssignedInProgressWorkQueryScript(topo))})
 	}
-	return shellquote.Join([]string{"sh", "-c", standardAssignedInProgressWorkQueryScript(topo) + `printf "[]"`})
+	return shellquote.Join([]string{"sh", "-c", wholeQueryScript(topo, standardAssignedInProgressWorkQueryScript(topo))})
 }
 
 // EffectiveAssignedReadyQuery returns the assigned-ready-only command for
@@ -1233,9 +1312,9 @@ func (a *Agent) EffectiveAssignedReadyQueryFor(topo QueryTopology) string {
 func buildAssignedReadyQuery(a *Agent, topo QueryTopology) string {
 	target := a.poolDemandTarget()
 	if legacyWorkflowControlQualifiedName(target) != "" {
-		return shellquote.Join([]string{"sh", "-c", legacyControlAssignedReadyWorkQueryScript(topo) + `printf "[]"`})
+		return shellquote.Join([]string{"sh", "-c", wholeQueryScript(topo, legacyControlAssignedReadyWorkQueryScript(topo))})
 	}
-	return shellquote.Join([]string{"sh", "-c", standardAssignedReadyWorkQueryScript(topo) + `printf "[]"`})
+	return shellquote.Join([]string{"sh", "-c", wholeQueryScript(topo, standardAssignedReadyWorkQueryScript(topo))})
 }
 
 // EffectiveRoutedPoolQuery returns the routed-pool-only command for prompt

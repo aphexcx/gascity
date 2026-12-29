@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/session"
 )
 
@@ -50,6 +51,9 @@ type slowBDCity struct {
 //     status, whoever they are assigned to
 //   - in-progress-again.json, ready-again.json, routed-again.json: the same tiers
 //     from the second read on
+//   - in-progress-fails-once, in-progress-fails and so on: bd exits 1 for the next
+//     read of that tier, or for every one, and reports it as the real one does:
+//     "bd list" on stderr, "bd ready --json" as an object on stdout
 //   - taken, closed: the tickets another worker takes or closes right before the
 //     claim's write
 //   - show-ID.json: what became of a ticket after its store answered
@@ -62,6 +66,10 @@ printf '%s %s\n' "$GC_STORE_ROOT" "$*" >> "$GC_TEST_BD_LOG"
 here="$GC_STORE_ROOT/stand-in"
 after() { printf '"status":"%s","assignee":"%s"' "$2" "$3" > "$here/after-$1"; }
 tier() {
+  if [ -e "$here/$1-fails" ] || rm "$here/$1-fails-once" 2>/dev/null; then
+    if [ "$1" = in-progress ]; then echo "Error: the store is broken" >&2; else printf '{"error": "the store is broken", "schema_version": 1}'; fi
+    exit 1
+  fi
   if [ -e "$here/$1-was-read" ] && [ -e "$here/$1-again.json" ]; then cat "$here/$1-again.json"; exit 0; fi
   touch "$here/$1-was-read"
   cat "$here/$1.json" 2>/dev/null || printf '[]'
@@ -636,6 +644,22 @@ func (c *slowBDCity) asRigWorker(t *testing.T) {
 	t.Setenv("GC_AGENT", "rig1/worker-1")
 }
 
+// dropRigs leaves the city's own store as its only one.
+func (c *slowBDCity) dropRigs(t *testing.T) {
+	t.Helper()
+	toml, err := os.ReadFile(filepath.Join(c.dir, "city.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	city, _, _ := strings.Cut(string(toml), "\n[[rigs]]")
+	for path, body := range map[string]string{"city.toml": city, filepath.Join(".gc", "site.toml"): ""} {
+		if err := os.WriteFile(filepath.Join(c.dir, path), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.rigs = nil
+}
+
 // setAgent replaces a line of the worker's entry in city.toml.
 func (c *slowBDCity) setAgent(t *testing.T, line, with string) {
 	t.Helper()
@@ -708,6 +732,178 @@ func TestHookAsksItsOwnFailedStoreAgainBeforeAnotherStoresTicket(t *testing.T) {
 				t.Errorf("the city store was asked %d times, want never: the own store answered at the second try", n)
 			}
 		})
+	}
+}
+
+// The generated query itself says that one of its bd programs failed, so the own
+// store gets its second try for that too.
+func TestHookAsksItsOwnStoreAgainWhenOneOfItsTiersFailed(t *testing.T) {
+	for _, tc := range []struct {
+		claim  bool
+		failed []string
+	}{
+		{true, []string{"in-progress"}},
+		{false, []string{"in-progress"}},
+		{true, []string{"in-progress", "ready", "routed"}},
+		{false, []string{"in-progress", "ready", "routed"}},
+	} {
+		t.Run(fmt.Sprintf("claim=%v, %s", tc.claim, strings.Join(tc.failed, " and ")), func(t *testing.T) {
+			c := newSlowBDCity(t)
+			c.asRigWorker(t)
+			c.put(t, c.rigs[0], "in-progress.json", fmt.Sprintf(`[{"id":"ra-1","status":"in_progress","assignee":%q,"metadata":{"gc.routed_to":"rig1/worker"}}]`, c.sessionID))
+			for _, tier := range tc.failed {
+				c.put(t, c.rigs[0], tier+"-fails-once", "")
+			}
+			c.put(t, c.dir, "routed.json", rigTicket("tc-1", 0))
+
+			run := c.hook(t, hookCommandOptions{Claim: tc.claim, JSON: tc.claim})
+
+			if !strings.Contains(run.stdout, "ra-1") || strings.Contains(run.stdout, "tc-1") {
+				t.Fatalf("gc hook = %d %q, want the own ticket ra-1; stderr=%s", run.code, run.stdout, run.stderr)
+			}
+			if n := run.count(c.dir, ""); n != 0 {
+				t.Errorf("the city store was asked %d times, want never: the own store answered at the second try", n)
+			}
+		})
+	}
+}
+
+// A store that keeps failing for a tier has answered with that. When a claim
+// loses its ticket, only the store of that ticket is asked again.
+func TestHookClaimLostBesideAnOwnStoreThatAlwaysFails(t *testing.T) {
+	c := newSlowBDCity(t)
+	c.put(t, c.dir, "in-progress-fails", "")
+	c.put(t, c.rigs[1], "routed.json", routedTicket("rb-1", 0))
+	c.put(t, c.rigs[1], "routed-again.json", "[]")
+	c.put(t, c.rigs[1], "taken", "rb-1\n")
+	c.put(t, c.rigs[5], "routed.json", routedTicket("rf-1", 2))
+
+	run := c.hook(t, hookCommandOptions{Claim: true, JSON: true})
+
+	if got := run.claimed(t); got.BeadID != "rf-1" || got.Reason != "claimed" {
+		t.Fatalf("claim = %+v, want rf-1 claimed; stderr=%s", got, run.stderr)
+	}
+	for _, store := range append([]string{c.dir}, c.rigs...) {
+		want := 1
+		if store == c.dir || store == c.rigs[1] {
+			want = 2
+		}
+		if n := run.count(store, routedRead); n != want {
+			t.Errorf("%s was searched %d times, want %d", store, n, want)
+		}
+	}
+}
+
+// A bd without one of the query's flags, or a store that bd cannot open, fails for
+// the same tier every time. Its worker must still end: with a drain, after one
+// more try of the own store and none of the others.
+func TestHookOfAStoreWithATierThatAlwaysFailsStillEnds(t *testing.T) {
+	for _, tc := range []struct {
+		claim, rigWorker, noRigs bool
+		fails, tiers             string
+	}{
+		{claim: true, rigWorker: true, fails: "in-progress", tiers: "in-progress"},
+		{claim: true, fails: "in-progress", tiers: "in-progress"},
+		{claim: true, rigWorker: true, fails: "ready", tiers: "assigned"},
+		{rigWorker: true, fails: "in-progress", tiers: "in-progress"},
+		{fails: "ready", tiers: "assigned"},
+		{claim: true, noRigs: true, fails: "in-progress", tiers: "in-progress"},
+		{noRigs: true, fails: "ready", tiers: "assigned"},
+	} {
+		t.Run(fmt.Sprintf("claim=%v, rig worker=%v, no rigs=%v, %s", tc.claim, tc.rigWorker, tc.noRigs, tc.fails), func(t *testing.T) {
+			c := newSlowBDCity(t)
+			own, routed := c.dir, routedRead
+			if tc.noRigs {
+				c.dropRigs(t)
+			}
+			if tc.rigWorker {
+				c.asRigWorker(t)
+				own, routed = c.rigs[0], "gc.routed_to=rig1/worker"
+			}
+			c.put(t, own, tc.fails+"-fails", "")
+
+			run := c.hook(t, hookCommandOptions{Claim: tc.claim, JSON: tc.claim})
+
+			if tc.claim {
+				if got := run.claimed(t); got.Action != "drain" || got.Reason != "no_work" {
+					t.Errorf("claim = %+v, want a no_work drain", got)
+				}
+			} else if run.code != 1 || run.stdout != "" {
+				t.Errorf("gc hook = %d %q, want discovery's no-work answer: exit 1 and nothing on stdout", run.code, run.stdout)
+			}
+			if !strings.Contains(run.stderr, "warning: found no work") || !strings.Contains(run.stderr, tc.tiers) {
+				t.Errorf("stderr = %q, want a warning that names the tier %s", run.stderr, tc.tiers)
+			}
+			for _, store := range append([]string{c.dir}, c.rigs...) {
+				want := 1
+				switch {
+				case store == own:
+					want = 2
+				case tc.rigWorker && store != c.dir:
+					want = 0
+				}
+				if n := run.count(store, routed); n != want {
+					t.Errorf("%s was searched %d times, want %d", store, n, want)
+				}
+			}
+			if run.took >= 45*time.Second {
+				t.Errorf("the search took %s, want under 45s", run.took)
+			}
+			evts, err := events.ReadFiltered(filepath.Join(c.dir, ".gc", "events.jsonl"), events.Filter{Type: events.SessionWorkQueryFailed})
+			if err != nil || len(evts) != 1 || !strings.HasSuffix(evts[0].Message, ": "+tc.tiers) {
+				t.Errorf("work-query failure events = %+v (%v), want one that names the tier %s", evts, err, tc.tiers)
+			}
+		})
+	}
+}
+
+// What the own store did find is served: the query cannot tell a passing fault
+// from a tier that always fails, and a worker of such a store needs its tickets.
+// Its own ticket in progress comes with the next claim.
+func TestHookServesTheOwnStoresFreshTicketBehindAFailedTier(t *testing.T) {
+	c := newSlowBDCity(t)
+	c.asRigWorker(t)
+	c.put(t, c.rigs[0], "in-progress-fails", "")
+	c.put(t, c.rigs[0], "routed.json", rigTicket("ra-2", 1))
+	c.put(t, c.dir, "routed.json", rigTicket("tc-1", 2))
+
+	run := c.hook(t, hookCommandOptions{Claim: true, JSON: true})
+
+	if got := run.claimed(t); got.BeadID != "ra-2" || got.Reason != "claimed" {
+		t.Fatalf("claim = %+v, want ra-2 claimed; stderr=%s", got, run.stderr)
+	}
+	if n := run.count(c.rigs[0], "gc.routed_to=rig1/worker"); n != 1 {
+		t.Errorf("the own store was searched %d times, want once", n)
+	}
+}
+
+// A tier that always fails in another store is that store's matter: the worker
+// goes on as if the store had no ticket, as it did before.
+func TestHookPassesOverAnotherStoresFailedTier(t *testing.T) {
+	c := newSlowBDCity(t)
+	c.put(t, c.rigs[0], "in-progress-fails", "")
+	c.put(t, c.rigs[6], "routed.json", routedTicket("rg-1", 1))
+
+	run := c.hook(t, hookCommandOptions{Claim: true, JSON: true})
+
+	if got := run.claimed(t); got.BeadID != "rg-1" || got.Reason != "claimed" {
+		t.Fatalf("claim = %+v, want rg-1 claimed; stderr=%s", got, run.stderr)
+	}
+	if n := run.count(c.rigs[0], routedRead); n != 1 {
+		t.Errorf("the failed rig store was searched %d times, want once", n)
+	}
+}
+
+// The words of bd's no-work line in one ticket's title hid every ticket of the
+// answer, and the worker drained.
+func TestHookClaimsATicketThatNamesBDsNoWorkLine(t *testing.T) {
+	c := newSlowBDCity(t)
+	c.put(t, c.dir, "routed.json", `[{"id":"tc-1","title":"bd prints No ready work found twice","status":"open","priority":1,"metadata":{"gc.routed_to":"worker"}},{"id":"tc-2","status":"open","priority":2,"metadata":{"gc.routed_to":"worker"}}]`)
+
+	run := c.hook(t, hookCommandOptions{Claim: true, JSON: true})
+
+	if got := run.claimed(t); got.BeadID != "tc-1" || got.Reason != "claimed" {
+		t.Fatalf("claim = %+v, want tc-1 claimed; stderr=%s", got, run.stderr)
 	}
 }
 

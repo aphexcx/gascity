@@ -48,6 +48,25 @@ routed, so the command exits 1 with no drain record and no drain-ack, and says t
 run it again. `action=drain reason=claims_errored` is left for work that no store
 in the session's reach can resolve, which a retry would not change.
 
+### When bd fails inside the search
+
+The generated work query of a city without a federated store runs a row of `bd`
+commands and goes on past one that fails. When it then finds nothing, it exits
+**75** and names the unread tiers on stderr
+(`gc work query: found nothing, and bd failed for: in-progress`). A ticket that
+it does find is served all the same.
+
+For the agent's own store, `gc hook` tries once more after 5 seconds, before
+another store's ticket is taken. When that try fails too and no store has work,
+the session drains as over an empty store, with a warning on stderr and a
+`session.work_query_failed` event that names the tiers. It must be able to: some
+stores fail this way every time, because `bd` finds no database in that
+directory, its server is gone, the store awaits `bd migrate schema`, or `bd` is
+missing or too old for one of the query's flags. So a pool whose sessions keep
+draining with that event has a store to repair, not an empty queue.
+
+`gc convoy control --serve` counts exit 75 as a passing fault and keeps sweeping.
+
 ## Failure shape: a leaked marker fences the whole fleet
 
 F-A keys on environment markers gc sets on its own callback lanes:
