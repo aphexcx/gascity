@@ -231,6 +231,7 @@ type hookRollCity struct {
 	desired map[string]TemplateParams
 	name    string
 	id      string
+	runtime runtime.Provider // what the passes start sessions on, env.sp when nil
 }
 
 const hookRollConversation = "conversation-1"
@@ -324,19 +325,23 @@ func (c *hookRollCity) pass(changes ...func(*TemplateParams)) string {
 	c.t.Helper()
 	var stderr bytes.Buffer
 	env := c.env
-	c.desired = buildDesiredState("test-city", c.path, env.clk.Now(), env.cfg, env.sp, env.store, &stderr).State
+	sp := c.runtime
+	if sp == nil {
+		sp = env.sp
+	}
+	c.desired = buildDesiredState("test-city", c.path, env.clk.Now(), env.cfg, sp, env.store, &stderr).State
 	for _, change := range changes {
 		tp := c.desired[c.name]
 		change(&tp)
 		c.desired[c.name] = tp
 	}
 	names := configuredSessionNames(env.cfg, "test-city", env.store)
-	syncSessionBeads(c.path, env.store, c.desired, env.sp, names, env.cfg, env.clk, io.Discard, true)
+	syncSessionBeads(c.path, env.store, c.desired, sp, names, env.cfg, env.clk, io.Discard, true)
 	rows, err := loadSessionBeads(env.store)
 	if err != nil {
 		c.t.Fatal(err)
 	}
-	reconcileSessionBeadsAtPath(c.t.Context(), c.path, rows, c.desired, names, env.cfg, env.sp, env.store, newDrainOps(env.sp), nil, nil, nil, env.dt,
+	reconcileSessionBeadsAtPath(c.t.Context(), c.path, rows, c.desired, names, env.cfg, sp, env.store, newDrainOps(sp), nil, nil, nil, env.dt,
 		nil, false, nil, "test-city", nil, env.clk, env.rec, 0, 0, io.Discard, &stderr, env.startOptions...)
 	env.clk.Time = env.clk.Now().Add(10 * time.Second)
 	return stderr.String()

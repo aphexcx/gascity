@@ -1,7 +1,10 @@
 package session
 
 import (
+	"fmt"
+	"log"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -187,7 +190,8 @@ func exitAccrual(counterKey string, next, threshold int, sleepReason string, unt
 const FailedResumesMetadataKey = "failed_resumes"
 
 // GivenUpConversationsMetadataKey is the session metadata key behind
-// Info.GivenUpConversations. Lines are added to it and never taken away.
+// Info.GivenUpConversations. Lines are added to it. Only the write that puts a
+// conversation back takes away a line, the one that the same start had added.
 const GivenUpConversationsMetadataKey = "given_up_conversations"
 
 // ConversationResetPatch clears the runtime conversation binding so the next
@@ -207,6 +211,47 @@ func ConversationResetPatch(clearStartedConfigHash bool) MetadataPatch {
 	}
 	return patch
 }
+
+// MaxFailedResumes is how many starts in a row may end at once on a configured
+// named session's stored conversation before gc gives the conversation up.
+const MaxFailedResumes = 3
+
+// FailedResumes returns how many starts in a row ended at once on the
+// conversation the session has now.
+func FailedResumes(info Info) int {
+	count, found := strings.CutPrefix(info.FailedResumes, info.SessionKey+":")
+	if !found || info.SessionKey == "" {
+		return 0
+	}
+	n, _ := strconv.Atoi(count)
+	return n
+}
+
+// FailedResumesPatch stores how many starts in a row ended on the conversation
+// the session has now.
+func FailedResumesPatch(info Info, failed int) MetadataPatch {
+	return MetadataPatch{FailedResumesMetadataKey: info.SessionKey + ":" + strconv.Itoa(failed)}
+}
+
+// GiveUpConversationPatch drops the session's conversation although its file
+// lies on disk. The same write adds the old key to given_up_conversations.
+func GiveUpConversationPatch(info Info, now time.Time) MetadataPatch {
+	patch := ConversationResetPatch(true)
+	patch[FailedResumesMetadataKey] = ""
+	line := fmt.Sprintf("%s session_key=%q started_config_hash=%q", now.UTC().Format(time.RFC3339), info.SessionKey, info.StartedConfigHash)
+	patch[GivenUpConversationsMetadataKey] = strings.TrimPrefix(info.GivenUpConversations+"\n"+line, "\n")
+	return patch
+}
+
+// LogDroppedConversation writes the line for a conversation that a start could
+// not take up: how many starts in a row had failed on it, and which rule spoke.
+func LogDroppedConversation(name string, failed int, rule, key string) {
+	log.Printf("session: dropped the conversation of %s: %s (failed starts in a row: %d, old=%s)", name, rule, failed, key)
+}
+
+// ConversationFileGone is the rule in LogDroppedConversation for a conversation
+// whose file gc does not find where the provider keeps it.
+const ConversationFileGone = "its file is not there or not readable"
 
 // RateLimitQuarantinePatch backs a session off a provider rate-limit screen
 // until the given time without counting a crash or resetting its
