@@ -128,7 +128,7 @@ Local fast tests omit process-backed CLI scenarios, tagged integration and accep
 | --- | --- |
 | CLI processes and tagged telemetry | cmd/gc process / shard N of 12 and cmd/gc product metrics testhook, respectively |
 | Integration | Integration / packages-core-1-of-4 and its sibling shards, plus Integration / rest-full-N-of-16 on eligible pushes |
-| Acceptance A and beads contracts | Preflight / acceptance A, Contract / bd CLI (minimum supported), Contract / acceptance A (bd current), Beads / topology acceptance |
+| Acceptance A and beads contracts | Preflight / acceptance A, Contract / bd CLI (minimum supported), Contract / acceptance A (bd current), and the three parts of Beads / topology acceptance (proxied-default, shared-server, matrix-and-migration) |
 | Acceptance B and C | Tier B acceptance tests and Tier C acceptance tests (Ollama) in the nightly workflow. These supply no result for a PR head unless that commit actually runs there. |
 | Tagged Dolt chaos | No hosted job runs this family. Record it as unverified. |
 | Dashboard browser rendering | Dashboard SPA runs the Playwright render smoke. |

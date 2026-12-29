@@ -95,7 +95,14 @@ const (
 	// Reviewed delta: that value only.
 	// Fork: the five path filters that name the Makefile name GNUmakefile too,
 	// which Make reads first. Reviewed delta: those five paths only.
-	expectedCIExecutionHash     = "dbdc20833a4235a4eab61904bfeb48e4891de041b4027aac5f930a018132db75"
+	// Fork: beads-topology-acceptance runs its acceptance steps as three matrix
+	// parts, and the lint leaves preflight-static for a job of its own,
+	// preflight-lint, which check and ci-preflight need as they need
+	// preflight-static (gf-6davw). Reviewed delta: one matrix, a condition on
+	// each of the four acceptance steps, the part's name in the skip report, and
+	// the lint's steps moved with a checkout, a setup-go and a scope step of
+	// their own. No test command, trigger, permission or path filter changes.
+	expectedCIExecutionHash     = "7b90eedf8ee08fd15a2908a6c423ea6e8f8a1dffe651cd1d839e02b5c94e4622"
 	expectedNightlyTriggersHash = "0a4400a09ac567e90adf8be1232eef1f14e36efd8dba3e143aa6e36f5b7a36f5"
 	// Nightly: reviewed delta Beads v1.3.0-rc.2 -> v1.3.0, then (v1.5.0 Tier C
 	// first-run drain) the tier-c job's -run selector gained

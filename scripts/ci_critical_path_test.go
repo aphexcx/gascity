@@ -36,6 +36,7 @@ type ciCriticalPathJobStrategy struct {
 type ciCriticalPathJobMatrix struct {
 	Include []ciCriticalPathMatrixEntry `yaml:"include"`
 	Shard   []int                       `yaml:"shard"`
+	Part    []string                    `yaml:"part"`
 	Keys    []string                    `yaml:"-"`
 }
 
@@ -859,34 +860,51 @@ func TestMacRegressionHeaderCommentDescribesCentralizedGate(t *testing.T) {
 	}
 }
 
+// preflightStaticJobs are the jobs that share the static checks: the lint runs
+// in a job of its own beside the others.
+var preflightStaticJobs = []string{"preflight-static", "preflight-lint"}
+
 func TestStaticChecksUseOnlyTheGoToolchain(t *testing.T) {
 	wf := readCriticalPathWorkflow(t, "ci.yml")
-	job := wf.Jobs["preflight-static"]
-	var hasSetupGo bool
-	for _, step := range job.Steps {
-		if strings.Contains(step.Uses, "actions/setup-go") {
-			hasSetupGo = true
-			if step.With["go-version-file"] != "go.mod" {
-				t.Errorf("static checks setup-go version file = %q, want go.mod", step.With["go-version-file"])
+	for _, jobName := range preflightStaticJobs {
+		var hasSetupGo bool
+		for _, step := range wf.Jobs[jobName].Steps {
+			if strings.Contains(step.Uses, "actions/setup-go") {
+				hasSetupGo = true
+				if step.With["go-version-file"] != "go.mod" {
+					t.Errorf("%s setup-go version file = %q, want go.mod", jobName, step.With["go-version-file"])
+				}
+			}
+			if strings.Contains(step.Uses, "setup-gascity-ubuntu") || strings.Contains(step.Uses, "actions/setup-node") {
+				t.Errorf("%s uses unnecessary full-stack dependency setup %q", jobName, step.Uses)
+			}
+			if strings.Contains(step.Run, "make install-tools") {
+				t.Errorf("%s step %q installs oapi-codegen even though generated-artifact CI owns it", jobName, step.Name)
 			}
 		}
-		if strings.Contains(step.Uses, "setup-gascity-ubuntu") || strings.Contains(step.Uses, "actions/setup-node") {
-			t.Errorf("static checks use unnecessary full-stack dependency setup %q", step.Uses)
+		if !hasSetupGo {
+			t.Errorf("%s must install the pinned Go toolchain", jobName)
 		}
-		if strings.Contains(step.Run, "make install-tools") {
-			t.Errorf("static checks step %q installs oapi-codegen even though generated-artifact CI owns it", step.Name)
-		}
-	}
-	if !hasSetupGo {
-		t.Error("static checks must install the pinned Go toolchain")
 	}
 }
 
 func TestPreflightStaticScopesOrdinaryPRsWithoutWeakeningProtectedRuns(t *testing.T) {
+	for _, jobName := range preflightStaticJobs {
+		t.Run(jobName, func(t *testing.T) { assertStaticJobScope(t, jobName) })
+	}
+}
+
+// assertStaticJobScope checks that a static job classifies its own scope from a
+// validated synthetic merge, runs each command it owns exactly once under that
+// scope, and runs no command that the other static job owns.
+func assertStaticJobScope(t *testing.T, jobName string) {
 	wf := readCriticalPathWorkflow(t, "ci.yml")
-	job, ok := wf.Jobs["preflight-static"]
+	job, ok := wf.Jobs[jobName]
 	if !ok {
-		t.Fatal("CI workflow has no preflight-static job")
+		t.Fatalf("CI workflow has no %s job", jobName)
+	}
+	if job.If != "" || job.ContinueOnError {
+		t.Errorf("%s if = %q, continue-on-error = %t, want an unconditional and blocking job", jobName, job.If, job.ContinueOnError)
 	}
 
 	checkoutIndex := -1
@@ -916,18 +934,18 @@ func TestPreflightStaticScopesOrdinaryPRsWithoutWeakeningProtectedRuns(t *testin
 	}
 
 	if checkoutIndex < 0 {
-		t.Error("preflight-static must check out the synthetic merge commit")
+		t.Errorf("%s must check out the synthetic merge commit", jobName)
 	} else {
 		if got := checkout.With["fetch-depth"]; got != "2" {
-			t.Errorf("preflight-static checkout fetch-depth = %q, want 2 so the synthetic merge base parent is present", got)
+			t.Errorf("%s checkout fetch-depth = %q, want 2 so the synthetic merge base parent is present", jobName, got)
 		}
 		if ref := strings.TrimSpace(checkout.With["ref"]); ref != "" {
-			t.Errorf("preflight-static checkout ref = %q, want the default GITHUB_SHA synthetic merge", ref)
+			t.Errorf("%s checkout ref = %q, want the default GITHUB_SHA synthetic merge", jobName, ref)
 		}
 	}
 
 	if classifierIndex < 0 {
-		t.Error("preflight-static must have a static-scope classifier step")
+		t.Errorf("%s must have a static-scope classifier step", jobName)
 	} else {
 		if classifierIndex <= checkoutIndex {
 			t.Errorf("static-scope classifier step %d must follow checkout step %d", classifierIndex, checkoutIndex)
@@ -964,22 +982,29 @@ func TestPreflightStaticScopesOrdinaryPRsWithoutWeakeningProtectedRuns(t *testin
 		}
 	}
 	for _, tc := range []struct {
+		job       string
 		run       string
 		condition string
 		changed   bool
 	}{
-		{run: "make lint-affected", condition: changedCondition, changed: true},
-		{run: "make fmt-check-changed", condition: changedCondition, changed: true},
-		{run: "make lint", condition: fullCondition},
-		{run: "make fmt-check", condition: fullCondition},
-		{run: "make vet", condition: fullCondition},
+		{job: "preflight-lint", run: "make lint-affected", condition: changedCondition, changed: true},
+		{job: "preflight-static", run: "make fmt-check-changed", condition: changedCondition, changed: true},
+		{job: "preflight-lint", run: "make lint", condition: fullCondition},
+		{job: "preflight-static", run: "make fmt-check", condition: fullCondition},
+		{job: "preflight-static", run: "make vet", condition: fullCondition},
 	} {
+		if tc.job != jobName {
+			if got := runCounts[tc.run]; got != 0 {
+				t.Errorf("%s %q step count = %d, want 0 because %s owns it", jobName, tc.run, got, tc.job)
+			}
+			continue
+		}
 		if got := runCounts[tc.run]; got != 1 {
-			t.Errorf("preflight-static %q step count = %d, want exactly 1", tc.run, got)
+			t.Errorf("%s %q step count = %d, want exactly 1", jobName, tc.run, got)
 		}
 		entry, ok := stepsByRun[tc.run]
 		if !ok {
-			t.Errorf("preflight-static has no %q step", tc.run)
+			t.Errorf("%s has no %q step", jobName, tc.run)
 			continue
 		}
 		if classifierIndex >= 0 && entry.index <= classifierIndex {
@@ -1035,6 +1060,7 @@ func TestCIPreflightFansInDirectlyWithoutWaitingForHistoricalCheck(t *testing.T)
 		"runner-policy",
 		"changes",
 		"preflight-static",
+		"preflight-lint",
 		"preflight-acceptance",
 		"preflight-generated",
 		"contract-acceptance-previous",
@@ -1044,6 +1070,11 @@ func TestCIPreflightFansInDirectlyWithoutWaitingForHistoricalCheck(t *testing.T)
 	} {
 		if !slices.Contains(job.Needs, need) {
 			t.Errorf("ci-preflight needs = %v, want direct dependency %q", job.Needs, need)
+		}
+	}
+	for _, need := range preflightStaticJobs {
+		if !slices.Contains(wf.Jobs["check"].Needs, need) {
+			t.Errorf("check needs = %v, want direct dependency %q", wf.Jobs["check"].Needs, need)
 		}
 	}
 	var permitsCurrentContractSkip bool
@@ -1057,6 +1088,67 @@ func TestCIPreflightFansInDirectlyWithoutWaitingForHistoricalCheck(t *testing.T)
 	}
 	if !slices.Contains(wf.Jobs["ci-required"].Needs, "ci-preflight") {
 		t.Errorf("ci-required needs = %v, want ci-preflight aggregate", wf.Jobs["ci-required"].Needs)
+	}
+}
+
+// TestTopologyAcceptanceRunsEveryStepInExactlyOnePart: each matrix row runs the
+// steps whose condition names it. A condition that names no row would skip its
+// tests in every row and still report green, and a row that no step names would
+// report green having run nothing.
+func TestTopologyAcceptanceRunsEveryStepInExactlyOnePart(t *testing.T) {
+	wf := readCriticalPathWorkflow(t, "ci.yml")
+	job, ok := wf.Jobs["beads-topology-acceptance"]
+	if !ok {
+		t.Fatal("CI workflow has no beads-topology-acceptance job")
+	}
+	if want := "${{ needs.changes.outputs.beads_topology == 'true' }}"; job.If != want || job.ContinueOnError {
+		t.Errorf("beads-topology-acceptance if = %q, continue-on-error = %t, want a blocking job on %q", job.If, job.ContinueOnError, want)
+	}
+	if job.Strategy.FailFast == nil || *job.Strategy.FailFast {
+		t.Error("beads-topology-acceptance must set fail-fast: false so one red part does not cancel the others")
+	}
+	if !slices.Equal(job.Strategy.Matrix.Keys, []string{"part"}) {
+		t.Fatalf("beads-topology-acceptance matrix keys = %v, want only part", job.Strategy.Matrix.Keys)
+	}
+
+	selector := regexp.MustCompile(`-run '([^']+)'`)
+	got := make(map[string][]string)
+	for _, step := range job.Steps {
+		if !strings.Contains(step.Run, "go test") {
+			if strings.Contains(step.If, "matrix.") {
+				t.Errorf("step %q condition = %q, want only the acceptance steps to differ between parts", step.Name, step.If)
+			}
+			continue
+		}
+		if step.ContinueOnError {
+			t.Errorf("acceptance step %q must block", step.Name)
+		}
+		match := selector.FindStringSubmatch(step.Run)
+		if len(match) != 2 {
+			t.Fatalf("acceptance step %q has no -run selector", step.Name)
+		}
+		got[step.If] = append(got[step.If], match[1])
+	}
+	want := map[string][]string{
+		"${{ matrix.part == 'proxied-default' }}": {"TestBeadsProxiedDefault$"},
+		"${{ matrix.part == 'shared-server' }}": {
+			"TestBeadsProxiedIgnoresUserLevelSharedServer$|TestBlockedRepairOnProxiedCityAndRig$",
+		},
+		"${{ matrix.part == 'matrix-and-migration' }}": {
+			"TestBeadsMigrateLegacyCityToProxied$|TestBeadsMigrateProxiedRefusesLiveLegacyServer$",
+			"TestBeadsInitTopologyMatrix$/^(M1-proxied-local|M5-legacy-gc-managed)$",
+		},
+	}
+	if !maps.EqualFunc(got, want, slices.Equal[[]string]) {
+		t.Errorf("acceptance selectors by condition = %v, want %v", got, want)
+	}
+	var conditions []string
+	for _, part := range job.Strategy.Matrix.Part {
+		conditions = append(conditions, "${{ matrix.part == '"+part+"' }}")
+	}
+	slices.Sort(conditions)
+	if wantConditions := slices.Sorted(maps.Keys(want)); !slices.Equal(conditions, wantConditions) {
+		t.Errorf("beads-topology-acceptance parts give conditions %v, want exactly %v", conditions, wantConditions)
 	}
 }
 

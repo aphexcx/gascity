@@ -278,6 +278,46 @@ jobs:
         run: make check-private-values
       - name: Native DoltLite beads tests
         run: make test-native-doltlite-beads
+      - name: Format changed files
+        if: steps.static-scope.outputs.scope == 'changed'
+        env:
+          LINT_CHANGED_SCOPE: tracked
+          LINT_CHANGED_REF: ${{ github.event.pull_request.base.sha }}
+        run: make fmt-check-changed
+      - name: Format full repository
+        if: steps.static-scope.outputs.scope != 'changed'
+        run: make fmt-check
+      - name: Vet
+        if: steps.static-scope.outputs.scope != 'changed'
+        run: make vet
+      # Even an empty test selection runs TestMain, which can read provider credentials.
+      - name: Compile Tier B and Tier C acceptance tests without running them
+        run: go test -c -o /dev/null -tags=acceptance_b,acceptance_c ./test/acceptance/...
+      - name: Docs
+        run: make check-docs
+
+  # The lint is by far the longest static check, so it runs beside the others in
+  # a job of its own. Each job classifies its own checkout: the classifier takes
+  # under a second, and a shared result would make one job wait for the other.
+  preflight-lint:
+    name: Preflight / lint
+    needs: runner-policy
+    runs-on: ${{ needs.runner-policy.outputs.runner_16vcpu }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+        with:
+          go-version-file: go.mod
+      - name: Classify static-analysis scope
+        id: static-scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          scope="$(scripts/ci-static-scope)"
+          printf 'scope=%s\n' "$scope" >> "$GITHUB_OUTPUT"
       - name: Get golangci-lint + Go toolchain versions for cache key
         id: glint-version
         run: |
@@ -312,23 +352,6 @@ jobs:
         env:
           GOLANGCI_LINT_CACHE: ${{ github.workspace }}/.cache/golangci-lint
         run: make lint
-      - name: Format changed files
-        if: steps.static-scope.outputs.scope == 'changed'
-        env:
-          LINT_CHANGED_SCOPE: tracked
-          LINT_CHANGED_REF: ${{ github.event.pull_request.base.sha }}
-        run: make fmt-check-changed
-      - name: Format full repository
-        if: steps.static-scope.outputs.scope != 'changed'
-        run: make fmt-check
-      - name: Vet
-        if: steps.static-scope.outputs.scope != 'changed'
-        run: make vet
-      # Even an empty test selection runs TestMain, which can read provider credentials.
-      - name: Compile Tier B and Tier C acceptance tests without running them
-        run: go test -c -o /dev/null -tags=acceptance_b,acceptance_c ./test/acceptance/...
-      - name: Docs
-        run: make check-docs
 
   # Coverage reporting only matters on the main branch — codecov regression
   # info doesn't need to gate every PR, and the full ./... unit suite is
@@ -524,17 +547,26 @@ jobs:
   # rather than the tooling one, and the skip is named in the job summary so it
   # reads as a known gap instead of a pass.
   #
-  # Budget: the step -timeouts sum to 95 minutes (35 + 15 + 30 + 15, the last
-  # being the user-level shared-server isolation test) under a 110-minute job
-  # cap, leaving 15 for checkout, setup, the bd build and the test compile.
+  # The three long acceptance steps run as three parts, each on a runner of its
+  # own: side by side in one job they would share its cores. Every part
+  # builds bd and gc for itself, and a step runs in the one part its condition
+  # names. The migration tests go with the topology matrix, whose M5 shape skips
+  # for the same missing legacy gc.
+  #
+  # Budget: the step -timeouts of a part sum to at most 45 minutes (15 for the
+  # migration tests + 30 for the matrix) under the 110-minute job cap.
   beads-topology-acceptance:
-    name: Beads / topology acceptance
+    name: Beads / topology acceptance / ${{ matrix.part }}
     needs:
       - runner-policy
       - changes
     if: ${{ needs.changes.outputs.beads_topology == 'true' }}
     runs-on: ${{ needs.runner-policy.outputs.runner_32vcpu }}
     timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [proxied-default, shared-server, matrix-and-migration]
     env:
       DOLT_VERSION: "2.6.0"
       GC_REQUIRE_ACCEPTANCE_TOOLING: "1"
@@ -571,24 +603,28 @@ jobs:
           fi
           dolt version
       - name: Proxied-default acceptance
+        if: ${{ matrix.part == 'proxied-default' }}
         run: |
           set -euo pipefail
           go test -tags acceptance_a -timeout 35m -count=1 -v \
             -run 'TestBeadsProxiedDefault$' ./test/acceptance/ 2>&1 \
             | tee "${RUNNER_TEMP}/proxied-default.log"
       - name: User-level shared-server isolation acceptance
+        if: ${{ matrix.part == 'shared-server' }}
         run: |
           set -euo pipefail
           go test -tags acceptance_a -timeout 15m -count=1 -v \
             -run 'TestBeadsProxiedIgnoresUserLevelSharedServer$|TestBlockedRepairOnProxiedCityAndRig$' ./test/acceptance/ 2>&1 \
             | tee "${RUNNER_TEMP}/shared-server.log"
       - name: Migration acceptance (AC-X)
+        if: ${{ matrix.part == 'matrix-and-migration' }}
         run: |
           set -euo pipefail
           go test -tags acceptance_a -timeout 15m -count=1 -v \
             -run 'TestBeadsMigrateLegacyCityToProxied$|TestBeadsMigrateProxiedRefusesLiveLegacyServer$' \
             ./test/acceptance/ 2>&1 | tee "${RUNNER_TEMP}/migrate.log"
       - name: Topology matrix (M1, M5)
+        if: ${{ matrix.part == 'matrix-and-migration' }}
         run: |
           set -euo pipefail
           go test -tags acceptance_a -timeout 30m -count=1 -v \
@@ -602,7 +638,7 @@ jobs:
           set -uo pipefail
           skips="$(cat "${RUNNER_TEMP}"/*.log 2>/dev/null | grep -E '^ *--- SKIP:' | sort -u || true)"
           {
-            echo "## Beads topology acceptance"
+            echo "## Beads topology acceptance: ${{ matrix.part }}"
             echo
             echo "bd pin: ${{ steps.bd.outputs.pin }}"
             echo
@@ -706,6 +742,7 @@ jobs:
       # the path-gated contract-acceptance-current cell. Mirrors ci-required.
       - changes
       - preflight-static
+      - preflight-lint
       - preflight-acceptance
       - preflight-generated
       - contract-acceptance-previous
@@ -1788,6 +1825,7 @@ jobs:
       - runner-policy
       - changes
       - preflight-static
+      - preflight-lint
       - preflight-acceptance
       - preflight-generated
       - contract-acceptance-previous

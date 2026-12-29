@@ -821,7 +821,9 @@ Mac runner.
 
 #### PR static-check scope
 
-The `preflight-static` job has two fail-safe scopes. Only an effective
+The lint runs in the `preflight-lint` job, with the vet that `make lint-affected`
+adds to it, and every other static check in `preflight-static`. Each job classifies its own checkout, and both have the same
+two fail-safe scopes. Only an effective
 `pull_request` event whose default checkout is validated as GitHub's two-parent
 synthetic merge, with its first parent equal to the event's exact base SHA, may
 use the changed scope. The checkout keeps the default `GITHUB_SHA` and uses
