@@ -5616,84 +5616,82 @@ func exactIDListRequestedIDs(t *testing.T, args []string) []string {
 	return nil
 }
 
-// TestBdStoreListByIDsReadsExactIDListNeverShow pins the exact-ID read road:
-// one bd list --id filter per batch for the issue tier, an ID-scoped bd query
-// for the wisp tier, and never bd show, which updates .beads/last-touched and
-// so moves the default target of an interactive `bd close` (gate r1 MAJOR 2).
+func TestBdStoreListByIDsBoundsEncodedArgument(t *testing.T) {
+	ids := make([]string, 1000)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("bd-%0129d", i)
+	}
+	var requested []string
+	store := beads.NewBdStore("/city", func(_, _ string, args ...string) ([]byte, error) {
+		batch := exactIDListRequestedIDs(t, args)
+		if size := len(strings.Join(batch, ",")) + 1; size > 128*1024 {
+			t.Errorf("--id argument including NUL is %d bytes, exceeds 128 KiB", size)
+		}
+		requested = append(requested, batch...)
+		return []byte("[]"), nil
+	})
+	if _, err := store.List(beads.ListQuery{IDs: ids, IncludeClosed: true}); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(requested, ids) {
+		t.Fatal("batching lost or reordered IDs")
+	}
+	oversize := "bd-" + strings.Repeat("x", 128*1024)
+	if _, err := store.List(beads.ListQuery{IDs: []string{oversize}, IncludeClosed: true}); err == nil || len(requested) != len(ids) {
+		t.Fatal("a single oversized ID must fail without invoking bd")
+	}
+}
+
+func TestBdStoreListByIDsReadsWispTierOnce(t *testing.T) {
+	ids := make([]string, 200)
+	for i := range ids {
+		ids[i] = fmt.Sprintf("bd-%03d", i)
+	}
+	reads := 0
+	store := beads.NewBdStore("/city", func(_, name string, args ...string) ([]byte, error) {
+		reads++
+		if args[0] == "query" {
+			return []byte("[]"), nil
+		}
+		if name+" "+strings.Join(args, " ") != exactIDListPrefix+strings.Join(ids, ",") {
+			t.Fatalf("expected one label-preserving --include-infra list restricted to the requested IDs, got %v", args)
+		}
+		return []byte(`[{"id":"bd-000","status":"closed","labels":["gc:session"]},{"id":"bd-199","status":"open","ephemeral":true}]`), nil
+	})
+	got, err := store.List(beads.ListQuery{IDs: ids, IncludeClosed: true, TierMode: beads.TierBoth})
+	if err != nil || len(got) != 2 || !reflect.DeepEqual(got[0].Labels, []string{"gc:session"}) || !got[1].Ephemeral {
+		t.Fatalf("expected labeled and ephemeral holders, got %+v, err=%v", got, err)
+	}
+	if reads != 1 {
+		t.Fatalf("bd reads for 200 holders = %d, want one indexed list across both tiers", reads)
+	}
+}
+
+// The same --include-infra response must respect the caller's tier, without
+// invoking bd show (which would change the user's last-touched issue).
 func TestBdStoreListByIDsReadsExactIDListNeverShow(t *testing.T) {
-	t.Run("single_id_prefers_ephemeral", func(t *testing.T) {
-		var calls []string
-		runner := func(_, name string, args ...string) ([]byte, error) {
-			cmd := name + " " + strings.Join(args, " ")
-			calls = append(calls, cmd)
-			switch args[0] {
-			case "list":
-				return []byte(`[{"id":"bd-1","title":"durable task","status":"open","issue_type":"task"}]`), nil
-			case "query":
-				return []byte(`[{"id":"bd-1","title":"ephemeral session","status":"open","issue_type":"session","ephemeral":true}]`), nil
-			default:
-				return nil, fmt.Errorf("unexpected command %q", cmd)
-			}
-		}
-
-		store := beads.NewBdStore("/city", runner)
+	for _, tc := range []struct {
+		tier beads.TierMode
+		want string
+	}{
+		{beads.TierIssues, "bd-durable"},
+		{beads.TierWisps, "bd-wisp"},
+	} {
+		store := beads.NewBdStore("/city", fakeRunner(map[string]struct {
+			out []byte
+			err error
+		}{
+			exactIDListPrefix + "bd-durable,bd-wisp": {
+				out: []byte(`[{"id":"bd-durable","status":"closed"},{"id":"bd-wisp","status":"open","ephemeral":true}]`),
+			},
+		}))
 		got, err := store.List(beads.ListQuery{
-			IDs:           []string{"bd-1"},
-			IncludeClosed: true,
-			TierMode:      beads.TierBoth,
-			Live:          true,
+			IDs: []string{"bd-durable", "bd-wisp"}, IncludeClosed: true, TierMode: tc.tier, Live: true,
 		})
-		if err != nil {
-			t.Fatalf("List(IDs=[bd-1]): %v", err)
+		if err != nil || len(got) != 1 || got[0].ID != tc.want {
+			t.Fatalf("tier %v: got %+v, %v, want %s", tc.tier, got, err, tc.want)
 		}
-		if len(got) != 1 || got[0].ID != "bd-1" || got[0].Type != "session" || !got[0].Ephemeral {
-			t.Fatalf("List(IDs=[bd-1]) = %+v, want single ephemeral session bd-1", got)
-		}
-		wantCalls := []string{
-			exactIDListPrefix + "bd-1",
-			"bd query --json ephemeral=true AND id=bd-1 --all --limit 1",
-		}
-		if strings.Join(calls, "\n") != strings.Join(wantCalls, "\n") {
-			t.Fatalf("calls =\n%s\nwant:\n%s", strings.Join(calls, "\n"), strings.Join(wantCalls, "\n"))
-		}
-	})
-
-	t.Run("multi_id_one_list_call_and_one_wisp_query", func(t *testing.T) {
-		var calls []string
-		runner := func(_, name string, args ...string) ([]byte, error) {
-			cmd := name + " " + strings.Join(args, " ")
-			calls = append(calls, cmd)
-			switch args[0] {
-			case "list":
-				return []byte(`[{"id":"bd-durable-only","title":"durable","status":"closed","issue_type":"session"}]`), nil
-			case "query":
-				return []byte(`[{"id":"bd-wisp-only","title":"wisp","status":"open","issue_type":"session","ephemeral":true}]`), nil
-			default:
-				return nil, fmt.Errorf("unexpected command %q", cmd)
-			}
-		}
-
-		store := beads.NewBdStore("/city", runner)
-		got, err := store.List(beads.ListQuery{
-			IDs:           []string{"bd-durable-only", "bd-wisp-only"},
-			IncludeClosed: true,
-			TierMode:      beads.TierBoth,
-			Live:          true,
-		})
-		if err != nil {
-			t.Fatalf("List(multi IDs): %v", err)
-		}
-		if len(got) != 2 {
-			t.Fatalf("List(multi IDs) = %+v, want 2 rows", got)
-		}
-		wantCalls := []string{
-			exactIDListPrefix + "bd-durable-only,bd-wisp-only",
-			"bd query --json ephemeral=true AND (id=bd-durable-only OR id=bd-wisp-only) --all --limit 0",
-		}
-		if strings.Join(calls, "\n") != strings.Join(wantCalls, "\n") {
-			t.Fatalf("calls =\n%s\nwant:\n%s", strings.Join(calls, "\n"), strings.Join(wantCalls, "\n"))
-		}
-	})
+	}
 }
 
 // TestBdStoreListByIDsFailsClosedOnListError pins that a failed exact-ID read
@@ -5837,19 +5835,12 @@ func TestBdStoreListByIDsKeepsBdListOrder(t *testing.T) {
 	})
 }
 
-// TestBdStoreListByIDsFailsClosedOnWispQueryError pins that a failed wisp-tier
-// read of an exact-ID lookup reports the failure: a holder that lives only in
-// the wisp tier must not read as absent because its read failed.
-func TestBdStoreListByIDsFailsClosedOnWispQueryError(t *testing.T) {
+func TestBdStoreListByIDsFailsClosedOnWispReadError(t *testing.T) {
 	runner := func(_, _ string, args ...string) ([]byte, error) {
-		switch args[0] {
-		case "list":
-			return []byte(`[]`), nil
-		case "query":
-			return nil, errors.New("issue not found: bd-wisp-holder")
-		default:
-			return nil, fmt.Errorf("unexpected command %v", args)
+		if args[0] != "list" {
+			t.Fatalf("unexpected command %v", args)
 		}
+		return nil, errors.New("search issues with counts: wisp probe failed")
 	}
 	store := beads.NewBdStore("/city", runner)
 	got, err := store.List(beads.ListQuery{
@@ -5860,5 +5851,43 @@ func TestBdStoreListByIDsFailsClosedOnWispQueryError(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatalf("List = %+v, nil error; want the failed wisp read reported", got)
+	}
+}
+
+// TestBdStoreListBDListOnlyRunsNoBDQuery pins that a caller which counts
+// processes gets a both-planes read as one bd list, for one assignee and for
+// several, and that everyone else still gets the merged pair.
+func TestBdStoreListBDListOnlyRunsNoBDQuery(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		query beads.ListQuery
+		want  []string
+	}{
+		{"one assignee", beads.ListQuery{Type: "message", Status: "open", Assignee: "rig/a", TierMode: beads.TierBoth, BDListOnly: true}, []string{"list --json --assignee=rig/a"}},
+		{"several assignees", beads.ListQuery{Status: "in_progress", Assignees: []string{"rig/a", "b"}, TierMode: beads.TierBoth, BDListOnly: true}, []string{"list --json --status=in_progress"}},
+		{"without the option", beads.ListQuery{Status: "in_progress", Assignee: "b", TierMode: beads.TierBoth}, []string{"list --json --assignee=b", "query --json"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls []string
+			store := beads.NewBdStore(t.TempDir(), func(_, _ string, args ...string) ([]byte, error) {
+				calls = append(calls, strings.Join(args, " "))
+				return []byte("[{\"id\":\"gc-1\",\"title\":\"mine\",\"status\":\"" + tc.query.Status + "\",\"issue_type\":\"message\",\"assignee\":\"rig/a\"},{\"id\":\"gc-2\",\"title\":\"theirs\",\"status\":\"" + tc.query.Status + "\",\"issue_type\":\"message\",\"assignee\":\"c\"}]"), nil
+			})
+			rows, err := store.List(tc.query)
+			if err != nil {
+				t.Fatalf("List: %v", err)
+			}
+			if tc.query.BDListOnly && (len(rows) != 1 || rows[0].ID != "gc-1") {
+				t.Errorf("rows = %+v, want the one row of an assignee asked for", rows)
+			}
+			if len(calls) != len(tc.want) {
+				t.Fatalf("calls = %q, want %d", calls, len(tc.want))
+			}
+			for i, want := range tc.want {
+				if !strings.HasPrefix(calls[i], want) {
+					t.Errorf("call %d = %q, want %q", i, calls[i], want)
+				}
+			}
+		})
 	}
 }

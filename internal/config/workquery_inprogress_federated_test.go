@@ -130,6 +130,31 @@ func TestFederatedInProgressTierPropagatesADeadLeg(t *testing.T) {
 	}
 }
 
+// TestFederatedWorkQueryServesWorkBehindAMailInProgress is the split-city half of
+// TestWorkQueryServesWorkBehindOldMail: gc ready lists by status whatever the
+// type is, so this tier has to ask for no mail, or the mail is its one row.
+func TestFederatedWorkQueryServesWorkBehindAMailInProgress(t *testing.T) {
+	requireJQ(t)
+	const gc = `#!/bin/sh
+case "$*" in
+  "ready --status in_progress "*"--exclude-type=message "*) printf '[]' ;;
+  "ready --status in_progress "*) printf '%s' '[{"id":"ga-mail","issue_type":"message","status":"in_progress","assignee":"sess-1","blocked_by":[]}]' ;;
+  "ready "*"gc.routed_to="*) printf '%s' '[{"id":"ga-ticket","issue_type":"task","status":"open","metadata":{"gc.routed_to":"worker"}}]' ;;
+  *) printf '[]' ;;
+esac
+`
+	a := Agent{Name: "worker"}
+	res := runGeneratedQuery(t, a.EffectiveWorkQueryFor(federatedTopology()), map[string]string{"GC_SESSION_ID": "sess-1"}, gc)
+
+	var rows []map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(res.stdout)), &rows); err != nil {
+		t.Fatalf("the query printed no JSON array: %v (%q, exit %d, stderr %q)", err, res.stdout, res.exit, res.stderr)
+	}
+	if len(rows) != 1 || rows[0]["id"] != "ga-ticket" {
+		t.Fatalf("the query served %s, want ga-ticket", res.stdout)
+	}
+}
+
 // TestSingleStoreInProgressTierStillShellsBdList is the topology control: the
 // deployed single-store path is untouched by all of the above.
 func TestSingleStoreInProgressTierStillShellsBdList(t *testing.T) {

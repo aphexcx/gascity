@@ -76,6 +76,51 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
 
 ### Fixed
 
+- **Claude sessions start again in a folder that is new to Claude Code
+  2.1.358.** That version asks "Trust this folder?" or "Trust this
+  repository?" where older ones showed "Quick safety check". gc read the new
+  screen from the wrong line or did not know it, pressed nothing, and reported
+  a good start, so the session never took a turn. gc now answers the new
+  wordings the way it answers the old one: it reads which row is chosen, moves
+  to "Yes, I trust this ...", and presses Enter only once that row is chosen.
+
+- **A Claude session that still waits at a trust question is a failed start.**
+  This holds for a question in words gc does not know, and for a known one that
+  does not take gc's answer, which was a warning before. The start error quotes
+  the first line of the screen, and the session is taken down like after any
+  failed start. Other programs start as before.
+
+- **Old mail no longer hides a pool's tickets from its next worker.** A mail
+  stays at its address when the worker it was written to is gone, and the next
+  worker of the same place has that address. Its search for work found the mail
+  among its own records and ended there; `gc hook --claim` does not take a mail
+  as work, so the worker drained with `no_work` while the ticket waited, and the
+  next one did the same until somebody archived the mail. The search now leaves
+  mail out. The mail stays unread, and `gc mail check` shows it as before. A
+  plain `gc hook` no longer prints a mail as work either, so it exits 1 when mail
+  is all there is.
+
+- **A repair of the managed Dolt server no longer ends the healthy server it has
+  just started.** gc took a warning of the dolt client for a part of its answer.
+  The client writes one for each folder below its working directory that it may
+  not read, so every repair failed for a gc started in a directory with such a
+  folder. gc now reads the answer alone, and an answer it cannot parse no longer
+  counts against the server.
+
+- **After a repair that failed, any other gc process may repair the managed Dolt
+  server at once.** The pause of 30 seconds that all processes share now protects
+  a server that lives. It also held, for every process, when no server ran. The
+  process that made the repair still waits 30 seconds before its next one.
+
+- **A named session keeps its conversation over an update that changed its
+  configuration.** When a city came back with other skills or another model, a
+  named session that was stopped with it started in a new conversation. It now
+  resumes the one it had, once, under the new configuration. It still gets a new
+  conversation where the old one cannot be taken up again, for example after a
+  change of the provider family or when its file is gone, and the log says which
+  case it was. A named session whose conversation ends right after three starts in
+  a row gets a new one too. It was tried again without end before.
+
 - **`[mail] You have mail from …` reminders no longer echo after the mail
   is read.** A `gc mail send --notify` reminder was keyed on the send event
   only: nothing on the queued-delivery path asked whether the mail it

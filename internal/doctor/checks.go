@@ -1,6 +1,7 @@
 package doctor
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -2968,12 +2969,22 @@ func (c *DoltVersionCheck) Run(_ *CheckContext) *CheckResult {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), doltVersionCommandTimeout)
 			defer cancel()
+			// Standard output alone is the answer: beside it dolt can write
+			// warnings to standard error. An error holds the words of both.
+			var stdout, stderr bytes.Buffer
 			cmd := exec.CommandContext(ctx, path, "version")
-			out, err := cmd.CombinedOutput()
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			err := cmd.Run()
 			if ctx.Err() == context.DeadlineExceeded {
-				return string(out), fmt.Errorf("dolt version timed out after %s", doltVersionCommandTimeout)
+				err = fmt.Errorf("dolt version timed out after %s", doltVersionCommandTimeout)
 			}
-			return string(out), err
+			if err == nil {
+				return stdout.String(), nil
+			}
+			if words := strings.TrimSpace(stderr.String() + "\n" + stdout.String()); words != "" {
+				err = fmt.Errorf("%w: %s", err, strings.ReplaceAll(words, "\n", "; "))
+			}
+			return "", err
 		}
 	}
 

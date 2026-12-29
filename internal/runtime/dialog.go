@@ -136,7 +136,7 @@ func newStartupDialogConfig(opts []StartupDialogOption) startupDialogConfig {
 //  0. Claude first-run theme picker ("Choose the text style…") — requires Enter
 //  1. Claude resume selector — requires Down+Enter to resume the full session
 //  2. Codex update dialog ("Update available") — requires Down+Enter to skip
-//  3. Workspace trust dialog (Claude "Quick safety check", Codex "Do you trust the contents of this directory?", pi "Trust project folder?")
+//  3. Workspace trust dialog (Claude "Quick safety check" or "Trust this folder?", Codex "Do you trust the contents of this directory?", pi "Trust project folder?")
 //  4. External CLAUDE.md imports dialog (Claude "Allow external CLAUDE.md file imports?") — requires Enter to allow (option 1 pre-selected)
 //  5. MCP trust dialog (Claude "New MCP server found in this project") — requires Down+Enter to trust all project MCP servers
 //  6. Codex hook review dialog — requires Down+Enter to trust hooks
@@ -645,7 +645,8 @@ var ErrWorkspaceTrustUnconfirmed = errors.New("cursor never reached the trust op
 var errStartupDialogStreamInconclusive = errors.New("startup dialog needs a selection move; stream cannot re-read the screen")
 
 // acceptWorkspaceTrustDialog dismisses workspace trust dialogs for supported
-// agents. Claude shows "Quick safety check"; Codex shows
+// agents. Claude shows "Quick safety check" or, since 2.1.358, "Trust this
+// folder?" or "Trust this repository?"; Codex shows
 // "Do you trust the contents of this directory?"; pi (>= 0.79) shows
 // "Trust project folder?". The safe option isn't reliably pre-selected — a
 // stale Claude Code build can default the cursor to "No, exit" — so the
@@ -765,10 +766,44 @@ func acceptWorkspaceTrustDialogFromStream(
 
 func containsWorkspaceTrustDialog(content string) bool {
 	return strings.Contains(content, "trust this folder") ||
-		strings.Contains(content, "Quick safety check") ||
+		claudeTrustTitle(content) != "" ||
 		strings.Contains(content, "Do you trust the contents of this directory?") ||
 		strings.Contains(content, "Do you trust the files in this folder?") ||
 		strings.Contains(content, "Trust project folder?")
+}
+
+// claudeTrustOption is the part of Claude's trust option that every wording
+// has and that stays on the option's first row in a narrow pane: "Yes, I trust
+// this folder", "... this repository", "... this repository and my home folder".
+const claudeTrustOption = "I trust this"
+
+// claudeTrustTitle returns the words that open the last Claude trust screen in
+// content, or "" without one. Claude Code up to 2.1.309 says "Quick safety
+// check"; 2.1.358 asks "Trust this folder?", "Trust this repository?" or
+// "Trust this repository and your home folder?". Codex asks "Trust this
+// folder?" too, so a question counts only with Claude's option below it. A
+// question that a running session quotes does not count: it stands inside a
+// line, or has the session's input box below it.
+func claudeTrustTitle(content string) string {
+	const safetyCheck = "Quick safety check"
+	title, at := "", strings.LastIndex(content, safetyCheck)
+	if at >= 0 {
+		title = safetyCheck
+	}
+	for _, question := range []string{"Trust this folder?", "Trust this repository"} {
+		i := strings.LastIndex(content, question)
+		if i > at && opensLine(content, i) && strings.Contains(content[i:], claudeTrustOption) && !claudeSessionRuns(content[i:]) {
+			title, at = question, i
+		}
+	}
+	return title
+}
+
+// opensLine reports whether only blanks and a box border stand before content[i]
+// on its line.
+func opensLine(content string, i int) bool {
+	before := strings.TrimRight(content[:i], " \t│┃")
+	return before == "" || strings.HasSuffix(before, "\n")
 }
 
 // trustDialogLayout describes how one coding agent renders its
@@ -786,7 +821,7 @@ var claudeTrustDialogLayout = trustDialogLayout{
 	// captured pane uses "❯".
 	markers: []string{"❯"},
 	isTrustRow: func(label string) bool {
-		return strings.Contains(strings.ToLower(label), "trust this folder") && !strings.HasPrefix(label, "No")
+		return strings.Contains(label, claudeTrustOption) && !strings.HasPrefix(label, "No")
 	},
 }
 
@@ -808,8 +843,8 @@ var piTrustDialogLayout = trustDialogLayout{
 // option in a rendered workspace-trust dialog and returns the keys that
 // move the selection onto that option and confirm it. Claude, Gemini, and
 // pi each render the confirmation as a cursor-navigable option list, but
-// with their own marker glyph and label wording (Claude: "❯"/"trust this
-// folder"; Gemini: "●"/"trust folder"; pi: "→"/"Trust"), so which layout to
+// with their own marker glyph and label wording (Claude: "❯"/"I trust
+// this ..."; Gemini: "●"/"trust folder"; pi: "→"/"Trust"), so which layout to
 // scan with is chosen by which question text matched. Codex's trust prompt
 // has no rendered option list at all, so it's answered unconditionally —
 // there is no wrong selection to guard against.
@@ -822,12 +857,12 @@ var piTrustDialogLayout = trustDialogLayout{
 // Claude).
 func workspaceTrustConfirmKeys(content string) ([]string, bool) {
 	switch {
-	case strings.Contains(content, "trust this folder") || strings.Contains(content, "Quick safety check"):
-		// "Quick safety check" is the dialog's header line, so it anchors the
-		// scan above every option row. "trust this folder" is itself an option
-		// label, so it only anchors when the header isn't rendered.
-		question := "Quick safety check"
-		if !strings.Contains(content, question) {
+	case strings.Contains(content, "trust this folder") || claudeTrustTitle(content) != "":
+		// The title opens the dialog, so it anchors the scan above every
+		// option row. "trust this folder" is itself an option label, so it
+		// only anchors when no title is rendered.
+		question := claudeTrustTitle(content)
+		if question == "" {
 			question = "trust this folder"
 		}
 		return deriveTrustDialogKeys(content, question, claudeTrustDialogLayout)

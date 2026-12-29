@@ -783,16 +783,11 @@ func resolveInjectShownSessionContext(explicitCityPath, fallbackSessionKey strin
 	}
 
 	var beadProvider, beadTemplate string
-	if sessionID := strings.TrimSpace(os.Getenv("GC_SESSION_ID")); sessionID != "" {
-		if store, serr := openCityStoreAt(cityPath); serr == nil && store != nil {
-			defer closeBeadStoreHandle(store) //nolint:errcheck // best-effort
-			sessStore := cliSessionStore(store, cfg, cityPath)
-			if info, gerr := sessionFrontDoor(sessStore).Get(sessionID); gerr == nil {
-				ctx.continuationEpoch = strings.TrimSpace(info.ContinuationEpoch)
-				beadProvider = strings.TrimSpace(info.Provider)
-				beadTemplate = strings.TrimSpace(info.Template)
-			}
-		}
+	if seat, err := readOwnSeat(cityPath); err == nil {
+		defer seat.release()
+		ctx.continuationEpoch = strings.TrimSpace(seat.info.ContinuationEpoch)
+		beadProvider = strings.TrimSpace(seat.info.Provider)
+		beadTemplate = strings.TrimSpace(seat.info.Template)
 	}
 
 	ctx.provider = resolveInjectShownProvider(cfg, beadProvider, beadTemplate)

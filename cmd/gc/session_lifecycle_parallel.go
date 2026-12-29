@@ -3013,7 +3013,10 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 	// not carry it. Terminal failure arm; discard the fold (never assign back into
 	// infoByID — this is the async start goroutine). The persist lands via
 	// recordWakeFailure's ApplyPatchInfo/SetMarker writes.
-	_ = recordWakeFailure(result.prepared.candidate.info, sessFront, clk, tp.DisplayName(), pending)
+	failed := recordWakeFailure(result.prepared.candidate.info, sessFront, clk, tp.DisplayName(), pending)
+	if result.diedDuringStartup {
+		_ = countFailedResume(failed, sessFront, name, clk, stderr)
+	}
 	if trace != nil {
 		trace.RecordOperation(TraceSiteLifecycleStartFailed, TraceReasonStart, result.outcome, "", tp.TemplateName, name, 0, traceRecordPayload{
 			"error": formatLifecycleError(result.err),
@@ -3398,7 +3401,13 @@ func startupHealthEpisodeKey(info sessionpkg.Info, name string) string {
 	if agentName == "" {
 		return name
 	}
-	return boundSessionNameLength(poolIdentitySessionName(agentName, info.Template) + poolRuntimeNameSuffix)
+	return poolStartupHealthEpisodeKey(agentName, info.Template)
+}
+
+// poolStartupHealthEpisodeKey is the startup-health episode key of a pool slot: its
+// stable identity plus the pool suffix, whatever session record holds the slot.
+func poolStartupHealthEpisodeKey(identity, template string) string {
+	return boundSessionNameLength(poolIdentitySessionName(identity, template) + poolRuntimeNameSuffix)
 }
 
 // legacyPoolStartupHealthEpisodeKey is the key a bead-scoped pool row's

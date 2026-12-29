@@ -369,6 +369,9 @@ func TestMetadataInfoOnlyFilesStayOnInfoSnapshot(t *testing.T) {
 // Mail MESSAGES are a different coordination class and never travel through these
 // resolvers — they go through mail.Provider. The two out-of-file callers
 // (cmd_handoff.go, prime_auto_handoff_inject.go) already hold a routed sessStore.
+//
+// cmd_prime.go reads and writes its session only through readOwnSeat, which
+// routes in prompt_hook.go; both files are listed, so neither can drop it.
 var sessionRelocationRoutedFiles = []string{
 	"cmd_session_wake.go",
 	"cmd_session_pin.go",
@@ -376,6 +379,7 @@ var sessionRelocationRoutedFiles = []string{
 	"cmd_mcp.go",
 	"cmd_session_logs.go",
 	"cmd_prime.go",
+	"prompt_hook.go",
 	"cmd_stop.go",
 	"cmd_session_reset.go",
 	"cmd_restart.go",
@@ -457,7 +461,8 @@ func TestSessionRelocationRootsRouteThroughSessionClassStore(t *testing.T) {
 				t.Errorf("%s contains unrouted session front door %q — this CLI root must route its session-class access through cliSessionFrontDoor(store, cfg, cityPath) / cliSessionStore(...) so a [beads.classes.sessions] relocation reaches it", name, needle)
 			}
 		}
-		if !strings.Contains(content, "cliSessionStore(") && !strings.Contains(content, "cliSessionFrontDoor(") {
+		if !strings.Contains(content, "cliSessionStore(") && !strings.Contains(content, "cliSessionFrontDoor(") &&
+			(name != "cmd_prime.go" || !strings.Contains(content, "readOwnSeat(")) {
 			t.Errorf("%s is listed as session-relocation-routed but never calls cliSessionStore( / cliSessionFrontDoor( — did the routing get dropped?", name)
 		}
 	}

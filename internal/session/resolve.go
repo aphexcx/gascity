@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strings"
 
 	"github.com/gastownhall/gascity/internal/beads"
@@ -163,6 +164,10 @@ func listSessionBeadsByMetadata(store beads.Store, key, value string, allowClose
 	return listSessionBeadsByTypedMetadata(store, base, key, value, false)
 }
 
+// Each ID takes one SQLite variable. Leave room below 32,766 for other
+// predicates on the live read, as in the convoy ownership probe.
+const sessionOwnershipBatch = 30000
+
 // listSessionBeadsByTypedMetadata queries session beads matching metadata
 // key=value in two narrowed legs across both tiers:
 //  1. empty-type records carrying the gc:session label (EmptyType: true, Label: LabelSession)
@@ -170,16 +175,15 @@ func listSessionBeadsByMetadata(store beads.Store, key, value string, allowClose
 //
 // Reading empty-type rows before typed rows ensures a concurrent "" -> "session"
 // repair between the two legs cannot drop a holder from both queries. Any
-// candidate IDs are then re-read in one batched live ID-scoped List so
+// candidate IDs are then re-read in bounded live ID-scoped lists so
 // canonical ownership uses the exact same freshness and cross-tier precedence
 // as List itself (never a stale cache Get or single-tier Get).
 //
-// The answer is in the re-read's order: the store's own list order over the
-// union of both legs, which is the order one metadata List over the same rows
-// gives, never the order the legs were read in. Every candidate must come back
-// from the re-read; a candidate it omits is a read that did not finish, so the
-// lookup fails with ErrSessionLookupIncomplete rather than treating that holder
-// as gone.
+// A single batch keeps the store's order. Above 30,000 candidates the
+// merged result uses the requested sort or, by default, bd's order
+// (priority, then newest first), even on stores with a different default.
+// If the re-read omits a candidate, the lookup fails with
+// ErrSessionLookupIncomplete because that holder could still exist.
 func listSessionBeadsByTypedMetadata(store beads.Store, base beads.ListQuery, key, value string, repair bool) ([]beads.Bead, error) {
 	key = strings.TrimSpace(key)
 	value = strings.TrimSpace(value)
@@ -237,32 +241,37 @@ func listSessionBeadsByTypedMetadata(store beads.Store, base beads.ListQuery, ke
 	}
 
 	ownerQuery := beads.ListQuery{
-		IDs:              ids,
 		IncludeClosed:    true,
 		TierMode:         base.TierMode,
 		Live:             true,
 		Sort:             base.Sort,
 		SkipDependencies: base.SkipDependencies,
 	}
-	owners, err := beads.HandlesFor(store).Live.List(ownerQuery)
-	if err != nil {
-		return nil, err
-	}
-	returned := make(map[string]struct{}, len(owners))
-	matched := make([]beads.Bead, 0, len(owners))
-	for _, b := range owners {
-		if _, ok := candidateIDs[b.ID]; !ok {
-			continue
+	live := beads.HandlesFor(store).Live
+	returned := make(map[string]struct{}, len(ids))
+	matched := make([]beads.Bead, 0, len(ids))
+	for batch := range slices.Chunk(ids, sessionOwnershipBatch) {
+		ownerQuery.IDs = batch
+		owners, err := live.List(ownerQuery)
+		if err != nil {
+			return nil, err
 		}
-		returned[b.ID] = struct{}{}
-		if !base.Matches(b) {
-			continue
+		for _, b := range owners {
+			if _, ok := candidateIDs[b.ID]; !ok {
+				continue
+			}
+			returned[b.ID] = struct{}{}
+			if base.Matches(b) {
+				matched = append(matched, b)
+			}
 		}
-		matched = append(matched, b)
 	}
 	if missing := unreadSessionCandidates(ids, returned); len(missing) > 0 {
 		return nil, fmt.Errorf("session lookup %s=%q: ownership re-read did not return candidate(s) %s: %w",
 			key, value, strings.Join(missing, ", "), ErrSessionLookupIncomplete)
+	}
+	if len(ids) > sessionOwnershipBatch {
+		beads.SortMergedList(matched, base.Sort)
 	}
 	return finishSessionMetadataMatches(store, matched, repair), nil
 }

@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/cacheexec"
@@ -668,6 +669,69 @@ esac
 	}
 	if !strings.Contains(string(data), "send-keys test-sess Enter") {
 		t.Fatalf("send-keys log = %q, want Enter dismissal", string(data))
+	}
+}
+
+// A Claude that stands at a trust question gc does not know takes no turn, so
+// its start fails and its box is taken down.
+func TestStartFailsAtAnUnansweredTrustQuestion(t *testing.T) {
+	synctest.Test(t, testStartFailsAtAnUnansweredTrustQuestion)
+}
+
+func testStartFailsAtAnUnansweredTrustQuestion(t *testing.T) {
+	dir := t.TempDir()
+	stopFile := filepath.Join(dir, "stop.log")
+	script := writeScript(t, dir, `
+case "$1" in
+  start)
+    cat > /dev/null
+    ;;
+  peek)
+    printf '%s\n' ' Shall this place count as trusted from now on?' '' ' ❯ Not now' '   Go on'
+    ;;
+  stop)
+    echo "$2" >> "`+stopFile+`"
+    ;;
+  *) exit 2 ;;
+esac
+`)
+	err := NewProvider(script).Start(context.Background(), "test-sess", runtime.Config{ProviderName: "claude", ProcessNames: []string{"claude"}})
+	if !errors.Is(err, runtime.ErrWorkspaceTrustUnanswered) || !strings.Contains(err.Error(), "Shall this place count as trusted from now on?") {
+		t.Fatalf("Start() error = %v, want ErrWorkspaceTrustUnanswered with the question", err)
+	}
+	if data, err := os.ReadFile(stopFile); err != nil || strings.TrimSpace(string(data)) != "test-sess" {
+		t.Fatalf("stop log = %q, %v, want the box taken down once", data, err)
+	}
+}
+
+// A screen that cannot be read says nothing about the session, so a session
+// that was seen ready stays up.
+func TestStartKeepsAReadySessionWhoseScreenCannotBeRead(t *testing.T) {
+	dir := t.TempDir()
+	stopFile := filepath.Join(dir, "stop.log")
+	script := writeScript(t, dir, `
+case "$1" in
+  start)
+    cat > /dev/null
+    ;;
+  watch-startup)
+    printf '%s\n' '{"content":"❯ "}'
+    ;;
+  peek)
+    echo "screen is gone" >&2
+    exit 1
+    ;;
+  stop)
+    echo "$2" >> "`+stopFile+`"
+    ;;
+  *) exit 2 ;;
+esac
+`)
+	if err := NewProvider(script).Start(context.Background(), "test-sess", runtime.Config{ProviderName: "claude", ProcessNames: []string{"claude"}}); err != nil {
+		t.Fatalf("Start() error = %v, want nil", err)
+	}
+	if data, err := os.ReadFile(stopFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stop log = %q, %v, want no stop", data, err)
 	}
 }
 

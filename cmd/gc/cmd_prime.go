@@ -275,6 +275,7 @@ func doPrimeWithHookFormatOpts(args []string, stdout, stderr io.Writer, hookMode
 	var hookContext primeHookContext
 	suppressHookPrompt := false
 	if hookMode {
+		defer beginPromptHook()()
 		hookContext = readPrimeHookContext()
 		suppressHookPrompt = managedSessionHookPromptAlreadyDelivered(hookContext)
 		// A hook invocation carrying no gc identity at all did not come from a
@@ -538,33 +539,18 @@ func primeAgentCandidates(agentName string, hookMode bool, cityPath string) []st
 }
 
 func primeHookSessionTemplate(cityPath string) string {
-	sessionID := strings.TrimSpace(os.Getenv("GC_SESSION_ID"))
-	if cityPath == "" || sessionID == "" {
+	if cityPath == "" {
 		return ""
 	}
-	store, err := openCityStoreAt(cityPath)
+	seat, err := readOwnSeat(cityPath)
 	if err != nil {
 		return ""
 	}
-	// Route the session-bead read through the session coordination-class store so
-	// a [beads.classes.sessions] relocation reaches this prime hook. The
-	// no-refresh config loader is deliberate: this hook fires frequently, and the
-	// pack-refresh side effect of loadCityConfig is inappropriate on a hot path
-	// (the completion path uses the same no-refresh loader for the same reason).
-	// A failed load yields nil cfg, which cliSessionStore treats as identity.
-	cfg, _ := loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
-	sessStore := cliSessionStore(store, cfg, cityPath)
-	// The front-door Get rejects a present-but-non-session bead (ErrSessionNotFound)
-	// where the prior raw store.Get projected it; here that only tightens a
-	// crafted/stale id to the empty-return path below — not a regression.
-	info, err := sessionFrontDoor(sessStore).Get(sessionID)
-	if err != nil {
-		return ""
-	}
-	if template := strings.TrimSpace(info.Template); template != "" {
+	defer seat.release()
+	if template := strings.TrimSpace(seat.info.Template); template != "" {
 		return template
 	}
-	return strings.TrimSpace(info.CommonName)
+	return strings.TrimSpace(seat.info.CommonName)
 }
 
 func primeHookAgentFromWorkDir(cfg *config.City) string {
@@ -670,23 +656,13 @@ func primeHookHasLiveManagedSession(cityPath string) bool {
 	if sessionName == "" {
 		return false
 	}
-	store, err := openCityStoreAt(cityPath)
+	// A present-but-non-session bead is ErrSessionNotFound here.
+	seat, err := readOwnSeat(cityPath)
 	if err != nil {
 		return false
 	}
-	// Route the session-bead read through the session coordination-class store so
-	// a [beads.classes.sessions] relocation reaches this prime hook, mirroring
-	// primeHookSessionTemplate. The no-refresh config loader is deliberate on this
-	// hot hook path; a failed load yields nil cfg, which cliSessionStore treats as
-	// identity.
-	cfg, _ := loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
-	sessStore := cliSessionStore(store, cfg, cityPath)
-	// The front-door Get rejects a present-but-non-session bead
-	// (ErrSessionNotFound), folding in the removed IsSessionBeadOrRepairable guard.
-	info, err := sessionFrontDoor(sessStore).Get(sessionID)
-	if err != nil {
-		return false
-	}
+	defer seat.release()
+	info := seat.info
 	if info.Closed {
 		return false
 	}
@@ -724,11 +700,13 @@ func writePrimePromptWithFormat(stdout io.Writer, cityName, agentName, prompt st
 	}
 	if hookMode && hookFormat != "" {
 		if err := writeProviderHookContextForEvent(stdout, hookFormat, "SessionStart", prompt); err == nil && afterDelivery != nil {
+			endHookOutput(stdout)
 			afterDelivery()
 		}
 		return
 	}
 	if _, err := fmt.Fprint(stdout, prompt); err == nil && afterDelivery != nil { //nolint:errcheck // best-effort stdout
+		endHookOutput(stdout)
 		afterDelivery()
 	}
 }
@@ -842,32 +820,19 @@ func persistPrimeHookProviderSessionKey(hookProviderSessionID string, stderr io.
 		warn("resolving city for session %q: %v", gcSessionID, err)
 		return
 	}
-	store, err := openCityStoreAt(cityPath)
+	// Absence and a non-session bead both surface through the warn below, so a
+	// foreign or absent bead never reaches the write. The store the record came
+	// from takes the write, or the provider resume key would land on the work
+	// store while the session bead lives in a relocated one.
+	seat, err := readOwnSeat(cityPath)
 	if err != nil {
-		warn("opening city store for session %q: %v", gcSessionID, err)
-		return
-	}
-	// Route the session_key write through the session coordination-class store so
-	// a [beads.classes.sessions] relocation reaches it — otherwise the provider
-	// resume key would silently land on the work store while the real session
-	// bead lives in the relocated store. No-refresh loader on this hot hook path
-	// (see primeHookSessionTemplate); nil cfg → cliSessionStore identity.
-	cfg, _ := loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
-	sessStore := cliSessionStore(store, cfg, cityPath)
-	// WI-6 R5: route the read through the session front door → Info. Get wraps
-	// absence as "loading session %q" and rejects non-session beads with
-	// ErrSessionNotFound; on this hook path both surface through the existing
-	// warn-and-return diagnostic (a foreign/absent bead never reaches the write),
-	// and the codex guard now resolves the family off Info (Provider precedence:
-	// builtin_ancestor → provider_kind → provider, all carried on Info).
-	sessFront := sessionFrontDoor(sessStore)
-	info, err := sessFront.Get(gcSessionID)
-	if err != nil {
-		// The front-door Get already wraps with `loading session %q`, carrying the
-		// id — don't re-prefix (that would double-wrap the stderr).
 		warn("%v", err)
 		return
 	}
+	defer seat.release()
+	cfg, _ := loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
+	sessFront := sessionFrontDoor(seat.sessStore)
+	info := seat.info
 	if fromHookStdin && !providerAcceptsHookStdinSessionID(sessionProviderFamily(info)) {
 		warn("hook stdin provider session id is only accepted for codex/cursor/claude session %q", gcSessionID)
 		return

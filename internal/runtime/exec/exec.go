@@ -392,11 +392,27 @@ func (p *Provider) Relaunch(ctx context.Context, name string, cfg runtime.Config
 	return p.Start(ctx, name, cfg)
 }
 
+// dismissStartupDialogs answers the startup dialogs of a session that was just
+// launched, and fails when it still waits at a workspace trust question.
 func (p *Provider) dismissStartupDialogs(ctx context.Context, name string, cfg runtime.Config) error {
 	if !runtime.ShouldAcceptStartupDialogs(cfg) {
 		return nil
 	}
+	if err := p.answerStartupDialogs(ctx, name, cfg); err != nil {
+		return err
+	}
+	err := runtime.VerifyWorkspaceTrustAnswered(ctx, cfg, func(lines int) (string, error) { return p.Peek(name, lines) })
+	if errors.Is(err, runtime.ErrWorkspaceTrustUnanswered) || errors.Is(err, context.Canceled) {
+		return err
+	}
+	if err != nil {
+		// A screen that cannot be read says nothing about the session.
+		_, _ = fmt.Fprintf(os.Stderr, "warning: session %q: %v\n", name, err)
+	}
+	return nil
+}
 
+func (p *Provider) answerStartupDialogs(ctx context.Context, name string, cfg runtime.Config) error {
 	dialogTimeout := runtime.StartupDialogTimeout()
 	// Gate external-CLAUDE.md-import auto-acceptance to imports within this
 	// session's own repository; an import that escapes the repo (a third-party

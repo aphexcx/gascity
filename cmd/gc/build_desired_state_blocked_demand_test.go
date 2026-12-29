@@ -97,6 +97,37 @@ func TestCollectOpenUnassignedRoutedWorkOwnerFence(t *testing.T) {
 	}
 }
 
+// A routed ticket left open with a shipped outcome is no worker's work: Ready
+// leaves it out of the demand count, and until this line nothing said so. It is
+// named once an hour, not once a tick.
+func TestCollectOpenUnassignedRoutedWorkNamesAShippedTicket(t *testing.T) {
+	routed := func(id, outcome string) beads.Bead {
+		return beads.Bead{ID: id, Type: "task", Status: "open", Metadata: map[string]string{
+			beadmeta.RoutedToMetadataKey:    "worker",
+			beadmeta.SessionIDMetadataKey:   "sess-ended",
+			beadmeta.WorkOutcomeMetadataKey: outcome,
+		}}
+	}
+	store := collapsedBlockedStatusStore{Store: beads.NewMemStore(), liveSnapshot: []beads.Bead{routed("wk-shipped", beadmeta.WorkOutcomeShipped), routed("wk-open", "")}}
+	cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}}
+	var out bytes.Buffer
+	var refusals claimRefusalLog
+	now := time.Date(2026, 12, 20, 9, 40, 50, 0, time.UTC)
+	const want = "pool demand: wk-shipped is open and routed to worker but not counted: its gc.work_outcome is shipped from an earlier round; gc sling --reassign worker wk-shipped clears it\n"
+	for _, tick := range []struct {
+		after time.Duration
+		lines int
+	}{{0, 1}, {time.Minute, 1}, {claimRefusalLogInterval + time.Minute, 2}} {
+		work, _, _, _ := collectOpenUnassignedRoutedWork("", cfg, store, nil, nil, &out, now.Add(tick.after), &refusals)
+		if len(work) != 2 {
+			t.Fatalf("work = %v, want the row set unchanged", ids(work))
+		}
+		if got := strings.Count(out.String(), want); got != tick.lines || strings.Count(out.String(), "\n") != tick.lines {
+			t.Fatalf("after %s: output = %q, want %d time(s) %q", tick.after, out.String(), tick.lines, want)
+		}
+	}
+}
+
 // liveOpenListErrorStore fails the LIVE open List — the exact read
 // collectOpenUnassignedRoutedWork uses via listOpenForControllerDemandLive — and
 // delegates every other read to the embedded store, modeling a transient

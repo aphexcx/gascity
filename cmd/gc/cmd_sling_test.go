@@ -7639,6 +7639,39 @@ func TestDoSlingBatchAllIdempotent(t *testing.T) {
 	}
 }
 
+// The preview of --reassign on a routed ticket says what the real run does: it
+// releases the ticket and routes it again. A formula-backed route still skips.
+func TestDryRunReassignOfARoutedTicket(t *testing.T) {
+	formula := "code-review"
+	for _, tc := range []struct {
+		name    string
+		formula *string
+		want    string
+		not     string
+	}{
+		{name: "plain", not: "idempotent", want: "--reassign would release it, clear the ended run's record and route it again."},
+		{name: "formula-backed", formula: &formula, want: "sling would skip routing (exit 0)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.City{Workspace: config.Workspace{Name: "test-city"}}
+			deps, stdout, stderr := testDeps(cfg, runtime.NewFake(), newFakeRunner().run)
+			deps.Store = beads.NewMemStoreFrom(0, []beads.Bead{
+				{ID: "BL-9", Title: "work", Type: "task", Status: "open", Metadata: map[string]string{beadmeta.RoutedToMetadataKey: "worker"}},
+			}, nil)
+			opts := testOpts(config.Agent{Name: "worker", MaxActiveSessions: intPtr(1), DefaultSlingFormula: tc.formula}, "BL-9")
+			opts.NoConvoy = true
+			opts.Reassign = true
+			opts.DryRun = true
+			if code := doSling(opts, deps, deps.Store, stdout, stderr); code != 0 {
+				t.Fatalf("doSling = %d; stderr=%q", code, stderr.String())
+			}
+			if !strings.Contains(stdout.String(), tc.want) || (tc.not != "" && strings.Contains(stdout.String(), tc.not)) {
+				t.Fatalf("preview = %q, want %q and never %q", stdout.String(), tc.want, tc.not)
+			}
+		})
+	}
+}
+
 func TestDryRunIdempotentBead(t *testing.T) {
 	runner := newFakeRunner()
 	sp := runtime.NewFake()
