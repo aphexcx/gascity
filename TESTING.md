@@ -1246,7 +1246,9 @@ the wait:
   `precommit-format-staged-go` and `lib/go-toolchain.sh`.
 - When the commit generates the schema docs: any Go file, any file that `gc`
   embeds (one that is deleted too), and the generated files. A full commit with a
-  Go file does, and a light one with the supervisor schema.
+  Go file does, and a light one with the supervisor schema. When Go cannot read
+  these programs, because an embedded file is missing for example, such a commit
+  is refused before it waits.
 - When a full commit has a Go file, also `scripts/gen-client.sh`, the dashboard's
   sources and its `dist`.
 - When a full commit with a Go file builds the dashboard, also the dashboard's
@@ -1262,22 +1264,28 @@ an edit is taken in as it is without a queue.
 A run that waited goes on with the hook that it began with, whatever the checkout
 holds by then. `make check-range` is refused when `HEAD` or any file changed
 during its wait, or when something that it needs is gone, such as `bazel`. Its
-result is the line that begins with `check-range: result=`: the hook's last line,
+result is the line that begins with `check-range: result=`. The hook writes it
 after all that the tool says, also when the tool ends before the checks began.
-After a run that failed Make adds a line of its own.
+Make can add lines of its own after it, and does so after every run that failed.
 
 The tool keeps a place for the command that the hook gives it. A hook that gives
 another one does not find it again. That happened once: a place that the hook of
 before 2026-12-28 has asked for stays behind when the checkout gets the present
-one. The tool then says that the place is kept for another job, and the run stands
-at the end of the line. Stop it, and take the old place over by hand, with the
-whole commit or `make check-range BASE=<sha>` as the command:
+one. The tool then says that the place is kept for another job, and gives the run a
+new place, without the time that the old one had stood in line. Stop that run, and
+take the old place over by hand. `ID` is the ticket under which the queue shows it.
+For a commit and for a whole run:
 
 ```bash
-heavy-slot.py run --same --ticket ID --minutes 60 -- git commit
+"$(git config --path --get gascity.heavySlotTool)" run --same --ticket ID --lane "$(id -un)" --minutes 60 -- git commit
+"$(git config --path --get gascity.heavySlotTool)" run --same --ticket ID --lane "$(id -un)" --minutes 60 -- make check-range BASE=<sha>
 ```
 
-Such a commit begins when it has its slot, and takes what is staged by then.
+`--same` takes the oldest place that is kept for the ticket, also when another job
+of it had asked for that one. The tool's `queue` lists the kept places with their
+commands. `--lane` is the name that the queue shows: a shell that belongs to no
+lane has to give one, and the tool runs nothing without it. Such a commit begins
+when it has its slot, and takes what is staged by then.
 
 A whole run typed by hand (`go test ./...`, `go vet ./...`, a test binary made
 with `go test -c`) goes through the tool too:
@@ -1805,7 +1813,7 @@ This table is rendered from `internal/testutil/providerledger` and checked by `g
 | `runtime.builtin.fake` | production_provider, reusable_double | `internal/runtime.Fake` | `runtime.Provider` | `internal/runtime.NewFake` | runtime.builtin/exact:fake; reusable: internal/runtime/fake.go | `runtime.Provider` | proved by internal/runtime/fake_conformance_test.go#TestFakeConformance |
 | `runtime.builtin.herdr` | production_provider | — | `runtime.Provider` | `internal/runtime/herdr.New` | runtime.builtin/exact:herdr | `runtime.Provider` | waived by ga-80po0c.3 through 2027-02-13: the full conformance run is an opt-in live journey (make test-herdr-live, or GC_FAST_UNIT=0) and skips in the unit lane, in short mode, and when the herdr executable is absent. Re-dated as a backstop for the gc 1.6.0 release window because owner ga-80po0c.3 had not renewed it. |
 | `runtime.builtin.hybrid` | production_provider | — | `runtime.Provider` | `cmd/gc.newHybridProvider` | runtime.builtin/exact:hybrid | `runtime.Provider` | waived by ga-80po0c.3 through 2027-02-08: cmd/gc.newHybridProvider is the selected registry construction boundary; its internal tmux, K8s, and hybrid constructors are not claimed here, and the wrapper has no full shared runtime contract. Renewed by owner decision 2026-10-05 to unblock gc 1.5.1 validation, and again on 2026-11-07; the underlying test gap must be fixed separately. Re-dated as a backstop for the gc 1.6.0 release window because owner ga-80po0c.3 had not renewed it. |
-| `runtime.builtin.k8s` | production_provider | — | `runtime.Provider` | `internal/runtime/k8s.NewSeamBackedForCity` | runtime.builtin/exact:k8s | `runtime.Provider` | waived by ga-80po0c.3 through 2026-12-16: no runnable harness proves NewSeamBacked() against a live Kubernetes API plus pod exec lifecycle; every k8s package test drives newProviderWithOps(fake) instead of the real constructor, and no kind/integration-tagged harness exists in internal/runtime/k8s. Renewed by owner decision 2026-11-07; the underlying test gap must be fixed separately. |
+| `runtime.builtin.k8s` | production_provider | — | `runtime.Provider` | `internal/runtime/k8s.NewSeamBackedForCity` | runtime.builtin/exact:k8s | `runtime.Provider` | waived by ga-80po0c.3 through 2027-01-29: no runnable harness proves NewSeamBacked() against a live Kubernetes API plus pod exec lifecycle; every k8s package test drives newProviderWithOps(fake) instead of the real constructor, and no kind/integration-tagged harness exists in internal/runtime/k8s. Renewed by owner decision 2026-11-07; the underlying test gap must be fixed separately. Re-dated as a backstop under ga-a9my3dm9 because owner ga-80po0c.3 had not renewed it. |
 | `runtime.builtin.ssh` | production_provider | — | `runtime.Provider` | `internal/runtime/ssh.NewSeamBackedForCity` | runtime.builtin/prefix:ssh: | `runtime.Provider` | proved by internal/runtime/ssh/conformance_integration_test.go#TestSSHConformance (hermetic ssh-client boundary; real-client transport behavior (exit-255 collapse, BatchMode/known_hosts, interactive attach) not covered) |
 | `runtime.builtin.subprocess` | production_provider | — | `runtime.Provider` | `internal/runtime/subprocess.NewSeamBacked` | runtime.builtin/exact:subprocess | `runtime.Provider` | proved by internal/runtime/subprocess/seam_conformance_test.go#TestSubprocessDefaultDirSeamConformance |
 | `runtime.builtin.subprocess` | production_provider | — | `runtime.Provider` | `internal/runtime/subprocess.NewSeamBackedForCity` | runtime.builtin/exact:subprocess | `runtime.Provider` | proved by internal/runtime/subprocess/seam_conformance_test.go#TestSubprocessSeamConformance |
