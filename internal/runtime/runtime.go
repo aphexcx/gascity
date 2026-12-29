@@ -36,15 +36,57 @@ var ErrPreStartPending = errors.New("pre_start still preparing")
 // PreStartPendingExit is EX_TEMPFAIL, the pre_start request to retry later.
 const PreStartPendingExit = 75
 
+// ErrPreStartFailed reports that a start ended in its pre_start step, before the
+// provider launched the agent. No process has touched the session's saved
+// conversation, so the next start can still resume it.
+var ErrPreStartFailed = errors.New("pre_start failed before the launch")
+
+// preStartFailure adds ErrPreStartFailed to an error and keeps its text.
+type preStartFailure struct{ err error }
+
+func (f *preStartFailure) Error() string   { return f.err.Error() }
+func (f *preStartFailure) Unwrap() []error { return []error{ErrPreStartFailed, f.err} }
+
+// PreStartFailed marks err, which ended a start in its pre_start step, as
+// ErrPreStartFailed. The text stays as it is, and nil stays nil.
+func PreStartFailed(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &preStartFailure{err: err}
+}
+
+// ErrNotLaunched reports that a start failed while it made ready or created the
+// session, so the agent never ran. Only failures that are sure of it carry the
+// mark: an error without it can come from a running agent.
+var ErrNotLaunched = errors.New("the agent was not launched")
+
+// notLaunchedFailure adds ErrNotLaunched to an error and keeps its text.
+type notLaunchedFailure struct{ err error }
+
+func (f *notLaunchedFailure) Error() string   { return f.err.Error() }
+func (f *notLaunchedFailure) Unwrap() []error { return []error{ErrNotLaunched, f.err} }
+
+// NotLaunched marks err as ErrNotLaunched. The text stays as it is, and nil stays
+// nil.
+func NotLaunched(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &notLaunchedFailure{err: err}
+}
+
 // PreStartCommandError classifies a local pre_start error after the provider
-// has ruled out its own timeouts. A shell trap can exit 75 on cancellation.
+// has ruled out its own timeouts: it is ErrPreStartFailed, and ErrPreStartPending
+// too when the command asked for more time. A shell trap can exit 75 on
+// cancellation.
 func PreStartCommandError(ctx context.Context, err error) error {
 	var exit *exec.ExitError
 	if ctx.Err() == nil && errors.As(err, &exit) && exit.ExitCode() == PreStartPendingExit &&
 		!errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
-		return fmt.Errorf("%w: %w", ErrPreStartPending, err)
+		err = fmt.Errorf("%w: %w", ErrPreStartPending, err)
 	}
-	return err
+	return PreStartFailed(err)
 }
 
 // ErrInteractionUnsupported reports that a provider does not implement the

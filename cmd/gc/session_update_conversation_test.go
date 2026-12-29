@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -18,6 +19,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/sessionlog"
@@ -95,6 +97,17 @@ func (c *updatedCity) changeSkill(t *testing.T) {
 	t.Helper()
 	c.release++
 	c.writeFile(t, filepath.Join(c.skills, "mail", "SKILL.md"), fmt.Sprintf("---\nname: mail\ndescription: release %d\n---\n", c.release))
+}
+
+// refuseStarts changes a skill and lets pre_start refuse every start of the next
+// passes. The next update comes while the session is down.
+func (c *updatedCity) refuseStarts(t *testing.T) {
+	t.Helper()
+	c.changeSkill(t)
+	c.env.sp.StartErrors[c.name] = runtime.PreStartFailed(errors.New("exit status 1"))
+	log, _, _ := c.passes(2)
+	delete(c.env.sp.StartErrors, c.name)
+	c.wantFailedStart(t, log)
 }
 
 // dieAfterStart changes a skill, and the session that resumed ends ten seconds
@@ -194,6 +207,9 @@ func TestUpdateKeepsTheConversationOfASleepingNamedSession(t *testing.T) {
 		{name: "the agent moved into a pack", update: func(_ *testing.T, c *updatedCity) {
 			c.env.cfg.Agents[0].BindingName = "crew"
 			c.env.cfg.NamedSessions[0] = config.NamedSession{Name: "worker", Template: "crew.worker", Mode: "always"}
+		}},
+		{name: "a second update before the start that its pre_start refused", update: func(t *testing.T, c *updatedCity) {
+			c.refuseStarts(t)
 		}},
 		{name: "its last start delivered a skill that was incomplete then", update: func(t *testing.T, c *updatedCity) {
 			source := sessionpkg.StartupContentSource{Path: filepath.Join(c.skills, "same")}
@@ -419,41 +435,46 @@ func (c *updatedCity) starts(t *testing.T, n int, err error, atStart bool) (resu
 
 // settle runs the pass that sees the end of the last start and no further start.
 func (c *updatedCity) settle() string {
-	c.env.sp.StartErrors[c.name] = errors.New("no further start in this pass")
+	c.env.sp.StartErrors[c.name] = runtime.NotLaunched(errors.New("no further start in this pass"))
 	defer delete(c.env.sp.StartErrors, c.name)
 	return c.pass()
 }
 
 // errsBeforeLaunch are failures in which the provider never ran.
 var errsBeforeLaunch = map[string]error{
-	"staging a file":         errors.New("staging overlay: is a directory"),
-	"a full disk":            fmt.Errorf("creating session: %w", syscall.ENOSPC),
+	"staging a file":         runtime.NotLaunched(errors.New("staging overlay: is a directory")),
+	"a full disk":            runtime.NotLaunched(fmt.Errorf("creating session: %w", syscall.ENOSPC)),
 	"no answer in time":      fmt.Errorf("starting session: %w", context.DeadlineExceeded),
-	"refused in pre_start":   errors.New("running pre_start: exit status 1"),
-	"the runtime was absent": errors.New("tmux: no server running"),
+	"refused in pre_start":   runtime.PreStartFailed(errors.New("exit status 1")),
+	"the runtime was absent": runtime.NotLaunched(errors.New("tmux: no server running")),
 }
 
 // A start that failed before its launch says nothing about the conversation. It
 // uses up no try, through a quarantine and over a further update.
 func TestFailuresBeforeTheLaunchKeepTheConversation(t *testing.T) {
-	for name, startErr := range errsBeforeLaunch {
-		t.Run(name, func(t *testing.T) {
-			c := newUpdatedCity(t, "claude")
-			c.changeSkill(t)
-			tried, fresh, log := c.starts(t, 7, startErr, false)
-			if tried != 7 || fresh != nil || c.metadata("session_key") != hookRollConversation {
-				t.Fatalf("after %d failed starts: session_key %q, new conversation %+v, want 7 and the conversation: %s", tried, c.metadata("session_key"), fresh, log)
+	for _, provider := range []string{"claude", "codex"} {
+		for name, startErr := range errsBeforeLaunch {
+			if provider == "codex" && errors.Is(startErr, context.DeadlineExceeded) {
+				continue // it may have run, and Codex has no count for a resume that hangs
 			}
-			c.changeSkill(t)
-			if until, err := time.Parse(time.RFC3339, c.metadata("quarantined_until")); err == nil {
-				c.env.clk.Time = until.Add(time.Second)
-			}
-			c.before = len(c.env.sp.SnapshotCalls())
-			more, starts, stops := c.passes(4)
-			if len(starts) != 1 || stops != 0 || !strings.Contains(starts[0].Command, "--resume "+hookRollConversation) {
-				t.Errorf("starts %+v, %d stops, want one start that resumes: %s", starts, stops, more)
-			}
-		})
+			t.Run(name+"/"+provider, func(t *testing.T) {
+				c := newUpdatedCity(t, provider)
+				c.changeSkill(t)
+				tried, fresh, log := c.starts(t, 7, startErr, false)
+				if tried != 7 || fresh != nil || c.metadata("session_key") != hookRollConversation {
+					t.Fatalf("after %d failed starts: session_key %q, new conversation %+v, want 7 and the conversation: %s", tried, c.metadata("session_key"), fresh, log)
+				}
+				c.changeSkill(t)
+				if until, err := time.Parse(time.RFC3339, c.metadata("quarantined_until")); err == nil {
+					c.env.clk.Time = until.Add(time.Second)
+				}
+				c.before = len(c.env.sp.SnapshotCalls())
+				more, starts, stops := c.passes(4)
+				if len(starts) != 1 || stops != 0 || !strings.Contains(starts[0].Command, hookRollConversation) || strings.Contains(starts[0].Command, "--session-id") {
+					t.Errorf("starts %+v, %d stops, want one start that resumes: %s", starts, stops, more)
+				}
+			})
+		}
 	}
 }
 
@@ -618,14 +639,99 @@ func TestGivenUpConversationStaysOnTheRecord(t *testing.T) {
 	}
 }
 
+// A start that its pre_start refused leaves the row in creating. The row keeps the
+// conversation however late the next pass comes, also when the start held a create
+// claim, and the first start that is let through takes the conversation up.
+func TestRefusedStartKeepsTheConversationUntilTheNextPass(t *testing.T) {
+	for _, provider := range []string{"claude", "codex"} {
+		for _, mode := range []string{"always", "on_demand"} {
+			for _, claim := range []bool{false, true} {
+				// The row still counts as creating, it has just aged out of that, and the next pass came late.
+				for _, later := range []time.Duration{10 * time.Second, 90 * time.Second, 15 * time.Minute} {
+					t.Run(fmt.Sprintf("%s/%s/create claim=%v/a pass every %s", provider, mode, claim, later), func(t *testing.T) {
+						c := newUpdatedCity(t, provider)
+						c.env.cfg.NamedSessions[0].Mode = mode
+						c.set(map[string]string{"wake_request": "explicit"})
+						if claim {
+							c.set(map[string]string{
+								"state": "start-pending", "sleep_reason": "", "pending_create_claim": "true",
+								"pending_create_started_at": c.env.clk.Now().UTC().Format(time.RFC3339),
+							})
+						}
+						c.env.sp.StartErrors[c.name] = runtime.PreStartFailed(errors.New("exit status 1"))
+						var log string
+						for pass := range 4 {
+							log += c.pass()
+							c.env.clk.Time = c.env.clk.Time.Add(later - 10*time.Second)
+							if key, hash := c.metadata("session_key"), c.metadata("started_config_hash"); key != hookRollConversation || hash != c.started {
+								t.Fatalf("after pass %d: session_key %q, started_config_hash %q, want the conversation: %s", pass+1, key, hash, log)
+							}
+						}
+						if _, starts, _ := c.passes(0); len(starts) == 0 {
+							t.Fatalf("no start was tried: %s", log)
+						}
+						delete(c.env.sp.StartErrors, c.name)
+						if until, err := time.Parse(time.RFC3339, c.metadata("quarantined_until")); err == nil {
+							c.env.clk.Time = until.Add(time.Second)
+						}
+						c.set(map[string]string{"wake_request": "explicit"})
+						more, starts, _ := c.passes(2)
+						if last := starts[len(starts)-1].Command; !c.env.sp.IsRunning(c.name) || !strings.Contains(last, hookRollConversation) || strings.Contains(last, "--session-id") {
+							t.Errorf("the last start ran %q, want it up in the conversation: %s", last, log+more)
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+// A start that launched nothing keeps the conversation of a configured named
+// session. The row of a pool worker ends as after any other failed start.
+func TestOnlyANamedSessionKeepsItsConversationOverAnUnlaunchedStart(t *testing.T) {
+	after := func(named string, err error) map[string]string {
+		h := newPoolStartBackoffHarness(t, nil)
+		row := h.pendingSessionBead()
+		if err := h.store.SetMetadataBatch(row.ID, map[string]string{
+			"pending_create_claim": "", "provider": "codex", "work_dir": "/seat", "session_key": hookRollConversation,
+			"started_config_hash": "hash", namedSessionMetadataKey: named,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		row, getErr := h.store.Get(row.ID)
+		if getErr != nil {
+			t.Fatal(getErr)
+		}
+		prepared := preparedStart{candidate: startCandidate{info: seedSessionInfo(row), tp: h.desired["sky"]}}
+		commitStartFailure(startResult{prepared: prepared, err: err, outcome: TraceOutcomeProviderError}, sessionFrontDoor(h.store), h.clk, events.Discard, 0, io.Discard, nil)
+		if row, getErr = h.store.Get(row.ID); getErr != nil {
+			t.Fatal(getErr)
+		}
+		return row.Metadata
+	}
+	cause := errors.New("exit status 1")
+	plain := after("", cause)
+	if plain["session_key"] != "" || plain["wake_attempts"] != "1" {
+		t.Fatalf("a pool worker after a failed start: %v, want no conversation and one counted failure", plain)
+	}
+	for name, err := range map[string]error{"refused in pre_start": runtime.PreStartFailed(cause), "not launched": runtime.NotLaunched(cause)} {
+		if got := after("", err); !maps.Equal(got, plain) {
+			t.Errorf("%s: a pool worker's row is %v, want %v as after any failed start", name, got, plain)
+		}
+		if got := after("true", err); got["session_key"] != hookRollConversation || got["started_config_hash"] != "hash" || got["wake_attempts"] != "1" {
+			t.Errorf("%s: a named session's row is %v, want its conversation and one counted failure", name, got)
+		}
+	}
+}
+
 // The count belongs to one conversation, and to a configured named session.
 func TestFailedResumesCountOneConversation(t *testing.T) {
 	named := sessionpkg.Info{ID: "b1", SessionKey: "key-2", FailedResumes: "key-1:2", ConfiguredNamedSession: true}
-	if got := failedResumes(named); got != 0 {
+	if got := sessionpkg.FailedResumes(named); got != 0 {
 		t.Errorf("the count of another conversation = %d, want 0", got)
 	}
 	named.SessionKey = "key-1"
-	if got := failedResumes(named); got != 2 {
+	if got := sessionpkg.FailedResumes(named); got != 2 {
 		t.Errorf("the count = %d, want 2", got)
 	}
 	pool := named
@@ -646,6 +752,7 @@ type hookRollCity struct {
 	desired map[string]TemplateParams
 	name    string
 	id      string
+	runtime runtime.Provider // what the passes start sessions on, env.sp when nil
 }
 
 const hookRollConversation = "conversation-1"
@@ -723,19 +830,23 @@ func (c *hookRollCity) pass(changes ...func(*TemplateParams)) string {
 	c.t.Helper()
 	var stderr bytes.Buffer
 	env := c.env
-	c.desired = buildDesiredState("test-city", c.path, env.clk.Now(), env.cfg, env.sp, env.store, &stderr).State
+	sp := c.runtime
+	if sp == nil {
+		sp = env.sp
+	}
+	c.desired = buildDesiredState("test-city", c.path, env.clk.Now(), env.cfg, sp, env.store, &stderr).State
 	for _, change := range changes {
 		tp := c.desired[c.name]
 		change(&tp)
 		c.desired[c.name] = tp
 	}
 	names := configuredSessionNames(env.cfg, "test-city", env.store)
-	syncSessionBeads(c.path, env.store, c.desired, env.sp, names, env.cfg, env.clk, io.Discard, true)
+	syncSessionBeads(c.path, env.store, c.desired, sp, names, env.cfg, env.clk, io.Discard, true)
 	rows, err := loadSessionBeads(env.store)
 	if err != nil {
 		c.t.Fatal(err)
 	}
-	reconcileSessionBeadsAtPath(c.t.Context(), c.path, rows, c.desired, names, env.cfg, env.sp, env.store, newDrainOps(env.sp), nil, nil, nil, env.dt,
+	reconcileSessionBeadsAtPath(c.t.Context(), c.path, rows, c.desired, names, env.cfg, sp, env.store, newDrainOps(sp), nil, nil, nil, env.dt,
 		nil, false, nil, "test-city", nil, env.clk, env.rec, 0, 0, io.Discard, &stderr, env.startOptions...)
 	env.clk.Time = env.clk.Now().Add(10 * time.Second)
 	return stderr.String()

@@ -854,7 +854,7 @@ func (t *Tmux) NewSessionWithCommandAndEnv(name, workDir, command string, env ma
 		return err
 	}
 	if err := t.probeServerAlive(); err != nil {
-		return err
+		return runtime.NotLaunched(err)
 	}
 	args := []string{"new-session", "-d", "-s", name}
 	if workDir != "" {
@@ -885,7 +885,7 @@ func (t *Tmux) NewSessionWithCommandAndEnv(name, workDir, command string, env ma
 	// Add the command as the last argument
 	args = append(args, t.wrapPaneCommand(command))
 	if err := t.runNewSession(args, env); err != nil {
-		return err
+		return runtime.NotLaunched(err)
 	}
 	// Carry the CREDENTIAL withholding into the session environment, so it
 	// survives into every later process — above all respawn-pane, which the

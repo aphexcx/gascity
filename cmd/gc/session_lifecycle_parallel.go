@@ -232,6 +232,7 @@ type preparedStart struct {
 	fingerprintConfig      runtime.Config
 	candidate              startCandidate
 	cfg                    runtime.Config
+	launchCommand          string // cfg.Command before the conversation was added to it
 	coreHash               string
 	coreBreakdown          runtime.BreakdownV1
 	liveHash               string
@@ -246,8 +247,9 @@ type preparedStart struct {
 	// from sessionKeyStored and reaches the store only through
 	// storeLaunchSessionKey, once the start has decided to launch a process
 	// with it, which sets sessionKeyLaunchStored. A start that adopts a runtime
-	// it did not launch gave its key to no process, so restoreReusedSessionKey
-	// puts sessionKeyPrevious back over whatever this pass left on the bead.
+	// it did not launch, or that ended before its launch, gave its key to no
+	// process, so restoreReusedSessionKey puts sessionKeyPrevious back over
+	// whatever this pass left on the bead.
 	sessionKeyPrevious     string
 	sessionKeyStored       string
 	sessionKeyPrepared     string
@@ -1196,6 +1198,9 @@ func buildPreparedStartWithWorkDirResolver(
 			// started_config_hash / continuation_reset_pending are all in
 			// Info.ApplyPatch's switch), so no re-Get is needed for the post-prep
 			// reads (session_key at runPreparedStartCandidate; recordWakeFailure).
+			if candidate.info.StartedConfigHash != "" { // else the key is new and has no conversation yet
+				sessionpkg.LogDroppedConversation(candidate.name(), sessionpkg.FailedResumes(candidate.info), sessionpkg.ConversationFileGone, sk)
+			}
 			candidate.info = candidate.info.ApplyPatch(clearStaleResumeKeyMetadata(candidate.info.ID, sessFront))
 		}
 	}
@@ -1256,6 +1261,7 @@ func buildPreparedStartWithWorkDirResolver(
 			return nil, candidate.info, err
 		}
 	}
+	launchCommand := agentCfg.Command
 	if sk := launchKey; sk != "" && tp.ResolvedProvider != nil && !tp.IsACP {
 		agentCfg.Command = resolveSessionCommand(agentCfg.Command, sk, parentSID, tp.ResolvedProvider, firstStart, forceFresh)
 	}
@@ -1352,6 +1358,7 @@ func buildPreparedStartWithWorkDirResolver(
 		fingerprintConfig:  fingerprintConfig,
 		candidate:          candidate,
 		cfg:                agentCfg,
+		launchCommand:      launchCommand,
 		coreHash:           coreHash,
 		coreBreakdown:      coreBreakdown,
 		liveHash:           liveHash,
@@ -1861,7 +1868,7 @@ func runPreparedStartCandidate(
 	keyChangedBeforeLaunch := errors.Is(err, errSessionKeyChangedBeforeLaunch)
 	deferred := livenessUnavailable || keyChangedBeforeLaunch
 	rollbackPending := err != nil && !deferred && shouldRollbackPendingCreateInfo(item.candidate.info)
-	rateLimitScreen := err != nil && !deferred && startupRateLimitScreenDetected(item, cityPath, sp, store, cfg)
+	rateLimitScreen := err != nil && !deferred && !triesConversationAgain(err) && startupRateLimitScreenDetected(item, cityPath, sp, store, cfg)
 	if err != nil && rollbackPending && !rateLimitScreen && runningSessionMatchesPendingCreateInfo(item.candidate.info, item.candidate.name(), sp) {
 		return startResult{
 			prepared:          item,
@@ -2379,7 +2386,7 @@ func startPreparedStartCandidate(
 				phases.ZombieRecycle = time.Since(recycleBegin)
 			}
 			if stopErr != nil && !runtime.IsSessionGone(stopErr) {
-				return false, fmt.Errorf("recycling session %q with dead agent process: %w", name, stopErr)
+				return false, runtime.NotLaunched(fmt.Errorf("recycling session %q with dead agent process: %w", name, stopErr))
 			}
 		}
 	}
@@ -2417,7 +2424,11 @@ func startPreparedStartCandidate(
 	if err != nil {
 		return true, err
 	}
-	return handle.StartResolvedWithPreparation(ctx, item.cfg.Command, item.cfg, prepare)
+	hints := item.cfg
+	if item.launchCommand != "" {
+		hints.Command = item.launchCommand
+	}
+	return handle.StartResolvedWithPreparation(ctx, item.cfg.Command, hints, prepare)
 }
 
 func runtimeObservationLive(obs worker.LiveObservation) bool {
@@ -2601,13 +2612,14 @@ func storeLaunchSessionKey(item *preparedStart, store *sessionpkg.Store) error {
 }
 
 // restoreReusedSessionKey puts back the session_key a prepared start found when
-// the start adopted a runtime it did not launch. This pass may have left a key
-// on the bead that no process received: prepare's stale-resume clear, or the
-// launch's key when the runtime came up between the launch decision and the
-// launch. The restore replaces it only while the bead still holds it, as one
-// compare-and-swap, so a key another writer stored meanwhile (the prime hook
-// recording the provider's own session id) belongs to the running process and
-// is kept. Either way the twin ends with the key the bead holds.
+// the start adopted a runtime it did not launch, or ended before its launch.
+// This pass may have left a key on the bead that no process received: prepare's
+// stale-resume clear, or the launch's key when the runtime came up between the
+// launch decision and the launch, or when pre_start failed. The restore replaces
+// it only while the bead still holds it, as one compare-and-swap, so a key
+// another writer stored meanwhile (the prime hook recording the provider's own
+// session id) belongs to the running process and is kept. Either way the twin
+// ends with the key the bead holds.
 func restoreReusedSessionKey(item *preparedStart, store *sessionpkg.Store) error {
 	id := item.candidate.info.ID
 	if id == "" || item.sessionKeyPrepared == item.sessionKeyPrevious {
@@ -2879,11 +2891,17 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 	info := result.prepared.candidate.info
 	name := result.prepared.candidate.name()
 	tp := result.prepared.candidate.tp
+	// The session layer kept the conversation the start died on. A roll-back would
+	// close the row and lose it with the row.
+	kept := errors.Is(result.err, sessionpkg.ErrConversationKept)
+	if kept {
+		result.rollbackPending = false
+	}
 	fmt.Fprintf(stderr, "session reconciler: starting %s: %s\n", name, formatLifecycleError(result.err)) //nolint:errcheck
 	// Decide once, before rollback can close the session. The work bead owns
 	// the preparation window across both fresh creates and subsequent wakes.
 	pending := recordWorkStartFailure(result, clk, stderr, trace) == workStartPendingUncounted
-	if reason := runtime.ProviderTerminalErrorReason(result.err.Error()); reason != "" {
+	if reason := runtime.ProviderTerminalErrorReason(result.err.Error()); reason != "" && !triesConversationAgain(result.err) {
 		if result.rollbackPending && !releaseBeadScopedPoolRuntime(info, result.provider, stderr) {
 			// The runtime teardown could not be confirmed, so the row must stay
 			// OPEN in its pending-create state: marking the terminal error would
@@ -2994,6 +3012,8 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 			if releaseBeadScopedPoolRuntime(info, result.provider, stderr) {
 				rollbackPendingCreate(info, sessFront, clk.Now().UTC(), stderr)
 			}
+		} else if launchedNothing(result) {
+			keepUnlaunchedConversation(&result.prepared, sessFront, stderr)
 		}
 		logLifecycleOutcome(stderr, "start", wave, name, tp.TemplateName, string(result.outcome), result.started, result.finished, result.err, result.phases)
 		return
@@ -3013,9 +3033,24 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 	// not carry it. Terminal failure arm; discard the fold (never assign back into
 	// infoByID — this is the async start goroutine). The persist lands via
 	// recordWakeFailure's ApplyPatchInfo/SetMarker writes.
-	failed := recordWakeFailure(result.prepared.candidate.info, sessFront, clk, tp.DisplayName(), pending)
-	if result.diedDuringStartup {
-		_ = countFailedResume(failed, sessFront, name, clk, stderr)
+	switch {
+	case kept:
+		again := triesConversationAgain(result.err)
+		keepDeadConversation(&result.prepared, again, sessFront, clk, stderr)
+		// The start that takes the conversation up again belongs to this one, so no
+		// quarantine comes between them.
+		if !pending && (!again || sessionWakeAttemptsInfo(info)+1 < defaultMaxWakeAttempts) {
+			_ = accrueWakeFailure(info, sessFront, clk, tp.DisplayName())
+		}
+	case launchedNothing(result) && keepUnlaunchedConversation(&result.prepared, sessFront, stderr):
+		if !pending {
+			_ = accrueWakeFailure(result.prepared.candidate.info, sessFront, clk, tp.DisplayName())
+		}
+	default:
+		failed := recordWakeFailure(result.prepared.candidate.info, sessFront, clk, tp.DisplayName(), pending)
+		if result.diedDuringStartup {
+			_ = countFailedResume(failed, sessFront, name, clk, stderr)
+		}
 	}
 	if trace != nil {
 		trace.RecordOperation(TraceSiteLifecycleStartFailed, TraceReasonStart, result.outcome, "", tp.TemplateName, name, 0, traceRecordPayload{
@@ -3023,6 +3058,92 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 		})
 	}
 	logLifecycleOutcome(stderr, "start", wave, name, tp.TemplateName, string(result.outcome), result.started, result.finished, result.err, result.phases)
+}
+
+// keepUnlaunchedConversation keeps the conversation of a session whose start
+// ended before its launch, and reports whether there was one: a session that was
+// never confirmed started has none. The key this start stored for its launch
+// reached no process, so the earlier one goes back.
+//
+// The row stays in creating, as any failed wake leaves it, so the next pass
+// treats it like one. That state alone makes healState drop the conversation
+// once it is old, so the row also says that this very start launched nothing.
+// A create claim goes: when its lease runs out, the pass rolls the whole row
+// back as a create that failed.
+func keepUnlaunchedConversation(item *preparedStart, sessFront *sessionpkg.Store, stderr io.Writer) bool {
+	info := item.candidate.info
+	if info.StartedConfigHash == "" {
+		return false
+	}
+	err := restoreReusedSessionKey(item, sessFront)
+	err = errors.Join(err, patchFailedStart(info, sessFront, func(current sessionpkg.Info) sessionpkg.MetadataPatch {
+		return sessionpkg.MetadataPatch{
+			"state_reason":         unlaunchedStartReason(current.Generation),
+			"last_woke_at":         "",
+			"pending_create_claim": "",
+		}
+	}))
+	if err != nil {
+		fmt.Fprintf(stderr, "session reconciler: keeping the conversation of %s: %v\n", item.candidate.name(), err) //nolint:errcheck // best-effort stderr
+	}
+	return true
+}
+
+// patchFailedStart writes to the row that the failed start of info left in
+// creating.
+func patchFailedStart(info sessionpkg.Info, sessFront *sessionpkg.Store, patch func(current sessionpkg.Info) sessionpkg.MetadataPatch) error {
+	// Two looks: another writer may change the row between the read and the write.
+	for range 2 {
+		current, _, err := sessFront.GetPersistedResponse(info.ID)
+		if err != nil {
+			return err
+		}
+		if !asyncStartIdentityMatchesInfo(info, current) || strings.TrimSpace(current.MetadataState) != string(sessionpkg.StateCreating) {
+			return nil // another start or another state owns the row now
+		}
+		if applied, err := sessFront.ApplyPatchIfLifecycleUnchanged(current, patch(current)); applied || err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// triesConversationAgain reports whether a start died on a conversation that the
+// next start takes up again, with no new conversation tried in between. What the
+// program had on its screen can then be the old conversation's own words, so they
+// must not hold the session back.
+func triesConversationAgain(err error) bool {
+	return errors.Is(err, sessionpkg.ErrConversationKept) && !errors.Is(err, sessionpkg.ErrNewConversationDied)
+}
+
+// keepDeadConversation leaves the row of a start that died on its conversation,
+// which the session layer kept, for the next start.
+//
+// The start has used up what asked for it, a wake by hand or a create claim. When
+// the conversation is to be tried again, the row asks for that start itself: a
+// session that nothing else wants would stay down, where this same start brought
+// it up in a new conversation before.
+func keepDeadConversation(item *preparedStart, again bool, sessFront *sessionpkg.Store, clk clock.Clock, stderr io.Writer) {
+	err := patchFailedStart(item.candidate.info, sessFront, func(current sessionpkg.Info) sessionpkg.MetadataPatch {
+		patch := sessionpkg.MetadataPatch{}
+		if again && namedSessionModeInfo(current) != "always" {
+			patch = sessionpkg.RequestExplicitWakePatch(string(sessionpkg.WakeCauseExplicit), clk.Now())
+		}
+		patch["state_reason"] = keptConversationReason(current.Generation)
+		patch["last_woke_at"] = ""
+		patch["pending_create_claim"] = ""
+		return patch
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "session reconciler: keeping the conversation of %s: %v\n", item.candidate.name(), err) //nolint:errcheck // best-effort stderr
+	}
+}
+
+// launchedNothing reports whether the start of a configured named session ended
+// before its program ran, so that it says nothing about the conversation.
+func launchedNothing(result startResult) bool {
+	return isNamedSessionInfo(result.prepared.candidate.info) &&
+		(errors.Is(result.err, runtime.ErrPreStartFailed) || errors.Is(result.err, runtime.ErrNotLaunched))
 }
 
 // recoverRunningPendingCreate heals an already-active bead whose

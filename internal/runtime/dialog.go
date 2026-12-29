@@ -1850,6 +1850,26 @@ func containsClaudeSpendLimitModal(content string) bool {
 		"Wait for limit to reset")
 }
 
+// ContainsConversationRefusal reports whether a program's last words say that it
+// has no conversation it can take up under key: the file is gone, empty or not
+// readable. The words are those of Claude Code and of Codex. They have to name
+// the key, which a start error holds as [RedactedValue], and a narrow pane may
+// break the line anywhere.
+func ContainsConversationRefusal(content, key string) bool {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return false
+	}
+	said := strings.Join(strings.Fields(stripTerminalSGR(content)), "")
+	for _, words := range []string{"No conversation found with session ID: ", "No saved session found with ID "} {
+		words = strings.Join(strings.Fields(words), "")
+		if strings.Contains(said, words+key) || strings.Contains(said, words+RedactedValue) {
+			return true
+		}
+	}
+	return false
+}
+
 // ProviderTerminalErrorReason classifies high-confidence provider errors that
 // require operator/config intervention rather than immediate retry.
 func ProviderTerminalErrorReason(content string) string {

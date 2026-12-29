@@ -100,6 +100,7 @@ func NewFactory(cfg FactoryConfig) (*Factory, error) {
 	if cfg.StaleKeyDetectionWaiter != nil {
 		opts = append(opts, sessionpkg.WithStaleKeyDetectionWaiter(cfg.StaleKeyDetectionWaiter))
 	}
+	opts = append(opts, sessionpkg.WithTranscriptSearchPaths(cfg.SearchPaths))
 	manager := sessionpkg.NewManagerWithOptions(cfg.Store, cfg.Provider, opts...)
 	return newFactory(manager, cfg)
 }

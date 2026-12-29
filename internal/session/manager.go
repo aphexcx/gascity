@@ -597,6 +597,7 @@ type Manager struct {
 	resumeConfigResolver    func(Info, map[string]string) (string, ProviderResume, runtime.Config, error)
 	clk                     clock.Clock
 	staleKeyDetectionWaiter StaleKeyDetectionWaiter
+	transcriptSearchPaths   []string
 	controllerRunning       func() bool
 	pokeController          func() error
 	withdrawWaitNudges      func([]string) error
@@ -861,6 +862,15 @@ func WithStaleKeyDetectionWaiter(waiter StaleKeyDetectionWaiter) ManagerOption {
 		if waiter != nil {
 			m.staleKeyDetectionWaiter = waiter
 		}
+	}
+}
+
+// WithTranscriptSearchPaths names the folders in which the Manager looks for a
+// conversation's file after a start that died on it. Each provider's own default
+// folder is searched in any case.
+func WithTranscriptSearchPaths(paths []string) ManagerOption {
+	return func(m *Manager) {
+		m.transcriptSearchPaths = append([]string(nil), paths...)
 	}
 }
 
