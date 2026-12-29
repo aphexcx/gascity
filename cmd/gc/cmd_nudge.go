@@ -1766,6 +1766,9 @@ func requestManagedNudgeWakeWithWithdrawal(target nudgeTarget, sessFront *sessio
 			}
 		}
 	}
+	if nudgeWarningWriter != nil && templateSuspended(target.cfg, target.cityPath, target.agent.QualifiedName()) {
+		fmt.Fprintf(nudgeWarningWriter, "gc session nudge: queued for %s, but its agent, rig or city is suspended; it waits for the resume, 24 hours at most\n", target.agentKey()) //nolint:errcheck
+	}
 	return nil
 }
 

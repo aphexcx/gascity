@@ -57,3 +57,19 @@ func TestDoltliteFilterBeforeTimesAppliesSeek(t *testing.T) {
 		t.Fatalf("filtered = %v, want [gc-1 gc-0]", ids)
 	}
 }
+
+// The store embeds a BdStore, whose page capability speaks of bd's cut and not
+// of this store's own SQL.
+func TestDoltliteReadStoreDeclinesBdPages(t *testing.T) {
+	query := ListQuery{
+		Status: "closed", Label: "order-tracking", Limit: 10, TierMode: TierBoth,
+		BDListOnly: true, Sort: SortCreatedDesc, AllowBackingCreatedLimit: true,
+	}
+	backing := NewBdStore(t.TempDir(), nil)
+	if !ReaderBoundsListPages(backing, query) {
+		t.Fatal("BdStore must bound this query (test setup wrong)")
+	}
+	if ReaderBoundsListPages(&DoltliteReadStore{BdStore: backing}, query) {
+		t.Fatal("DoltliteReadStore claimed the page capability of its BdStore")
+	}
+}

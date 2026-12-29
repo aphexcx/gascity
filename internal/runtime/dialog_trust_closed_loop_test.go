@@ -129,6 +129,9 @@ type fakeClaudeTrustPane struct {
 	// can drive a change-driven snapshot stream.
 	onChange func(string)
 
+	// screen is the dialog with "No, exit" chosen.
+	screen string
+
 	clock            *steppedDialogClock
 	keyLag, frameLag time.Duration
 }
@@ -143,6 +146,15 @@ type fakePaneOpts struct {
 	resetAt time.Duration
 	// clock times keyLag, frameLag and resetAt; required when any is set.
 	clock *steppedDialogClock
+	// screen is the dialog with "No, exit" chosen; empty means
+	// realTrustDialogNoExitSelected.
+	screen string
+}
+
+// chooseClaudeTrustRow returns screen, which has "No, exit" chosen, as Claude
+// draws it with the trust option chosen instead.
+func chooseClaudeTrustRow(screen string) string {
+	return strings.NewReplacer("❯ No, exit", "  No, exit", "  Yes, I trust this", "❯ Yes, I trust this").Replace(screen)
 }
 
 func newFakeClaudeTrustPane(t *testing.T, o fakePaneOpts) *fakeClaudeTrustPane {
@@ -152,7 +164,10 @@ func newFakeClaudeTrustPane(t *testing.T, o fakePaneOpts) *fakeClaudeTrustPane {
 	}
 	p := &fakeClaudeTrustPane{
 		cursor: o.cursor, dropDowns: o.dropDowns,
-		clock: o.clock, keyLag: o.keyLag, frameLag: o.frameLag,
+		clock: o.clock, keyLag: o.keyLag, frameLag: o.frameLag, screen: o.screen,
+	}
+	if p.screen == "" {
+		p.screen = realTrustDialogNoExitSelected
 	}
 	if o.resetAt > 0 {
 		o.clock.after(o.resetAt, func() {
@@ -198,11 +213,9 @@ func (p *fakeClaudeTrustPane) frameLocked() string {
 		return "user@host $"
 	}
 	if p.cursor == 1 {
-		return strings.Replace(
-			strings.Replace(realTrustDialogNoExitSelected, "❯ No, exit", "  No, exit", 1),
-			"  Yes, I trust this folder", "❯ Yes, I trust this folder", 1)
+		return chooseClaudeTrustRow(p.screen)
 	}
-	return realTrustDialogNoExitSelected
+	return p.screen
 }
 
 func (p *fakeClaudeTrustPane) frame() string {

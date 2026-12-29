@@ -3037,6 +3037,16 @@ func (cs *controllerState) Poke() {
 // ControllerRunning reports whether this API state has an active reconciler.
 func (cs *controllerState) ControllerRunning() bool { return cs.pokeCh != nil }
 
+// AgentSuspended reports whether the agent of a session template is suspended,
+// by itself or with its rig or city. The controller then starts no session of it
+// for a message.
+func (cs *controllerState) AgentSuspended(template string) bool {
+	cs.mu.RLock()
+	cfg, cityPath := cs.cfg, cs.cityPath
+	cs.mu.RUnlock()
+	return templateSuspended(cfg, cityPath, template)
+}
+
 // WaitForSessionCommandable waits until the controller has reconciled an async
 // session create into a lifecycle state that can accept normal commands.
 func (cs *controllerState) WaitForSessionCommandable(ctx context.Context, sessionID string) (session.Info, error) {

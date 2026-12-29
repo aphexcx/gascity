@@ -3,6 +3,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "nudgequeue",
     srcs = [
+        "refusal.go",
         "replay.go",
         "session_hold.go",
         "set_aside.go",
@@ -17,6 +18,7 @@ go_library(
         "//internal/citylayout",
         "//internal/clock",
         "//internal/fsys",
+        "//internal/runtime",
     ],
 )
 
@@ -25,6 +27,7 @@ go_test(
     srcs = [
         "first_attempt_test.go",
         "hold_recovery_test.go",
+        "refusal_test.go",
         "replay_test.go",
         "session_hold_test.go",
         "set_aside_test.go",
@@ -39,6 +42,7 @@ go_test(
         "//internal/beads",
         "//internal/beads/beadstest",
         "//internal/clock",
+        "//internal/runtime",
         "//internal/testenv",
     ],
 )

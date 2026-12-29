@@ -90,12 +90,54 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
 
 ### Fixed
 
+- **A session that fell asleep by its own idle sleep starts again when somebody
+  asks for it.** With `sleep_after_idle`, or a city-wide `[session_sleep]`, a chat
+  post, `gc mail send --notify`, `gc session nudge` and `gc session wake` recorded
+  a wake that the sleep then held back: the message waited and the session slept
+  on. The idle sleep now holds back only the wakes that the configuration alone
+  would give. When and how long a session sleeps does not change. What a person
+  suspended stays down: a suspended agent, rig or city admits no such wake, and
+  suspending one session withdraws the wakes asked for before. gc keeps a message
+  for a suspended agent until the resume, 24 hours at most, and the answers to a
+  chat message, `gc session nudge`, `gc mail send --notify` and `gc session wake`
+  now say so.
+
+- **Claude sessions start again in a folder that is new to Claude Code
+  2.1.358.** That version asks "Trust this folder?" or "Trust this
+  repository?" where older ones showed "Quick safety check". gc read the new
+  screen from the wrong line or did not know it, pressed nothing, and reported
+  a good start, so the session never took a turn. gc now answers the new
+  wordings the way it answers the old one: it reads which row is chosen, moves
+  to "Yes, I trust this ...", and presses Enter only once that row is chosen.
+  It does not answer "Trust this repository and your home folder?": that start
+  fails and names the question, until a person has said yes to it once by hand.
+
+- **A Claude session that still waits at a trust question is a failed start.**
+  This holds for a question in words gc does not know, and for a known one that
+  does not take gc's answer, which was a warning before. The start error quotes
+  how the screen begins, and the session is taken down like after any failed
+  start. Other programs start as before.
+
 - **An idle Claude session whose screen goes on changing gets its queued
   nudges.** The poller waited for three seconds without output. A background
   agent's row that counts its seconds, or a status line that refreshes, writes
   every second, so the queue of such a session lay until the agent ended. The
   poller now also looks at the input line: no turn runs, and the line is empty
   or holds gc's own unsent paste, for those three seconds.
+
+- **The second of two quick chat messages is no longer lost.** While the first
+  one's prompt hooks ran, gc turned the second away and ended it as `failed`,
+  and an adapter that reads the HTTP status alone never sent it again. The
+  message now waits in its place of the conversation's queue, for up to two
+  minutes from its arrival, and is typed when the session takes input. The same
+  goes for a message that meets a permission prompt. Its receipt stays `pending`
+  meanwhile. One that could not be typed ends as `failed` with the reason in
+  `refusal`, and gc records `extmsg.inbound_undelivered`. If gc ends while a
+  message waits, it takes the sender's next post of it.
+
+- **A session that takes no input no longer holds up a whole conversation.** Each
+  member session has its own queue for the conversation's messages, so the other
+  members get the next message without waiting for it.
 
 - **`gc nudge status` says whether anybody tried.** A pending nudge shows how
   often the session refused it, with the time and reason of the last refusal or
@@ -112,6 +154,15 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   change of the provider family or when its file is gone, and the log says which
   case it was. A named session whose conversation ends right after three starts in
   a row gets a new one too. It was tried again without end before.
+
+- **One failed start no longer costs a named session its conversation.** When the
+  program ended during its start or right after it, for example on a full disk, gc
+  dropped the conversation and started a new one, although the old one's file was
+  still there. The next start now takes the same conversation up again. After
+  three such starts in a row a new conversation is started, and the old one comes
+  back if that one dies too. A conversation whose file is gone, or that Claude Code
+  or Codex refuses, is replaced in the same start, as before. The log names the
+  rule and the number of failed starts for each conversation that is dropped.
 
 - **`gc-mail-relay` leaves a dead connection to the relay at once.** All
   requests share one HTTP/2 connection. When it went dead without closing,

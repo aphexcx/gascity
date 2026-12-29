@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/nudgequeue"
 )
 
@@ -94,7 +95,8 @@ func (m *Manager) queueControllerMessage(b beads.Bead, sessName, message string)
 // requestControllerWake supplies demand before handing a session to the
 // controller. A reset alone only promises a fresh conversation at the next
 // wake. A restart request or committed reset supplies demand only when wake
-// blockers do not prevent startup.
+// blockers do not prevent startup, and only for a session without an idle sleep
+// of its own: that sleep holds the demand back, but never an explicit wake.
 func (m *Manager) requestControllerWake(b beads.Bead) error {
 	now := m.now()
 	input := LifecycleInputFromMetadata(b.Status, b.Metadata)
@@ -106,8 +108,12 @@ func (m *Manager) requestControllerWake(b beads.Bead) error {
 	// Startup preparation may be abandoned before it produces a runtime. Keep
 	// demand durable through its healing without changing the startup claim.
 	if view.BaseState != BaseStateDrained && len(view.Blockers) == 0 && b.Metadata["wait_hold"] != "true" {
-		if strings.TrimSpace(b.Metadata["restart_requested"]) == "true" || view.HasWakeCause(WakeCauseExplicit) ||
-			(strings.TrimSpace(b.Metadata["continuation_reset_pending"]) == "true" && strings.TrimSpace(b.Metadata[ResetCommittedAtKey]) != "") {
+		info := infoFromPersistedBead(b)
+		if ExplicitWakeUnserved(info) {
+			return nil
+		}
+		if !hasIdleSleep(info) && (strings.TrimSpace(b.Metadata["restart_requested"]) == "true" ||
+			(strings.TrimSpace(b.Metadata["continuation_reset_pending"]) == "true" && strings.TrimSpace(b.Metadata[ResetCommittedAtKey]) != "")) {
 			return nil
 		}
 	}
@@ -132,6 +138,13 @@ func (m *Manager) requestControllerWake(b beads.Bead) error {
 		}
 	}
 	return nil
+}
+
+// hasIdleSleep reports whether the controller recorded an idle sleep policy for
+// the session.
+func hasIdleSleep(info Info) bool {
+	policy := strings.TrimSpace(info.EffectiveSleepAfterIdle)
+	return policy != "" && policy != config.SessionSleepOff
 }
 
 func (m *Manager) pokeRestartCoordinator() {
