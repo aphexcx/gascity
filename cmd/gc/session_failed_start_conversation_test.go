@@ -11,7 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/runtime"
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
 
 // These tests hold what one start that dies does to a named session's
@@ -289,6 +291,144 @@ func TestConversationOutlivesACauseThatLasts(t *testing.T) {
 						c.wantRunning(t, d, true, log+said(t, func() string { return c.pass() }))
 					})
 				}
+			}
+		}
+	}
+}
+
+// The hook of a new program stores the program's own conversation before the
+// program dies, past the cache that the controller reads through. The old one
+// comes back all the same.
+func TestConversationComesBackOverTheKeyThatTheDeadProgramStored(t *testing.T) {
+	for _, provider := range []string{"claude", "codex"} {
+		for _, rightAfter := range []bool{false, true} {
+			for _, passes := range []int{3, 6} {
+				t.Run(fmt.Sprintf("%s/right after=%v/%d passes", provider, rightAfter, passes), func(t *testing.T) {
+					c := newUpdatedCity(t, provider)
+					backing := c.env.store.(*beads.MemStore)
+					cache := beads.NewCachingStore(backing, nil)
+					if err := cache.Prime(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					c.env.store = cache
+					outage, stored := true, 0
+					d := c.dying(rightAfter, func(_ int, command string) (bool, string) {
+						if !strings.Contains(command, hookRollConversation) {
+							// gc prime --hook stores a key only where none is.
+							swapped, err := backing.CompareAndSetMetadataKey(c.id, "session_key", "", "conversation-of-the-dead")
+							if err != nil {
+								t.Error(err)
+							}
+							if swapped {
+								stored++
+							}
+						}
+						return outage, "Error: ENOSPC: no space left on device, write"
+					})
+					var log string
+					for range passes {
+						if until, err := time.Parse(time.RFC3339, c.metadata("quarantined_until")); err == nil {
+							c.env.clk.Time = until.Add(time.Second)
+						}
+						log += said(t, func() string { more, _, _ := c.passes(1); return more })
+					}
+					if stored != passes/3 {
+						t.Fatalf("the hook stored its key %d times, want %d; starts %q: %s", stored, passes/3, d.commands, log)
+					}
+					row, err := backing.Get(c.id)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if row.Metadata["session_key"] != hookRollConversation || c.metadata("session_key") != hookRollConversation || row.Metadata["given_up_conversations"] != "" {
+						t.Errorf("session_key = %q, in the cache %q, given_up_conversations = %q, want the conversation as it was: %s",
+							row.Metadata["session_key"], c.metadata("session_key"), row.Metadata["given_up_conversations"], log)
+					}
+					outage = false
+					if until, err := time.Parse(time.RFC3339, c.metadata("quarantined_until")); err == nil {
+						c.env.clk.Time = until.Add(time.Second)
+					}
+					c.wantRunning(t, d, true, log+said(t, func() string { return c.pass() }))
+				})
+			}
+		}
+	}
+}
+
+// startByHand starts the session as gc session attach does, beside the controller.
+func (c *updatedCity) startByHand(t *testing.T) error {
+	t.Helper()
+	handle, err := workerHandleForSessionWithStaleKeyDetectionWaiter(c.path, c.env.store, c.runtime, c.env.cfg, c.id, immediateSessionStaleKeyDetectionWaiter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return handle.Start(t.Context())
+}
+
+// A start by hand that is seen to live ends the count of the dead ones before it.
+// A later update finds nothing left to hold against the conversation.
+func TestStartByHandThatLivesEndsTheCount(t *testing.T) {
+	managed, poke := nudgeCityUsesManagedReconciler, nudgePokeController
+	nudgeCityUsesManagedReconciler, nudgePokeController = func(string) bool { return true }, func(string) error { return nil }
+	t.Cleanup(func() { nudgeCityUsesManagedReconciler, nudgePokeController = managed, poke })
+	for _, provider := range []string{"claude", "codex"} {
+		for _, mode := range []string{"always", "on_demand"} {
+			t.Run(provider+"/"+mode, func(t *testing.T) {
+				c := newUpdatedCity(t, provider)
+				c.env.cfg.NamedSessions[0].Mode = mode
+				d := c.dying(false, func(start int, _ string) (bool, string) { return start == 1, "" })
+				if err := c.startByHand(t); !errors.Is(err, sessionpkg.ErrConversationKept) || c.metadata("failed_resumes") != hookRollConversation+":1" {
+					t.Fatalf("the first start: %v, failed_resumes = %q, want a kept conversation and a count of one", err, c.metadata("failed_resumes"))
+				}
+				if err := c.startByHand(t); err != nil {
+					t.Fatal(err)
+				}
+				log := said(t, func() string { log, _, _ := c.passes(3); return log })
+				c.wantRunning(t, d, true, log)
+				c.sleep()
+				c.changeSkill(t)
+				c.set(map[string]string{"wake_request": "explicit"})
+				log += said(t, func() string { log, _, _ := c.passes(2); return log })
+				c.wantRunning(t, d, true, log)
+				if len(d.commands) != 3 {
+					t.Errorf("starts = %q, want two by hand and one after the update: %s", d.commands, log)
+				}
+			})
+		}
+	}
+}
+
+// A resume command of the city's own can fail for good, on a profile that is
+// gone. The third start then runs what the agent launches with, and the session
+// is up, whoever starts it.
+func TestNewConversationRunsTheAgentsLaunchCommand(t *testing.T) {
+	for _, tc := range []struct{ provider, resume string }{
+		{provider: "claude", resume: "/bin/echo --resume {{.SessionKey}} --profile retired FLAGS"},
+		{provider: "codex", resume: "/bin/echo resume {{.SessionKey}} --profile retired FLAGS"},
+		{provider: "codex", resume: "/bin/echo resume --profile retired {{.SessionKey}} FLAGS"},
+	} {
+		for _, byHand := range []bool{false, true} {
+			for _, rightAfter := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/by hand=%v/right after=%v", tc.resume, byHand, rightAfter), func(t *testing.T) {
+					c := newUpdatedCity(t, tc.provider)
+					launch := c.metadata("command")
+					seat := c.env.cfg.Providers["seat"]
+					seat.ResumeCommand = strings.ReplaceAll(tc.resume, "FLAGS", strings.TrimPrefix(launch, "/bin/echo "))
+					c.env.cfg.Providers["seat"] = seat
+					d := c.dying(rightAfter, func(_ int, command string) (bool, string) {
+						return strings.Contains(command, "--profile retired"), "Error: config profile `retired` not found"
+					})
+					log := said(t, func() string {
+						if !byHand {
+							log, _, _ := c.passes(3)
+							return log
+						}
+						return fmt.Sprintln(c.startByHand(t), c.startByHand(t), c.startByHand(t))
+					})
+					c.wantRunning(t, d, false, log)
+					if len(d.commands) != 4 || d.resumed() != 3 || !strings.HasPrefix(d.commands[3], launch) {
+						t.Errorf("starts = %q, want three in the old conversation and then %q: %s", d.commands, launch, log)
+					}
+				})
 			}
 		}
 	}

@@ -24,6 +24,7 @@ type keptSession struct {
 	info      Info
 	key       string
 	resume    string
+	launch    string // the session's launch command, "" when the caller has not resolved it
 	dies      func(command string) bool
 	afterDead func() // what the program did before it died
 	commands  []string
@@ -59,6 +60,7 @@ func newKeptSession(t *testing.T, named bool) *keptSession {
 	}
 	s.info = info
 	s.key = s.metadata(t)["session_key"]
+	s.launch = "claude"
 	s.resume = "claude --resume " + s.key
 	file := filepath.Join(observed, sessionlog.ProjectSlug(workDir), s.key+".jsonl")
 	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
@@ -88,7 +90,7 @@ func (s *keptSession) metadata(t *testing.T) map[string]string {
 
 // send is how a message starts a session that is down, without the controller.
 func (s *keptSession) send() error {
-	_, err := s.mgr.Send(context.Background(), s.info.ID, "hello", s.resume, runtime.Config{WorkDir: s.info.WorkDir})
+	_, err := s.mgr.Send(context.Background(), s.info.ID, "hello", s.resume, runtime.Config{Command: s.launch, WorkDir: s.info.WorkDir})
 	return err
 }
 
@@ -120,15 +122,8 @@ func TestStartByAMessageKeepsTheConversationForTwoDeaths(t *testing.T) {
 	if err := s.mgr.Start(context.Background(), s.info.ID, s.resume, runtime.Config{WorkDir: s.info.WorkDir}); err != nil {
 		t.Fatal(err)
 	}
-	s.want(t, "a start that lives, beside a controller that watches the session", 3, s.key, s.key+":2")
+	s.want(t, "a start that lives, beside a controller", 3, s.key, "")
 	controlled = false
-	if err := s.mgr.Suspend(s.info.ID); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.send(); err != nil {
-		t.Fatal(err)
-	}
-	s.want(t, "a start that lives", 4, s.key, "")
 	if err := s.mgr.Suspend(s.info.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +137,7 @@ func TestStartByAMessageKeepsTheConversationForTwoDeaths(t *testing.T) {
 	if err := s.send(); err != nil {
 		t.Fatalf("the third death in a row: %v, want a new conversation in the same start", err)
 	}
-	s.want(t, "the third death in a row", 8, "", "")
+	s.want(t, "the third death in a row", 7, "", "")
 	if got := s.metadata(t)["given_up_conversations"]; !strings.Contains(got, fmt.Sprintf("session_key=%q started_config_hash=%q", s.key, "hash-1")) {
 		t.Errorf("given_up_conversations = %q, want the old key and hash", got)
 	}
@@ -167,62 +162,111 @@ func TestStartByAMessageOfAnUnnamedSessionStartsAfresh(t *testing.T) {
 	}
 }
 
+// lateHookStore lets the hook of a program that has died write its key right
+// before the swap that puts the old one back.
+type lateHookStore struct {
+	*beads.MemStore
+	late func()
+}
+
+func (s *lateHookStore) CompareAndSetMetadataKey(id, key, expected, next string) (bool, error) {
+	if late := s.late; late != nil {
+		s.late = nil
+		late()
+	}
+	return s.MemStore.CompareAndSetMetadataKey(id, key, expected, next)
+}
+
 // The new program can have stored a key of its own before it died. That key goes
 // with it. A reset that somebody asked for meanwhile, or a newer start, stands.
+// The program's hook writes past the cache that a controller reads through.
 func TestConversationComesBackWhenANewOneDiesToo(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		write map[string]string
-		back  bool
-	}{
+	for _, tc := range []writeBeforeRestore{
 		{name: "nothing was stored", back: true},
 		{name: "the new program stored its key", write: map[string]string{"session_key": "key-of-the-dead"}, back: true},
+		{name: "the new program stored its key at the last moment", write: map[string]string{"session_key": "key-of-the-dead"}, late: true, back: true},
 		{name: "a reset was asked for", write: map[string]string{"restart_requested": "true"}},
 		{name: "a reset was done", write: map[string]string{"session_key": "key-of-the-reset", ResetCommittedAtKey: "2026-01-01T00:00:00Z"}},
 		{name: "a newer start owns the row", write: map[string]string{"instance_token": "another", "session_key": "key-of-the-newer"}},
+		{name: "a start by hand runs by then", write: map[string]string{"session_key": "key-of-the-newer"}, late: true, runs: true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s := newKeptSession(t, true)
-			if err := s.store.SetMetadataBatch(s.info.ID, map[string]string{"failed_resumes": s.key + ":2", "given_up_conversations": "an earlier line"}); err != nil {
-				t.Fatal(err)
+		for _, cached := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/cached=%v", tc.name, cached), func(t *testing.T) { tc.run(t, cached) })
+		}
+	}
+}
+
+// writeBeforeRestore is what somebody writes to the row between the death of the
+// new conversation and the return of the old one.
+type writeBeforeRestore struct {
+	name  string
+	write map[string]string
+	late  bool // it comes at the last moment, right before the swap
+	runs  bool // a program of the session is alive by then
+	back  bool // the old conversation comes back all the same
+}
+
+func (tc writeBeforeRestore) run(t *testing.T, cached bool) {
+	s := newKeptSession(t, true)
+	if err := s.store.SetMetadataBatch(s.info.ID, map[string]string{"failed_resumes": s.key + ":2", "given_up_conversations": "an earlier line"}); err != nil {
+		t.Fatal(err)
+	}
+	backing := &lateHookStore{MemStore: s.store}
+	s.mgr.store = backing
+	if cached {
+		cache := beads.NewCachingStore(backing, nil)
+		if err := cache.Prime(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		s.mgr.store = cache
+	}
+	s.dies = func(string) bool { return true }
+	s.afterDead = func() {
+		write := func() {
+			if err := s.store.SetMetadataBatch(s.info.ID, tc.write); err != nil {
+				t.Error(err)
 			}
-			s.dies = func(string) bool { return true }
-			s.afterDead = func() {
-				if len(s.commands) == 2 && len(tc.write) > 0 {
-					if err := s.store.SetMetadataBatch(s.info.ID, tc.write); err != nil {
-						t.Error(err)
-					}
+			if tc.runs {
+				if err := s.Fake.Start(context.Background(), s.info.SessionName, runtime.Config{}); err != nil {
+					t.Error(err)
 				}
 			}
-			var said strings.Builder
-			before := log.Writer()
-			log.SetOutput(&said)
-			err := s.send()
-			log.SetOutput(before)
-			want := "kept the conversation of " + s.info.SessionName + ": a new conversation died as well"
-			if !tc.back {
-				want = "came in between (failed starts in a row: 3, old=" + s.key + ")"
-			}
-			if strings.Count(said.String(), want) != 1 {
-				t.Errorf("gc did not say once %q: %s", want, said.String())
-			}
-			if !errors.Is(err, runtime.ErrSessionDiedDuringStartup) || errors.Is(err, ErrConversationKept) != tc.back {
-				t.Errorf("the start ended with %v, want a death and a kept conversation: %v", err, tc.back)
-			}
-			if len(s.commands) != 2 || strings.Contains(s.commands[1], s.key) {
-				t.Errorf("starts = %q, want one in each conversation", s.commands)
-			}
-			row := s.metadata(t)
-			if tc.back {
-				if row["session_key"] != s.key || row["started_config_hash"] != "hash-1" || row["continuation_reset_pending"] != "" || row["failed_resumes"] != "" || row["given_up_conversations"] != "an earlier line" {
-					t.Errorf("the row is %v, want it as before the start, with no count", row)
-				}
-				return
-			}
-			if row["session_key"] != tc.write["session_key"] || !strings.Contains(row["given_up_conversations"], s.key) {
-				t.Errorf("session_key = %q, given_up_conversations = %q, want what the other wrote and the old key on the record", row["session_key"], row["given_up_conversations"])
-			}
-		})
+		}
+		switch {
+		case len(s.commands) != 2 || len(tc.write) == 0:
+		case tc.late:
+			backing.late = write
+		default:
+			write()
+		}
+	}
+	var said strings.Builder
+	before := log.Writer()
+	log.SetOutput(&said)
+	err := s.send()
+	log.SetOutput(before)
+	want := "kept the conversation of " + s.info.SessionName + ": a new conversation died as well"
+	if !tc.back {
+		want = "came in between (failed starts in a row: 3, old=" + s.key + ")"
+	}
+	if strings.Count(said.String(), want) != 1 {
+		t.Errorf("gc did not say once %q: %s", want, said.String())
+	}
+	if !errors.Is(err, runtime.ErrSessionDiedDuringStartup) || errors.Is(err, ErrConversationKept) != tc.back {
+		t.Errorf("the start ended with %v, want a death and a kept conversation: %v", err, tc.back)
+	}
+	if len(s.commands) != 2 || strings.Contains(s.commands[1], s.key) {
+		t.Errorf("starts = %q, want one in each conversation", s.commands)
+	}
+	row := s.metadata(t)
+	if tc.back {
+		if row["session_key"] != s.key || row["started_config_hash"] != "hash-1" || row["continuation_reset_pending"] != "" || row["failed_resumes"] != "" || row["given_up_conversations"] != "an earlier line" {
+			t.Errorf("the row is %v, want it as before the start, with no count", row)
+		}
+		return
+	}
+	if row["session_key"] != tc.write["session_key"] || !strings.Contains(row["given_up_conversations"], s.key) {
+		t.Errorf("session_key = %q, given_up_conversations = %q, want what the other wrote and the old key on the record", row["session_key"], row["given_up_conversations"])
 	}
 }
 
@@ -260,6 +304,101 @@ func TestConversationComesBackWhenNoNewOneCanBeTried(t *testing.T) {
 	s.want(t, "no new conversation", 1, s.key, s.key+":2")
 	if row := s.metadata(t); row["given_up_conversations"] != "" || row["started_config_hash"] != "hash-1" {
 		t.Errorf("the row is %v, want it as before the start", row)
+	}
+}
+
+// A new conversation that could not even be launched says nothing about the cause
+// either: the old one keeps its count, and gc does not speak of a second death.
+func TestNewConversationThatIsNotLaunchedLeavesTheCount(t *testing.T) {
+	for name, before := range map[string]error{
+		"a full disk":          runtime.NotLaunched(errors.New("creating session: no space left on device")),
+		"refused in pre_start": runtime.PreStartFailed(errors.New("exit status 1")),
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newKeptSession(t, true)
+			if err := s.store.SetMetadata(s.info.ID, "failed_resumes", s.key+":2"); err != nil {
+				t.Fatal(err)
+			}
+			s.dies = func(command string) bool { return strings.Contains(command, s.key) }
+			s.StartErrors = map[string]error{s.info.SessionName: before}
+			var said strings.Builder
+			writer := log.Writer()
+			log.SetOutput(&said)
+			err := s.send()
+			log.SetOutput(writer)
+			if !errors.Is(err, ErrConversationKept) || errors.Is(err, ErrNewConversationDied) || !errors.Is(err, runtime.ErrSessionDiedDuringStartup) || !errors.Is(err, before) {
+				t.Errorf("the start ended with %v, want a death, a kept conversation and the failure before the launch", err)
+			}
+			s.want(t, "a new conversation that was not launched", 2, s.key, s.key+":2")
+			if row := s.metadata(t); row["given_up_conversations"] != "" || row["started_config_hash"] != "hash-1" {
+				t.Errorf("the row is %v, want it as before the start", row)
+			}
+			if said.Len() > 0 {
+				t.Errorf("gc spoke of a conversation that died or went: %s", said.String())
+			}
+		})
+	}
+}
+
+// A key that stands on the row when this start brought no new program up is the
+// key of somebody else's start.
+func TestKeyOfANewerStartStaysWhenNoNewConversationWasLaunched(t *testing.T) {
+	s := newKeptSession(t, true)
+	if err := s.store.SetMetadata(s.info.ID, "failed_resumes", s.key+":2"); err != nil {
+		t.Fatal(err)
+	}
+	s.StartErrors = map[string]error{s.info.SessionName: runtime.NotLaunched(errors.New("creating session: no space left on device"))}
+	s.dies = func(command string) bool {
+		if strings.Contains(command, s.key) {
+			return true
+		}
+		if err := s.store.SetMetadata(s.info.ID, "session_key", "key-of-the-newer"); err != nil {
+			t.Error(err)
+		}
+		return false
+	}
+	if err := s.send(); err == nil || errors.Is(err, ErrConversationKept) {
+		t.Errorf("err = %v, want a failed start that kept nothing", err)
+	}
+	if row := s.metadata(t); row["session_key"] != "key-of-the-newer" || !strings.Contains(row["given_up_conversations"], s.key) {
+		t.Errorf("session_key = %q, given_up_conversations = %q, want the newer start's key and the old one on the record", row["session_key"], row["given_up_conversations"])
+	}
+}
+
+// A resume command that the city's owner wrote can fail for a reason of its own, a
+// profile that is gone. A new conversation runs what the session launches with,
+// never the resume command without its key, which fails the same way for good.
+func TestNewConversationRunsTheLaunchCommand(t *testing.T) {
+	for _, tc := range []struct {
+		name, launch, stored, want string
+		named                      bool
+		failed                     int
+	}{
+		{name: "the third death", launch: "claude --model opus", stored: "claude", want: "claude --model opus", named: true, failed: 2},
+		{name: "the first death of a session without a name", launch: "claude --model opus", stored: "claude", want: "claude --model opus"},
+		{name: "a caller that did not resolve it", stored: "claude --model stored", want: "claude --model stored", named: true, failed: 2},
+	} {
+		for _, resume := range []string{"claude --resume {{.SessionKey}} --profile retired", "wrapped-claude continue {{.SessionKey}} --profile retired"} {
+			t.Run(tc.name+"/"+resume, func(t *testing.T) {
+				s := newKeptSession(t, tc.named)
+				if err := s.store.SetMetadataBatch(s.info.ID, map[string]string{
+					"command": tc.stored, "resume_command": resume, "failed_resumes": fmt.Sprintf("%s:%d", s.key, tc.failed),
+				}); err != nil {
+					t.Fatal(err)
+				}
+				s.resume, s.launch = strings.ReplaceAll(resume, "{{.SessionKey}}", s.key), tc.launch
+				s.dies = func(command string) bool { return strings.Contains(command, "--profile retired") }
+				if err := s.send(); err != nil {
+					t.Errorf("%v, want a new conversation in the same start", err)
+				}
+				if len(s.commands) != 2 || s.commands[1] != tc.want {
+					t.Errorf("starts = %q, want the new conversation to run %q", s.commands, tc.want)
+				}
+				if key := s.metadata(t)["session_key"]; key != "" {
+					t.Errorf("session_key = %q, want the old one dropped", key)
+				}
+			})
+		}
 	}
 }
 

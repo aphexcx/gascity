@@ -232,6 +232,7 @@ type preparedStart struct {
 	fingerprintConfig      runtime.Config
 	candidate              startCandidate
 	cfg                    runtime.Config
+	launchCommand          string // cfg.Command before the conversation was added to it
 	coreHash               string
 	coreBreakdown          runtime.BreakdownV1
 	liveHash               string
@@ -1344,6 +1345,7 @@ func buildPreparedStartWithWorkDirResolver(
 			return nil, candidate.info, err
 		}
 	}
+	launchCommand := agentCfg.Command
 	if sk := launchKey; sk != "" && tp.ResolvedProvider != nil && !tp.IsACP {
 		agentCfg.Command = resolveSessionCommand(agentCfg.Command, sk, parentSID, tp.ResolvedProvider, firstStart, forceFresh)
 	}
@@ -1440,6 +1442,7 @@ func buildPreparedStartWithWorkDirResolver(
 		fingerprintConfig:  fingerprintConfig,
 		candidate:          candidate,
 		cfg:                agentCfg,
+		launchCommand:      launchCommand,
 		coreHash:           coreHash,
 		coreBreakdown:      coreBreakdown,
 		liveHash:           liveHash,
@@ -2519,7 +2522,11 @@ func startPreparedStartCandidate(
 	if err != nil {
 		return true, err
 	}
-	started, err := handle.StartResolvedWithPreparation(ctx, item.cfg.Command, item.cfg, prepare)
+	hints := item.cfg
+	if item.launchCommand != "" {
+		hints.Command = item.launchCommand
+	}
+	started, err := handle.StartResolvedWithPreparation(ctx, item.cfg.Command, hints, prepare)
 	if retry := item.candidate.tp.routedPoolRetry; started && retry != nil {
 		retry.started.Store(true)
 		retry.starts.Add(1)

@@ -283,9 +283,12 @@ session. Two places count, on one number:
   program ends during the start or within its first two seconds. While the
   conversation's file is there, the start fails and the next one takes the same
   conversation up again. The third start in a row goes on with a new conversation.
-  When that one dies as well, the old one is not at fault: it goes back on the
-  record and its count begins again. A cause that ends between the third death and
-  the new conversation still costs the old one.
+  It runs the session's launch command, never what an explicit `resume_command`
+  leaves without its key. When that one dies as well, the old one is not at fault:
+  it goes back on the record, over the key that the dead program's own hook stored,
+  and its count begins again. A new conversation that was not even launched leaves
+  the count as it was. A cause that ends between the third death and the new
+  conversation still costs the old one.
 - The reconciler (`countFailedResume`), when a session that is kept running
   (`mode = "always"`) ends within 30 seconds after its start. At the third it logs
   one `gave up the conversation of NAME` line, and the next start makes a new
@@ -303,7 +306,8 @@ about the conversation and uses up no try. Such an error carries a mark
 (`runtime.ErrNotLaunched`, `runtime.ErrPreStartFailed`). An error without the mark
 can come from a program that ran. The count stands in `failed_resumes`
 with the key it belongs to, so it outlives a quarantine and ends with the
-conversation or with a start that lives. The write that gives a conversation up
+conversation or with a start that lives: two seconds for a start by hand or by a
+message, 30 seconds for one by the reconciler. The write that gives a conversation up
 adds a line to `given_up_conversations` on the same record, with the time, the old
 key and the old `started_config_hash`. The line goes only when the conversation
 itself comes back.
