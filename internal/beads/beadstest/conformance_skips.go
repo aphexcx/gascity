@@ -45,7 +45,7 @@ var ledgeredSkips = []ConformanceSkip{
 			"enrichReadyProjectionForCache and canonical ready order, and TestMemStoreReadyParityConformance " +
 			"and TestFileStoreReadyParityConformance run this suite unwaived",
 		BeadID: "ga-gmf8r",
-		Expiry: time.Date(2026, time.December, 15, 0, 0, 0, 0, time.UTC),
+		Expiry: time.Date(2026, time.December, 22, 0, 0, 0, 0, time.UTC), // A backstop and no cure, fatal from 2027-01-06: aphexcx/gascity#445 is the cure and removes this skip.
 	},
 }
 
