@@ -3365,6 +3365,9 @@ func filterNativeIssuesForTest(issues []*beadslib.Issue, filter beadslib.IssueFi
 		for _, label := range filter.Labels {
 			labelsMatch = labelsMatch && slices.Contains(issue.Labels, label)
 		}
+		if len(filter.LabelsAny) > 0 {
+			labelsMatch = labelsMatch && slices.ContainsFunc(filter.LabelsAny, func(label string) bool { return slices.Contains(issue.Labels, label) })
+		}
 		for _, label := range filter.ExcludeLabels {
 			labelsMatch = labelsMatch && !slices.Contains(issue.Labels, label)
 		}

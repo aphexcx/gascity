@@ -1356,6 +1356,13 @@ func (s *DoltliteReadStore) buildDoltliteTableQuery(query ListQuery, tables dolt
 		where = append(where, "EXISTS (SELECT 1 FROM "+tables.labels+" l WHERE l.issue_id = i.id AND l.label = ?)")
 		args = append(args, query.Label)
 	}
+	if len(query.LabelsAny) > 0 {
+		placeholders := strings.TrimRight(strings.Repeat("?,", len(query.LabelsAny)), ",")
+		where = append(where, "i.id IN (SELECT l.issue_id FROM "+tables.labels+" l WHERE l.label IN ("+placeholders+"))")
+		for _, label := range query.LabelsAny {
+			args = append(args, label)
+		}
+	}
 	if len(query.Metadata) > 0 {
 		metadataWhere, metadataArgs := doltliteMetadataFilterPredicates(query.Metadata)
 		where = append(where, metadataWhere...)

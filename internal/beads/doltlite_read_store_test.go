@@ -893,6 +893,31 @@ func TestDoltliteReadStoreTierModesIncludeWisps(t *testing.T) {
 	}
 }
 
+// The labels are matched in SQL, so a limit cuts the matching rows and not the
+// rows around them.
+func TestDoltliteReadStoreListsRowsWithAnyOfSeveralLabels(t *testing.T) {
+	store, closeStore := newTestDoltliteReadStore(t)
+	defer closeStore()
+
+	for _, tc := range []struct {
+		labels []string
+		limit  int
+		want   []string
+	}{
+		{labels: []string{"tier-test", "absent"}, want: []string{"gc-tier-issue", "gc-tier-wisp", "gc-tier-nohistory"}},
+		{labels: []string{"absent", "tier-test"}, limit: 2, want: []string{"gc-tier-issue", "gc-tier-wisp"}},
+		{labels: []string{"absent"}, want: nil},
+	} {
+		rows, err := store.List(ListQuery{LabelsAny: tc.labels, TierMode: TierBoth, Sort: SortCreatedAsc, Limit: tc.limit})
+		if err != nil {
+			t.Fatalf("List %v: %v", tc.labels, err)
+		}
+		if got := testBeadIDs(rows); !slices.Equal(got, tc.want) {
+			t.Errorf("List %v limit %d = %v, want %v", tc.labels, tc.limit, got, tc.want)
+		}
+	}
+}
+
 // TestDoltliteReadStoreLegacyWispsSchemaStaysEphemeralOnly pins backward
 // compatibility for doltlite snapshots written before the wisps table carried
 // the ephemeral/no_history storage-flag columns (beads migrations 0020/0023):

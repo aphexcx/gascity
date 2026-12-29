@@ -1743,7 +1743,8 @@ func (cr *CityRuntime) replaceOrderDispatcher(next orderDispatcher) {
 // carryDispatchCursor points next's rotation cursor at the order prev's
 // cursor pointed at, so a rebuilt dispatcher resumes the rotation instead of
 // starting over at its first order. If that order is gone, the rotation
-// resumes at the next order of prev's that next still holds.
+// resumes at the next order of prev's that next still holds. The turns prev
+// kept for orders a gate time-out skipped come along.
 func carryDispatchCursor(next, prev *memoryOrderDispatcher) {
 	if len(prev.aa) == 0 || len(next.aa) == 0 {
 		return
@@ -1752,6 +1753,11 @@ func carryDispatchCursor(next, prev *memoryOrderDispatcher) {
 	for i, a := range next.aa {
 		if _, seen := nextIndex[a.ScopedName()]; !seen {
 			nextIndex[a.ScopedName()] = i
+		}
+	}
+	for _, idx := range prev.keptTurns {
+		if i, ok := nextIndex[prev.aa[idx].ScopedName()]; ok {
+			next.keptTurns = append(next.keptTurns, i)
 		}
 	}
 	start := prev.nextDispatchStart % len(prev.aa)

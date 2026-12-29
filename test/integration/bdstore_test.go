@@ -5,6 +5,7 @@ package integration
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -86,7 +87,7 @@ func TestBdStoreConformance(t *testing.T) {
 
 		configureCustomTypes(t, env, wsDir, doctor.RequiredCustomTypes)
 
-		return beads.NewBdStore(wsDir, pinnedBdStoreCommandRunner())
+		return beads.NewBdStore(wsDir, pinnedBdStoreCommandRunner(env))
 	}
 
 	// Run conformance suite. We skip RunSequentialIDTests because BdStore
@@ -207,7 +208,7 @@ func TestBdStoreMailWispInsert(t *testing.T) {
 	runBDInit(t, env, wsDir, "mc", serverPort)
 	configureCustomTypes(t, env, wsDir, doctor.RequiredCustomTypes)
 
-	store := beads.NewBdStore(wsDir, pinnedBdStoreCommandRunner())
+	store := beads.NewBdStore(wsDir, pinnedBdStoreCommandRunner(env))
 
 	// Create an ephemeral message bead — exercises bd create --ephemeral →
 	// Dolt SQL INSERT INTO wisps + INSERT INTO wisp_events.
@@ -248,20 +249,124 @@ func TestBdStoreMailWispInsert(t *testing.T) {
 	}
 }
 
+// TestBdStoreLabelsAnyMissesNoUnfinishedRow holds the read that keeps
+// an order from being dispatched twice against bd's own defaults. bd list leaves
+// out pinned rows and rows in a custom status of the category done or frozen, and
+// narrows a list without a label flag to the labels configured for its folder.
+// Whatever is not closed must come back, from both planes.
+func TestBdStoreLabelsAnyMissesNoUnfinishedRow(t *testing.T) {
+	requireDoltIntegration(t)
+	forbidCredentialHelper(t)
+	env := newIsolatedToolEnv(t, true)
+
+	rootDir := t.TempDir()
+	wsDir := filepath.Join(rootDir, "ws")
+	serverPort := startSharedDoltServer(t, env, filepath.Join(rootDir, "dolt"))
+	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+		t.Fatalf("creating workspace: %v", err)
+	}
+	gitInitWorkspace(t, wsDir)
+	runBDInit(t, env, wsDir, "la", serverPort)
+	setBDConfig(t, env, wsDir, "status.custom", "parked:frozen,shipped:done")
+	configFile, err := os.OpenFile(filepath.Join(wsDir, ".beads", "config.yaml"), os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := configFile.WriteString("\ndirectory:\n  labels:\n    ws: elsewhere\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := configFile.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	store := beads.NewBdStore(wsDir, pinnedBdStoreCommandRunner(env))
+	const label = "order-run:sample"
+	want := map[string]string{}
+	for _, ephemeral := range []bool{false, true} {
+		for _, status := range []string{"open", "in_progress", "blocked", "pinned", "parked", "shipped", "closed"} {
+			name := fmt.Sprintf("%s, ephemeral=%t", status, ephemeral)
+			row, err := store.Create(beads.Bead{Title: name, Type: "task", Labels: []string{label}, Ephemeral: ephemeral})
+			if err != nil {
+				t.Fatalf("creating the %s row: %v", name, err)
+			}
+			switch status {
+			case "open":
+			case "closed":
+				err = store.Close(row.ID)
+			default:
+				err = store.Update(row.ID, beads.UpdateOpts{Status: &status})
+			}
+			if err != nil {
+				t.Fatalf("setting the %s row: %v", name, err)
+			}
+			if status != "closed" {
+				want[row.ID] = name
+			}
+		}
+	}
+	if _, err := store.Create(beads.Bead{Title: "of another folder", Type: "task", Labels: []string{"elsewhere"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, labels := range map[string][]string{
+		"bd filters":       {label, "order-tracking"},
+		"gc filters in Go": {label, "a label with blanks"},
+	} {
+		rows, err := store.List(beads.ListQuery{LabelsAny: labels, TierMode: beads.TierBoth})
+		if err != nil {
+			t.Fatalf("%s: List(LabelsAny): %v", name, err)
+		}
+		got := map[string]string{}
+		for _, row := range rows {
+			got[row.ID] = row.Title
+		}
+		if !maps.Equal(got, want) {
+			t.Errorf("%s: List(LabelsAny) = %v, want %v", name, got, want)
+		}
+	}
+}
+
+// forbidCredentialHelper gives the test process a credential helper, as a coding
+// session has one, and fails the test if anything it starts calls the helper.
+// The helper only records the call and returns an error. Call it before the
+// test builds an environment.
+func forbidCredentialHelper(t *testing.T) {
+	t.Helper()
+
+	dir := t.TempDir()
+	helper := filepath.Join(dir, "credential-helper")
+	calls := filepath.Join(dir, "calls")
+	script := fmt.Sprintf("#!/bin/sh\necho called >>'%s'\nexit 1\n", calls)
+	if err := os.WriteFile(helper, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := os.Stat(calls); !os.IsNotExist(err) {
+			t.Errorf("the credential helper of the session was called (stat of its record: %v)", err)
+		}
+	})
+	t.Setenv("BEADS_DOLT_CREDENTIAL_COMMAND", helper)
+}
+
 func configureCustomTypes(t *testing.T, env []string, wsDir string, customTypes []string) {
+	t.Helper()
+	setBDConfig(t, env, wsDir, "types.custom", strings.Join(customTypes, ","))
+}
+
+func setBDConfig(t *testing.T, env []string, wsDir, key, value string) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(context.Background(), bdInitTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, bdBinary, "config", "set", "types.custom", strings.Join(customTypes, ","))
+	cmd := exec.CommandContext(ctx, bdBinary, "config", "set", key, value)
 	cmd.Dir = wsDir
 	cmd.Env = env
 	out, err := cmd.CombinedOutput()
 	if ctx.Err() == context.DeadlineExceeded {
-		t.Fatalf("bd config set types.custom timed out after %s: %s", bdInitTimeout, out)
+		t.Fatalf("bd config set %s timed out after %s: %s", key, bdInitTimeout, out)
 	}
 	if err != nil {
-		t.Fatalf("bd config set types.custom: %v: %s", err, out)
+		t.Fatalf("bd config set %s: %v: %s", key, err, out)
 	}
 }

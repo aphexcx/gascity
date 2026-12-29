@@ -51,7 +51,7 @@ var (
 	// outer command budgets so transient Dolt stalls can retry or fall back.
 	bdGraphApplyCommandTimeout = 45 * time.Second
 	// bdQueryCommandTimeout bounds the `bd query` subcommand, which reads the
-	// ephemeral (wisp) tier. gc reload and gc doctor run a sequence of these
+	// ephemeral (wisp) tier, or both for a LabelsAny read. gc reload and gc doctor run a sequence of these
 	// ephemeral/order-run reads; under the 120s general timeout an
 	// intermittently slow child blocked those commands for minutes (#3191).
 	// A bound well below that lets the runner kill the slow child quickly so
@@ -3076,6 +3076,9 @@ func (s *BdStore) List(query ListQuery) ([]Bead, error) {
 // listByTier runs the query against bd. It is the body List wraps, so the
 // empty-result notice has exactly one place to sit across all three tier modes.
 func (s *BdStore) listByTier(query ListQuery) ([]Bead, error) {
+	if len(query.LabelsAny) > 0 {
+		return s.listLabelsAny(query)
+	}
 	if isIDOnlyExactListQuery(query) {
 		return s.listByIDs(query)
 	}
@@ -3103,7 +3106,7 @@ func isIDOnlyExactListQuery(query ListQuery) bool {
 		return false
 	}
 	if query.Status != "" || query.Type != "" || query.EmptyType || query.Label != "" ||
-		len(query.ExcludeLabels) > 0 || query.Assignee != "" || len(query.Assignees) > 0 ||
+		len(query.LabelsAny) > 0 || len(query.ExcludeLabels) > 0 || query.Assignee != "" || len(query.Assignees) > 0 ||
 		query.ParentID != "" || len(query.ParentIDs) > 0 || len(query.Metadata) > 0 ||
 		!query.CreatedBefore.IsZero() || !query.UpdatedBefore.IsZero() || query.SeekAfter != nil {
 		return false
@@ -3292,6 +3295,54 @@ func (s *BdStore) listViaBDList(query ListQuery) ([]Bead, error) {
 		return filtered, &PartialResultError{Op: "bd list", Err: parseErr}
 	}
 	return filtered, nil
+}
+
+// listLabelsAny answers a LabelsAny read, of any tier, with one bd query: it reads
+// both planes and leaves out closed rows alone. bd list leaves out more of its own
+// accord, pinned rows and those in a custom status of the category done or frozen,
+// and a list without a label flag is narrowed to the labels that bd's
+// directory.labels sets for the folder it runs in.
+func (s *BdStore) listLabelsAny(query ListQuery) ([]Bead, error) {
+	args := []string{"query", "--json", bdLabelsAnyExpression(query.LabelsAny)}
+	if query.IncludeClosed || query.Status == "closed" {
+		args = append(args, "--all")
+	}
+	args = append(args, "--limit", "0")
+	out, err := s.runBDTransientRead(s.readOnlyArgs(args...)...)
+	if err != nil {
+		return nil, fmt.Errorf("bd query (labels): %w", err)
+	}
+	issues, parseErr := parseIssuesTolerant(extractJSON(out))
+	s.noteServerRows(len(issues))
+	result := make([]Bead, len(issues))
+	for i := range issues {
+		result[i] = issues[i].toBead()
+	}
+	s.noteInlineDependencyProjection(issues, result)
+	filtered := applyListQuery(result, query)
+	if parseErr != nil {
+		if len(filtered) == 0 {
+			return nil, fmt.Errorf("bd query (labels): %w", parseErr)
+		}
+		return filtered, &PartialResultError{Op: "bd query (labels)", Err: parseErr}
+	}
+	return filtered, nil
+}
+
+// bdLabelsAnyExpression is the bd query expression for the rows that carry one of
+// labels. bd makes one filter of its store of label clauses joined by OR. A label
+// that it would refuse or read as something else leaves the choice to
+// applyListQuery: the expression is then one that is true of every row.
+func bdLabelsAnyExpression(labels []string) string {
+	clauses := make([]string, len(labels))
+	for i, label := range labels {
+		if !isBareBdQueryValue(label) || strings.TrimLeft(label, "-.:") != label ||
+			slices.Contains([]string{"", "none", "null"}, strings.ToLower(label)) {
+			return "priority>=0"
+		}
+		clauses[i] = "label=" + label
+	}
+	return strings.Join(clauses, " OR ")
 }
 
 func bdListRequiresClientLimit(query, serverQuery ListQuery, clientFilteredAssignees bool) bool {

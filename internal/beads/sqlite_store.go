@@ -1456,6 +1456,16 @@ func sqliteListSQL(q ListQuery, projection string) (string, []any) {
 		where = append(where, "EXISTS (SELECT 1 FROM labels l WHERE l.bead_id=b.id AND l.label=?)")
 		args = append(args, q.Label)
 	}
+	if len(q.LabelsAny) > 0 {
+		placeholders := make([]string, len(q.LabelsAny))
+		for i, label := range q.LabelsAny {
+			placeholders[i] = "?"
+			args = append(args, label)
+		}
+		// Driven by the label index, as metadata is by its own below: EXISTS
+		// would probe every label of the list for every bead row.
+		where = append(where, "b.id IN (SELECT l.bead_id FROM labels l WHERE l.label IN ("+strings.Join(placeholders, ",")+"))")
+	}
 	for k, v := range q.Metadata {
 		// `id IN (SELECT bead_id ...)` lets SQLite drive the lookup off
 		// idx_metadata_key_value(meta_key, meta_value) -> bead ids, then probe the
