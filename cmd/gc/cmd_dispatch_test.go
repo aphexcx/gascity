@@ -24,9 +24,10 @@ import (
 // regression test required across T1-T5: when [dispatch] confirm is absent,
 // existing verbs must emit the exact same stdout/stderr bytes and exit codes
 // as the base build, write no dispatch metadata keys, emit no new event types,
-// and create no files under .gc/dispatch. The one exception is independent of
-// the switch: a slung ticket the ready query leaves out ends with its NOT
-// CLAIMABLE line and exit 4 instead of a bare "Slung".
+// and create no files under .gc/dispatch. Two exceptions are independent of the
+// switch: a slung ticket the ready query leaves out ends with its NOT CLAIMABLE
+// line and exit 4 instead of a bare "Slung", and gc mail read by a session that
+// the mail is not for leaves it unread.
 //
 // On the unchanged origin/integration base this test passes by construction;
 // each stacked build (T1-T5) runs it unchanged and grows it as new verbs are
@@ -710,7 +711,8 @@ echo "bd:$*"
 			t.Fatalf("switch-off cmdHookRun stdout missing expected reminder:\n%s\nstderr=%q", stdout.String(), stderr.String())
 		}
 
-		// 5. mail read by non-recipient (clerk): marks read as today and writes no ack metadata.
+		// 5. mail read by non-recipient (clerk): leaves the mail unread for its recipient, as with
+		// the switch on, and writes no ack metadata.
 		t.Setenv("GC_SESSION_ID", clerkSess.ID)
 		t.Setenv("GC_ALIAS", "clerk")
 		t.Setenv("GC_AGENT", "clerk")
@@ -728,8 +730,8 @@ echo "bd:$*"
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !gotMsg.Read {
-			t.Fatalf("switch-off non-recipient read must preserve base behavior (mark read)")
+		if gotMsg.Read {
+			t.Fatalf("switch-off non-recipient read took the mail from its recipient's inbox")
 		}
 
 		// 6. mailReminderItem with switch off prints exact base message.

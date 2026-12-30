@@ -3450,6 +3450,52 @@ func TestDoltNomsSizeCheck_UsesPublishedRuntimeDataDir(t *testing.T) {
 	}
 }
 
+// On macOS lsof can outlast the check's limit on a loaded machine, and a sandbox
+// refuses to start the setuid ps. The published process must still be judged by
+// its own command line then.
+func TestDoltNomsSizeCheck_JudgesPublishedRuntimeOwnerWithoutProcessTools(t *testing.T) {
+	const relocatedBytes = 3 * 1024 * 1024 * 1024
+	for _, tc := range []struct {
+		name         string
+		publishedPID func(listener *exec.Cmd) int
+		want         CheckStatus
+	}{
+		{
+			name:         "owner",
+			publishedPID: func(listener *exec.Cmd) int { return listener.Process.Pid },
+			want:         StatusWarning,
+		},
+		{
+			name:         "stranger",
+			publishedPID: func(*exec.Cmd) int { return os.Getpid() },
+			want:         StatusOK,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := setupManagedDoltCity(t)
+			dataDir := filepath.Join(t.TempDir(), "relocated-dolt-data")
+			if err := os.MkdirAll(dataDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			listener, port := startDoctorTCPListenerProcess(t, dataDir)
+			statePath := filepath.Join(dir, ".gc", "runtime", "packs", "dolt", "dolt-state.json")
+			state := fmt.Sprintf(`{"running":true,"pid":%d,"port":%d,"data_dir":%q}`, tc.publishedPID(listener), port, dataDir)
+			if err := os.WriteFile(statePath, []byte(state), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", t.TempDir())
+
+			c := NewDoltNomsSizeCheck(dir, false)
+			c.measureDir = func(path string) (int64, bool, error) {
+				return relocatedBytes, strings.HasPrefix(path, dataDir), nil
+			}
+			if r := c.Run(&CheckContext{}); r.Status != tc.want {
+				t.Fatalf("status = %d, want %d; msg = %s", r.Status, tc.want, r.Message)
+			}
+		})
+	}
+}
+
 func TestDoltNomsSizeCheck_IgnoresPublishedRuntimeDataDirWithUnreachablePort(t *testing.T) {
 	dir := setupManagedDoltCity(t)
 	dataDir := filepath.Join(t.TempDir(), "unreachable-port-dolt-data")

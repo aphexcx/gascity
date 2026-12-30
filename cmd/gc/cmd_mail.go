@@ -1765,6 +1765,8 @@ func newMailReadCmd(stdout, stderr io.Writer) *cobra.Command {
 		Long: `Display a message and mark it as read.
 
 Shows the full message details (ID, sender, recipient, subject, date, body).
+A session the message is not for, such as its sender, sees it and leaves it
+unread, so that it stays in the recipient's inbox and reminders.
 The message stays in the store — use "gc mail archive" to remove it.`,
 		Args: cobra.ArbitraryArgs,
 		RunE: func(_ *cobra.Command, args []string) error {
@@ -2452,7 +2454,7 @@ func cmdMailReadWithJSON(args []string, jsonOut bool, stdout, stderr io.Writer) 
 		return code
 	}
 	rec := openCityRecorder(stderr)
-	if code, handled := tryMailReadWithConfirm(mp, rec, args, jsonOut, stdout, stderr); handled {
+	if code, handled := tryMailReadForCaller(mp, rec, args, jsonOut, stdout, stderr); handled {
 		return code
 	}
 	return doMailReadWithJSON(mp, rec, args, jsonOut, stdout, stderr)
