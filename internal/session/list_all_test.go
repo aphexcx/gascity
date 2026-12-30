@@ -412,6 +412,25 @@ func TestListAllSessionBeadsWithClosedKeepsWhatADamagedBdStoreHas(t *testing.T) 
 	}
 }
 
+// A cache that cannot read the closed sessions by type gives the open ones and a
+// partial result. The closed ones are then still found by their label.
+func TestListAllSessionBeadsWithClosedFindsByLabelWhatTheTypeReadLost(t *testing.T) {
+	rows := []beads.Bead{
+		{ID: "s-open", Type: BeadType, Status: "open", Labels: []string{LabelSession}},
+		{ID: "s-closed", Type: BeadType, Status: "closed", Labels: []string{LabelSession}},
+	}
+	backing := &legFaultStore{Store: beads.NewMemStoreFrom(len(rows), rows, nil)}
+	store := beads.NewCachingStoreForTest(backing, nil)
+	if err := store.Prime(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	backing.typeErr = errors.New("boom")
+	got, err := ListAllSessionBeads(store, beads.ListQuery{IncludeClosed: true})
+	if len(got) != 2 || !beads.IsPartialResult(err) {
+		t.Errorf("listed %+v, error %v; want both sessions and a partial result", got, err)
+	}
+}
+
 // handOverStore counts how often a list handed over each record.
 type handOverStore struct {
 	beads.Store
