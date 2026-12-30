@@ -17,6 +17,7 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
@@ -878,7 +879,7 @@ func TestSQLiteWriterFenceProcessComposition(t *testing.T) {
 			exec.Command(os.Args[0], "-test.run=^TestSQLiteFenceHelperProcess$"),
 			sqliteFenceChildRollbackCrash, databasePath, true,
 		)
-		child.kill(t)
+		requireSQLiteFenceChildKillOrder(t, child)
 		if err := validateSQLiteRollbackJournalPathForTest(databasePath + "-journal"); err != nil {
 			t.Fatalf("crash-produced rollback journal failed validation: %v", err)
 		}
@@ -1075,8 +1076,10 @@ func TestSQLiteWriterFenceProcessComposition(t *testing.T) {
 	})
 }
 
-// TestSQLiteFenceChildKillOrder pins down (*sqliteFenceChild).kill's contract
-// directly, without a real subprocess: killFn must run before closeStdin. A
+// TestSQLiteFenceChildKillOrder pins down the callback order of
+// killSQLiteFenceChildInOrder, without a real subprocess: killFn must run
+// before closeStdin. It does not run (*sqliteFenceChild).kill;
+// requireSQLiteFenceChildKillOrder proves that method on a real child. A
 // fence child blocks reading stdin inside a deliberately-uncommitted
 // transaction so a forced kill leaves a crash artifact (e.g. a hot rollback
 // journal) on disk for the test to inspect. Closing stdin first delivers an
@@ -1246,6 +1249,52 @@ func (c *sqliteFenceChild) kill(t *testing.T) {
 func killSQLiteFenceChildInOrder(killFn, closeStdin func() error) {
 	_ = killFn()
 	_ = closeStdin()
+}
+
+// requireSQLiteFenceChildKillOrder kills a child that reported ready and waits
+// on stdin, and requires that (*sqliteFenceChild).kill signaled it before
+// closing its input. The input returns from Close only after the child has
+// ended, so the result does not depend on scheduling: signaled first, the child
+// dies of SIGKILL; given EOF first, it finishes its cleanup and exits by itself
+// before any signal is sent.
+func requireSQLiteFenceChildKillOrder(t *testing.T, child *sqliteFenceChild) {
+	t.Helper()
+	stdin := &sqliteFenceChildEndStdin{WriteCloser: child.stdin, pid: child.cmd.Process.Pid}
+	child.stdin = stdin
+	child.kill(t)
+	if !stdin.closed || stdin.err != nil {
+		t.Fatalf("closing the SQLite child's input and waiting for its end: closed = %t, error = %v", stdin.closed, stdin.err)
+	}
+	if !child.finished {
+		t.Fatal("kill returned without reaping the SQLite child")
+	}
+	status, ok := child.cmd.ProcessState.Sys().(syscall.WaitStatus)
+	if !ok || !status.Signaled() || status.Signal() != syscall.SIGKILL {
+		t.Fatalf("killed SQLite child ended with %q, want SIGKILL: kill must signal the child before it closes its input", child.cmd.ProcessState)
+	}
+}
+
+// sqliteFenceChildEndStdin is a child's input whose Close returns only after
+// the child has ended. It leaves the child for cmd.Wait to reap.
+type sqliteFenceChildEndStdin struct {
+	io.WriteCloser
+	pid    int
+	closed bool
+	err    error
+}
+
+func (s *sqliteFenceChildEndStdin) Close() error {
+	s.closed = true
+	s.err = s.WriteCloser.Close()
+	if s.err != nil {
+		return s.err
+	}
+	for {
+		s.err = unix.Waitid(unix.P_PID, s.pid, nil, unix.WEXITED|unix.WNOWAIT, nil)
+		if !errors.Is(s.err, unix.EINTR) {
+			return s.err
+		}
+	}
 }
 
 func (c *sqliteFenceChild) wait(t *testing.T) error {
