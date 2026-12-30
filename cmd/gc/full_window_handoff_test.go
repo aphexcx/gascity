@@ -32,11 +32,15 @@ var (
 type refusingStore struct {
 	beads.Store
 	create error
+	during func() // what happens while a write goes on
 }
 
 func (s *refusingStore) Create(b beads.Bead) (beads.Bead, error) {
 	if s.create != nil {
 		return beads.Bead{}, s.create
+	}
+	if s.during != nil {
+		s.during()
 	}
 	return s.Store.Create(b)
 }
@@ -228,6 +232,15 @@ func (f *fullWindowFixture) agentNote(text string) {
 	if err := os.WriteFile(filepath.Join(dir, "agent-a1.meta.json"), []byte(text), 0o600); err != nil {
 		f.t.Fatal(err)
 	}
+}
+
+// cleared is what a /clear does: the session goes on in a new file, and gc is not told.
+func (f *fullWindowFixture) cleared() {
+	f.t.Helper()
+	f.clk.Advance(time.Minute)
+	f.transcript = f.conversation(f.row().Metadata["work_dir"], "after-the-clear")
+	f.write(`{"type":"user","message":{"content":"<command-name>/clear</command-name>"}}`)
+	f.sp.SetPeekOutput(f.name, idlePane)
 }
 
 func (f *fullWindowFixture) ends(task string) {
@@ -587,6 +600,54 @@ func TestFullWindowHandoverPassesOverTasksOfAnEarlierProcess(t *testing.T) {
 	}
 }
 
+// A person can come while the mail is stored. The session is left to them, and gets no
+// second mail when it is handed over after all.
+func TestFullWindowPersonComesDuringTheMail(t *testing.T) {
+	f := newFullWindowFixture(t, "always", nil)
+	f.mail.during = func() { f.rt.clients = 2 }
+	f.looks(4)
+	f.want("a person came", 0, 1)
+	f.mail.during = nil
+	f.rt.clients = 0
+	f.looks(2)
+	f.want("they have left", 1, 1)
+}
+
+// After a /clear the record still names the old conversation.
+func TestFullWindowAfterAClear(t *testing.T) {
+	f := newFullWindowFixture(t, "", nil)
+	f.cleared()
+	f.write(`{"type":"assistant","message":{"content":[{"type":"text","text":"Hello."}]}}`)
+	f.sp.SetPeekOutput(f.name, fullWindowPane)
+	f.looks(4)
+	f.wantLives("only the old conversation was full")
+
+	f.startsCommand()
+	f.looks(4)
+	f.wantLives("the new one is full too, and has work that runs")
+	f.ends("b1")
+	f.looks(2)
+	f.want("the work has ended", 1, 1)
+	if body := f.mails()[0].Description; !strings.Contains(body, "after-the-clear") {
+		t.Errorf("mail body %q names another conversation", body)
+	}
+}
+
+// The one who is told of a full session can be that session, and it reads nothing.
+func TestFullWindowAlertReachesSomebody(t *testing.T) {
+	f := newFullWindowFixture(t, "", map[string]string{"alias": "boss"})
+	f.cfg.Session.ParkAlertTo = "boss"
+	f.rt.clients = 1
+	f.city.alerts = mail.NewFailFake()
+	f.looks(10)
+	f.city.alerts = f.alerts
+	f.looks(3)
+	alerts := f.alerts.Messages()
+	if len(alerts) != 1 || alerts[0].To != personMailAddress {
+		t.Errorf("alerts = %+v, want one to a person once mail works again", alerts)
+	}
+}
+
 // Without a recipient the alert is a line in the log, and it is one line.
 func TestFullWindowAlertWithoutARecipient(t *testing.T) {
 	f := newFullWindowFixture(t, "", nil)
@@ -723,8 +784,11 @@ func TestFullWindowSessionWithoutAKeyIsHandedOver(t *testing.T) {
 // The words alone end nothing: a session can show them, and so can another provider.
 func TestFullWindowWordsOnAHealthySession(t *testing.T) {
 	line := "  ⎿  Context limit reached · /compact or /clear to continue\n"
-	for name, tc := range map[string]struct{ pane, provider string }{
-		"a refusal from elsewhere, as the last thing on the screen": {pane: fullWindowPane},
+	for name, tc := range map[string]struct {
+		pane, provider string
+		log            int // lines: a screen that looks full and a transcript that says otherwise are one
+	}{
+		"a refusal from elsewhere, as the last thing on the screen": {pane: fullWindowPane, log: 1},
 		"the output of a tool":                    {pane: "⏺ Bash(cat line.txt)\n" + line + promptBoxPane},
 		"the output of a person's command":        {pane: "!  cat line.txt\n" + line + promptBoxPane},
 		"an old box, with other output under it":  {pane: fullWindowPane + "$ make test\nok\n"},
@@ -739,6 +803,7 @@ func TestFullWindowWordsOnAHealthySession(t *testing.T) {
 			}
 			f.looks(4)
 			f.wantLives(name)
+			f.wantLog(tc.log)
 		})
 	}
 }

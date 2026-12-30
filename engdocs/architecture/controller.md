@@ -155,7 +155,9 @@ Each tick of `controllerLoop()` (`cmd/gc/controller.go:268-320`) performs:
    Code's transcript does not end on the refusal (`worker.ReadConversationEnd()`), so
    that words on a screen are not enough; when its input box is not empty; when a
    terminal is attached; and while a background agent or command of its own runs,
-   unless that is older than the terminal and so died with an earlier process. The
+   unless that is older than the terminal and so died with an earlier process. A
+   Monitor only watches and does not count. A `/clear` goes on in a new transcript
+   without a word to gc, so the reader follows it there. The
    tick then takes the request back, and the lane asks again once nothing stands
    against it. The request is not `restart_requested`: a later pass carries that out
    without looking. After 30 minutes one mail about the session goes to

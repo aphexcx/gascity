@@ -1,11 +1,14 @@
 package worker
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/sessionlog"
 )
 
 // claudePromptTooLong is what Claude Code notes on the answer that it writes itself
@@ -14,80 +17,173 @@ const claudePromptTooLong = "prompt_too_long"
 
 // ConversationEnd is how a conversation stands by the provider's own record of it.
 type ConversationEnd struct {
+	// ID is the conversation's. It is not that of the transcript that was asked for
+	// when the session has gone on under another id since, after a /clear.
+	ID string
 	// WindowFull means that its last entry is the provider's note that the prompt no
 	// longer fits the context window. It is a field of the record, so no text that
 	// the session reads, prints or is sent can set it.
 	WindowFull bool
 	// At is when that last entry was written.
 	At time.Time
-	// Running are the background agents and shell commands with no end on record. One
-	// that died with an earlier process of the session stays among them for ever.
+	// Running are the background agents and shell commands whose last start has no end
+	// after it on record. One that died with an earlier process of the session stays
+	// among them for ever. A Monitor only watches, and is not among them.
 	Running []InFlightSubagent
 }
 
-// ReadConversationEnd reads how a session's conversation stands. An error means that
-// its record says nothing.
-func ReadConversationEnd(ctx context.Context, transcript subagentGuardTranscript) (ConversationEnd, error) {
-	running, err := InFlightBackgroundSubagents(ctx, transcript)
-	if err != nil {
+// ReadConversationEnd reads how the conversation of a transcript stands, and goes on to
+// those that a /clear has begun since. gc is not told of a /clear, and when sessions
+// share a folder nothing says whose it was: then the end can be another session's, so a
+// caller needs a sign from the session itself beside it. An error means that the record
+// says nothing.
+func ReadConversationEnd(transcript string) (ConversationEnd, error) {
+	reading := conversationReading{running: make(map[string]InFlightSubagent), names: make(map[string]string), told: make(map[string]bool)}
+	if err := reading.read(transcript); err != nil {
 		return ConversationEnd{}, err
 	}
-	records, err := transcript.TranscriptRecords(ctx)
-	if err != nil {
-		return ConversationEnd{}, err
-	}
-	end := ConversationEnd{Running: running}
-	_, ended := parseSubagentGuardTranscript(records)
-	commands := make(map[string]string) // tool use ID → what the command is for
-	for _, raw := range records {
-		var kind struct {
-			Type string `json:"type"`
+	if !reading.end.At.IsZero() {
+		successors, err := sessionlog.ClearedInto(transcript, reading.end.At)
+		if err != nil {
+			return ConversationEnd{}, err
 		}
-		if err := json.Unmarshal(raw, &kind); err != nil {
-			return ConversationEnd{}, fmt.Errorf("reading a transcript record: %w", err)
-		}
-		if kind.Type != "user" && kind.Type != "assistant" {
-			continue
-		}
-		var entry struct {
-			Timestamp     time.Time       `json:"timestamp"`
-			Sidechain     bool            `json:"isSidechain"`
-			APIError      string          `json:"apiError"`
-			ToolUseResult json.RawMessage `json:"toolUseResult"`
-			Message       struct {
-				Content json.RawMessage `json:"content"`
-			} `json:"message"`
-		}
-		if err := json.Unmarshal(raw, &entry); err != nil {
-			return ConversationEnd{}, fmt.Errorf("reading a transcript record: %w", err)
-		}
-		if !entry.Sidechain {
-			end.WindowFull, end.At = entry.APIError == claudePromptTooLong, entry.Timestamp
-		}
-		var blocks []struct {
-			rawSubagentToolUse
-			ToolUseID string `json:"tool_use_id"`
-		}
-		_ = json.Unmarshal(entry.Message.Content, &blocks) // a plain text has no blocks
-		var result struct {
-			BackgroundTaskID string `json:"backgroundTaskId"`
-		}
-		_ = json.Unmarshal(entry.ToolUseResult, &result) // a failed tool's result is a text
-		command := InFlightSubagent{AgentID: result.BackgroundTaskID, StartedAt: entry.Timestamp}
-		for _, block := range blocks {
-			if block.Type == "tool_use" {
-				commands[block.ID] = backgroundCommandName(block.Input)
+		for _, successor := range successors {
+			if err := reading.read(successor); err != nil {
+				return ConversationEnd{}, err
 			}
-			command.Description = firstNonEmptyString(command.Description, commands[block.ToolUseID])
-		}
-		if command.AgentID != "" && !ended[command.AgentID] {
-			end.Running = append(end.Running, command)
 		}
 	}
+	end := reading.end
+	for _, task := range reading.running {
+		end.Running = append(end.Running, task)
+	}
+	slices.SortFunc(end.Running, func(a, b InFlightSubagent) int { return a.StartedAt.Compare(b.StartedAt) })
 	return end, nil
 }
 
-func backgroundCommandName(raw json.RawMessage) string {
+// conversationReading is what the records read so far, in their order, add up to.
+type conversationReading struct {
+	end     ConversationEnd
+	running map[string]InFlightSubagent // by task ID
+	names   map[string]string           // tool use ID, and agent ID, to what it is for
+	told    map[string]bool             // the notifications of an end that were queued
+}
+
+func (r *conversationReading) read(transcript string) error {
+	var adapter SessionLogAdapter
+	mappings, err := adapter.AgentMappings(transcript)
+	if err != nil {
+		return err
+	}
+	agents := make(map[string]string) // tool use ID → agent ID
+	for _, mapping := range mappings {
+		agents[strings.TrimSpace(mapping.ParentToolUseID)] = strings.TrimSpace(mapping.AgentID)
+	}
+	records, err := sessionlog.ReadIntactFileRecords(transcript)
+	if err != nil {
+		return err
+	}
+	r.end.ID = strings.TrimSuffix(filepath.Base(transcript), filepath.Ext(transcript))
+	for _, raw := range rawMessagesFromEntries(records) {
+		if err := r.take(raw, agents); err != nil {
+			return fmt.Errorf("reading a record of %s: %w", transcript, err)
+		}
+	}
+	return nil
+}
+
+func (r *conversationReading) take(raw json.RawMessage, agents map[string]string) error {
+	var record struct {
+		Type       string          `json:"type"`
+		Operation  string          `json:"operation"`
+		Content    json.RawMessage `json:"content"`
+		Attachment json.RawMessage `json:"attachment"`
+	}
+	if err := json.Unmarshal(raw, &record); err != nil {
+		return err
+	}
+	switch record.Type {
+	case "user", "assistant":
+		return r.takeEntry(raw, agents)
+	case "queue-operation":
+		var text string
+		if record.Operation == "enqueue" && json.Unmarshal(record.Content, &text) == nil {
+			r.takeNotification(text)
+			r.told[text] = true
+		}
+	case "attachment":
+		// The notification of an end is queued first and shown to the session later. In
+		// between the session may have resumed the agent, and then it is old news.
+		var shown struct {
+			Prompt string `json:"prompt"`
+		}
+		if json.Unmarshal(record.Attachment, &shown) == nil && !r.told[shown.Prompt] {
+			r.takeNotification(shown.Prompt)
+		}
+	}
+	return nil
+}
+
+func (r *conversationReading) takeNotification(text string) {
+	if id, status := taskNotificationText(text); terminalTaskStatus(status) {
+		delete(r.running, id)
+	}
+}
+
+func (r *conversationReading) takeEntry(raw json.RawMessage, agents map[string]string) error {
+	var entry struct {
+		Timestamp     time.Time       `json:"timestamp"`
+		Sidechain     bool            `json:"isSidechain"`
+		APIError      string          `json:"apiError"`
+		ToolUseResult json.RawMessage `json:"toolUseResult"`
+		Message       struct {
+			Content json.RawMessage `json:"content"`
+		} `json:"message"`
+	}
+	if err := json.Unmarshal(raw, &entry); err != nil {
+		return err
+	}
+	if !entry.Sidechain {
+		r.end.WindowFull, r.end.At = entry.APIError == claudePromptTooLong, entry.Timestamp
+	}
+	start := func(id, name string) {
+		r.names[id] = name
+		r.running[id] = InFlightSubagent{AgentID: id, Description: name, StartedAt: entry.Timestamp}
+	}
+	var blocks []struct {
+		rawSubagentToolUse
+		ToolUseID string `json:"tool_use_id"`
+	}
+	_ = json.Unmarshal(entry.Message.Content, &blocks) // a plain text has no blocks
+	var call string
+	for _, block := range blocks {
+		call = firstNonEmptyString(call, block.ToolUseID)
+		if block.Type != "tool_use" {
+			continue
+		}
+		if background, name := backgroundTaskInput(block.Input); block.Name == "Agent" && background && agents[block.ID] != "" {
+			start(agents[block.ID], name)
+		}
+		r.names[block.ID] = shellCommandName(block.Input)
+	}
+	var result struct {
+		BackgroundTaskID string `json:"backgroundTaskId"`
+		ResumedAgentID   string `json:"resumedAgentId"`
+		TaskID           string `json:"task_id"` // of a task that the session stopped itself, which no notification tells
+	}
+	_ = json.Unmarshal(entry.ToolUseResult, &result) // a failed tool's result is a text
+	switch {
+	case result.BackgroundTaskID != "":
+		start(result.BackgroundTaskID, r.names[call])
+	case result.ResumedAgentID != "":
+		start(result.ResumedAgentID, r.names[result.ResumedAgentID])
+	case result.TaskID != "":
+		delete(r.running, result.TaskID)
+	}
+	return nil
+}
+
+func shellCommandName(raw json.RawMessage) string {
 	var input struct {
 		Description string `json:"description"`
 		Command     string `json:"command"`

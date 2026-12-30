@@ -10,6 +10,7 @@ go_library(
         "antigravity_reader.go",
         "auggie_reader.go",
         "cache.go",
+        "cleared.go",
         "codex_batch.go",
         "codex_reader.go",
         "codex_usage.go",

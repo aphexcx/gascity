@@ -73,7 +73,7 @@ type fullWindowCity struct {
 // goroutine: full to the lane, whose rounds never overlap, and mailed to the tick.
 type fullWindowLane struct {
 	full   map[string]*fullWindow // the windows that the last round saw full
-	mailed map[string]string      // the instance token of a runtime that has its handoff mail, and is stopped or about to be
+	mailed map[string]string      // the instance token of a runtime that has its handoff mail, whether or not its stop came
 }
 
 // fullWindow is one runtime whose window is full.
@@ -165,8 +165,9 @@ func (l *fullWindowLane) round(ctx context.Context, city fullWindowCity, clk clo
 		}
 		window.left = left
 		if left != "" && !window.alerted && clk.Now().Sub(window.since) >= fullWindowAlertAfter {
-			window.alerted = true
-			if err := alertFullWindow(city, info, window); err != nil {
+			err := alertFullWindow(city, info, window)
+			window.alerted = err == nil || errors.Is(err, errNobodyToAlert)
+			if err != nil {
 				logf("%s: telling somebody about it: %v", name, err)
 			}
 		}
@@ -203,7 +204,7 @@ func askForFullWindowRestart(ctx context.Context, city fullWindowCity, id string
 	case current.FullWindowRestart != "" && current.FullWindowRestart == current.InstanceToken:
 		return "its restart is asked for and still to come", nil
 	}
-	if left, err := city.whyLeft(ctx, current, clk); left != "" || err != nil {
+	if _, left, err := city.whyLeft(ctx, current, clk); left != "" || err != nil {
 		return left, err
 	}
 	written, err := sessions.ApplyPatchIfLifecycleUnchanged(current, sessionpkg.MetadataPatch{"full_window_restart": current.InstanceToken})
@@ -218,73 +219,84 @@ func askForFullWindowRestart(ctx context.Context, city fullWindowCity, id string
 
 // whyLeft looks at a session whose window was found full and says why it must not be
 // ended now, or "" when nothing speaks against it. An error does speak against it. What
-// changes quickest is looked at last.
-func (city fullWindowCity) whyLeft(ctx context.Context, info sessionpkg.Info, clk clock.Clock) (why string, err error) {
+// changes quickest is looked at last. conversation is the ID of the one that is full.
+func (city fullWindowCity) whyLeft(ctx context.Context, info sessionpkg.Info, clk clock.Clock) (conversation, why string, err error) {
 	name, now := strings.TrimSpace(info.SessionNameMetadata), clk.Now()
 	if !takesFullWindowHandover(info, clk) || city.drains.get(info.ID) != nil {
-		return "it is being restarted or stopped", nil
+		return "", "it is being restarted or stopped", nil
 	}
 	if last := parseRFC3339OrZero(info.FullWindowRestartedAt); now.Sub(last) < fullWindowHandoffEvery {
-		return fmt.Sprintf("last handed over at %s, and at most once in %s", info.FullWindowRestartedAt, fullWindowHandoffEvery), nil
+		return "", fmt.Sprintf("last handed over at %s, and at most once in %s", info.FullWindowRestartedAt, fullWindowHandoffEvery), nil
 	}
 	if parseRFC3339OrZero(info.HeldUntil).After(now) {
-		return "a long command that it announced may run until " + info.HeldUntil, nil
+		return "", "a long command that it announced may run until " + info.HeldUntil, nil
 	}
 	if err := city.checkRuntimeIsItsOwn(info, name); err != nil {
-		return "", err
+		return "", "", err
 	}
 	handle, err := workerHandleForSessionTargetWithConfig(city.path, city.sessions, city.sp, city.cfg, info.ID)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	transcript, err := handle.TranscriptPath(ctx)
 	if err != nil {
-		return "", fmt.Errorf("finding its transcript: %w", err)
+		return "", "", fmt.Errorf("finding its transcript: %w", err)
 	}
 	// Without a file of that name gc falls back on the newest one of the session's folder.
 	key := strings.TrimSpace(info.SessionKey)
 	if key != "" && strings.TrimSuffix(filepath.Base(transcript), filepath.Ext(transcript)) != key {
-		return "", errors.New("its own transcript is not there")
+		return "", "", errors.New("its own transcript is not there")
 	}
-	end, err := worker.ReadConversationEnd(ctx, handle)
+	end, err := worker.ReadConversationEnd(transcript)
 	switch {
 	case err != nil:
-		return "", fmt.Errorf("reading its transcript: %w", err)
+		return "", "", fmt.Errorf("reading its transcript: %w", err)
 	case !end.WindowFull:
-		return "its transcript does not end on the provider's refusal", nil
+		return "", "its transcript does not end on the provider's refusal", nil
 	}
 	if reason, _ := sessionStuck(city.sp, info, claimLeaseQuietLimit(city.cfg), clk); reason != sessionStuckFullWindow {
-		return "its screen has changed", nil
+		return "", "its screen has changed", nil
 	}
-	looker, ok := city.sp.(runtime.InputRestProvider)
-	if !ok {
-		return "", fmt.Errorf("checking its input box: %w", runtime.ErrInteractionUnsupported)
-	}
-	input, err := looker.InputState(name)
+	terminal, left, err := city.lookForAPerson(name)
 	switch {
-	case err != nil:
-		return "", fmt.Errorf("checking its input box: %w", err)
-	case input != runtime.InputAtRest:
-		return "its input box is not empty, or not to be seen", nil
-	}
-	terminal, err := runtime.ObserveTerminal(city.sp, name)
-	switch {
-	case err != nil:
-		return "", fmt.Errorf("checking whether a person has it open: %w", err)
-	case terminal.Attached:
-		return "a person has it open", nil
+	case left != "" || err != nil:
+		return "", left, err
 	case key == "" && end.At.Before(terminal.CreatedAt):
-		return "the newest transcript of its folder is of an earlier conversation", nil
+		return "", "the newest transcript of its folder is of an earlier conversation", nil
 	}
 	// What was started before the terminal was made died with an earlier process, and
-	// the transcript will never show its end.
+	// the transcript will never show its end. An agent that was started anew in the same
+	// terminal is not told apart, and then the alert has to do.
 	running := slices.DeleteFunc(end.Running, func(task worker.InFlightSubagent) bool {
 		return !task.StartedAt.IsZero() && task.StartedAt.Before(terminal.CreatedAt)
 	})
 	if len(running) > 0 {
-		return "its background work still runs: " + backgroundTaskNames(running), nil
+		return "", "its background work still runs: " + backgroundTaskNames(running), nil
 	}
-	return "", nil
+	return end.ID, "", nil
+}
+
+// lookForAPerson says why a session must be left to a person at this moment, or "".
+func (city fullWindowCity) lookForAPerson(name string) (terminal runtime.TerminalObservation, left string, err error) {
+	looker, ok := city.sp.(runtime.InputRestProvider)
+	if !ok {
+		return terminal, "", fmt.Errorf("checking its input box: %w", runtime.ErrInteractionUnsupported)
+	}
+	input, err := looker.InputState(name)
+	switch {
+	case err != nil:
+		return terminal, "", fmt.Errorf("checking its input box: %w", err)
+	case input != runtime.InputAtRest:
+		return terminal, "its input box is not empty, or not to be seen", nil
+	}
+	terminal, err = runtime.ObserveTerminal(city.sp, name)
+	switch {
+	case err != nil:
+		return terminal, "", fmt.Errorf("checking whether a person has it open: %w", err)
+	case terminal.Attached:
+		return terminal, "a person has it open", nil
+	}
+	return terminal, "", nil
 }
 
 // checkRuntimeIsItsOwn returns an error unless the runtime under the session's name says
@@ -308,11 +320,17 @@ func (city fullWindowCity) checkRuntimeIsItsOwn(info sessionpkg.Info, name strin
 	return nil
 }
 
+var errNobodyToAlert = errors.New("[session] park_alert_to unset or no mail provider")
+
 // alertFullWindow tells the city's recipient of alerts about a session that stays full.
+// When it is that session itself, which can read nothing, a person is told.
 func alertFullWindow(city fullWindowCity, info sessionpkg.Info, window *fullWindow) error {
 	to := strings.TrimSpace(city.cfg.Session.ParkAlertTo)
 	if to == "" || city.alerts == nil {
-		return errors.New("[session] park_alert_to unset or no mail provider")
+		return errNobodyToAlert
+	}
+	if slices.Contains([]string{sessionpkg.MailboxAddressFromInfo(info), info.ConfiguredNamedIdentity, info.SessionNameMetadata, info.ID}, to) {
+		to = personMailAddress
 	}
 	body := fmt.Sprintf("The context window of session %s (%s) is full, since %s or longer. It answers every message with a refusal.\n\n"+
 		"gc has not restarted it: %s.\n\n"+
@@ -341,16 +359,17 @@ func (l *fullWindowLane) mayStop(ctx context.Context, city fullWindowCity, id st
 	if current.InstanceToken == "" || current.FullWindowRestart != current.InstanceToken {
 		return "the request goes for another runtime of the session", nil
 	}
-	if left, err := city.whyLeft(ctx, current, clk); left != "" || err != nil {
+	conversation, left, err := city.whyLeft(ctx, current, clk)
+	if left != "" || err != nil {
 		return left, err
 	}
 	if l.mailed[id] == current.InstanceToken {
-		return "", nil // the stop after that mail failed
+		return "", nil // there was no stop after that mail
 	}
 	address := sessionpkg.MailboxAddressFromInfo(current)
 	var failure bytes.Buffer
 	if _, ok := createHandoffMail(city.mail, city.sessions, city.rec, controllerMailIdentity, address,
-		[]string{"HANDOFF: the context window was full", fullWindowHandoffBody(current)}, "", []string{"priority:1"}, &failure); !ok {
+		[]string{"HANDOFF: the context window was full", fullWindowHandoffBody(conversation)}, "", []string{"priority:1"}, &failure); !ok {
 		return "", errors.New(strings.TrimSpace(failure.String()))
 	}
 	if l.mailed == nil {
@@ -358,19 +377,18 @@ func (l *fullWindowLane) mayStop(ctx context.Context, city fullWindowCity, id st
 	}
 	l.mailed[id] = current.InstanceToken
 	city.rec.Record(events.Event{Type: events.SessionDraining, Actor: controllerMailIdentity, Subject: address, Message: "handoff"})
-	return "", nil
+	// A mail can take seconds to store, long enough for a person to come.
+	_, left, err = city.lookForAPerson(strings.TrimSpace(current.SessionNameMetadata))
+	return left, err
 }
 
 // fullWindowHandoffBody tells the new conversation what gc knows of the old one.
-func fullWindowHandoffBody(info sessionpkg.Info) string {
-	body := "The conversation before this one filled its context window and could take no more turns. " +
+func fullWindowHandoffBody(conversation string) string {
+	return "The conversation before this one filled its context window and could take no more turns. " +
 		"gc ended it and started this one; it could not write a handoff of its own.\n\n" +
 		"Its tickets are still assigned to this session unless somebody took one over meanwhile, so look before you go on. " +
-		"Messages that came in at the end may have had no answer."
-	if key := strings.TrimSpace(info.SessionKey); key != "" {
-		body += "\n\nThe old conversation's transcript is kept under the id " + key + "."
-	}
-	return body
+		"Messages that came in at the end may have had no answer.\n\n" +
+		"The old conversation's transcript is kept under the id " + conversation + "."
 }
 
 func backgroundTaskNames(tasks []worker.InFlightSubagent) string {
