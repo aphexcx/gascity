@@ -102,31 +102,41 @@ func ListPageWithMail(store Store, query ListQuery, seek *SeekBoundary, limit in
 	} else if count > 0 {
 		mail, mailErr = newestAfter(store, mailQuery, seek, limit+1)
 	}
-	if mailErr == nil { // mail nobody can read is not promised
+	if mailErr == nil || IsPartialResult(mailErr) { // mail nobody can read is not promised
 		left = max(count-len(mail), 0)
 	}
 	rows, err = addMail(query, rows, mail, err, mailErr)
 	return rows, left, err
 }
 
-// newestAfter returns the first n rows of query after seek in SortCreatedDesc. A
-// store cuts such a list exactly in SortCreatedDescIDAsc alone, which differs among
-// rows of one instant, so each instant the answer touches is read to its end.
+// newestAfter returns the first n rows of query after seek in SortCreatedDesc. Newest
+// first, a store cuts a list exactly in SortCreatedDescIDAsc alone, which differs among
+// rows of one instant, so each instant the answer touches is read to its end. A row
+// the store has to skip makes the answer a partial one and does not end it.
 func newestAfter(store Store, query ListQuery, seek *SeekBoundary, n int) ([]Bead, error) {
 	query.Sort, query.Limit = SortCreatedDescIDAsc, n
 	if seek != nil {
 		query.SeekAfter = &SeekBoundary{CreatedAt: seek.CreatedAt}
 	}
 	var rows []Bead
+	var skipped error
 	for {
 		page, err := store.List(query)
+		cut := len(page) < n
+		if IsPartialResult(err) {
+			skipped, err = err, nil
+			cut = len(page) == 0 // a short page may only lack the rows it skipped
+		}
 		for _, b := range page {
 			if seek == nil || seek.After(b, SortCreatedDesc) {
 				rows = append(rows, b)
 			}
 		}
-		if err != nil || len(page) < n || (len(rows) > n && rows[len(rows)-1].CreatedAt.Before(rows[n-1].CreatedAt)) {
+		if err != nil || cut || (len(rows) > n && rows[len(rows)-1].CreatedAt.Before(rows[n-1].CreatedAt)) {
 			sortBeadsForQuery(rows, SortCreatedDesc)
+			if err == nil {
+				err = skipped
+			}
 			return rows[:min(len(rows), n)], err
 		}
 		last := page[len(page)-1]

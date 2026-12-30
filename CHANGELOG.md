@@ -75,7 +75,8 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   read mail and the mail routes of the API are answered by the store, so they
   also show at once what another process did. `GET /v0/city/{city}/beads`
   without `type` still lists the mail and asks the store for the mail of the page
-  it shows; over the `bd` command, which cannot count, for all of it. A mail that
+  it shows, or for all of it where the store cannot count: over the `bd` command,
+  and with `status=open`. A mail that
   another process sent, changed or closed no longer gives a `bead.*` event of its
   own from a pass. No mail is changed, closed or deleted by this.
 - **`pool-worker.md` (the bundled default worker prompt when `formula_v2`

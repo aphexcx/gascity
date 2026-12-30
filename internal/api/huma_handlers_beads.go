@@ -243,7 +243,7 @@ func (s *Server) humaHandleBeadList(ctx context.Context, input *BeadListInput) (
 	// limit-bounded read is unfetchable by design (#3208). next_cursor is the
 	// keyset boundary of the last row served.
 	page, total, hasMore := resolveBeadListPage(all, seek, limit, boundedMode, boundedCounts, pa.partial())
-	total += unreadMail
+	total += unreadMail // a mail that two legs hold counts in both, as in bounded mode
 	nextCursor := mintNextCursor(page, hasMore)
 	if page == nil {
 		page = []beads.Bead{}

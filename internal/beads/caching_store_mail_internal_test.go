@@ -594,6 +594,9 @@ func TestListPageWithMailReadsThePagesShareOfTheMail(t *testing.T) {
 					t.Fatalf("a page of %d over the %s: %d rows and %d left, want %d in all", limit, name, len(rows), left, len(want))
 				}
 				page := slices.DeleteFunc(rows, func(b Bead) bool { return seek != nil && !seek.After(b, SortCreatedDesc) })
+				if more := len(walked)+limit < len(want); more != (len(page) > limit) {
+					t.Fatalf("a page of %d over the %s after %d rows: %d rows to show, and there are more: %v", limit, name, len(walked), len(page), more)
+				}
 				page = page[:min(len(page), limit)]
 				if len(page) == 0 {
 					break
@@ -612,6 +615,65 @@ func TestListPageWithMailReadsThePagesShareOfTheMail(t *testing.T) {
 	if len(rows) != tickets || left != 0 || !IsPartialResult(err) {
 		t.Errorf("with unreadable mail: %d rows, %d left, %v; want the tickets and a partial result", len(rows), left, err)
 	}
+}
+
+// A mail the store has to skip is missing from the walk, and no other row is.
+func TestListPageWithMailWalksPastADamagedMail(t *testing.T) {
+	var ledger []Bead
+	for i := range 40 {
+		ledger = append(ledger, Bead{
+			ID: fmt.Sprintf("gc-%02d", i), Title: "mail", Status: "open", Type: "message", Ephemeral: true,
+			CreatedAt: mailTestBorn.Add(-time.Duration(i/8) * time.Second),
+		})
+	}
+	store := damagedRowStore{MemStore: NewMemStoreFrom(100, ledger, nil), damaged: "gc-10"}
+	var walked []string
+	var seek *SeekBoundary
+	for {
+		rows, left, err := ListPageWithMail(store, ListQuery{AllowScan: true, TierMode: TierBoth}, seek, 5)
+		if err != nil && !IsPartialResult(err) {
+			t.Fatal(err)
+		}
+		if len(rows)+left != 40 {
+			t.Fatalf("after %d rows: %d and %d left, want the 40 the store counts", len(walked), len(rows), left)
+		}
+		rows = rows[:min(len(rows), 5)]
+		if len(rows) == 0 {
+			break
+		}
+		for _, b := range rows {
+			walked = append(walked, b.ID)
+		}
+		seek = &SeekBoundary{CreatedAt: rows[len(rows)-1].CreatedAt, ID: rows[len(rows)-1].ID}
+	}
+	if len(walked) != 39 || slices.Contains(walked, "gc-10") || len(slices.Compact(slices.Sorted(slices.Values(walked)))) != 39 {
+		t.Errorf("walked %d rows %v, want the 39 whole ones once each", len(walked), walked)
+	}
+}
+
+// damagedRowStore answers as the native store does over one row it cannot decode:
+// untyped lists leave mail out, as a cache's do, and a list of mail that holds the
+// row lacks it and says so.
+type damagedRowStore struct {
+	*MemStore
+	damaged string
+}
+
+func (s damagedRowStore) Count(_ context.Context, query ListQuery, _ ...string) (int, error) {
+	rows, err := s.MemStore.List(query)
+	return len(rows), err
+}
+
+func (s damagedRowStore) List(query ListQuery) ([]Bead, error) {
+	if query.Type == "" {
+		query.ExcludeTypes = []string{"message"}
+	}
+	rows, err := s.MemStore.List(query)
+	whole := slices.DeleteFunc(slices.Clone(rows), func(b Bead) bool { return b.ID == s.damaged })
+	if len(whole) < len(rows) {
+		err = &PartialResultError{Op: "list", Err: errors.New("one row skipped")}
+	}
+	return whole, err
 }
 
 // failingMailList is a store whose untyped lists leave mail out, as a cache's do,
