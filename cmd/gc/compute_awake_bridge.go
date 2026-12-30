@@ -187,8 +187,9 @@ func buildAwakeInputFromReconcilerWithObservationErrors(
 			Drained:                lifecycle.BaseState == session.BaseStateDrained,
 			WaitHold:               info.WaitHold == "true",
 			RestartRequested:       strings.TrimSpace(info.RestartRequested) == "true",
-			ContinuationResetPending: strings.TrimSpace(info.ContinuationResetPending) == "true" &&
-				strings.TrimSpace(info.ResetCommittedAt) != "",
+
+			ContinuationResetPending: resetPendingInfo(info),
+
 			CurrentlyProcessingBeadID: strings.TrimSpace(info.CurrentlyProcessingBeadID),
 			TriggerBeadID:             strings.TrimSpace(info.TriggerBeadID),
 			TriggerBeadStoreRef:       strings.TrimSpace(info.TriggerBeadStoreRef),
