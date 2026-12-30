@@ -1493,10 +1493,11 @@ func (p *Provider) recipientRoutes(recipient string) []string {
 	// The live sessions are few and the closed ones pile up, so those are listed
 	// only when no live session had the name. The full listing has the live ones
 	// too, so it also stands in for a live listing that failed.
-	var owners []session.Info
-	if live, err := p.cachedSessionBeads(false); err == nil {
-		owners = historicalAliasOwners(live, recipient)
+	live, err := p.cachedSessionBeads(false)
+	if err != nil {
+		log.Printf("beadmail: listing live sessions for historical recipient route %q: %v", recipient, err)
 	}
+	owners := historicalAliasOwners(live, recipient)
 	if len(owners) == 0 {
 		all, err := p.cachedSessionBeads(true)
 		if err != nil {

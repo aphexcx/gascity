@@ -21,9 +21,10 @@ import (
 //   - one with Label=LabelSession — catches repairable Type="" beads
 //
 // Closed sessions pile up, so a listing that includes them asks the second query
-// for Type="" beads alone: the first one has the typed beads already. The label
-// query goes first, so that a bead whose type is repaired between the two is
-// still in one of them.
+// for Type="" beads alone: the first one has the typed beads already, and a store
+// that can look for an empty type (Dolt, SQLite) then does not read them twice.
+// There the label query goes first, so that a bead whose type is repaired between
+// the two is still in one of them.
 //
 // Results are unioned, deduped by bead ID, and filtered through
 // IsSessionBeadOrRepairable so the returned slice is exactly the set of
@@ -50,22 +51,37 @@ func ListAllSessionBeads(store beads.Store, base beads.ListQuery) ([]beads.Bead,
 	// base.Limit into each leg independently could return up to 2× the
 	// requested rows or drop the correct top-N when the union spans
 	// both legs.
-	byLabelQuery, byTypeQuery := sessionHalves(base)
-	byLabelQuery.EmptyType = base.IncludesClosed()
-	byLabelQuery.Limit = 0
-	byTypeQuery.Limit = 0
-	byLabel, labelErr := store.List(byLabelQuery)
-	if labelErr != nil && !beads.IsPartialResult(labelErr) {
-		return nil, fmt.Errorf("listing session beads by label: %w", labelErr)
+	type leg struct {
+		name  string
+		query beads.ListQuery
+		rows  []beads.Bead
+		err   error
 	}
-	byType, typeErr := store.List(byTypeQuery)
-	if typeErr != nil && !beads.IsPartialResult(typeErr) {
-		return nil, fmt.Errorf("listing session beads by type: %w", typeErr)
+	byLabel, byType := leg{name: "label"}, leg{name: "type"}
+	byLabel.query, byType.query = sessionHalves(base)
+	order := []*leg{&byLabel, &byType}
+	if !base.IncludesClosed() {
+		byLabel.query.EmptyType = false
+		order = []*leg{&byType, &byLabel}
+	}
+	for _, l := range order {
+		l.query.Limit = 0
+		l.rows, l.err = store.List(l.query)
+		if l.query.EmptyType && l.err != nil && !beads.IsPartialResult(l.err) {
+			// A bd-backed store picks these beads out itself. When one record is
+			// damaged and none is left, it cannot call its answer partial. With
+			// the typed beads in it, it can.
+			l.query.EmptyType = false
+			l.rows, l.err = store.List(l.query)
+		}
+		if l.err != nil && !beads.IsPartialResult(l.err) {
+			return nil, fmt.Errorf("listing session beads by %s: %w", l.name, l.err)
+		}
 	}
 
-	seen := make(map[string]struct{}, len(byType)+len(byLabel))
-	out := make([]beads.Bead, 0, len(byType)+len(byLabel))
-	for _, b := range byType {
+	seen := make(map[string]struct{}, len(byType.rows)+len(byLabel.rows))
+	out := make([]beads.Bead, 0, len(byType.rows)+len(byLabel.rows))
+	for _, b := range byType.rows {
 		if _, dup := seen[b.ID]; dup {
 			continue
 		}
@@ -75,7 +91,7 @@ func ListAllSessionBeads(store beads.Store, base beads.ListQuery) ([]beads.Bead,
 		seen[b.ID] = struct{}{}
 		out = append(out, b)
 	}
-	for _, b := range byLabel {
+	for _, b := range byLabel.rows {
 		if _, dup := seen[b.ID]; dup {
 			continue
 		}
@@ -103,13 +119,10 @@ func ListAllSessionBeads(store beads.Store, base beads.ListQuery) ([]beads.Bead,
 	// Surface the first partial-result error encountered. Either leg
 	// being partial means the merged set may be missing rows; callers
 	// already handle PartialResultError to render a degraded view.
-	if typeErr != nil {
-		return out, typeErr
+	if byType.err != nil {
+		return out, byType.err
 	}
-	if labelErr != nil {
-		return out, labelErr
-	}
-	return out, nil
+	return out, byLabel.err
 }
 
 // ListAllOptions mirrors the beads.ListQuery fields real ListAllSessionBeads

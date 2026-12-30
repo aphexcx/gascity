@@ -1,6 +1,7 @@
 package session
 
 import (
+	"errors"
 	"slices"
 	"testing"
 	"time"
@@ -380,6 +381,34 @@ func TestListAll_CachePartialDoesNotReadThroughToBackingStore(t *testing.T) {
 	}
 	if gotIDs[direct.ID] {
 		t.Errorf("bead %s written directly to backing after PrimeActive leaked into the census — ListAll should be cache-served under a partial prime, not read through to backing", direct.ID)
+	}
+}
+
+// One damaged record, or a failed read of one of bd's two tables, costs a listing
+// with closed sessions that record or that table, and never the sessions it has.
+func TestListAllSessionBeadsWithClosedKeepsWhatADamagedBdStoreHas(t *testing.T) {
+	const good = `{"id":"s-1","title":"good","status":"closed","issue_type":"session","labels":["gc:session"],"created_at":"2026-01-02T03:04:05Z"}`
+	const damaged = `{"id":"s-2","title":"damaged","status":"closed","issue_type":"session","labels":["gc:session"],"created_at":"not-a-time"}`
+	for _, tc := range []struct {
+		name     string
+		list     string // what bd list prints
+		queryErr error  // of bd query, which reads the passing records
+	}{
+		{"a damaged record", "[" + good + "," + damaged + "]", nil},
+		{"the passing records cannot be read", "[" + good + "]", errors.New("exit status 1")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := beads.NewBdStore(t.TempDir(), func(_, _ string, args ...string) ([]byte, error) {
+				if args[0] == "query" {
+					return []byte("[]"), tc.queryErr
+				}
+				return []byte(tc.list), nil
+			})
+			got, err := ListAllSessionBeads(store, beads.ListQuery{IncludeClosed: true, TierMode: beads.TierBoth})
+			if len(got) != 1 || got[0].ID != "s-1" || !beads.IsPartialResult(err) {
+				t.Errorf("listed %+v, error %v; want s-1 and a partial result", got, err)
+			}
+		})
 	}
 }
 
