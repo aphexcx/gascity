@@ -2700,8 +2700,10 @@ func TestProvider_DefaultProviderSeesNewHistoricalAliasSessionAcrossCalls(t *tes
 	if msgs[0].Body != "for old route" {
 		t.Fatalf("Inbox(old-route) body = %q, want %q", msgs[0].Body, "for old route")
 	}
-	if got := store.sessionListCallCount(); got != 2 {
-		t.Errorf("broad gc:session List calls = %d, want 2 (default provider must refetch per call to avoid stale shared state)", got)
+	// The first call finds no owner among the live sessions and lists them all;
+	// the second one finds a live owner.
+	if got := store.sessionListCallCount(); got != 3 {
+		t.Errorf("broad gc:session List calls = %d, want 3 (default provider must refetch per call to avoid stale shared state)", got)
 	}
 }
 
@@ -2821,8 +2823,9 @@ func TestProviderCached_RefreshSeesNewHistoricalAliasSession(t *testing.T) {
 	if len(msgs) != 1 || msgs[0].Body != "visible after refresh" {
 		t.Fatalf("Inbox(old-route) = %#v, want new session mail after refresh", msgs)
 	}
-	if got := store.sessionListCallCount(); got != 2 {
-		t.Errorf("broad gc:session List calls = %d, want initial scan plus refresh", got)
+	// The initial scan finds no owner among the live sessions and lists them all.
+	if got := store.sessionListCallCount(); got != 3 {
+		t.Errorf("broad gc:session List calls = %d, want initial scan of both kinds plus refresh", got)
 	}
 }
 
@@ -2944,6 +2947,66 @@ func TestRecipientRoutesAreLiteralWhenTwoLiveSessionsClaimTheAddress(t *testing.
 
 	if got := p.recipientRoutes("contended"); !slices.Equal(got, []string{"contended"}) {
 		t.Fatalf("recipientRoutes = %v, want the literal address only", got)
+	}
+}
+
+// closedListingStore notes every list that takes in closed sessions without
+// naming one: it reads all the sessions there ever were.
+type closedListingStore struct {
+	*beads.MemStore
+	listed []beads.ListQuery
+}
+
+func (s *closedListingStore) List(query beads.ListQuery) ([]beads.Bead, error) {
+	if query.IncludesClosed() && len(query.Metadata) == 0 && len(query.IDs) == 0 {
+		s.listed = append(s.listed, query)
+	}
+	return s.MemStore.List(query)
+}
+
+// A former name belongs to the live session that had it, and to a closed one only
+// when no live session did. The closed ones, which pile up, are listed only then.
+func TestRecipientRoutesOfAFormerNameListClosedSessionsOnlyWithoutALiveOwner(t *testing.T) {
+	type owner struct {
+		alias, status string
+	}
+	for _, tc := range []struct {
+		name        string
+		owners      []owner
+		routes      []string // aliases; the ids and session names go with them
+		listsClosed bool
+	}{
+		{"a live session had it", []owner{{"now", "open"}}, []string{"now"}, false},
+		{"a live and a closed one had it", []owner{{"now", "open"}, {"gone", "closed"}}, []string{"now"}, false},
+		{"two live ones had it", []owner{{"left", "open"}, {"right", "open"}}, nil, false},
+		// A store may call a live session something else than open.
+		{"two live ones had it, one at work", []owner{{"left", "open"}, {"right", "in_progress"}}, nil, false},
+		{"a closed one had it", []owner{{"gone", "closed"}}, []string{"gone"}, true},
+		{"two closed ones had it", []owner{{"gone", "closed"}, {"lost", "closed"}}, nil, true},
+		{"nobody had it", nil, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &closedListingStore{MemStore: beads.NewMemStore()}
+			want := []string{"before"}
+			for _, o := range tc.owners {
+				b := mustCreateSessionBead(t, store.MemStore, map[string]string{"alias": o.alias, "alias_history": "before", "session_name": o.alias + "-1"})
+				if err := store.Update(b.ID, beads.UpdateOpts{Status: &o.status}); err != nil {
+					t.Fatal(err)
+				}
+				if slices.Contains(tc.routes, o.alias) {
+					want = append(want, b.ID, o.alias, o.alias+"-1")
+				}
+			}
+			got := New(store).recipientRoutes("before")
+			slices.Sort(got)
+			slices.Sort(want)
+			if !slices.Equal(got, want) {
+				t.Errorf("recipientRoutes = %v, want %v", got, want)
+			}
+			if listed := len(store.listed) > 0; listed != tc.listsClosed {
+				t.Errorf("listed the closed sessions: %v, want %v: %+v", listed, tc.listsClosed, store.listed)
+			}
+		})
 	}
 }
 

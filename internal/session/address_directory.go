@@ -27,11 +27,39 @@ type AddressDirectory interface {
 	ResolveAddress(selector string, includeClosed bool) (Info, error)
 	ResolveMailboxAddress(selector string, closed bool) (Info, error)
 	ListAddresses(includeClosed bool) ([]Info, error)
+	ListLiveAddresses() ([]Info, error)
 }
 
 // ListAddresses returns the typed session records used for mailbox routing.
 func (s *Store) ListAddresses(includeClosed bool) ([]Info, error) {
 	return s.ListAll(ListAllOptions{IncludeClosed: includeClosed})
+}
+
+// ListLiveAddresses returns the sessions a live ResolveMailboxAddress pass picks
+// from: every one that is not closed. ListAddresses(false) leaves out those a
+// store does not call open. It asks the store what that pass asks it, less the
+// address, so a store that kept the answer need not look again.
+func (s *Store) ListLiveAddresses() ([]Info, error) {
+	store := s.beadStore()
+	if store == nil {
+		return nil, nil
+	}
+	withoutType, typed := sessionHalves(beads.ListQuery{TierMode: beads.TierBoth})
+	var rows []beads.Bead
+	for _, half := range []beads.ListQuery{withoutType, typed} {
+		items, err := store.List(half)
+		if err != nil {
+			return nil, newAddressDirectoryError("listing live sessions failed", err)
+		}
+		for _, b := range items {
+			rows = appendUniqueMailboxMatch(rows, b)
+		}
+	}
+	infos := make([]Info, 0, len(rows))
+	for _, b := range rows {
+		infos = append(infos, infoFromPersistedBead(b))
+	}
+	return infos, nil
 }
 
 // ResolveAddress resolves a session ID, stable name, or current alias through
@@ -89,8 +117,8 @@ func (s *Store) ResolveMailboxAddress(selector string, closed bool) (Info, error
 	}
 }
 
-// mailboxMatches collects every session whose current addresses claim the
-// selector, deduplicated by bead ID.
+// mailboxMatches collects the sessions whose current addresses claim the
+// selector, deduplicated by bead ID. It stops looking once two of them do.
 func (s *Store) mailboxMatches(selector string, closed bool) ([]beads.Bead, error) {
 	store := s.beadStore()
 	if store == nil {
@@ -122,6 +150,10 @@ func (s *Store) mailboxMatches(selector string, closed bool) ([]beads.Bead, erro
 		}
 		for _, match := range keyMatches {
 			matches = appendUniqueMailboxMatch(matches, match)
+		}
+		if len(matches) > 1 {
+			// Ambiguous, whoever else has it.
+			return matches, nil
 		}
 	}
 	return matches, nil

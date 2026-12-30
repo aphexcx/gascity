@@ -62,11 +62,15 @@ type Provider struct {
 
 type sessionInfoCache struct {
 	mu              sync.Mutex
-	list            []session.Info
-	fetchedAt       time.Time
+	live, all       sessionInfoList
 	refreshInterval time.Duration
 	now             func() time.Time
-	fetched         bool
+}
+
+type sessionInfoList struct {
+	list      []session.Info
+	fetchedAt time.Time
+	fetched   bool
 }
 
 // New returns a beadmail provider backed by the given store for both message
@@ -118,33 +122,43 @@ func NewCachedWithStores(msgStore, sessionStore beads.Store) *Provider {
 	return NewCachedWithSessionDirectory(msgStore, session.NewStore(beads.SessionStore{Store: sessionStore}))
 }
 
-// cachedSessionBeads returns the full set of session beads (open + closed).
-// Cached providers reuse a single enumeration; stateless providers fetch
-// fresh results on every call.
-func (p *Provider) cachedSessionBeads() ([]session.Info, error) {
+// cachedSessionBeads returns the live session beads, or with closedToo the full
+// set (live + closed). Cached providers reuse a single enumeration of each, and
+// a full set they still hold in place of the live ones; stateless providers
+// fetch fresh results on every call.
+func (p *Provider) cachedSessionBeads(closedToo bool) ([]session.Info, error) {
 	if p.sessions == nil {
 		return nil, nil
 	}
 	if p.sessionCache == nil {
-		return p.sessions.ListAddresses(true)
+		return listSessionInfos(p.sessions, closedToo)
 	}
-	return p.sessionCache.get(p.sessions)
+	return p.sessionCache.get(p.sessions, closedToo)
 }
 
-func (c *sessionInfoCache) get(directory session.AddressDirectory) ([]session.Info, error) {
+func listSessionInfos(directory session.AddressDirectory, closedToo bool) ([]session.Info, error) {
+	if closedToo {
+		return directory.ListAddresses(true)
+	}
+	return directory.ListLiveAddresses()
+}
+
+func (c *sessionInfoCache) get(directory session.AddressDirectory, closedToo bool) ([]session.Info, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	now := c.currentTime()
-	if c.fetched && c.isFresh(now) {
-		return c.list, nil
+	kept := &c.all
+	if !closedToo && !c.isFresh(c.all, now) {
+		kept = &c.live
 	}
-	list, err := directory.ListAddresses(true)
+	if c.isFresh(*kept, now) {
+		return kept.list, nil
+	}
+	list, err := listSessionInfos(directory, closedToo)
 	if err != nil {
 		return nil, err
 	}
-	c.list = list
-	c.fetchedAt = now
-	c.fetched = true
+	*kept = sessionInfoList{list: list, fetchedAt: now, fetched: true}
 	return list, nil
 }
 
@@ -155,8 +169,8 @@ func (c *sessionInfoCache) currentTime() time.Time {
 	return time.Now()
 }
 
-func (c *sessionInfoCache) isFresh(now time.Time) bool {
-	return c.refreshInterval > 0 && now.Sub(c.fetchedAt) < c.refreshInterval
+func (c *sessionInfoCache) isFresh(kept sessionInfoList, now time.Time) bool {
+	return kept.fetched && c.refreshInterval > 0 && now.Sub(kept.fetchedAt) < c.refreshInterval
 }
 
 // Send creates a message bead with subject in Title and body in Description.
@@ -1476,12 +1490,29 @@ func (p *Provider) recipientRoutes(recipient string) []string {
 		return routes
 	}
 
-	all, err := p.cachedSessionBeads()
-	if err != nil {
-		log.Printf("beadmail: listing sessions for historical recipient route %q: %v", recipient, err)
-		return routes
+	// The live sessions are few and the closed ones pile up, so those are listed
+	// only when no live session had the name. The full listing has the live ones
+	// too, so it also stands in for a live listing that failed.
+	var owners []session.Info
+	if live, err := p.cachedSessionBeads(false); err == nil {
+		owners = historicalAliasOwners(live, recipient)
 	}
-	return recipientRoutesByHistoricalAlias(all, recipient, routes)
+	if len(owners) == 0 {
+		all, err := p.cachedSessionBeads(true)
+		if err != nil {
+			log.Printf("beadmail: listing sessions for historical recipient route %q: %v", recipient, err)
+			return routes
+		}
+		owners = historicalAliasOwners(all, recipient)
+	}
+	switch len(owners) {
+	case 0:
+		return routes
+	case 1:
+		return appendSessionRecipientRoutes(routes, owners[0])
+	default:
+		return []string{recipient}
+	}
 }
 
 func appendSessionRecipientRoutes(routes []string, info session.Info) []string {
@@ -1491,7 +1522,9 @@ func appendSessionRecipientRoutes(routes []string, info session.Info) []string {
 	return routes
 }
 
-func recipientRoutesByHistoricalAlias(sessions []session.Info, recipient string, routes []string) []string {
+// historicalAliasOwners returns the live sessions that once had the recipient as
+// their alias or, when there are none, the closed ones.
+func historicalAliasOwners(sessions []session.Info, recipient string) []session.Info {
 	var liveMatches []session.Info
 	var closedMatches []session.Info
 	for _, info := range sessions {
@@ -1504,17 +1537,10 @@ func recipientRoutesByHistoricalAlias(sessions []session.Info, recipient string,
 		}
 		liveMatches = append(liveMatches, info)
 	}
-	matches := liveMatches
-	if len(matches) == 0 {
-		matches = closedMatches
+	if len(liveMatches) == 0 {
+		return closedMatches
 	}
-	if len(matches) > 1 {
-		return []string{recipient}
-	}
-	if len(matches) == 1 {
-		return appendSessionRecipientRoutes(routes, matches[0])
-	}
-	return routes
+	return liveMatches
 }
 
 func (p *Provider) recipientRoutesForAll(recipients []string) []string {

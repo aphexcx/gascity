@@ -32,6 +32,11 @@ func (d unaskedDirectory) ListAddresses(bool) ([]session.Info, error) {
 	return nil, nil
 }
 
+func (d unaskedDirectory) ListLiveAddresses() ([]session.Info, error) {
+	d.t.Error("session directory asked to list live addresses")
+	return nil, nil
+}
+
 // A16 (at the provider). A delivered sender is stamped and never put to the
 // city's session directory, even when it reads like a local agent's alias.
 func TestDeliverNeverAsksTheSessionDirectory(t *testing.T) {

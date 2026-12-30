@@ -164,6 +164,16 @@ func listSessionBeadsByMetadata(store beads.Store, key, value string, allowClose
 	return listSessionBeadsByTypedMetadata(store, base, key, value, false)
 }
 
+// sessionHalves splits a question about session records into two that share no
+// record: the labeled ones that lost their type, to be read first (see
+// listSessionBeadsByTypedMetadata), and the typed ones.
+func sessionHalves(base beads.ListQuery) (withoutType, typed beads.ListQuery) {
+	withoutType, typed = base, base
+	withoutType.Type, withoutType.EmptyType, withoutType.Label = "", true, LabelSession
+	typed.Type, typed.EmptyType, typed.Label = BeadType, false, ""
+	return withoutType, typed
+}
+
 // Each ID takes one SQLite variable. Leave room below 32,766 for other
 // predicates on the live read, as in the convoy ownership probe.
 const sessionOwnershipBatch = 30000
@@ -206,19 +216,12 @@ func listSessionBeadsByTypedMetadata(store beads.Store, base beads.ListQuery, ke
 		}
 	}
 
-	emptyQuery := base
-	emptyQuery.Type = ""
-	emptyQuery.EmptyType = true
-	emptyQuery.Label = LabelSession
+	emptyQuery, typedQuery := sessionHalves(base)
 	empty, err := store.List(emptyQuery)
 	if err != nil {
 		return nil, err
 	}
 
-	typedQuery := base
-	typedQuery.Type = BeadType
-	typedQuery.EmptyType = false
-	typedQuery.Label = ""
 	typed, err := store.List(typedQuery)
 	if err != nil {
 		return nil, err
