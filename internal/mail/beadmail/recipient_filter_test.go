@@ -763,3 +763,85 @@ func TestArchiveMatchingExcludesShadowedDurableCollision(t *testing.T) {
 		t.Fatalf("ArchiveCandidates(reversed Handoff) = %+v, want canonical wisp for other-recipient", revHandoff)
 	}
 }
+
+// replyingNativeMailStorage also stores the messages it is given.
+type replyingNativeMailStorage struct {
+	recordingNativeMailStorage
+}
+
+func (s *replyingNativeMailStorage) CreateIssue(_ context.Context, issue *beadslib.Issue, _ string) error {
+	issue.ID = fmt.Sprintf("msg-reply-%d", len(s.issues))
+	s.issues = append(s.issues, cloneRecordedIssue(issue))
+	return nil
+}
+
+// Mail that a bd-backed store wrote can name its sender in the metadata alone. A
+// city that changes to the native store must still show it, find it by its
+// sender and answer it, all without writing to the stored message.
+func TestNativeStoreMailWithSenderInMetadataOnly(t *testing.T) {
+	storage := &replyingNativeMailStorage{}
+	for _, m := range []beads.Bead{
+		{ID: "msg-metadata", Metadata: map[string]string{"from": "alice"}},
+		{ID: "msg-both", From: "bob", Metadata: map[string]string{"from": "alice"}},
+		{ID: "msg-column", From: "alice"},
+	} {
+		m.Title, m.Type, m.Assignee, m.Ephemeral = m.ID, messageBeadType, "worker", true
+		m.CreatedAt = time.Date(2026, 7, 2, 12, 0, 0, 0, time.UTC)
+		if err := storage.addBead(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stored := make([]*beadslib.Issue, 0, len(storage.issues))
+	for _, row := range storage.issues {
+		stored = append(stored, cloneRecordedIssue(row))
+	}
+	provider := New(beads.NewNativeDoltStoreWithStorage(storage, "test"))
+	want := map[string]string{"msg-metadata": "alice", "msg-both": "bob", "msg-column": "alice"}
+	senders := func(messages []mail.Message) map[string]string {
+		got := make(map[string]string, len(messages))
+		for _, m := range messages {
+			got[m.ID] = m.From
+		}
+		return got
+	}
+
+	inbox, err := provider.Inbox("worker")
+	if err != nil {
+		t.Fatalf("Inbox: %v", err)
+	}
+	if got := senders(inbox); !reflect.DeepEqual(got, want) {
+		t.Errorf("Inbox senders = %v, want %v", got, want)
+	}
+	for id, sender := range want {
+		got, err := provider.Get(id)
+		if err != nil {
+			t.Fatalf("Get(%s): %v", id, err)
+		}
+		if got.From != sender {
+			t.Errorf("Get(%s) sender = %q, want %q", id, got.From, sender)
+		}
+	}
+
+	archivable, err := provider.ArchiveCandidates(ArchiveFilter{From: "alice"})
+	if err != nil {
+		t.Fatalf("ArchiveCandidates: %v", err)
+	}
+	fromAlice := map[string]string{"msg-metadata": "alice", "msg-column": "alice"}
+	if got := senders(archivable); !reflect.DeepEqual(got, fromAlice) {
+		t.Errorf("ArchiveCandidates from alice = %v, want %v", got, fromAlice)
+	}
+
+	for id, sender := range want {
+		reply, err := provider.Reply(id, "worker", "", "answer")
+		if err != nil {
+			t.Errorf("Reply(%s): %v", id, err)
+			continue
+		}
+		if reply.To != sender {
+			t.Errorf("Reply(%s) goes to %q, want %q", id, reply.To, sender)
+		}
+	}
+	if got := storage.issues[:len(stored)]; !reflect.DeepEqual(got, stored) {
+		t.Errorf("the stored messages changed:\ngot:  %+v\nwant: %+v", got, stored)
+	}
+}

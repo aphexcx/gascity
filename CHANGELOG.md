@@ -296,6 +296,14 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   the time until which it is kept, never its text. `gc session submit` and
   `gc session nudge` messages are named in the same way.
 
+- **Older mail keeps its sender when a city's store moves to gc's own Dolt
+  server.** Before the move, gc wrote mail through `bd`, which keeps the sender in
+  the mail's metadata, and after it gc read the sender column alone. Older mail
+  whose sender had no session of its own, such as a person, was listed without a
+  sender, `gc mail archive --from` passed over it, and `gc mail reply` refused it.
+  `gc mail sent --from` could miss older mail from sessions too. gc now takes the
+  name from the metadata when the column is empty. The stored mail is not changed.
+
 - **Chat rooms of a configured named session outlive a failed start.** gc closed
   the rooms bound to the session, or joined by it, when its start failed, and
   the next session of the name did not get them back. They now wait for that
