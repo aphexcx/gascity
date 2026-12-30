@@ -265,7 +265,9 @@ validate_selected_tests() {
   available="$(list_integration_tests)"
   missing=0
   for requested_name in "${requested[@]}"; do
-    if ! printf '%s\n' "$available" | grep -Fxq -- "$requested_name"; then
+    # No pipe: grep -q ends at the first match, and under pipefail a writer that
+    # is still at work then turns "found" into "missing".
+    if ! grep -Fxq -- "$requested_name" <<<"$available"; then
       echo "missing integration test for shard ${shard}: ${requested_name}" >&2
       missing=1
     fi
@@ -380,7 +382,8 @@ run_rest_smoke_shard() {
 
 run_rest_full_shard() {
   # bash 3.2 has no associative arrays; encode the excluded set as a
-  # newline-delimited string and use grep -Fx to test membership.
+  # newline-delimited string and use grep -Fx to test membership, without a pipe
+  # (validate_selected_tests says why).
   local -a all_tests=() rest_tests=()
   local excluded excluded_name test_name
 
@@ -400,7 +403,7 @@ run_rest_full_shard() {
   done <<< "$listed"
 
   for test_name in "${all_tests[@]}"; do
-    if ! printf '%s' "$excluded" | grep -Fxq -- "$test_name"; then
+    if ! grep -Fxq -- "$test_name" <<<"$excluded"; then
       rest_tests+=("$test_name")
     fi
   done
