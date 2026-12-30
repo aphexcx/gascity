@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -203,36 +204,27 @@ func mailReminderText(cfg *config.City, sender, messageID string) string {
 	return fmt.Sprintf("You have mail from %s", sender)
 }
 
-// isSessionRecipientOfMail reports whether callerSessionID owns a mailbox
-// address matching mailTo, using the canonical MailboxAddresses codec in
-// internal/session/mailbox_address.go.
-func isSessionRecipientOfMail(sessStore beads.Store, callerSessionID, mailTo string) (sessionpkg.Info, bool) {
-	if sessStore == nil {
-		return sessionpkg.Info{}, false
+// mailIsForSession reports whether a mail is for the session info. A mail that
+// names its recipient's session is for that one alone, whatever name another
+// session has. Any other mail is for a session with the address it was sent to,
+// among those whose mail gc mail inbox lists for it, but never the person's: a
+// session can have that as its runtime name.
+func mailIsForSession(info sessionpkg.Info, toSessionID, to string) bool {
+	if toSessionID = strings.TrimSpace(toSessionID); toSessionID != "" {
+		return toSessionID == info.ID
 	}
-	callerSessionID = strings.TrimSpace(callerSessionID)
-	mailTo = normalizeNamedSessionTarget(mailTo)
-	if callerSessionID == "" || mailTo == "" {
-		return sessionpkg.Info{}, false
-	}
-	b, err := sessStore.Get(callerSessionID)
-	if err != nil {
-		return sessionpkg.Info{}, false
-	}
-	info, err := sessionFrontDoor(sessStore).Get(callerSessionID)
-	if err != nil {
-		return sessionpkg.Info{}, false
-	}
-	for _, addr := range sessionpkg.MailboxAddresses(b) {
-		if normalizeNamedSessionTarget(addr) == mailTo {
-			return info, true
-		}
-	}
-	return sessionpkg.Info{}, false
+	to = normalizeNamedSessionTarget(to)
+	return to != "" && to != personMailAddress &&
+		slices.ContainsFunc(sessionpkg.RecipientRoutesFromInfo(info), func(address string) bool {
+			return normalizeNamedSessionTarget(address) == to
+		})
 }
 
 // resolveCallerSessionForMail resolves the currently invoking session from
 // environment variables ($GC_SESSION_ID first, then $GC_ALIAS / $GC_AGENT).
+// The next one counts only when the name before it is neither a session's nor a
+// configured seat's, as in resolveMailTargetCandidates: it can be another
+// session's name by now.
 // Returns (info, true) if a session bead is resolved, or (Info{}, false) for
 // a human / non-session caller.
 func resolveCallerSessionForMail(cityPath string, cfg *config.City, sessStore beads.Store) (sessionpkg.Info, bool) {
@@ -254,11 +246,17 @@ func resolveCallerSessionForMail(cityPath string, cfg *config.City, sessStore be
 		if cand == "" || cand == "human" {
 			continue
 		}
-		if id, err := resolveSessionIDWithConfig(cityPath, cfg, sessStore, cand); err == nil {
-			if info, err := front.Get(id); err == nil {
-				return info, true
+		id, err := resolveSessionIDWithConfig(cityPath, cfg, sessStore, cand)
+		if errors.Is(err, sessionpkg.ErrSessionNotFound) {
+			if _, isSeat := configuredMailboxAddressWithConfig(cityPath, cfg, cand); !isSeat {
+				continue
 			}
 		}
+		if err != nil {
+			break
+		}
+		info, err := front.Get(id)
+		return info, err == nil
 	}
 	return sessionpkg.Info{}, false
 }
@@ -498,20 +496,17 @@ func (p *hookRunMailAckPlan) Commit() {
 	if mailStore == nil {
 		return
 	}
+	info, err := sessionFrontDoor(sessStore).Get(manifest.SessionID)
+	if err != nil {
+		return
+	}
+	inc := firstNonEmpty(strings.TrimSpace(info.ContinuationEpoch), strings.TrimSpace(manifest.Incarnation))
 	rec := cliFactoryEventsRecorder(manifest.CityPath, cfg)
 	now := time.Now().UTC()
 	for _, id := range manifest.MessageIDs {
 		b, err := mailStore.Get(id)
-		if err != nil {
+		if err != nil || !mailIsForSession(info, b.Metadata[mail.ToSessionIDMetadataKey], b.Assignee) {
 			continue
-		}
-		info, ok := isSessionRecipientOfMail(sessStore, manifest.SessionID, b.Assignee)
-		if !ok {
-			continue
-		}
-		inc := strings.TrimSpace(info.ContinuationEpoch)
-		if inc == "" {
-			inc = strings.TrimSpace(manifest.Incarnation)
 		}
 		_ = recordMailAck(mailStore, rec, id, info.ID, inc, mailAckKindInjected, now)
 	}
@@ -543,7 +538,7 @@ func recordHookMailAckCandidates(previewed []mail.Message) {
 	}
 	var ids []string
 	for _, m := range previewed {
-		if _, isRecip := isSessionRecipientOfMail(sessStore, caller.ID, mailRecipientRoute(m)); isRecip {
+		if mailIsForSession(caller, m.ToSessionID, m.To) {
 			ids = append(ids, m.ID)
 		}
 	}
@@ -570,19 +565,41 @@ func mailRecipientRoute(m mail.Message) string {
 	return firstNonEmpty(strings.TrimSpace(m.ToSessionID), m.To)
 }
 
-// tryMailReadWithConfirm enforces rule 1 on `gc mail read` when [dispatch]
-// confirm = "on": a session that is not a recipient is served via mp.Get (the
-// same read-only peek path `gc mail peek` uses) without marking read or writing
-// any acknowledgement. A recipient marks read and records a final "read" ack.
-// When confirm is off, returns (0, false) so the base path runs untouched.
-func tryMailReadWithConfirm(mp mail.Provider, rec events.Recorder, args []string, jsonOut bool, stdout, stderr io.Writer) (int, bool) {
+// tryMailReadForCaller answers `gc mail read` where it matters who runs it. A
+// session that is not a recipient, such as the mail's sender, is served via
+// mp.Get (the same read-only peek path `gc mail peek` uses) and marks nothing:
+// `gc mail inbox` lists unread mail alone, so a mail that somebody else marked
+// would be gone from its recipient's list and reminders. With [dispatch]
+// confirm = "on" the same holds for a person, unless the mail is for "human",
+// and a recipient's read records a final "read" ack. It returns (0, false) when
+// the read is an ordinary one, which the base path runs untouched.
+func tryMailReadForCaller(mp mail.Provider, rec events.Recorder, args []string, jsonOut bool, stdout, stderr io.Writer) (int, bool) {
 	if len(args) < 1 || isStorelessMailProvider() {
 		return 0, false
 	}
 	cityPath, cfg := ambientMailTargetConfig()
-	if !mailConfirmEnabledForConfig(cfg) {
+	if cfg == nil {
 		return 0, false
 	}
+	confirmOn := mailConfirmEnabledForConfig(cfg)
+	callers := defaultMailIdentityCandidates()
+	// A person's environment names no session.
+	isPerson := !slices.ContainsFunc(callers, func(name string) bool { return !isPersonMailAddress(name) })
+	if !confirmOn && isPerson {
+		return 0, false
+	}
+
+	id := args[0]
+	msg, err := mp.Get(id)
+	if err != nil {
+		// Fall through to doMailReadWithJSON so missing-message diagnostics stay identical.
+		return 0, false
+	}
+	// A mail that names the caller's own session, as a reply does, needs no store.
+	if !confirmOn && msg.ToSessionID != "" && msg.ToSessionID == strings.TrimSpace(os.Getenv("GC_SESSION_ID")) {
+		return 0, false
+	}
+
 	cityStore, err := openStoreAtForCity(cityPath, cityPath)
 	if err != nil {
 		return 0, false
@@ -592,25 +609,29 @@ func tryMailReadWithConfirm(mp mail.Provider, rec events.Recorder, args []string
 	sessStore := cliSessionStore(cityStore, cfg, cityPath)
 	mailStore := cliMailStore(cityStore, cfg, cityPath).Store
 
-	id := args[0]
-	msg, err := mp.Get(id)
-	if err != nil {
-		// Fall through to doMailReadWithJSON so missing-message diagnostics stay identical.
-		return 0, false
-	}
-
 	caller, isSess := resolveCallerSessionForMail(cityPath, cfg, sessStore)
 	isRecipient := false
-	if isSess {
-		_, isRecipient = isSessionRecipientOfMail(sessStore, caller.ID, mailRecipientRoute(msg))
-	} else {
-		// Non-session caller (human operator): recipient only if mail is addressed to "human".
+	switch {
+	case isSess:
+		isRecipient = mailIsForSession(caller, msg.ToSessionID, msg.To)
+	case isPerson:
 		isRecipient = isPersonMailAddress(msg.To)
+	case !confirmOn && !isPersonMailAddress(msg.To):
+		// A configured seat can have mail before its first session has a record. With
+		// confirmation on, a read is acknowledged by a session, and it has none.
+		seat, ok := resolveMailTargetCandidates(cityPath, cfg, sessStore, callers, io.Discard, "gc mail read")
+		isRecipient = ok && slices.Contains(seat.recipients, mailRecipientRoute(msg))
+	}
+	if !confirmOn && isRecipient {
+		return 0, false
 	}
 
 	if !isRecipient {
 		// Serve through the peek path (mp.Get already fetched msg): mark nothing read,
 		// record no mail.read event, write no acknowledgement.
+		if !msg.Read {
+			fmt.Fprintf(stderr, "gc mail read: %s stays unread: it is for %s, not for you\n", id, msg.To) //nolint:errcheck // best-effort stderr
+		}
 		if jsonOut {
 			if err := writeCLIJSONLine(stdout, mailMessageJSONResult{
 				SchemaVersion: "1",

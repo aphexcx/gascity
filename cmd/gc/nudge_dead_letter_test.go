@@ -394,7 +394,7 @@ func TestNudgeReplayRefusesFinalizedSource(t *testing.T) {
 				t.Errorf("refused replay queued a successor: pending=%d in-flight=%d", len(state.Pending), len(state.InFlight))
 			}
 			// Run the delivery gate even on RED to expose the discarded successor.
-			deliverable, blocked, err := splitQueuedNudgesForDelivery(sessFront, mp, state.Pending)
+			deliverable, blocked, err := splitQueuedNudgesForDelivery(nudgeTarget{}, sessFront, mp, state.Pending)
 			if err != nil {
 				t.Fatal(err)
 			}
