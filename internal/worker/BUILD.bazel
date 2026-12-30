@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "activity_memo.go",
         "catalog.go",
+        "conversation_end.go",
         "entry_launch.go",
         "factory.go",
         "factory_resolved.go",
@@ -56,6 +57,7 @@ go_test(
     name = "worker_test",
     srcs = [
         "activity_memo_test.go",
+        "conversation_end_test.go",
         "entry_launch_test.go",
         "factory_resolved_test.go",
         "factory_test.go",
