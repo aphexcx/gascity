@@ -187,8 +187,12 @@ func TestMailTurnOutlastsABusyNudgeQueue(t *testing.T) {
 			if err != nil || len(claimed) != 1 || claimed[0].Reference == nil || claimed[0].Reference.ID != id {
 				t.Fatalf("alice's prompt got %+v, %v; want the reminder of mail %s", claimed, err, id)
 			}
-			if again, err := claimHookNudgesForTarget(cityPath, target, time.Now()); err != nil || len(again) != 0 {
-				t.Fatalf("a second prompt got %+v, %v; want nothing", again, err)
+			if err := ackQueuedNudges(cityPath, queuedNudgeIDs(claimed)); err != nil {
+				t.Fatal(err)
+			}
+			afterLease := time.Now().Add(defaultQueuedNudgeClaimTTL + time.Second)
+			if again, err := claimHookNudgesForTarget(cityPath, target, afterLease); err != nil || len(again) != 0 {
+				t.Fatalf("a prompt after the claim's lease got %+v, %v; want nothing", again, err)
 			}
 		})
 	}
@@ -216,8 +220,15 @@ func TestMailTurnOfTheAPIOutlastsABusyNudgeQueue(t *testing.T) {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(nudgequeue.StatePath(cityPath))
-	if err != nil || strings.Count(string(data), `"id":"`+mail.ID+`"`) != 1 {
-		t.Fatalf("queue file after the controller's sweep = %s, %v; want the reminder of mail %s once", data, err, mail.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var queue nudgequeue.State
+	if err := json.Unmarshal(data, &queue); err != nil {
+		t.Fatal(err)
+	}
+	if len(queue.Pending) != 1 || queue.Pending[0].Reference == nil || queue.Pending[0].Reference.ID != mail.ID || len(queue.InFlight)+len(queue.Dead) != 0 {
+		t.Fatalf("queue file after the controller's sweep = %s; want the reminder of mail %s pending and nothing else", data, mail.ID)
 	}
 }
 
