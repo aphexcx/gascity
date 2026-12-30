@@ -599,11 +599,17 @@ func TestFinalizeDrainAckStopPendingRemindsTheLiveWedgeOnly(t *testing.T) {
 			e.setMeta(map[string]string{"work_dir": t.TempDir(), "provider": "claude"})
 			cfg := &config.City{Agents: []config.Agent{{Name: "worker", StartCommand: "true"}}}
 
+			// The queued stop writes to the event log in the city's folder, and makes
+			// a removed one again: let it end before the folder is removed.
+			tracker := &asyncStartTracker{}
 			finalizeDrainAckStopPendingSessions(
 				t.TempDir(), cfg, e.sp, beads.SessionStore{Store: e.store}, nil,
-				[]sessionpkg.Info{e.info()}, nil, newDrainTracker(), &asyncStartTracker{},
+				[]sessionpkg.Info{e.info()}, nil, newDrainTracker(), tracker,
 				e.clk, nil, e.out,
 			)
+			if !tracker.wait(hangBudget) {
+				t.Fatalf("the queued stop did not end within %s", hangBudget)
+			}
 
 			if n := len(e.nudges()); n != tc.wantNudges {
 				t.Errorf("nudge count = %d, want %d", n, tc.wantNudges)
