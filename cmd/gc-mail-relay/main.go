@@ -18,6 +18,10 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// registryKeyEnv holds the private key that signs the relay's reads of the key
+// registry. It has no flag, so the key never stands in a process list.
+const registryKeyEnv = "GC_MAIL_RELAY_REGISTRY_KEY"
+
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	err := newCommand().ExecuteContext(ctx)
@@ -35,6 +39,13 @@ func newCommand() *cobra.Command {
 	var addr string
 	serve := &cobra.Command{
 		Use: "serve", Short: "Listen for signed relay requests", Args: cobra.NoArgs,
+		Long: `Listen for signed relay requests. Each flag can also be set in the
+environment: GC_MAIL_RELAY_ and the flag's name in capitals, _ for -.
+
+` + registryKeyEnv + ` is set in the environment alone. It is the private
+key that signs each read of the key registry: the standard base64 of an
+Ed25519 key's 32-byte seed. Without it the reads are not signed. The first log
+line about the registry says which it is, and names the public key.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			for _, name := range []string{"listen", "store", "keys-dir", "hub", "max-wait", "posts-per-minute", "reload-interval", "registry-url", "registry-allow-empty"} {
 				env := "GC_MAIL_RELAY_" + strings.ToUpper(strings.ReplaceAll(name, "-", "_"))
@@ -43,6 +54,13 @@ func newCommand() *cobra.Command {
 						return fmt.Errorf("invalid setting %s: %w", env, err)
 					}
 				}
+			}
+			if value := strings.TrimSpace(os.Getenv(registryKeyEnv)); value != "" {
+				key, err := relay.ParseRegistryKey(value)
+				if err != nil {
+					return fmt.Errorf("invalid setting %s: %w", registryKeyEnv, err)
+				}
+				cfg.RegistryKey = key
 			}
 			return run(cmd, addr, cfg)
 		},

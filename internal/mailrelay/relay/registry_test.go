@@ -35,6 +35,7 @@ type standIn struct {
 	t      *testing.T
 	mu     sync.Mutex
 	answer http.HandlerFunc // nil makes every request fail
+	signed bool             // every read must carry one grant, else none
 	calls  map[string]int   // requests by scheme and host
 }
 
@@ -46,9 +47,14 @@ func (s *standIn) RoundTrip(req *http.Request) (*http.Response, error) {
 	s.mu.Lock()
 	s.calls[req.URL.Scheme+"://"+req.URL.Host]++
 	answer := s.answer
+	grants := 0
+	if s.signed {
+		grants = 1
+	}
 	s.mu.Unlock()
 	plain := req.Method == http.MethodGet && (req.Body == nil || req.Body == http.NoBody) &&
-		req.Header.Get("Authorization") == "" && req.Header.Get("Cookie") == "" && req.UserAgent() == "gc-mail-relay"
+		req.Header.Get("Authorization") == "" && req.Header.Get("Cookie") == "" && req.UserAgent() == "gc-mail-relay" &&
+		len(req.Header.Values("X-City-Grant")) == grants
 	if !plain {
 		s.t.Errorf("registry request is more than a plain read: %s %s %v", req.Method, req.URL, req.Header)
 	}
@@ -165,6 +171,18 @@ func (f *fixture) readSigned(city, signer string, want int) {
 	}
 }
 
+// copiesLogged is the whole log without the line at the start that says
+// whether the registry's reads are signed.
+func (f *fixture) copiesLogged() string {
+	var copies strings.Builder
+	for line := range strings.Lines(f.logFrom(0)) {
+		if !strings.Contains(line, "registry reads ") {
+			copies.WriteString(line)
+		}
+	}
+	return copies.String()
+}
+
 func (f *fixture) logLen() int {
 	f.log.Lock()
 	defer f.log.Unlock()
@@ -262,7 +280,7 @@ func TestFailedReadInterruptsPinRemoval(t *testing.T) {
 
 func TestRegistryCitySignsIn(t *testing.T) {
 	f, _ := registryFixture(t, nil)
-	oneLine(t, f.logFrom(0), "registry copy good entries=1 pinned=0 added=1 removed=0 changed=0", publicKey(f.sign["beta"]))
+	oneLine(t, f.copiesLogged(), "registry copy good entries=1 pinned=0 added=1 removed=0 changed=0", publicKey(f.sign["beta"]))
 	f.call("beta", "GET", "queue?wait=0s", nil, 200)
 	f.call("beta", "PUT", "key", f.statement("beta", "beta", 1), 204)
 	f.call("hub", "GET", "keys/beta", nil, 200)
@@ -534,7 +552,7 @@ func TestBadStartupCopyStartsOnPinnedKeys(t *testing.T) {
 	f.cfg.RegistryURL = registryAddress
 	f.cfg.RegistryTransport = reg
 	f.open()
-	oneLine(t, f.logFrom(0), `registry copy bad entries=0 kept=0 reason="status 503"`)
+	oneLine(t, f.copiesLogged(), `registry copy bad entries=0 kept=0 reason="status 503"`)
 	f.call("alpha", "GET", "queue?wait=0s", nil, 200)
 	f.call("beta", "GET", "queue?wait=0s", nil, 401)
 	reg.reply(200, list(f.entry("beta", "beta")))
