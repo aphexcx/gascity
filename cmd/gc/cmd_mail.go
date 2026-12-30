@@ -577,21 +577,32 @@ func cmdMailCheckWithFormat(args []string, inject bool, hookFormat string, stdou
 		defer beginPromptHook()()
 	}
 	cityPath, cityPathErr := resolveCity()
+	ownMail := false
 	if cityPathErr == nil {
-		if cfg, err := loadCityConfig(cityPath, stderr); err == nil && citySuspended(cfg) {
+		cfg, err := loadCityConfig(cityPath, stderr)
+		if err == nil && citySuspended(cfg) {
 			if inject {
 				return 0
 			}
 			fmt.Fprintln(stderr, "gc mail check: city is suspended") //nolint:errcheck // best-effort stderr
 			return 1
 		}
+		ownMail = err == nil && mailConfirmEnabledForConfig(cfg)
 	}
 	if cityPathErr != nil {
 		return doMailCheckFallback(args, inject, hookFormat, stdout, stderr)
 	}
+	if ownMail && !inject {
+		return routeMailCheck(cityPath, args, inject, hookFormat, nil, ownMailRouteReason, stdout, stderr)
+	}
 	c, reason := mailCheckAPIClient(cityPath)
 	return routeMailCheck(cityPath, args, inject, hookFormat, c, reason, stdout, stderr)
 }
+
+// ownMailRouteReason is why `gc mail check` and `gc mail count` do not ask the
+// supervisor with [dispatch] confirm on: it looks a session's addresses up, and so
+// counts the mail of a session that has one of them now (ownMailOf).
+const ownMailRouteReason = "own-mailbox"
 
 // mailCheckAPIClient returns (client, "") when the API path is available,
 // or (nil, reason) when the caller should fall back. Indirected through a
@@ -765,7 +776,7 @@ func doMailCheckFallback(args []string, inject bool, hookFormat string, stdout, 
 		return 1
 	}
 
-	return doMailCheckTargetWithFormat(mailbox.provider, target, inject, hookFormat, stdout, stderr)
+	return doMailCheckTargetWithFormat(ownMailOf(mailbox, target), target, inject, hookFormat, stdout, stderr)
 }
 
 // injectMail prints unread mail as hook context, marks the output complete, and
@@ -2381,7 +2392,7 @@ func cmdMailInboxWithJSON(args []string, jsonOut bool, stdout, stderr io.Writer)
 		return 1
 	}
 
-	return doMailInboxTargetWithJSON(inboxReaderFor(mailbox, target), target, jsonOut, stdout, stderr)
+	return doMailInboxTargetWithJSON(ownMailOf(mailbox, target), target, jsonOut, stdout, stderr)
 }
 
 type mailInboxReader interface {
@@ -3090,6 +3101,9 @@ func cmdMailCountWithJSON(args []string, jsonOut bool, stdout, stderr io.Writer)
 	if err != nil {
 		return doMailCountFallback(args, jsonOut, stdout, stderr)
 	}
+	if cfg, err := loadCityConfig(cityPath, io.Discard); err == nil && mailConfirmEnabledForConfig(cfg) {
+		return routeMailCount(cityPath, args, nil, ownMailRouteReason, jsonOut, stdout, stderr)
+	}
 	c, reason := mailCountAPIClient(cityPath)
 	return routeMailCount(cityPath, args, c, reason, jsonOut, stdout, stderr)
 }
@@ -3161,7 +3175,7 @@ func doMailCountFallback(args []string, jsonOut bool, stdout, stderr io.Writer) 
 		return 1
 	}
 
-	return doMailCountTargetWithJSON(mailbox.provider, target, jsonOut, stdout, stderr)
+	return doMailCountTargetWithJSON(ownMailOf(mailbox, target), target, jsonOut, stdout, stderr)
 }
 
 // doMailCount displays total/unread message counts.

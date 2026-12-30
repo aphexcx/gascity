@@ -64,6 +64,135 @@ func TestCommentCloseGuardLeavesBdsOwnRefusals(t *testing.T) {
 	})
 }
 
+// TestCloseThatBdRefusesKeepsTheComment closes tickets with an unseen comment in
+// ways bd refuses for what it knows of the ticket or of the arguments.
+func TestCloseThatBdRefusesKeepsTheComment(t *testing.T) {
+	blocked := changeRecord("t-own", func(r *testFakeBdRecord) { r.BlockedBy = []string{"t-other"} })
+	none := func(map[string]testFakeBdRecord) {}
+	for name, tc := range map[string]struct {
+		change func(map[string]testFakeBdRecord)
+		args   string
+		want   string
+	}{
+		"an open blocker":                    {blocked, "close t-own --reason done", "is blocked by [t-other]"},
+		"an open blocker, by its other name": {blocked, "done t-own", "is blocked by [t-other]"},
+		"an open blocker, by a status":       {blocked, "update t-own --status=closed", "is blocked by [t-other]"},
+		"an open child":                      {changeRecord("t-other", func(r *testFakeBdRecord) { r.Parent = "t-own" }), "close t-own", "1 open child issue(s)"},
+		"a pin":                              {changeRecord("t-own", func(r *testFakeBdRecord) { r.Pinned = true }), "close t-own", "issue is pinned"},
+		"another name than the holder's":     {none, "--actor someone close t-own", "reclaim or use --force"},
+		"two tickets and --continue":         {none, "close t-own t-other --continue", "--continue only works"},
+		"two tickets and --suggest-next":     {none, "close t-own t-other --suggest-next", "--suggest-next only works"},
+		"three reasons for two tickets":      {none, "close t-own t-other -r one -r two -r three", "got 3 close reasons for 2"},
+		"a revision for two tickets":         {none, "done t-own t-other -r done --if-revision 1", "guards one issue only"},
+		"a revision and --claim-next":        {none, "done t-own --if-revision 1 --claim-next", "does not support --continue"},
+		"a reason and a file with one":       {none, "close t-own --reason done --reason-file why.txt", "cannot specify both"},
+	} {
+		for _, selected := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, --db %v", name, selected), func(t *testing.T) {
+				state := heldTicketState("t-own", commentBy("t-own", "c-1", "reviewer", "not seen yet"))
+				state.Beads["t-own"] = makeFakeWorkRecord("t-own", "in_progress", "worker", "")
+				state.Beads["t-other"] = makeFakeWorkRecord("t-other", "open", "", "")
+				tc.change(state.Beads)
+				env := setupCommentNoticeCity(t, true, state)
+				env.ownLedgerFile(t)
+				t.Setenv("BD_TEST_ASSIGNEE_RULE", "1")
+				var flags []string
+				if selected {
+					flags = []string{"--db", filepath.Join(env.cityDir, ".beads")}
+				}
+				code, stderr := env.bdAs(t, "sess-worker", "worker", append(flags, strings.Fields(tc.args)...)...)
+				if code != 1 || !strings.Contains(stderr, tc.want) || strings.Contains(stderr, "not closed") {
+					t.Errorf("exit = %d, stderr = %q; want bd's own refusal, with %q", code, stderr, tc.want)
+				}
+				if got := env.shownRecord(t, "t-own"); got != "" {
+					t.Errorf("gc.comments_shown = %q after a close bd refused", got)
+				}
+			})
+		}
+	}
+}
+
+// TestCloseThatBdWouldPassIsStillGuarded has something open near the ticket that
+// does not stop bd from closing it.
+func TestCloseThatBdWouldPassIsStillGuarded(t *testing.T) {
+	blocked := changeRecord("t-own", func(r *testFakeBdRecord) { r.BlockedBy = []string{"t-other"} })
+	none := func(map[string]testFakeBdRecord) {}
+	for name, tc := range map[string]struct {
+		change func(map[string]testFakeBdRecord)
+		args   string
+	}{
+		"a closed blocker": {func(beads map[string]testFakeBdRecord) {
+			blocked(beads)
+			changeRecord("t-other", func(r *testFakeBdRecord) { r.Status = "closed" })(beads)
+		}, "close t-own"},
+		"a parent with a blocker": {func(beads map[string]testFakeBdRecord) {
+			changeRecord("t-own", func(r *testFakeBdRecord) { r.Parent = "t-parent" })(beads)
+			parent := makeFakeWorkRecord("t-parent", "open", "", "")
+			parent.BlockedBy = []string{"t-other"}
+			beads["t-parent"] = parent
+		}, "close t-own"},
+		"a blocker closed in the same command":  {blocked, "close t-other t-own"},
+		"a child closed in the same command":    {changeRecord("t-other", func(r *testFakeBdRecord) { r.Parent = "t-own" }), "close t-other t-own"},
+		"a blocker, for a verb that ignores it": {blocked, "duplicate t-own --of t-other"},
+		"another spelling of the holder's name": {changeRecord("t-own", func(r *testFakeBdRecord) { r.Assignee = "sess-worker" }), "--actor sess.worker close t-own"},
+		"one reason for each of two":            {none, "close t-own t-other -r one -r two"},
+		"--continue for one":                    {none, "close t-own --continue"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := heldTicketState("t-own", commentBy("t-own", "c-1", "reviewer", "not seen yet"))
+			state.Beads["t-other"] = makeFakeWorkRecord("t-other", "open", "", "")
+			tc.change(state.Beads)
+			env := setupCommentNoticeCity(t, true, state)
+			if code, stderr := env.bdAs(t, "sess-worker", "worker", strings.Fields(tc.args)...); code == 0 || !strings.Contains(stderr, "not seen yet") {
+				t.Errorf("first close = %d, want a refusal that prints the comment; stderr=%q", code, stderr)
+			}
+			if code, stderr := env.bdAs(t, "sess-worker", "worker", strings.Fields(tc.args)...); code != 0 {
+				t.Errorf("second close = %d; stderr=%q", code, stderr)
+			}
+		})
+	}
+	t.Run("bd cannot say what is blocked", func(t *testing.T) {
+		state := heldTicketState("t-own", commentBy("t-own", "c-1", "reviewer", "not seen yet"))
+		state.Beads["t-other"] = makeFakeWorkRecord("t-other", "open", "", "")
+		blocked(state.Beads)
+		env := setupCommentNoticeCity(t, true, state)
+		t.Setenv("BD_TEST_FAIL", "blocked")
+		if code, stderr := env.bdAs(t, "sess-worker", "worker", "close", "t-own"); code == 0 || !strings.Contains(stderr, "could not check t-own") || env.shownRecord(t, "t-own") != "" {
+			t.Errorf("close = %d, want a refusal that names the fault, and no record; stderr=%q", code, stderr)
+		}
+	})
+}
+
+// TestCloseUnderAMigrationFreezeIsBdsToRefuse names the city's own ledger in each
+// way a close can.
+func TestCloseUnderAMigrationFreezeIsBdsToRefuse(t *testing.T) {
+	for name, tc := range map[string]struct {
+		store string
+		flags func(city string) []string
+	}{
+		"--database":        {"proxied", func(string) []string { return []string{"--database", "beads"} }},
+		"--db with a name":  {"proxied", func(string) []string { return []string{"--db", "beads"} }},
+		"--db with a path":  {"proxied", func(city string) []string { return []string{"--db", city + "/.beads"} }},
+		"an embedded store": {"embedded", func(city string) []string { return []string{"--db", city + "/.beads"} }},
+		"no flag":           {"proxied", func(string) []string { return nil }},
+	} {
+		for _, comments := range [][]testFakeComment{nil, {commentBy("t-here", "c-1", "reviewer", "not seen yet")}} {
+			t.Run(fmt.Sprintf("%s, %d unseen", name, len(comments)), func(t *testing.T) {
+				env := setupHandClaimedHere(t, comments...)
+				t.Setenv("BD_TEST_STORE", tc.store)
+				t.Setenv("BD_TEST_FROZEN", "1")
+				code, stderr := env.bdAs(t, "sess-worker", "worker", append(tc.flags(env.cityDir), "close", "t-here")...)
+				if code != 14 || !strings.Contains(stderr, "bd close is blocked by the freeze marker") || strings.Contains(stderr, "could not check") {
+					t.Errorf("exit = %d, stderr = %q; want bd's own refusal and its 14", code, stderr)
+				}
+				if got := env.shownRecord(t, "t-here"); got != "" {
+					t.Errorf("gc.comments_shown = %q after a close bd refused", got)
+				}
+			})
+		}
+	}
+}
+
 // TestCommentNoticeAndGuardUseTheCommandsOwnLedger keeps a ticket where only the
 // command's own environment and database flags reach it.
 func TestCommentNoticeAndGuardUseTheCommandsOwnLedger(t *testing.T) {

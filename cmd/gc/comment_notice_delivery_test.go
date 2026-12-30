@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/api"
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/nudgequeue"
 )
@@ -477,6 +478,69 @@ func TestCommentNoticeIsForTheHolderAlone(t *testing.T) {
 	if got := env.loadState(t).Beads[notice.ID].Metadata["mail.ack_session"]; got != "sess-worker" {
 		t.Errorf("mail.ack_session = %q after the holder read the notice, want sess-worker", got)
 	}
+}
+
+// TestMailCheckAndCountAreForTheHolderAlone asks how much mail a session has
+// after it gave its name to the session that then gets a notice.
+func TestMailCheckAndCountAreForTheHolderAlone(t *testing.T) {
+	setup := func(t *testing.T, id, alias string) *commentNoticeTestEnv {
+		t.Helper()
+		state := heldTicketState("t-named")
+		former := makeFakeSessionRecord("sess-former", "retired", "worker", "active", "")
+		former.Metadata["alias_history"] = "worker"
+		state.Beads["sess-former"] = former
+		env := setupCommentNoticeCity(t, true, state)
+		if code, stderr := env.bdAs(t, "sess-reviewer", "reviewer", "comments", "add", "t-named", "for the holder only"); code != 0 || stderr != "" {
+			t.Fatalf("comment exit = %d; stderr=%q", code, stderr)
+		}
+		t.Setenv("GC_SESSION_ID", id)
+		t.Setenv("GC_ALIAS", alias)
+		t.Setenv("GC_AGENT", alias)
+		return env
+	}
+	t.Run("the session that gave the name up", func(t *testing.T) {
+		setup(t, "sess-former", "retired")
+		for _, args := range [][]string{{"mail", "check"}, {"mail", "check", "retired"}} {
+			if stdout, stderr, code := runMailTestCommand(args...); code != 1 || stdout != "" {
+				t.Errorf("gc %v = %d, %q; want 1 and no mail; stderr=%q", args, code, stdout, stderr)
+			}
+		}
+		for _, args := range [][]string{{"mail", "count"}, {"mail", "count", "retired"}} {
+			if got := mustRunMailTestCommand(t, args...); !strings.HasPrefix(got, "0 total, 0 unread") {
+				t.Errorf("gc %v = %q, want no mail", args, got)
+			}
+		}
+	})
+	t.Run("the holder", func(t *testing.T) {
+		env := setup(t, "sess-worker", "worker")
+		if got := mustRunMailTestCommand(t, "mail", "check"); !strings.HasPrefix(got, "1 unread") {
+			t.Errorf("gc mail check = %q, want the notice", got)
+		}
+		if got := mustRunMailTestCommand(t, "mail", "count"); !strings.HasPrefix(got, "1 total, 1 unread") {
+			t.Errorf("gc mail count = %q, want the notice", got)
+		}
+		state := env.loadState(t)
+		changeRecord(env.messageBeads(t)[0].ID, func(r *testFakeBdRecord) { r.Labels = append(r.Labels, "read") })(state.Beads)
+		writeFakeBdState(t, env.statePath, state)
+		if got := mustRunMailTestCommand(t, "mail", "count"); !strings.HasPrefix(got, "1 total, 0 unread") {
+			t.Errorf("gc mail count = %q, want the notice it has read in the total", got)
+		}
+	})
+	t.Run("a server that looks names up is not asked", func(t *testing.T) {
+		setup(t, "sess-former", "retired")
+		check, count := mailCheckAPIClient, mailCountAPIClient
+		t.Cleanup(func() { mailCheckAPIClient, mailCountAPIClient = check, count })
+		mailCheckAPIClient = func(string) (*api.Client, string) {
+			t.Error("gc mail check asked the server")
+			return nil, "test"
+		}
+		mailCountAPIClient = func(string) (*api.Client, string) {
+			t.Error("gc mail count asked the server")
+			return nil, "test"
+		}
+		_, _, _ = runMailTestCommand("mail", "check")
+		_, _, _ = runMailTestCommand("mail", "count")
+	})
 }
 
 // TestCommentNoticeStoredUnderANameIsNotSentTwice sends the notice of a comment

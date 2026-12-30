@@ -2,16 +2,15 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/bdflags"
@@ -38,6 +37,11 @@ type commentLedger struct {
 	store    *beads.BdStore
 	run      func(args ...string) ([]byte, error)
 	fetched  map[string]beads.Bead // rows prefetch has read, each used once
+	bound    map[string]bool       // tickets ticket found in a class binding of the city
+	routes   ticketRoutes          // where bd found the tickets the ledger itself does not have
+	// otherLedger reports whether the command's own flags took it to a ledger
+	// that is not known to be this city's. bd is asked once for a command.
+	otherLedger func() (bool, error)
 }
 
 // newCommentLedger binds a ledger to a resolved bd invocation. It returns nil,
@@ -46,44 +50,35 @@ func newCommentLedger(cityPath string, cfg *config.City, target execStoreTarget,
 	if !commentNoticeConfirmEnabled(cfg) {
 		return nil
 	}
-	env = withEnvValue(workQueryEnvForDir(env, target.ScopeRoot), "BD_JSON_ENVELOPE", "0")
-	if filepath.IsAbs(bdPath) {
-		env = withEnvValue(env, "BD_BIN", bdPath)
-	}
-	childEnv := hookClaimEnvMap(env, target.ScopeRoot, "")
+	scope := newBdScope(cityPath, target, bdPath, env)
 	selectors := bdDatabaseSelectors(bdArgs)
-	runner := func(dir, name string, args ...string) ([]byte, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), commentLedgerTimeout)
-		defer cancel()
-		return beads.ExecCommandRunnerWithExactEnvContext(ctx, childEnv)(dir, name, slices.Concat(selectors, args)...)
-	}
-	return &commentLedger{
+	runner := scope.runner(selectors...)
+	ledger := &commentLedger{
 		cityPath: cityPath,
 		cfg:      cfg,
-		city: &ticketCity{cfg: cfg, otherLedger: func() (bool, error) {
-			return bdSelectorsNameAnotherLedger(cityPath, target, bdPath, selectors, env)
-		}},
-		env:   childEnv,
-		store: beads.NewBdStore(target.ScopeRoot, runner),
+		env:      hookClaimEnvMap(scope.env, target.ScopeRoot, ""),
+		store:    beads.NewBdStore(target.ScopeRoot, runner),
 		run: func(args ...string) ([]byte, error) {
 			return runner(target.ScopeRoot, "bd", args...)
 		},
+		bound:  map[string]bool{},
+		routes: ticketRoutes{cfg: cfg, asked: scope, selectors: selectors},
+		otherLedger: sync.OnceValues(func() (bool, error) {
+			return bdSelectorsNameAnotherLedger(scope, selectors)
+		}),
 	}
+	ledger.city = &ticketCity{cfg: cfg, outside: ledger.outside}
+	return ledger
 }
 
 // openCommentLedger binds a ledger to a scope no bd invocation was resolved
 // for: a tick's retry, or a close the class door serves in process.
 func openCommentLedger(cityPath string, cfg *config.City, target execStoreTarget) (*commentLedger, error) {
-	opts := bdEnvOptions{cityConfig: cfg, recovery: bdRecoveryWithProvider}
-	bdPath, err := opts.resolveBdBinaryForScope(cityPath, target.ScopeRoot)
+	scope, err := openBdScope(cityPath, cfg, target)
 	if err != nil {
 		return nil, err
 	}
-	env, err := bdCommandEnvWithOptions(cityPath, cfg, target, opts)
-	if err != nil {
-		return nil, err
-	}
-	return newCommentLedger(cityPath, cfg, target, bdPath, nil, env), nil
+	return newCommentLedger(cityPath, cfg, target, scope.bdPath, nil, scope.env), nil
 }
 
 // bdDatabaseSelectors returns the global flags of a bd argv that decide which
@@ -255,24 +250,31 @@ func (l *commentLedger) comments(ticketID string) ([]bdComment, error) {
 	return comments, nil
 }
 
-// revision reads a ticket's optimistic-concurrency token, "" when this bd
-// prints none.
-func (l *commentLedger) revision(ticketID string) (string, error) {
+// bdCloseState is what bd judges a close by and beads.Bead does not carry.
+type bdCloseState struct {
+	Revision   bdCommentID `json:"revision"` // the optimistic-concurrency token, "" when this bd prints none
+	Pinned     bool        `json:"pinned"`
+	IsTemplate bool        `json:"is_template"`
+	DependsOn  []struct {
+		ID   string `json:"id"`
+		Type string `json:"dependency_type"`
+	} `json:"dependencies"`
+}
+
+func (l *commentLedger) closeState(ticketID string) (bdCloseState, error) {
 	out, err := l.run("show", "--json", ticketID)
 	if err != nil {
-		return "", fmt.Errorf("reading the revision of %s: %w", ticketID, err)
+		return bdCloseState{}, fmt.Errorf("reading the state of %s: %w", ticketID, err)
 	}
 	start := bytes.IndexByte(out, '[')
 	if start < 0 {
-		return "", nil
+		return bdCloseState{}, nil
 	}
-	var rows []struct {
-		Revision bdCommentID `json:"revision"`
-	}
+	var rows []bdCloseState
 	if err := json.Unmarshal(out[start:], &rows); err != nil || len(rows) != 1 {
-		return "", err
+		return bdCloseState{}, err
 	}
-	return string(rows[0].Revision), nil
+	return rows[0], nil
 }
 
 // commentTicket is a ticket's live row and the way to write a gc.* key on that
@@ -302,6 +304,7 @@ func (l *commentLedger) ticket(ticketID string) (commentTicket, error) {
 		}
 		if resolution.Found {
 			ticket := classCommentTicket(door, resolution.Bead)
+			l.bound[ticket.ID] = true
 			left, err := l.store.Get(ticketID)
 			if err != nil && !absentFromLedger(err) {
 				return commentTicket{}, err
@@ -475,6 +478,9 @@ func (c *commentCaller) holds(ticket beads.Bead) (bool, error) {
 	assignee := strings.TrimSpace(ticket.Assignee)
 	if assignee == "" || assignee == c.id {
 		return assignee != "", nil
+	}
+	if c.city.byLabel(ticket) != nil {
+		return false, nil
 	}
 	if c.front == nil {
 		_, front, release, err := openCommentSessions(c.cityPath, c.cfg)

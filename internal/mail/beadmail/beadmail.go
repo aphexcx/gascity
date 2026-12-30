@@ -860,6 +860,9 @@ func (m *RouteMail) For(routes []string) *RouteMail {
 	return part
 }
 
+// Len returns how much open mail there is, read or not: the total Count returns.
+func (m *RouteMail) Len() int { return len(m.open) }
+
 // Unread returns the mail Check returns, oldest first.
 func (m *RouteMail) Unread() []mail.Message {
 	return m.messages(func(b beads.Bead) bool { return !hasLabel(b.Labels, "read") })

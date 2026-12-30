@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -40,8 +42,8 @@ const (
 // The comments are read live, so the guard leans on neither the notice nor the
 // periodic check. Any other close passes as before: one by a session that does
 // not hold the ticket or by a person, a forced one, one of a ticket nobody
-// holds, and one bd itself is about to refuse, whose answer and exit code stay
-// bd's. When the guard cannot read the comments, or cannot record that it
+// holds, and one bd itself is about to refuse (bdCloseRules), whose answer and
+// exit code stay bd's. When the guard cannot read the comments, or cannot record that it
 // showed them, it refuses and says so; --force is the way past it.
 //
 // It returns the environment bd must run with, and whether the close is refused.
@@ -59,11 +61,15 @@ func (l *commentLedger) guardClose(bdArgs, env []string, stderr io.Writer) ([]st
 		// gc cannot know which one that will be, so bd is told not to guess.
 		return withEnvValue(env, bdLastTouchedFallbackEnv, "0"), false
 	}
+	if closing.malformed {
+		return env, false
+	}
 	l.prefetch(closing.ids)
 	caller := commentCaller{cityPath: l.cityPath, cfg: l.cfg, city: l.city, id: callerID}
 	defer caller.close()
 	refused := false
 	closed := map[string]beads.Bead{}
+	var tickets []commentTicket
 	for _, id := range closing.ids {
 		ticket, err := l.ticket(id)
 		var short *beads.IDCollisionError
@@ -84,21 +90,153 @@ func (l *commentLedger) guardClose(bdArgs, env []string, stderr io.Writer) ([]st
 			refused = true
 			continue
 		}
-		closed[ticket.ID] = ticket.Bead
+		if _, twice := closed[ticket.ID]; !twice {
+			closed[ticket.ID] = ticket.Bead
+			tickets = append(tickets, ticket)
+		}
+	}
+	rules := &bdCloseRules{ledger: l, closing: closing, tickets: closed, answers: map[string]bool{}}
+	for _, ticket := range tickets {
 		read := func() ([]bdComment, error) { return l.comments(ticket.ID) }
-		if caller.refuseUnseen(ticket, read, closeAgainOrForce, stderr) {
+		refuses := func() (bool, error) { return rules.refuse(ticket.Bead) }
+		if caller.refuseUnseen(ticket, read, refuses, closeAgainOrForce, stderr) {
 			refused = true
 		}
 	}
-	if l.refuseCompletedRoots(closed, closing.byClose, &caller, stderr) {
+	if l.refuseCompletedRoots(rules, &caller, stderr) {
 		refused = true
 	}
 	return env, refused
 }
 
+// bdCloseRules answers ahead of bd whether bd will refuse the close of a ticket,
+// so that a refused close does not use up a comment. It knows bd's rules on what
+// is still open, on pins and on the assignee, and is asked only when there is a
+// comment to show. Where it cannot know, it says no, and the comment is shown.
+type bdCloseRules struct {
+	ledger  *commentLedger
+	closing guardedClose
+	tickets map[string]beads.Bead // what the command closes
+	answers map[string]bool
+	blocked map[string][]string // the open blockers of each blocked ticket, nil until read
+}
+
+// refuse is the answer for a ticket the command names.
+func (r *bdCloseRules) refuse(ticket beads.Bead) (bool, error) {
+	if answer, ok := r.answers[ticket.ID]; ok {
+		return answer, nil
+	}
+	answer, err := r.judge(ticket)
+	if err == nil {
+		r.answers[ticket.ID] = answer
+	}
+	return answer, err
+}
+
+func (r *bdCloseRules) judge(ticket beads.Bead) (bool, error) {
+	if !r.closing.policy {
+		return false, nil
+	}
+	state, err := r.ledger.closeState(ticket.ID)
+	if err != nil {
+		return false, err
+	}
+	if r.closing.byClose {
+		actor := firstNonEmpty(r.closing.actor, r.ledger.env["BEADS_ACTOR"], r.ledger.env["BD_ACTOR"])
+		if state.Pinned || state.IsTemplate || (ticket.Assignee != "" && actor != "" && !mayBeOneActor(ticket.Assignee, actor)) {
+			return true, nil
+		}
+	}
+	if blocked, err := r.isBlocked(ticket.ID, state); blocked || err != nil {
+		return blocked, err
+	}
+	return r.hasOpenChild(ticket.ID)
+}
+
+// mayBeOneActor reports whether bd can take two names for one actor. bd writes
+// some separators as others before it compares; here all of them are alike.
+func mayBeOneActor(a, b string) bool {
+	parts := func(name string) []string {
+		return strings.FieldsFunc(name, func(r rune) bool { return strings.ContainsRune("._-/", r) })
+	}
+	return slices.Equal(parts(a), parts(b))
+}
+
+// isBlocked reports whether a ticket has an open blocker that this command does
+// not close. bd lists a ticket below a blocked parent too, with that parent as its
+// blocker, and yet closes it: only what the ticket itself waits for counts.
+func (r *bdCloseRules) isBlocked(ticketID string, state bdCloseState) (bool, error) {
+	if len(state.DependsOn) == 0 {
+		return false, nil
+	}
+	if r.blocked == nil {
+		out, err := r.ledger.run("blocked", "--json")
+		if err != nil {
+			return false, fmt.Errorf("reading what is blocked: %w", err)
+		}
+		var rows []struct {
+			ID string   `json:"id"`
+			By []string `json:"blocked_by"`
+		}
+		if err := json.Unmarshal(out[max(bytes.IndexByte(out, '['), 0):], &rows); err != nil {
+			return false, fmt.Errorf("reading what is blocked: %w", err)
+		}
+		r.blocked = make(map[string][]string, len(rows))
+		for _, row := range rows {
+			r.blocked[row.ID] = row.By
+		}
+	}
+	for _, on := range state.DependsOn {
+		_, closing := r.tickets[on.ID]
+		waits := on.Type == "blocks" || on.Type == "waits-for" || on.Type == "conditional-blocks"
+		if waits && !closing && slices.Contains(r.blocked[ticketID], on.ID) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// hasOpenChild reports whether a ticket has an open child that this command does
+// not close.
+func (r *bdCloseRules) hasOpenChild(ticketID string) (bool, error) {
+	children, err := r.ledger.store.List(beads.ListQuery{ParentID: ticketID, IncludeClosed: true, TierMode: beads.TierBoth})
+	if err != nil {
+		return false, fmt.Errorf("reading the children of %s: %w", ticketID, err)
+	}
+	return slices.ContainsFunc(children, func(child beads.Bead) bool {
+		_, closing := r.tickets[child.ID]
+		return !closing && child.Status != "closed"
+	}), nil
+}
+
+// landing returns the tickets of the command that bd does not refuse to close.
+func (r *bdCloseRules) landing() (map[string]beads.Bead, error) {
+	landing := map[string]beads.Bead{}
+	for id, ticket := range r.tickets {
+		refuses, err := r.refuse(ticket)
+		if err != nil {
+			return nil, err
+		}
+		if !refuses {
+			landing[id] = ticket
+		}
+	}
+	return landing, nil
+}
+
+// bdIsFrozen reports whether an error is bd's refusal to write while a migration
+// has frozen the ledger.
+func bdIsFrozen(err error) bool {
+	var run *exec.ExitError
+	var probe *bdExitError
+	return (errors.As(err, &run) && run.ExitCode() == bdExitMigrationFrozen) || (errors.As(err, &probe) && probe.code == bdExitMigrationFrozen)
+}
+
 // refuseUnseen refuses the caller's close of one ticket when the caller holds it
-// and has not been shown all of its comments, which it reads only then.
-func (c *commentCaller) refuseUnseen(ticket commentTicket, read func() ([]bdComment, error), wayOn string, stderr io.Writer) bool {
+// and has not been shown all of its comments, which it reads only then. When there
+// are such comments it asks refuses, which may be nil, whether bd refuses the
+// close itself. That answer stays bd's, and nothing is shown or recorded.
+func (c *commentCaller) refuseUnseen(ticket commentTicket, read func() ([]bdComment, error), refuses func() (bool, error), wayOn string, stderr io.Writer) bool {
 	if !ticket.inProgress() {
 		return false
 	}
@@ -110,20 +248,28 @@ func (c *commentCaller) refuseUnseen(ticket commentTicket, read func() ([]bdComm
 	if err == nil {
 		comments, err = read()
 	}
+	seen := ticket.shownTo(c.id)
+	unseen := slices.DeleteFunc(slices.Clone(comments), func(comment bdComment) bool { return seen[comment.ID] })
+	if err == nil && len(unseen) > 0 && refuses != nil {
+		var bds bool
+		if bds, err = refuses(); bds {
+			return false
+		}
+	}
+	if bdIsFrozen(err) {
+		return false // bd refuses the close too, with the exit code that says why
+	}
 	if err != nil {
 		printUnverifiedClose(ticket.ID, err, wayOn, stderr)
 		return true
 	}
-	seen := ticket.shownTo(c.id)
-	unseen := slices.DeleteFunc(slices.Clone(comments), func(comment bdComment) bool { return seen[comment.ID] })
 	if len(unseen) == 0 {
 		return false
 	}
 	printUnseenComments(ticket.ID, unseen, stderr)
 	if err := ticket.markShown(c.id, comments); err != nil {
-		var exit *exec.ExitError
-		if errors.As(err, &exit) && exit.ExitCode() == bdExitMigrationFrozen {
-			return false // bd refuses the close too, with the exit code that says why
+		if bdIsFrozen(err) {
+			return false
 		}
 		fmt.Fprintf(stderr, "gc bd: could not record that you have been shown them: %s\n%s\n", terminalSafe(err.Error()), wayOn) //nolint:errcheck // best-effort stderr
 	}
@@ -162,7 +308,7 @@ func refuseClassOwnedClose(door bdByIDClassDoor, bdArgs []string, row beads.Bead
 		}
 		return ledger.comments(row.ID)
 	}
-	return caller.refuseUnseen(classCommentTicket(door, row), read, closeAgainLater, stderr)
+	return caller.refuseUnseen(classCommentTicket(door, row), read, nil, closeAgainLater, stderr)
 }
 
 func workLedgerOfClassTicket(cityPath string, cfg *config.City, ticketID string) (*commentLedger, error) {
@@ -177,6 +323,9 @@ func workLedgerOfClassTicket(cityPath string, cfg *config.City, ticketID string)
 type guardedClose struct {
 	ids        []string
 	byClose    bool // `bd close`, and not another verb that closes
+	policy     bool // the verb refuses what still has something open
+	malformed  bool // bd refuses the arguments, whatever the tickets are
+	actor      string
 	ifStatus   *string
 	ifAssignee *string
 	ifRevision *string
@@ -192,6 +341,7 @@ func parseGuardedClose(bdArgs []string, env map[string]string) (closing guardedC
 	}
 	readonly, _ := strconv.ParseBool(strings.TrimSpace(env["BD_READONLY"]))
 	force, help, reason, status := false, false, false, ""
+	reasons, aliased, fromFile, single, claimNext := 0, false, false, false, false
 	ids := walkBdArgs(args, bdValueFlagsOf(verb), func(name, value string) {
 		switch name {
 		case "--force", "-f":
@@ -208,21 +358,40 @@ func parseGuardedClose(bdArgs []string, env map[string]string) (closing guardedC
 			closing.ifAssignee = &value
 		case "--if-revision":
 			closing.ifRevision = &value
+		case "--actor":
+			closing.actor = value
+		case "--continue", "--suggest-next":
+			single = single || flagIsOn(value)
+		case "--claim-next":
+			claimNext = flagIsOn(value)
 		case "--reason", "-r", "--reason-file", "--resolution", "--message", "-m", "--comment":
 			reason = reason || value != ""
+			switch {
+			case name == "--reason-file":
+				fromFile = true
+			case value == "":
+			case name == "--reason" || name == "-r":
+				reasons++
+			default:
+				aliased = true
+			}
 		}
 	})
 	if verb == "done" && !reason && len(ids) > 1 {
 		ids = ids[:len(ids)-1] // `done ID "what was done"`
 	}
+	several, revision := len(ids) > 1, closing.ifRevision != nil
 	closing.ids = slices.DeleteFunc(ids, func(id string) bool { return id == "" })
 	switch verb {
 	case "close", "done":
-		closing.byClose = true
+		closing.byClose, closing.policy = true, true
+		closing.malformed = (several && (single || revision)) || (revision && (single || claimNext)) ||
+			(reasons > 1 && reasons != len(ids)) || (fromFile && (reasons > 0 || aliased))
 	case "update":
 		if !strings.EqualFold(strings.TrimSpace(status), "closed") {
 			return guardedClose{}, false
 		}
+		closing.policy, closing.malformed = true, several && revision
 	case "duplicate", "supersede":
 		if len(closing.ids) == 0 {
 			return guardedClose{}, false // bd wants an ID here, whoever asks
@@ -244,11 +413,11 @@ func (c guardedClose) preconditionsHold(l *commentLedger, ticket commentTicket) 
 		return false, nil
 	}
 	if c.ifRevision != nil {
-		revision, err := l.revision(ticket.ID)
+		state, err := l.closeState(ticket.ID)
 		if err != nil {
 			return false, err
 		}
-		return revision == "" || revision == strings.TrimSpace(*c.ifRevision), nil
+		return state.Revision == "" || string(state.Revision) == strings.TrimSpace(*c.ifRevision), nil
 	}
 	return true, nil
 }

@@ -58,7 +58,8 @@ type dispatchMailTurn struct {
 // runDispatchMailTick executes the mail half of `gc dispatch tick` when
 // [dispatch] confirm = "on":
 //  1. Ended reader session: forwards unacked notify mail to the live holder of
-//     mail.reader_ticket (never back to the sender), else sends one RETURNED
+//     mail.reader_ticket (never back to the sender, and never for a ticket that
+//     is not known to be this city's), else sends one RETURNED
 //     mail to the sender's live lane address (falling back to
 //     session.park_alert_to), marking and archiving the original in the same
 //     pass. RETURNED mail is never itself returned.
@@ -378,7 +379,10 @@ func handleEndedReaderMail(
 	ts := now.Format(time.RFC3339)
 
 	// 1. If a live non-sender session holds mail.reader_ticket in progress,
-	// forward the mail there, mark & archive the original in the same pass.
+	// forward the mail there, mark & archive the original in the same pass. A
+	// ticket of another city has no holder here, and the RETURNED mail says so.
+	// While it is in doubt which city holds the ticket, the mail stays as it is.
+	var elsewhere *heldElsewhereError
 	if readerTicket != "" {
 		holder, hasHolder, _, err := findLiveHolderForTicket(
 			opts.Cfg,
@@ -390,9 +394,13 @@ func handleEndedReaderMail(
 			readerTicket,
 			senderSessID,
 		)
-		if err != nil {
+		if err != nil && !errors.As(err, &elsewhere) {
 			// Returning the mail would be wrong if the ticket has a holder.
 			return dispatchMailTurn{}, fmt.Errorf("looking up the holder of %s: %w", readerTicket, err)
+		}
+		if elsewhere != nil && elsewhere.inDoubt {
+			// So it would be if the live session of that name is the holder.
+			return dispatchMailTurn{}, fmt.Errorf("%w. A live session of this city has its assignee's name, so the mail is kept until a label or a new claim says which city holds the ticket", err)
 		}
 		if hasHolder {
 			destAddr := sessionpkg.MailboxAddressFromInfo(holder)
@@ -458,6 +466,9 @@ func handleEndedReaderMail(
 		"Original message %s to %s (%s) could not be delivered because session %s ended.\n\nOriginal subject: %s\n",
 		orig.ID, orig.Assignee, endedReader.ID, endedReader.ID, orig.Title,
 	)
+	if elsewhere != nil {
+		retBody += fmt.Sprintf("\nIt was not passed on: the reader's ticket %v.\n", elsewhere)
+	}
 	retMeta := map[string]string{
 		mailIsReturnMetadataKey: "true",
 		mailSentAtMetadataKey:   ts,
