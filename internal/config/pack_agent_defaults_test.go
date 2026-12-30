@@ -17,11 +17,11 @@ func TestWarnUnusedPackAgentDefaultsForImportsProviderUnused(t *testing.T) {
 	}
 	defaults := AgentDefaults{Provider: "cacc-sol"}
 
-	warnings := warnUnusedPackAgentDefaultsForImports(agents, defaults)
+	warnings := warnUnusedPackAgentDefaultsForImports("packs/local/pack.toml", agents, defaults)
 	if len(warnings) != 1 {
 		t.Fatalf("warnings = %#v, want exactly 1", warnings)
 	}
-	const want = `agent_defaults currently does not apply to a pack's own [imports.*] agents (the loader scopes it to the pack's own agents/ and [[agent]] blocks; see pack-spec §2.7); provider unused by 2 imported agent(s)`
+	const want = `packs/local/pack.toml: agent_defaults currently does not apply to a pack's own [imports.*] agents (the loader scopes it to the pack's own agents/ and [[agent]] blocks; see pack-spec §2.7); provider unused by 2 imported agent(s)`
 	if warnings[0] != want {
 		t.Errorf("warning = %q, want %q", warnings[0], want)
 	}
@@ -34,7 +34,7 @@ func TestWarnUnusedPackAgentDefaultsForImportsNoWarningWhenNoImports(t *testing.
 	}
 	defaults := AgentDefaults{Provider: "cacc-sol"}
 
-	warnings := warnUnusedPackAgentDefaultsForImports(agents, defaults)
+	warnings := warnUnusedPackAgentDefaultsForImports("packs/local/pack.toml", agents, defaults)
 	if warnings != nil {
 		t.Errorf("warnings = %#v, want nil (no imported agents in scope)", warnings)
 	}
@@ -46,7 +46,7 @@ func TestWarnUnusedPackAgentDefaultsForImportsNoWarningWhenImportAlreadyHasOwnPr
 	}
 	defaults := AgentDefaults{Provider: "cacc-sol"}
 
-	warnings := warnUnusedPackAgentDefaultsForImports(agents, defaults)
+	warnings := warnUnusedPackAgentDefaultsForImports("packs/local/pack.toml", agents, defaults)
 	if warnings != nil {
 		t.Errorf("warnings = %#v, want nil (imported agent already has its own provider, agent_defaults not applying to it is expected, not a bug)", warnings)
 	}
@@ -57,7 +57,7 @@ func TestWarnUnusedPackAgentDefaultsForImportsNoWarningWhenNoDefaultsConfigured(
 		{Name: "requirements-planner", BindingName: "roles"},
 	}
 
-	warnings := warnUnusedPackAgentDefaultsForImports(agents, AgentDefaults{})
+	warnings := warnUnusedPackAgentDefaultsForImports("packs/local/pack.toml", agents, AgentDefaults{})
 	if warnings != nil {
 		t.Errorf("warnings = %#v, want nil (pack declared no agent_defaults at all)", warnings)
 	}
@@ -70,12 +70,28 @@ func TestWarnUnusedPackAgentDefaultsForImportsCombinesMultipleFields(t *testing.
 	formula := "mol-do-work"
 	defaults := AgentDefaults{Provider: "cacc-sol", DefaultSlingFormula: formula, AppendFragments: []string{"house-style"}}
 
-	warnings := warnUnusedPackAgentDefaultsForImports(agents, defaults)
+	warnings := warnUnusedPackAgentDefaultsForImports("packs/local/pack.toml", agents, defaults)
 	if len(warnings) != 1 {
 		t.Fatalf("warnings = %#v, want exactly 1", warnings)
 	}
-	const want = `agent_defaults currently does not apply to a pack's own [imports.*] agents (the loader scopes it to the pack's own agents/ and [[agent]] blocks; see pack-spec §2.7); provider unused by 1 imported agent(s), default_sling_formula unused by 1 imported agent(s), append_fragments unused by 1 imported agent(s)`
+	const want = `packs/local/pack.toml: agent_defaults currently does not apply to a pack's own [imports.*] agents (the loader scopes it to the pack's own agents/ and [[agent]] blocks; see pack-spec §2.7); provider unused by 1 imported agent(s), default_sling_formula unused by 1 imported agent(s), append_fragments unused by 1 imported agent(s)`
 	if warnings[0] != want {
 		t.Errorf("warning = %q, want %q", warnings[0], want)
+	}
+}
+
+func TestWarnUnusedPackAgentDefaultsForImportsDistinctSourcesStayDistinct(t *testing.T) {
+	agents := []Agent{
+		{Name: "worker", BindingName: "sub"},
+	}
+	defaults := AgentDefaults{Provider: "claude"}
+
+	first := warnUnusedPackAgentDefaultsForImports("packs/firstdef/pack.toml", agents, defaults)
+	second := warnUnusedPackAgentDefaultsForImports("packs/seconddef/pack.toml", agents, defaults)
+	if len(first) != 1 || len(second) != 1 {
+		t.Fatalf("first = %#v, second = %#v; want 1 warning each", first, second)
+	}
+	if first[0] == second[0] {
+		t.Fatalf("warnings from distinct packs collided: %q", first[0])
 	}
 }
