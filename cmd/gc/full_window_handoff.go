@@ -178,6 +178,9 @@ func (l *fullWindowLane) handOverSession(ctx context.Context, city fullWindowCit
 	if at, ok := l.handedOver[info.ID]; ok {
 		return fmt.Sprintf("last handed over at %s, and at most once in %s", at.UTC().Format(time.RFC3339), fullWindowHandoffEvery), nil
 	}
+	if other := runtimeOfAnother(city.sp, name, city.path, info.ID); other != "" {
+		return "its runtime belongs to " + other, nil
+	}
 	attached, err := sessionAttachedForConfigDrift(info.ID, city.sp, city.path, city.sessions, city.cfg, name)
 	if err != nil {
 		return "", fmt.Errorf("checking attachment: %w", err)

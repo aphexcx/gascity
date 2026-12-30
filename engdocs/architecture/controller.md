@@ -146,8 +146,8 @@ Each tick of `controllerLoop()` (`cmd/gc/controller.go:268-320`) performs:
    next tick carries out. A `gc runtime heartbeat` hold is lifted, because it would
    keep the successor from starting. The handover leaves a session alone that is
    draining, suspended, waiting (`gc session wait`) or quarantined, that a person has
-   open, whose background agents still run (for up to 30 minutes), or that it handed
-   over within the last hour.
+   open, whose runtime belongs to another session, whose background agents still run
+   (for up to 30 minutes), or that it handed over within the last hour.
 
 4. **Wisp GC** (`wg.runGC()`): If enabled (`wisp_gc_interval` and
    `wisp_ttl` both set), queries closed molecules via `bd list` and

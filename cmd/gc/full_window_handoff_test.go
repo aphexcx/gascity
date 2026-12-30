@@ -287,6 +287,27 @@ func TestFullWindowRoundLeavesAnAttachedSessionToThePerson(t *testing.T) {
 	f.want("detached", 1, true)
 }
 
+// A runtime's name can be taken by another session, and a restart ends whatever runs
+// under it.
+func TestFullWindowRoundLeavesTheRuntimeOfAnother(t *testing.T) {
+	for name, tc := range map[string]struct{ key, value string }{
+		"another session's": {"GC_SESSION_ID", "gc-other"},
+		"another city's":    {"GC_CITY_PATH", "/cities/there"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFullWindowFixture(t, "", nil)
+			if err := f.sp.SetMeta(f.name, tc.key, tc.value); err != nil {
+				t.Fatalf("SetMeta: %v", err)
+			}
+			for range 3 {
+				f.round()
+			}
+			f.want(name, 0, false)
+			f.wantLog(1, f.name, tc.value)
+		})
+	}
+}
+
 func TestFullWindowRoundWaitsForBackgroundAgents(t *testing.T) {
 	old := liveSubagentsForKill
 	t.Cleanup(func() { liveSubagentsForKill = old })
