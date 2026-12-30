@@ -33,7 +33,9 @@ the recipient has the mail and would get it twice. The last line on standard
 error names the mail and the command that asks for the turn alone; with --json,
 "notify" is "failed" and "notify_failures" lists each such mail. While the nudge
 queue is busy the command keeps trying: up to 40 seconds for one mail, and in a
-broadcast 8 seconds for each recipient and 32 more in all.`
+broadcast 8 seconds for each recipient and 32 more in all. A request that still
+finds it busy is kept beside the queue, goes in with its next change, and counts
+as made.`
 
 // mailNotifyFailure is a stored mail whose recipient --notify got no turn.
 type mailNotifyFailure struct {
@@ -111,17 +113,24 @@ func finishBroadcast(result mailActionResult, asked bool, failures []mailNotifyF
 
 // mailNotifyLockPatience is how much longer than one ordinary wait gc mail send
 // --notify and gc mail reply --notify try for the nudge queue's lock, over all
-// their recipients. A lost turn leaves the mail unread, and the sender's only
-// other way is a second command against the same lock.
+// their recipients, before the request for a turn is set aside.
 var mailNotifyLockPatience = 32 * time.Second
 
-// nudgeLockPatience lets a command go on trying for the queue's lock after an
-// ordinary wait for it has run out. One value serves all recipients of a
-// command, so a broadcast adds the longer wait once, not once per recipient.
+// nudgeLockPatience is for a caller that asks for a mail's turn once and has no
+// second try of its own. Its request goes on trying for the queue's lock after an
+// ordinary wait for it has run out, for left more, and is then set aside
+// (nudgequeue.SetAside). One value serves all recipients of a command, so a
+// broadcast adds the longer wait once, not once per recipient.
+//
+// A caller that asks again by itself passes nil, and its request fails: the mail
+// relay (gc mail notify --peer) keeps a list of the turns it still has to ask for,
+// and the dispatch check asks on its next pass.
 type nudgeLockPatience struct {
 	left time.Duration
 	// notice runs when the ordinary wait has run out, before the longer one.
 	notice func(left time.Duration)
+	// aside runs when the longer one has run out too and the nudge was set aside.
+	aside func()
 }
 
 // withState changes the queue as withNudgeQueueState does. A nil or spent
@@ -152,6 +161,10 @@ func newSenderNudgeFunc(sender, command string, stderr io.Writer) nudgeFunc {
 		patience.notice = func(left time.Duration) {
 			fmt.Fprintf(stderr, "%s: mail %s to %s is stored; the nudge queue is busy, still asking for the turn (up to %s more)\n", //nolint:errcheck // best-effort stderr
 				command, messageID, recipient, left.Round(time.Second))
+		}
+		patience.aside = func() {
+			fmt.Fprintf(stderr, "%s: mail %s to %s is stored; the nudge queue is still busy, so the request for the turn waits beside it and goes in with the queue's next change\n", //nolint:errcheck // best-effort stderr
+				command, messageID, recipient)
 		}
 		return sendMailNotify(target, sender, messageID, patience)
 	}

@@ -73,6 +73,24 @@ func TestCompareAndSwapSessionKey(t *testing.T) {
 					t.Fatalf("returned %q, stored %q; want both the newer key %q", got, storedKey(t, mem), swapNewerKey)
 				}
 			})
+			t.Run("a key that another process stored past the cache is the held one", func(t *testing.T) {
+				_, mem := swapTestStore(t, "", shape.disableCAS)
+				cache := beads.NewCachingStore(mem, nil)
+				if err := cache.Prime(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if err := mem.SetMetadata("s-1", "session_key", swapHeldKey); err != nil {
+					t.Fatal(err)
+				}
+				s := NewStore(beads.SessionStore{Store: cache})
+				got, err := s.CompareAndSwapSessionKey("s-1", swapHeldKey, swapNextKey)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got != swapNextKey || storedKey(t, mem) != swapNextKey {
+					t.Fatalf("returned %q, stored %q; want both %q", got, storedKey(t, mem), swapNextKey)
+				}
+			})
 		})
 	}
 }

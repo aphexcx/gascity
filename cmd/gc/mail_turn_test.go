@@ -17,6 +17,7 @@ import (
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/mail/beadmail"
 	"github.com/gastownhall/gascity/internal/nudgequeue"
+	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 	"github.com/spf13/cobra"
 )
@@ -118,27 +119,32 @@ func TestMailNotifyAsksAgainOnceTheNudgeQueueIsFree(t *testing.T) {
 	}
 }
 
-// TestMailNotifyReportsAMailWhoseTurnWasLost pins the answer when the lock
-// never frees: the mail is stored once, the exit code is the one for "stored,
-// not asked", and the last line says what to do instead of sending again.
-func TestMailNotifyReportsAMailWhoseTurnWasLost(t *testing.T) {
-	for _, tt := range []struct {
-		name, command string
-		run           func(original string, stdout, stderr io.Writer) int
-	}{
-		{"send", "gc mail send", func(_ string, stdout, stderr io.Writer) int {
-			return cmdMailSendJSON([]string{"alice", "hello"}, true, false, "human", "", "", "", "", false, stdout, stderr)
-		}},
-		{"send json", "gc mail send", func(_ string, stdout, stderr io.Writer) int {
-			return cmdMailSendJSON([]string{"alice", "hello"}, true, false, "human", "", "", "", "", true, stdout, stderr)
-		}},
-		{"reply", "gc mail reply", func(original string, stdout, stderr io.Writer) int {
-			return cmdMailReplyJSON([]string{original, "hello"}, "", "", true, false, stdout, stderr)
-		}},
-		{"reply json", "gc mail reply", func(original string, stdout, stderr io.Writer) int {
-			return cmdMailReplyJSON([]string{original, "hello"}, "", "", true, true, stdout, stderr)
-		}},
-	} {
+// notifyingMailCommands are the commands that store one mail for alice and ask
+// for her turn.
+var notifyingMailCommands = []struct {
+	name, command string
+	run           func(original string, stdout, stderr io.Writer) int
+}{
+	{"send", "gc mail send", func(_ string, stdout, stderr io.Writer) int {
+		return cmdMailSendJSON([]string{"alice", "hello"}, true, false, "human", "", "", "", "", false, stdout, stderr)
+	}},
+	{"send json", "gc mail send", func(_ string, stdout, stderr io.Writer) int {
+		return cmdMailSendJSON([]string{"alice", "hello"}, true, false, "human", "", "", "", "", true, stdout, stderr)
+	}},
+	{"reply", "gc mail reply", func(original string, stdout, stderr io.Writer) int {
+		return cmdMailReplyJSON([]string{original, "hello"}, "", "", true, false, stdout, stderr)
+	}},
+	{"reply json", "gc mail reply", func(original string, stdout, stderr io.Writer) int {
+		return cmdMailReplyJSON([]string{original, "hello"}, "", "", true, true, stdout, stderr)
+	}},
+}
+
+// TestMailTurnOutlastsABusyNudgeQueue pins what becomes of a mail whose reminder
+// cannot have the queue's lock at all while the command runs: the mail is listed,
+// the reminder is pending although nothing could write the queue, and the first
+// prompt of the recipient after the lock is free gets it, once.
+func TestMailTurnOutlastsABusyNudgeQueue(t *testing.T) {
+	for _, tt := range notifyingMailCommands {
 		t.Run(tt.name, func(t *testing.T) {
 			cityPath, store := setupMailTurnCity(t, "", "alice")
 			mailNotifyLockPatience = 20 * time.Millisecond
@@ -146,7 +152,173 @@ func TestMailNotifyReportsAMailWhoseTurnWasLost(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			holdNudgeQueueLock(t, cityPath)
+			release := holdNudgeQueueLock(t, cityPath)
+
+			var stdout, stderr bytes.Buffer
+			if code := tt.run(original.ID, &stdout, &stderr); code != 0 {
+				t.Fatalf("exit = %d, want 0; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+			}
+			mails, err := beadmail.New(store).Inbox("alice")
+			if err != nil || len(mails) != 1 {
+				t.Fatalf("alice's inbox = %+v, %v; want the one mail", mails, err)
+			}
+			id := mails[0].ID
+			want := tt.command + ": mail " + id + " to alice is stored; the nudge queue is still busy, so the request for the turn waits beside it and goes in with the queue's next change"
+			if got := lastLine(stderr.String()); got != want {
+				t.Fatalf("last line =\n%s\nwant\n%s", got, want)
+			}
+			if strings.HasSuffix(tt.name, "json") {
+				var result mailActionResult
+				if err := json.Unmarshal(stdout.Bytes(), &result); err != nil || result.Notify != "asked" || !result.Notified || len(result.NotifyFailures) != 0 {
+					t.Fatalf("result = %+v, %v; want the turn asked for", result, err)
+				}
+			}
+			state, err := nudgequeue.LoadState(cityPath)
+			if err != nil || len(state.Pending) != 1 || state.Pending[0].Reference == nil || state.Pending[0].Reference.ID != id {
+				t.Fatalf("queue while its lock is held = %+v, %v; want one reminder of mail %s", state.Pending, err, id)
+			}
+
+			release()
+			target, err := resolveNudgeTarget("alice", io.Discard)
+			if err != nil {
+				t.Fatal(err)
+			}
+			claimed, err := claimHookNudgesForTarget(cityPath, target, time.Now())
+			if err != nil || len(claimed) != 1 || claimed[0].Reference == nil || claimed[0].Reference.ID != id {
+				t.Fatalf("alice's prompt got %+v, %v; want the reminder of mail %s", claimed, err, id)
+			}
+			if err := ackQueuedNudges(cityPath, queuedNudgeIDs(claimed)); err != nil {
+				t.Fatal(err)
+			}
+			afterLease := time.Now().Add(defaultQueuedNudgeClaimTTL + time.Second)
+			if again, err := claimHookNudgesForTarget(cityPath, target, afterLease); err != nil || len(again) != 0 {
+				t.Fatalf("a prompt after the claim's lease got %+v, %v; want nothing", again, err)
+			}
+		})
+	}
+}
+
+// TestMailTurnOfTheAPIOutlastsABusyNudgeQueue is the same for mail that arrives
+// through the city's API, whose sender is told nothing about the lock.
+func TestMailTurnOfTheAPIOutlastsABusyNudgeQueue(t *testing.T) {
+	cityPath, store := setupMailTurnCity(t, "", "alice")
+	cfg, err := loadCityConfig(cityPath, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mail, err := beadmail.New(store).Send("human", "alice", "", "hello")
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := holdNudgeQueueLock(t, cityPath)
+	cs := &controllerState{cityPath: cityPath, cfg: cfg, cityBeadStore: store, sp: runtime.NewFake()}
+	if err := cs.NotifyMail("alice", mail.ID); err != nil {
+		t.Fatalf("NotifyMail while the queue is busy: %v", err)
+	}
+	release()
+	if err := runNudgeQueueMaintenanceSweep(cityPath, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(nudgequeue.StatePath(cityPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var queue nudgequeue.State
+	if err := json.Unmarshal(data, &queue); err != nil {
+		t.Fatal(err)
+	}
+	if len(queue.Pending) != 1 || queue.Pending[0].Reference == nil || queue.Pending[0].Reference.ID != mail.ID || len(queue.InFlight)+len(queue.Dead) != 0 {
+		t.Fatalf("queue file after the controller's sweep = %s; want the reminder of mail %s pending and nothing else", data, mail.ID)
+	}
+}
+
+// TestSuspendedRecipientIsNotToldQueuedOfAReminderSetAside pins that the two lines
+// a sender gets for a suspended recipient do not contradict each other when the
+// queue's lock could not be had: its reminder lies beside the queue, not in it.
+func TestSuspendedRecipientIsNotToldQueuedOfAReminderSetAside(t *testing.T) {
+	cityPath, store := setupMailTurnCity(t, "[[agent]]\nname = \"alice\"\nstart_command = \"echo\"\nsuspended = true\n")
+	if _, err := store.Create(beads.Bead{
+		Type: session.BeadType, Labels: []string{session.LabelSession},
+		Metadata: map[string]string{"alias": "alice", "template": "alice", "session_name": "alice-session", "provider": "fake"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mailNotifyLockPatience = 20 * time.Millisecond
+	var stdout, stderr bytes.Buffer
+	managed, poke, warnings := nudgeCityUsesManagedReconciler, nudgePokeController, nudgeWarningWriter
+	nudgeCityUsesManagedReconciler = func(string) bool { return true }
+	nudgePokeController = func(string) error { return nil }
+	nudgeWarningWriter = &stderr
+	t.Cleanup(func() {
+		nudgeCityUsesManagedReconciler, nudgePokeController, nudgeWarningWriter = managed, poke, warnings
+	})
+	holdNudgeQueueLock(t, cityPath)
+
+	if code := cmdMailSendJSON([]string{"alice", "hello"}, true, false, "human", "", "", "", "", false, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "the request for the turn waits beside it") {
+		t.Fatalf("stderr = %q, want the reminder set aside", stderr.String())
+	}
+	want := "gc session nudge: kept for alice, but its agent, rig or city is suspended; it waits for the resume, 24 hours at most"
+	if got := lastLine(stderr.String()); got != want {
+		t.Fatalf("last line =\n%s\nwant\n%s", got, want)
+	}
+}
+
+// TestDamagedReminderOfAnotherSessionStopsNoPrompt pins that a prompt gets its own
+// reminder while the file of another session's, set aside, cannot be read.
+func TestDamagedReminderOfAnotherSessionStopsNoPrompt(t *testing.T) {
+	cityPath, _ := setupMailTurnCity(t, "", "alice")
+	if err := enqueueQueuedNudge(cityPath, newQueuedNudge("alice", "look at the build", time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	damaged := filepath.Join(filepath.Dir(nudgequeue.StatePath(cityPath)), "aside-for-bob.json")
+	if err := os.WriteFile(damaged, []byte("{cut"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	target, err := resolveNudgeTarget("alice", io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := claimHookNudgesForTarget(cityPath, target, time.Now())
+	if err != nil || len(claimed) != 1 || claimed[0].Message != "look at the build" {
+		t.Fatalf("alice's prompt got %+v, %v; want her nudge", claimed, err)
+	}
+}
+
+// TestOnlyARequestMadeOnceIsSetAside pins that a nudge still fails when the lock is
+// not to be had and its sender asks again: the sender of a nudge with words of its
+// own, and who asks for a mail's turn from a list. It would be delivered twice.
+func TestOnlyARequestMadeOnceIsSetAside(t *testing.T) {
+	cityPath, _ := setupMailTurnCity(t, "", "alice")
+	holdNudgeQueueLock(t, cityPath)
+	reminder := newQueuedNudgeWithOptions("alice", "You have mail", "mail", time.Now(), queuedNudgeOptions{Reference: &nudgeReference{Kind: "mail", ID: "gc-9"}})
+	for _, item := range []queuedNudge{newQueuedNudge("alice", "look at the build", time.Now()), reminder} {
+		if err := enqueueQueuedNudge(cityPath, item); !errors.Is(err, nudgequeue.ErrLockTimeout) {
+			t.Fatalf("%s: err = %v, want the lock timeout", item.Message, err)
+		}
+	}
+	if state, err := nudgequeue.LoadState(cityPath); err != nil || len(state.Pending) != 0 {
+		t.Fatalf("queue = %+v, %v; want nothing", state.Pending, err)
+	}
+}
+
+// TestMailNotifyReportsAMailWhoseTurnWasLost pins the answer when no turn can be
+// asked for: the mail is stored once, the exit code is the one for "stored, not
+// asked", and the last line says what to do instead of sending again.
+func TestMailNotifyReportsAMailWhoseTurnWasLost(t *testing.T) {
+	for _, tt := range notifyingMailCommands {
+		t.Run(tt.name, func(t *testing.T) {
+			cityPath, store := setupMailTurnCity(t, "", "alice")
+			original, err := beadmail.New(store).Send("alice", "human", "Question", "first")
+			if err != nil {
+				t.Fatal(err)
+			}
+			holdNudgeQueueLock(t, cityPath)()
+			if err := os.WriteFile(nudgequeue.StatePath(cityPath), []byte("{cut"), 0o600); err != nil {
+				t.Fatal(err)
+			}
 
 			var stdout, stderr bytes.Buffer
 			if code := tt.run(original.ID, &stdout, &stderr); code != 4 {
@@ -157,7 +329,7 @@ func TestMailNotifyReportsAMailWhoseTurnWasLost(t *testing.T) {
 				t.Fatalf("alice's inbox = %+v, %v; want the one mail", mails, err)
 			}
 			id := mails[0].ID
-			want := tt.command + ": nudge failed: locking nudge queue: timed out waiting 20ms for lock; mail " + id +
+			want := tt.command + ": nudge failed: parse nudge queue: invalid character 'c' looking for beginning of object key string; mail " + id +
 				" to alice is stored, so do not send it again; to ask for the turn alone: gc session nudge alice 'You have mail: gc mail read " + id + "'"
 			if got := lastLine(stderr.String()); got != want {
 				t.Fatalf("last line =\n%s\nwant\n%s", got, want)
@@ -171,15 +343,11 @@ func TestMailNotifyReportsAMailWhoseTurnWasLost(t *testing.T) {
 					t.Fatalf("result = %+v, want mail %s stored and its turn failed", result, id)
 				}
 				failure := result.NotifyFailures[0]
-				if failure.ID != id || failure.To != "alice" || !strings.Contains(failure.Error, "timed out waiting") {
+				if failure.ID != id || failure.To != "alice" || !strings.Contains(failure.Error, "parse nudge queue") {
 					t.Fatalf("notify failure = %+v", failure)
 				}
 			} else if !strings.Contains(stdout.String(), id) {
 				t.Fatalf("stdout = %q, want the stored mail's id %s", stdout.String(), id)
-			}
-			state, err := nudgequeue.LoadState(cityPath)
-			if err != nil || len(state.Pending) != 0 {
-				t.Fatalf("queue = %+v, %v; want nothing queued", state.Pending, err)
 			}
 		})
 	}

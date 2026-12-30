@@ -110,7 +110,7 @@ func submitDelivered(sessName string, delivery runtime.NudgeDelivery, err error)
 func (m *Manager) submit(ctx context.Context, id, message, resumeCommand string, hints runtime.Config, intent SubmitIntent) (SubmitOutcome, error) {
 	var outcome SubmitOutcome
 	err := withSessionMutationLock(id, func() error {
-		b, sessName, err := m.sessionBead(id)
+		b, sessName, err := m.messageSessionBead(id)
 		if err != nil {
 			return err
 		}

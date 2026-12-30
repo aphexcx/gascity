@@ -79,8 +79,63 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   2026-06-05). The wide-filesystem-search guard, the ordered lifecycle,
   Escalation and Context Exhaustion are unchanged. Fable 5.1 prompt audit
   hunks M1–M5 (citadel) / F-1–F-5 (jadegate).
+- **A city on the file store offers ready work by priority.** The file and memory
+  stores listed ready tickets in the order they were created and cut a limited
+  read before they had looked at the rest. They now sort by priority, creation
+  time and ID and cut after that. A cached answer over them also holds back a
+  ticket whose blocker is missing, lies in another store or closed as blocked, as
+  the direct answer already did. A ticket in progress that waits for a blocker
+  now reads as blocked there too, so the controller wakes no session for it, as
+  in a city on bd. Upstream #10209.
 
 ### Fixed
+
+- **A message for a retired session no longer reports success.** When gc gives a
+  named session's seat to a new session, the old record can stay open in the
+  state `archived`. A post at its id (`POST /session/{id}/messages` or `/submit`)
+  was queued for a session that never starts, or started a second one beside the
+  new one, and reported success. It now fails like a post at a closed session's
+  id: `request.failed` with `session is closed: <id>`. A chat line for a room
+  member that is such a record is now reported as failed, where it was reported
+  as queued, and was lost. An archived session that may be continued answers as
+  before.
+
+- **Two mails that arrive together no longer start two turns of a Claude Code
+  session.** Each `gc mail send --notify` types its own reminder. When the prompt
+  that the first one starts has already listed the second mail, the second
+  reminder is now dropped, by the sender and by the queue
+  (`mail-already-listed`). The prompt hook notes the mails it has listed under
+  the city runtime root (`inject/shown/`). A mail that was not listed in the
+  session's present conversation, or whose note cannot be read, keeps its
+  reminder. So does every mail of a session that runs another program.
+
+- **A session that fell asleep by its own idle sleep starts again when somebody
+  asks for it.** With `sleep_after_idle`, or a city-wide `[session_sleep]`, a chat
+  post, `gc mail send --notify`, `gc session nudge` and `gc session wake` recorded
+  a wake that the sleep then held back: the message waited and the session slept
+  on. The idle sleep now holds back only the wakes that the configuration alone
+  would give. When and how long a session sleeps does not change. What a person
+  suspended stays down: a suspended agent, rig or city admits no such wake, and
+  suspending one session withdraws the wakes asked for before. gc keeps a message
+  for a suspended agent until the resume, 24 hours at most, and the answers to a
+  chat message, `gc session nudge`, `gc mail send --notify` and `gc session wake`
+  now say so.
+
+- **Claude sessions start again in a folder that is new to Claude Code
+  2.1.358.** That version asks "Trust this folder?" or "Trust this
+  repository?" where older ones showed "Quick safety check". gc read the new
+  screen from the wrong line or did not know it, pressed nothing, and reported
+  a good start, so the session never took a turn. gc now answers the new
+  wordings the way it answers the old one: it reads which row is chosen, moves
+  to "Yes, I trust this ...", and presses Enter only once that row is chosen.
+  It does not answer "Trust this repository and your home folder?": that start
+  fails and names the question, until a person has said yes to it once by hand.
+
+- **A Claude session that still waits at a trust question is a failed start.**
+  This holds for a question in words gc does not know, and for a known one that
+  does not take gc's answer, which was a warning before. The start error quotes
+  how the screen begins, and the session is taken down like after any failed
+  start. Other programs start as before.
 
 - **An idle Claude session whose screen goes on changing gets its queued
   nudges.** The poller waited for three seconds without output. A background
@@ -88,6 +143,20 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   every second, so the queue of such a session lay until the agent ended. The
   poller now also looks at the input line: no turn runs, and the line is empty
   or holds gc's own unsent paste, for those three seconds.
+
+- **The second of two quick chat messages is no longer lost.** While the first
+  one's prompt hooks ran, gc turned the second away and ended it as `failed`,
+  and an adapter that reads the HTTP status alone never sent it again. The
+  message now waits in its place of the conversation's queue, for up to two
+  minutes from its arrival, and is typed when the session takes input. The same
+  goes for a message that meets a permission prompt. Its receipt stays `pending`
+  meanwhile. One that could not be typed ends as `failed` with the reason in
+  `refusal`, and gc records `extmsg.inbound_undelivered`. If gc ends while a
+  message waits, it takes the sender's next post of it.
+
+- **A session that takes no input no longer holds up a whole conversation.** Each
+  member session has its own queue for the conversation's messages, so the other
+  members get the next message without waiting for it.
 
 - **`gc nudge status` says whether anybody tried.** A pending nudge shows how
   often the session refused it, with the time and reason of the last refusal or
@@ -105,6 +174,27 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   case it was. A named session whose conversation ends right after three starts in
   a row gets a new one too. It was tried again without end before.
 
+- **One failed start no longer costs a named session its conversation.** When the
+  program ended during its start or right after it, for example on a full disk, gc
+  dropped the conversation and started a new one, although the old one's file was
+  still there. The next start now takes the same conversation up again. After
+  three such starts in a row a new conversation is started, and the old one comes
+  back if that one dies too. A conversation whose file is gone, or that Claude Code
+  or Codex refuses, is replaced in the same start, as before. The log names the
+  rule and the number of failed starts for each conversation that is dropped.
+
+- **A named session that is woken on demand comes up after a start that failed
+  before its launch.** Such a start, for example on a full disk or in `pre_start`,
+  used up the wake, and the session stayed down until somebody asked again. Only a
+  wake that the start used up comes back: a session that a pin or a ticket wanted
+  stays down once that is gone. A program that was gone by the end of its start
+  could also be reported as a good wake, because tmux keeps the session's names with
+  the dead pane. And when changed settings had started a session anew, one start
+  that died cost it its conversation. That start now counts as one of three, as any
+  other. A named session that has been up before also keeps its row when such a
+  start had no conversation to go on with, and when the controller stopped or was
+  killed while it started the session anew for changed settings.
+
 - **`gc-mail-relay` leaves a dead connection to the relay at once.** All
   requests share one HTTP/2 connection. When it went dead without closing,
   every read and every publish ran into its limit on that same connection for
@@ -113,6 +203,42 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   comes within 5, and it opens a new one after any request that ran out of
   time. The log says so: `relay-connection given-up reason=...`, then
   `relay-connection opened`.
+
+- **Old mail no longer hides a pool's tickets from its next worker.** A mail
+  stays at its address when the worker it was written to is gone, and the next
+  worker of the same place has that address. Its search for work found the mail
+  among its own records and ended there; `gc hook --claim` does not take a mail
+  as work, so the worker drained with `no_work` while the ticket waited, and the
+  next one did the same until somebody archived the mail. The search now leaves
+  mail out. The mail stays unread, and `gc mail check` shows it as before. A
+  plain `gc hook` no longer prints a mail as work either, so it exits 1 when mail
+  is all there is.
+
+- **A mail stays in its recipient's inbox when somebody else reads it.** `gc mail
+  read` marked a mail read whoever ran it. A sender who checked that a mail was
+  stored took it from the recipient's inbox, count and reminders that way. A
+  session the mail is not for now sees it and leaves it unread, and is told so.
+  That was the rule with `[dispatch] confirm = "on"` alone. A session's read marks
+  nothing either when a failed look at the mail, the city's store or its
+  configuration leaves open whose the mail is: it ends with an error, or shows
+  the mail and says so. A mail script (`exec:`) comes under the rule as well when
+  it has the `get` operation; without `get` it can show a mail only by reading it.
+  `gc mail mark-read` marks any mail as before, and so does a person outside a
+  session.
+
+- **The request for a mail's turn outlasts a busy nudge queue.** When the queue's
+  lock could not be had for 8 seconds, a mail that came through the API lost its
+  reminder without a word, and `gc mail send --notify` lost it after 40 seconds
+  with exit 4. The reminder is now kept beside the queue
+  (`.gc/nudges/aside-*.json`), counts as pending, and goes in with the queue's
+  next change. The command says so and exits 0. An older gc that still runs
+  leaves such a file alone. A file that cannot go in, because it is damaged or
+  because the queue has that nudge with another text, stops no other nudge: it
+  is moved to `.gc/nudges/refused`, and the log names it. `gc mail notify --peer`
+  still fails on a busy queue, because the mail relay asks again by itself. The
+  notice of a comment on a held ticket keeps its request too, without a line to
+  the one who comments. The warning about a suspended recipient calls the
+  reminder kept, not queued.
 
 - **`gc hook` asks a city's stores side by side.** An
   agent of the city asked its own store and then every rig's, one after the

@@ -945,7 +945,7 @@ func cmdNudgeDrainWithFormat(args []string, inject bool, hookFormat string, stdo
 		}
 		deliveryMailProvider = readNudgeMailAhead(deliveryMailProvider, candidates)
 	}
-	items, blocked, err := splitQueuedNudgesForDelivery(sessionFrontDoor(deliverySessStore), deliveryMailProvider, candidates)
+	items, blocked, err := splitQueuedNudgesForDelivery(target, sessionFrontDoor(deliverySessStore), deliveryMailProvider, candidates)
 	if err != nil {
 		// Release the claims so the next drain or poller pass retries
 		// promptly instead of waiting out the in-flight lease.
@@ -1785,6 +1785,9 @@ func requestManagedNudgeWakeWithWithdrawal(target nudgeTarget, sessFront *sessio
 			}
 		}
 	}
+	if nudgeWarningWriter != nil && templateSuspended(target.cfg, target.cityPath, target.agent.QualifiedName()) {
+		fmt.Fprintf(nudgeWarningWriter, "gc session nudge: kept for %s, but its agent, rig or city is suspended; it waits for the resume, 24 hours at most\n", target.agentKey()) //nolint:errcheck
+	}
 	return nil
 }
 
@@ -2219,6 +2222,9 @@ func sendMailNotifyWithWorkerPatiently(target nudgeTarget, store beads.Store, sp
 	if obs.Running {
 		var landed bool
 		item, landed, err = deliverLiveMailReminder(context.Background(), target, sessStore, sp, item)
+		if errors.Is(err, errMailAlreadyListed) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -2267,6 +2273,7 @@ func (cs *controllerState) NotifyListedMail(message mail.Message, originKid stri
 		provider: sp,
 		nudges:   beads.NudgesStore{Store: resolveNudgesStore(cs.storageRoutes, cs.cityBeadStore, cfg, cityPath, cs.eventProv)},
 		reserve:  &cs.mailWakeReserve,
+		patience: &nudgeLockPatience{},
 	}
 	cs.mu.RUnlock()
 	if message.To == "human" || cfg == nil || !slices.ContainsFunc(cfg.Agents, func(a config.Agent) bool { return len(a.MailWakeFrom) > 0 }) {
@@ -2337,6 +2344,9 @@ func (d mailNotifyDelivery) deliver(target nudgeTarget, msg, messageID string) e
 	if obs.Running && !d.queueOnly {
 		var landed bool
 		item, landed, err = deliverLiveMailReminder(context.Background(), target, d.sessions, d.provider, item)
+		if errors.Is(err, errMailAlreadyListed) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
@@ -2349,8 +2359,9 @@ func (d mailNotifyDelivery) deliver(target nudgeTarget, msg, messageID string) e
 			return nil
 		}
 	}
+	once := &nudgeLockPatience{} // the mail's sender is told nothing that would make it ask again
 	if !obs.Running && canRequestManagedNudgeWake(target, d.nudges.Store) {
-		if err := enqueueManagedNudgeWithStores(target, d.nudges, item, nil, func() error {
+		if err := enqueueManagedNudgeWithStores(target, d.nudges, item, once, func() error {
 			return requestManagedNudgeWakeWithWithdrawal(target, sessionFrontDoor(d.sessions), d.withdraw)
 		}); err != nil {
 			return err
@@ -2362,7 +2373,7 @@ func (d mailNotifyDelivery) deliver(target nudgeTarget, msg, messageID string) e
 		}
 		return nil
 	}
-	if err := enqueueQueuedNudgeWithStore(target.cityPath, d.nudges, item); err != nil {
+	if err := enqueueQueuedNudgePatiently(target.cityPath, d.nudges, item, clock.Real{}, once); err != nil {
 		return errors.Join(err, releaseLiveNudgeReservation(target, d.provider, item.ID))
 	}
 	if obs.Running {
@@ -2380,7 +2391,13 @@ func mailReminderItem(target nudgeTarget, sender, messageID string, now time.Tim
 	return newQueuedNudgeWithOptions(target.agentKey(), mailReminderText(target.cfg, sender, messageID), "mail", now, opts)
 }
 
+// deliverLiveMailReminder hands item to a running session as soon as it can take
+// it. The second result says that the session has it; if not, and without an error,
+// it goes to the queue. errMailAlreadyListed says that it is not needed any more,
+// which is no failure: the turn that was asked for is the one whose prompt listed
+// the mail.
 func deliverLiveMailReminder(ctx context.Context, target nudgeTarget, sessStore beads.Store, sp runtime.Provider, item queuedNudge) (queuedNudge, bool, error) {
+	ctx = withListedMailCheck(ctx, target, sessStore, item)
 	handle, err := workerHandleForNudgeTarget(target, sessStore, sp)
 	if err == nil {
 		about := runtime.ToolBoundary{Source: "mail", CreatedAt: item.CreatedAt}
@@ -2404,7 +2421,7 @@ func deliverLiveMailReminder(ctx context.Context, target nudgeTarget, sessStore 
 			// falls through to the queue like any other error.
 			nudgeErr = result.UnconfirmedSubmitError(target.agentKey())
 		}
-		if errors.Is(nudgeErr, errMailReminderWithdrawn) {
+		if errors.Is(nudgeErr, errMailAlreadyListed) || errors.Is(nudgeErr, errMailReminderWithdrawn) {
 			return item, false, nudgeErr
 		}
 		if errors.Is(nudgeErr, runtime.ErrNudgeDraftOwnershipLost) {
@@ -2414,10 +2431,11 @@ func deliverLiveMailReminder(ctx context.Context, target nudgeTarget, sessStore 
 		if errors.Is(nudgeErr, runtime.ErrNudgeSubmitUnconfirmed) {
 			item, _ = failedQueuedNudge(item, nudgeErr, time.Now())
 		}
-		if result.Landed() && errors.Is(nudgeErr, runtime.ErrPendingInteraction) {
-			// The reminder's text was pasted under item.ID, and a permission
-			// prompt refused an Enter of its delivery: the caller queues it.
-			// It is still in the input line, or an earlier Enter took it and
+		if result.Landed() && nudgeErr != nil {
+			// The reminder's text was pasted under item.ID and is not known to be
+			// submitted: no Enter was seen to take, or one was refused, by a
+			// permission prompt or a look for one that failed. The caller queues
+			// it. It is still in the input line, or an earlier Enter took it and
 			// the runtime holds a retry receipt under item.ID.
 			item = queuedAfterLivePaste(item, time.Now())
 		}
@@ -2653,7 +2671,7 @@ func tryDeliverQueuedNudgesByPoller(target nudgeTarget, store, sessStore beads.S
 		}
 	}
 	candidates := items
-	items, blocked, err := splitQueuedNudgesForDelivery(sessionFrontDoor(deliverySessStore), deliveryMailProvider, candidates)
+	items, blocked, err := splitQueuedNudgesForDelivery(target, sessionFrontDoor(deliverySessStore), deliveryMailProvider, candidates)
 	if err != nil {
 		relErr := releaseRefusedNudgeClaims(target.cityPath, queuedNudgeIDs(candidates), time.Time{}, err)
 		return false, errors.Join(bookkeepErr, err, relErr)
@@ -2912,8 +2930,9 @@ func splitQueuedNudgesForTarget(target nudgeTarget, items []queuedNudge) ([]queu
 // cliSessionStore) so a [beads.classes.sessions] relocation reaches it. mp is
 // the mail provider used the same way to gate nudges that refer to a mail; it
 // may be nil, which behaves as if no nudge ever did (delivered unconditionally,
-// matching pre-#5321 behavior).
-func splitQueuedNudgesForDelivery(sessFront *session.Store, mp mail.Provider, items []queuedNudge) ([]queuedNudge, map[string][]queuedNudge, error) {
+// matching pre-#5321 behavior). target is the session they go to: the reminder of
+// a mail its prompt hook has already listed is blocked too.
+func splitQueuedNudgesForDelivery(target nudgeTarget, sessFront *session.Store, mp mail.Provider, items []queuedNudge) ([]queuedNudge, map[string][]queuedNudge, error) {
 	if len(items) == 0 {
 		return nil, nil, nil
 	}
@@ -2923,6 +2942,9 @@ func splitQueuedNudgesForDelivery(sessFront *session.Store, mp mail.Provider, it
 		reason, shouldBlock, err := blockedQueuedNudgeReason(sessFront, mp, item)
 		if err != nil {
 			return nil, nil, err
+		}
+		if !shouldBlock && mailReminderAnswered(target, sessFront, item) {
+			reason, shouldBlock = mailAlreadyListed, true
 		}
 		if shouldBlock {
 			blocked[reason] = append(blocked[reason], item)
@@ -3778,6 +3800,19 @@ func enqueueQueuedNudgePatiently(cityPath string, store beads.NudgesStore, item 
 		sortQueuedNudges(state)
 		return nil
 	})
+	if patience != nil && errors.Is(err, nudgequeue.ErrLockTimeout) {
+		// The reminder waits beside the queue until the queue is free. It may come
+		// late, because it is checked against its mail before it is delivered.
+		asideErr := nudgequeue.SetAside(cityPath, item)
+		if asideErr == nil {
+			// No wake of the dispatcher: it would wait for the same lock.
+			if patience.aside != nil {
+				patience.aside()
+			}
+			return nil
+		}
+		err = errors.Join(err, asideErr)
+	}
 	if err != nil && created && store.Store != nil && beadID != "" {
 		// Roll back the leaked shadow bead through the nudge front door, which
 		// stamps the canonical close_reason before Close so BdStore.Close can

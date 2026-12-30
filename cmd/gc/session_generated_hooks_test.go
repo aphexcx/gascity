@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +24,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/overlay"
 	"github.com/gastownhall/gascity/internal/runtime"
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/shellquote"
 )
 
@@ -231,6 +233,11 @@ type hookRollCity struct {
 	desired map[string]TemplateParams
 	name    string
 	id      string
+	runtime runtime.Provider // what the passes start sessions on, env.sp when nil
+	async   bool             // the starts run beside the passes, as in the controller
+	ctx     context.Context  // the controller's own, the test's when nil
+	work    []beads.Bead     // the tickets the passes find assigned
+	routed  bool             // the passes find routed work for the session
 }
 
 const hookRollConversation = "conversation-1"
@@ -322,22 +329,38 @@ func (c *hookRollCity) metadata(key string) string {
 // change is made to the desired session between the probe and the comparison.
 func (c *hookRollCity) pass(changes ...func(*TemplateParams)) string {
 	c.t.Helper()
-	var stderr bytes.Buffer
+	var stderr synchronizedBuffer
 	env := c.env
-	c.desired = buildDesiredState("test-city", c.path, env.clk.Now(), env.cfg, env.sp, env.store, &stderr).State
+	options, starts := env.startOptions, &asyncStartTracker{}
+	if c.async {
+		options = append(slices.Clone(options), withAsyncStartExecution(), withAsyncStartTracker(starts))
+	}
+	sp := c.runtime
+	if sp == nil {
+		sp = env.sp
+	}
+	c.desired = buildDesiredState("test-city", c.path, env.clk.Now(), env.cfg, sp, env.store, &stderr).State
 	for _, change := range changes {
 		tp := c.desired[c.name]
 		change(&tp)
 		c.desired[c.name] = tp
 	}
 	names := configuredSessionNames(env.cfg, "test-city", env.store)
-	syncSessionBeads(c.path, env.store, c.desired, env.sp, names, env.cfg, env.clk, io.Discard, true)
+	syncSessionBeads(c.path, env.store, c.desired, sp, names, env.cfg, env.clk, io.Discard, true)
 	rows, err := loadSessionBeads(env.store)
 	if err != nil {
 		c.t.Fatal(err)
 	}
-	reconcileSessionBeadsAtPath(c.t.Context(), c.path, rows, c.desired, names, env.cfg, env.sp, env.store, newDrainOps(env.sp), nil, nil, nil, env.dt,
-		nil, false, nil, "test-city", nil, env.clk, env.rec, 0, 0, io.Discard, &stderr, env.startOptions...)
+	ctx := c.ctx
+	if ctx == nil {
+		ctx = c.t.Context()
+	}
+	snap := newSessionBeadSnapshotFromReconcileRows(sessionpkg.ReconcileRowsFromBeads(rows))
+	reconcileSessionBeadsAtPathWithNamedDemand(ctx, c.path, snap.OpenForReconcile(), snap, c.desired, names, env.cfg, sp, env.store, newDrainOps(sp), c.work, nil, nil, env.dt,
+		nil, nil, nil, map[string]bool{"worker": c.routed}, false, nil, "test-city", nil, env.clk, env.rec, 0, 0, io.Discard, &stderr, options...)
+	if !starts.wait(time.Minute) {
+		c.t.Fatalf("a start did not end: %s", stderr.String())
+	}
 	env.clk.Time = env.clk.Now().Add(10 * time.Second)
 	return stderr.String()
 }

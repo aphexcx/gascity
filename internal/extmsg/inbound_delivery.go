@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/nudgequeue"
 	"github.com/gastownhall/gascity/internal/runtime"
 )
 
@@ -97,6 +98,9 @@ type InboundDeliveryMember struct {
 	// Error is context for a non-delivered member, never a second copy of
 	// Status. Empty on success.
 	Error string `json:"error,omitempty"`
+	// Refusal is the fixed word for what kept a failed member's payload out.
+	// Error can quote the screen, so a stored receipt keeps this word alone.
+	Refusal nudgequeue.Refusal `json:"refusal,omitempty" doc:"What kept the payload out of a failed member, in fixed words."`
 }
 
 // InboundDelivery is gc's delivery receipt for one inbound message: evidence
@@ -252,8 +256,9 @@ func FailedInboundDelivery(receiptID, reason string) InboundDelivery {
 		ReceiptID: receiptID,
 		Status:    InboundDeliveryFailed,
 		Members: []InboundDeliveryMember{{
-			Status: InboundDeliveryFailed,
-			Error:  reason,
+			Status:  InboundDeliveryFailed,
+			Error:   reason,
+			Refusal: nudgequeue.RefusedUnfinished,
 		}},
 	}
 }

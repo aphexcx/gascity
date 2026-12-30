@@ -29,10 +29,13 @@ func (q heavyQueue) fill(t *testing.T) {
 	}
 }
 
-// open gives back what fill took.
-func (q heavyQueue) open(t *testing.T) {
+// open gives back what fill took, or the slots that it names of it.
+func (q heavyQueue) open(t *testing.T, slots ...string) {
 	t.Helper()
-	for _, slot := range []string{"1", "2"} {
+	if len(slots) == 0 {
+		slots = []string{"1", "2"}
+	}
+	for _, slot := range slots {
 		if err := os.Remove(q.base + "-" + slot + ".lock"); err != nil {
 			t.Error(err)
 		}
@@ -150,6 +153,11 @@ const (
 	laterContent   = "package alpha\n\n// saved later\n"
 )
 
+// askedFor is askedContent for a file of any folder, whose package has its name.
+func askedFor(path string) string {
+	return strings.Replace(askedContent, "alpha", filepath.Base(filepath.Dir(path)), 1)
+}
+
 // A lane works on while its commit waits. What it saved, staged or committed
 // in the meantime is not what it asked to commit, so the commit is refused
 // before its first step, and everything stays as the lane has it.
@@ -226,7 +234,7 @@ func TestHeavySlotWaitingCommitRefusesAChange(t *testing.T) {
 			t.Parallel()
 			q := newHeavyQueue(t)
 			f := newHookModeFixture(t)
-			f.write(t, tc.file, askedContent)
+			f.write(t, tc.file, askedFor(tc.file))
 			f.git(t, "add", tc.file)
 			if tc.before != nil {
 				tc.before(t, f)
@@ -288,7 +296,7 @@ func TestHeavySlotWaitingCommitRunsEachStepOnce(t *testing.T) {
 		"light, with the schema": {
 			file: "internal/supervisor/config.go", env: light,
 			steps: []string{callBeads, callFormat, callCGO, callSchema},
-			saved: append([]string{"internal/api/dashboardspa/web/frontend/src/app.ts", hookModeWebSettings}, unrelated...), want: askedContent,
+			saved: append([]string{"internal/api/dashboardspa/web/frontend/src/app.ts", hookModeWebSettings}, unrelated...), want: askedFor("internal/supervisor/config.go"),
 			gone: "scripts/check-inventories.py",
 		},
 		"full": {
@@ -315,7 +323,7 @@ func TestHeavySlotWaitingCommitRunsEachStepOnce(t *testing.T) {
 			t.Parallel()
 			q := newHeavyQueue(t)
 			f := newHookModeFixture(t)
-			f.write(t, tc.file, askedContent)
+			f.write(t, tc.file, askedFor(tc.file))
 			if tc.args == nil {
 				f.git(t, "add", tc.file)
 			}
@@ -425,15 +433,17 @@ if [ "$1" = list ]; then export GIT_TRACE=`+shellQuote(git)+`; fi
 exec `+shellQuote(fixture)+` "$@"
 `)
 		}
-		run := start(t, q, f, "GOROOT="+filepath.Join(dir, "removed"))
+		run := start(t, q, f, "GOROOT="+filepath.Join(dir, "removed"), "PLANT_AT="+callSchema, "PLANT_DO=echo by another Go > docs/reference/cli.md")
 		run.waits(t)
 		if err := os.Rename(goroot, goroot+".new"); err != nil {
 			t.Fatal(err)
 		}
 		q.open(t)
-		if code, out := run.result(t); code != 0 {
+		code, out := run.result(t)
+		if code != 0 {
 			t.Fatalf("exit %d\n%s", code, out)
 		}
+		requireWrittenOver(t, out, "docs/reference/cli.md")
 		body, err := os.ReadFile(asked)
 		if err != nil {
 			t.Fatal(err)
@@ -462,6 +472,46 @@ exec `+shellQuote(fixture)+` "$@"
 	})
 }
 
+// A checkout can lack an embedded file already when its commit begins. Go then
+// names no embedded file of that package, and another one that goes in the wait
+// would not be missed. Its generators cannot run anyway, so it does not wait.
+func TestHeavySlotCommitThatCannotBeReadDoesNotWait(t *testing.T) {
+	t.Parallel()
+	for name, tc := range map[string]struct{ file, env string }{
+		"the schema docs alone": {file: "internal/supervisor/config.go", env: "GC_PRECOMMIT=light"},
+		"all generators":        {file: "alpha/alpha.go", env: "GC_PRECOMMIT="},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			q, f := newHeavyQueue(t), newHookModeFixture(t)
+			f.write(t, tc.file, askedFor(tc.file))
+			f.git(t, "add", tc.file)
+			if err := os.Remove(filepath.Join(f.repo, "internal/supervisor/notice.txt")); err != nil {
+				t.Fatal(err)
+			}
+			f.reset(t)
+			index, folder := f.indexTree(t), f.git(t, "status", "--porcelain")
+			q.fill(t)
+			run := startSlotRun(t, f.repo, append(append(slices.Clone(f.env), q.env(t)...), tc.env), "git", "commit", "-qm", "change")
+			code, out := run.ends(t)
+			said := regexp.MustCompile(`(?m)^pre-commit: refused.*$`).FindAllString(out, -1)
+			if code == 0 || len(said) != 1 || !strings.Contains(out, "pattern notice.txt: no matching files found") {
+				t.Errorf("exit %d, lines %q, want a red end, one line of the hook, and Go's own words\n%s", code, said, out)
+			}
+			f.requireCalls(t, callBeads)
+			if now := f.indexTree(t); now != index {
+				t.Errorf("the index changed:\n%s", f.git(t, "diff-tree", "-p", index, now))
+			}
+			if now := f.git(t, "status", "--porcelain"); now != folder {
+				t.Errorf("the folder was\n%s\nand is\n%s", folder, now)
+			}
+			if got := q.taken(t); len(got) != 0 {
+				t.Errorf("slots taken by %v, want none", got)
+			}
+		})
+	}
+}
+
 // The formatter can bring a light commit to its first check that needs a slot.
 // What it did is staged when the wait begins, and stays done.
 func TestHeavySlotLightCommitWaitsAfterItsFormatter(t *testing.T) {
@@ -474,17 +524,23 @@ func TestHeavySlotLightCommitWaitsAfterItsFormatter(t *testing.T) {
 		f.write(t, "alpha/alpha.go", askedContent)
 		f.git(t, "add", "alpha/alpha.go")
 		out, err := f.try(append(heavySlotSetting(t, ""), "GC_PRECOMMIT=light", "PLANT_AT=fmt-staged-go", "FORMATTED="+formatted, `PLANT_DO=printf %s "$FORMATTED" > alpha/alpha.go`), "git", "commit", "-qm", "change")
-		if err == nil || !strings.Contains(out, "heavy-slot: nothing ran: ") || !strings.HasSuffix(out, "\npre-commit: what had to be formatted before that is formatted and staged") {
-			t.Errorf("%v, want a red end that says what stands\n%s", err, out)
+		if err == nil || !strings.Contains(out, "heavy-slot: nothing ran: ") || !strings.HasSuffix(out, "\npre-commit: before that the hook formatted this commit's Go files and staged them") {
+			t.Errorf("%v, want a red end that says what the hook did\n%s", err, out)
 		}
 	})
 	for name, tc := range map[string]struct {
-		change  bool
+		change  func(*testing.T, *hookModeFixture)
 		steps   []string
 		refused string
 	}{
-		"made":    {steps: []string{callBeads, callFormat, callCGO, callLintMac, "go vet ./alpha"}},
-		"refused": {change: true, steps: []string{callBeads, callFormat}, refused: "these changed: README.md. Stage what belongs to it and commit again"},
+		"made": {steps: []string{callBeads, callFormat, callCGO, callLintMac, "go vet ./alpha"}},
+		"refused": {steps: []string{callBeads, callFormat}, refused: "these changed: README.md. Stage what belongs to it and commit again", change: func(t *testing.T, f *hookModeFixture) {
+			f.write(t, "README.md", laterContent)
+			f.git(t, "add", "README.md")
+		}},
+		"refused, what the hook staged is no longer staged": {steps: []string{callBeads, callFormat}, refused: "these changed: alpha/alpha.go. Stage what belongs to it and commit again", change: func(t *testing.T, f *hookModeFixture) {
+			f.git(t, "reset", "-q", "--", "alpha/alpha.go")
+		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -499,21 +555,28 @@ func TestHeavySlotLightCommitWaitsAfterItsFormatter(t *testing.T) {
 			if got := f.git(t, "show", ":alpha/alpha.go") + "\n"; got != formatted {
 				t.Errorf("the index holds %q in the wait, want %q", got, formatted)
 			}
-			if tc.change {
-				f.write(t, "README.md", laterContent)
-				f.git(t, "add", "README.md")
+			if tc.change != nil {
+				tc.change(t, f)
 			}
 			q.open(t)
 			code, out := run.result(t)
 			said := regexp.MustCompile(`(?m)^pre-commit: (this commit has to wait|refused).*$`).FindAllString(out, -1)
-			if len(said) == 0 || !strings.Contains(said[0], "is formatted and staged already") {
-				t.Errorf("says %q, want first that the formatting is done\n%s", said, out)
+			// The lane reads this later, when the index can hold something else. What
+			// the hook did stays true.
+			for _, line := range said {
+				if !strings.Contains(line, "the hook formatted this commit's Go files and staged them") || regexp.MustCompile(`(?i)\b(is|are) (formatted|staged)`).MatchString(line) {
+					t.Errorf("says %q, want what the hook did and not what the index holds\n%s", line, out)
+				}
 			}
 			if match := regexp.MustCompile(`(?i)nothing (is|was) formatted`).FindString(out); match != "" {
 				t.Errorf("says %q after the formatter\n%s", match, out)
 			}
-			if (code != 0) != tc.change || (tc.change && (len(said) != 2 || !strings.Contains(said[1], tc.refused))) {
-				t.Errorf("exit %d, says %q, want %q\n%s", code, said, tc.refused, out)
+			lines := 1
+			if tc.refused != "" {
+				lines = 2
+			}
+			if (code != 0) != (tc.refused != "") || len(said) != lines || !strings.Contains(said[lines-1], tc.refused) {
+				t.Errorf("exit %d, says %q, want %d lines, the last with %q\n%s", code, said, lines, tc.refused, out)
 			}
 			f.requireCalls(t, tc.steps...)
 			q.requireOne(t, "ex-lane1")

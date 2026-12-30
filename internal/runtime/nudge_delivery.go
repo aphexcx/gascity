@@ -82,6 +82,17 @@ var ErrNudgeNotSubmitted = fmt.Errorf("%w: the payload is still in the input lin
 // gives up the ownership that submits its row.
 var ErrNudgeAwaitsTurnEnd = errors.New("nudge: the payload waits in the input line for the end of the running turn")
 
+// ErrNudgeDraftDeferred means the composer could not safely accept a paste, so
+// the runtime typed nothing.
+var ErrNudgeDraftDeferred = errors.New("nudge: preserved draft deferred delivery")
+
+// ErrNudgePromptHookPhase is a plain deferral: the pane showed a prompt's
+// UserPromptSubmit hooks running, so this attempt pasted and submitted
+// nothing. Like every plain [ErrNudgeDraftDeferred] the queue requeues it
+// with no attempt spent. It carries no draft-hold error: a hook phase is a
+// few seconds of an ordinary turn, not input preserved for an operator.
+var ErrNudgePromptHookPhase = fmt.Errorf("%w: the pane shows a prompt's UserPromptSubmit hooks running", ErrNudgeDraftDeferred)
+
 // ErrNudgeDraftUnowned means a preserved draft lacks evidence tying it to the
 // pending payload. A queue must bound these deferrals and surface exhaustion.
 var ErrNudgeDraftUnowned = errors.New("nudge: draft has no matching paste provenance")

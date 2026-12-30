@@ -33,7 +33,7 @@ Before either formatting or lint, check the cached linter for the toolchain Make
 )
 ```
 
-The pre-commit hook runs these checks on each staged change. A branch with several commits can use light commits (`GC_PRECOMMIT=light`) and then run every hook check once over the committed change with `make check-range`, giving the full sha of the base commit as BASE (31 minutes for a 20-file change on a busy Mac, less with a warm cache). It leaves repairs unstaged and stops. Copy the line that begins with `check-range: result=`, with the result, commit and tree, into the READY. A light commit alone passes nothing, and a commit made after the run needs a new run.
+The pre-commit hook runs these checks on each staged change. A branch with several commits can use light commits (`GC_PRECOMMIT=light`) and then run every hook check once over the committed change with `make check-range`, giving the full sha of the base commit as BASE (31 minutes for a 20-file change on a busy Mac, less with a warm cache). It leaves repairs unstaged and stops. Copy the line that begins with `check-range: result=`, with the result, commit and tree, into the READY. Make can add lines of its own after it. A light commit alone passes nothing, and a commit made after the run needs a new run.
 
 Check formatting (3 minutes), then lint (9 minutes). Formatting prints the diff. Lint populates analysis caches.
 

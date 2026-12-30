@@ -767,7 +767,7 @@ func TestPreCommitWarnsOnlyWhenNpmAbsentAndSpecNotStaged(t *testing.T) {
 }
 
 // restrictedPathWithoutNpm builds a PATH containing only symlinks to the
-// real bash and git (plus any provided stub scripts), guaranteeing npm is
+// real programs that the hook needs (plus any provided stub scripts), guaranteeing npm is
 // unreachable regardless of what's installed on the test host -- falling
 // back to the ambient PATH would make these tests flaky on any machine
 // that actually has npm installed.
@@ -781,7 +781,7 @@ func restrictedPathWithoutNpm(t *testing.T, stubs map[string]string) string {
 	// sh+env are required for beads-chain.sh's `#!/usr/bin/env sh` shebang
 	// under a restricted PATH (env is absolute in the shebang, but then looks
 	// up `sh` on PATH). timeout is optional; without it the chain still runs.
-	for _, name := range []string{"bash", "sh", "env", "git", "xargs", "sed"} {
+	for _, name := range []string{"bash", "sh", "env", "git", "xargs", "sed", "mktemp", "rm", "rmdir", "sort", "paste"} {
 		realPath, err := exec.LookPath(name)
 		if err != nil {
 			t.Fatalf("resolve real %s on test host PATH: %v", name, err)

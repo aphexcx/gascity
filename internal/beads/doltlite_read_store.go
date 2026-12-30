@@ -37,6 +37,10 @@ type DoltliteReadStore struct {
 
 func (s *DoltliteReadStore) NeedsSessionTypeFallback() bool { return true }
 
+// BoundsListPages declines: this store answers from its own tables, not through
+// the bd commands of the BdStore it embeds.
+func (s *DoltliteReadStore) BoundsListPages(ListQuery) bool { return false }
+
 type doltliteMetadata struct {
 	Backend      string `json:"backend"`
 	Database     string `json:"database"`

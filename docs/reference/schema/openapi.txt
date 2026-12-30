@@ -478,6 +478,12 @@
               "null"
             ]
           },
+          "SetupTimeout": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "Skills": {
             "items": {
               "type": "string"
@@ -558,6 +564,7 @@
           "Lifecycle",
           "Nudge",
           "IdleTimeout",
+          "SetupTimeout",
           "MaxSessionAge",
           "MaxSessionAgeJitter",
           "AssignedWorkDeferLimit",
@@ -2746,6 +2753,9 @@
             "$ref": "#/components/schemas/InboundNotSubmittedEventPayload"
           },
           {
+            "$ref": "#/components/schemas/InboundUndeliveredEventPayload"
+          },
+          {
             "$ref": "#/components/schemas/MailEventPayload"
           },
           {
@@ -4253,6 +4263,10 @@
             "format": "date-time",
             "type": "string"
           },
+          "refusal": {
+            "description": "What kept the payload out of a failed member, in fixed words.",
+            "type": "string"
+          },
           "selector": {
             "type": "string"
           },
@@ -4471,6 +4485,42 @@
           "TargetSessionID",
           "TargetAgentName",
           "Duplicate"
+        ],
+        "type": "object"
+      },
+      "InboundUndeliveredEventPayload": {
+        "additionalProperties": false,
+        "properties": {
+          "conversation_id": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "provider_message_id": {
+            "type": "string"
+          },
+          "refusal": {
+            "type": "string"
+          },
+          "selector": {
+            "type": "string"
+          },
+          "target_session": {
+            "type": "string"
+          },
+          "waited_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "provider",
+          "conversation_id",
+          "target_session",
+          "refusal",
+          "waited_ms"
         ],
         "type": "object"
       },
@@ -12984,6 +13034,7 @@
             "extmsg.inbound_dropped": "#/components/schemas/TypedEventStreamEnvelopeExtmsgInboundDropped",
             "extmsg.inbound_duplicate": "#/components/schemas/TypedEventStreamEnvelopeExtmsgInboundDuplicate",
             "extmsg.inbound_not_submitted": "#/components/schemas/TypedEventStreamEnvelopeExtmsgInboundNotSubmitted",
+            "extmsg.inbound_undelivered": "#/components/schemas/TypedEventStreamEnvelopeExtmsgInboundUndelivered",
             "extmsg.outbound": "#/components/schemas/TypedEventStreamEnvelopeExtmsgOutbound",
             "extmsg.outbound_channel_mismatch": "#/components/schemas/TypedEventStreamEnvelopeExtmsgOutboundChannelMismatch",
             "extmsg.unbound": "#/components/schemas/TypedEventStreamEnvelopeExtmsgUnbound",
@@ -13186,6 +13237,9 @@
           },
           {
             "$ref": "#/components/schemas/TypedEventStreamEnvelopeExtmsgInboundNotSubmitted"
+          },
+          {
+            "$ref": "#/components/schemas/TypedEventStreamEnvelopeExtmsgInboundUndelivered"
           },
           {
             "$ref": "#/components/schemas/TypedEventStreamEnvelopeExtmsgOutbound"
@@ -14954,6 +15008,7 @@
                 "extmsg.inbound_dropped",
                 "extmsg.inbound_duplicate",
                 "extmsg.inbound_not_submitted",
+                "extmsg.inbound_undelivered",
                 "events.rotated",
                 "gc.store.maintenance.done",
                 "gc.store.maintenance.failed",
@@ -16069,6 +16124,63 @@
           "payload"
         ],
         "title": "TypedEventStreamEnvelope extmsg.inbound_not_submitted",
+        "type": "object"
+      },
+      "TypedEventStreamEnvelopeExtmsgInboundUndelivered": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "depends_on_step_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/InboundUndeliveredEventPayload"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "ts": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "type": {
+            "const": "extmsg.inbound_undelivered",
+            "type": "string"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowEventProjection"
+          }
+        },
+        "required": [
+          "seq",
+          "type",
+          "ts",
+          "actor",
+          "payload"
+        ],
+        "title": "TypedEventStreamEnvelope extmsg.inbound_undelivered",
         "type": "object"
       },
       "TypedEventStreamEnvelopeExtmsgOutbound": {
@@ -19938,6 +20050,7 @@
             "extmsg.inbound_dropped": "#/components/schemas/TypedTaggedEventStreamEnvelopeExtmsgInboundDropped",
             "extmsg.inbound_duplicate": "#/components/schemas/TypedTaggedEventStreamEnvelopeExtmsgInboundDuplicate",
             "extmsg.inbound_not_submitted": "#/components/schemas/TypedTaggedEventStreamEnvelopeExtmsgInboundNotSubmitted",
+            "extmsg.inbound_undelivered": "#/components/schemas/TypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered",
             "extmsg.outbound": "#/components/schemas/TypedTaggedEventStreamEnvelopeExtmsgOutbound",
             "extmsg.outbound_channel_mismatch": "#/components/schemas/TypedTaggedEventStreamEnvelopeExtmsgOutboundChannelMismatch",
             "extmsg.unbound": "#/components/schemas/TypedTaggedEventStreamEnvelopeExtmsgUnbound",
@@ -20140,6 +20253,9 @@
           },
           {
             "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeExtmsgInboundNotSubmitted"
+          },
+          {
+            "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered"
           },
           {
             "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeExtmsgOutbound"
@@ -22011,6 +22127,7 @@
                 "extmsg.inbound_dropped",
                 "extmsg.inbound_duplicate",
                 "extmsg.inbound_not_submitted",
+                "extmsg.inbound_undelivered",
                 "events.rotated",
                 "gc.store.maintenance.done",
                 "gc.store.maintenance.failed",
@@ -23203,6 +23320,67 @@
           "city"
         ],
         "title": "TypedTaggedEventStreamEnvelope extmsg.inbound_not_submitted",
+        "type": "object"
+      },
+      "TypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "city": {
+            "type": "string"
+          },
+          "depends_on_step_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/InboundUndeliveredEventPayload"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "ts": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "type": {
+            "const": "extmsg.inbound_undelivered",
+            "type": "string"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowEventProjection"
+          }
+        },
+        "required": [
+          "seq",
+          "type",
+          "ts",
+          "actor",
+          "payload",
+          "city"
+        ],
+        "title": "TypedTaggedEventStreamEnvelope extmsg.inbound_undelivered",
         "type": "object"
       },
       "TypedTaggedEventStreamEnvelopeExtmsgOutbound": {

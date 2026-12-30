@@ -904,6 +904,7 @@ func TestDeepCopyAgentCoversAllFields(t *testing.T) {
 		InjectAssignedSkills:         &trueVal,
 		SessionSetup:                 []string{"setup-cmd"},
 		SessionSetupScript:           "scripts/setup.sh",
+		SetupTimeout:                 "45s",
 		SessionLive:                  []string{"live-cmd"},
 		OverlayDir:                   "overlays/test",
 		SourceDir:                    "/src",

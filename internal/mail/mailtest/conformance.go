@@ -229,13 +229,13 @@ func RunProviderTests(t *testing.T, newProvider func(t *testing.T) mail.Provider
 		if _, err := p.Read(sent.ID); err != nil {
 			t.Fatalf("Read: %v", err)
 		}
-		// Get should still return the message (not closed).
+		// Get should still return the message (not closed), and say that it was read.
 		m, err := p.Get(sent.ID)
 		if err != nil {
 			t.Fatalf("Get after Read: %v", err)
 		}
-		if m.Body != "still here" {
-			t.Errorf("Body = %q, want %q", m.Body, "still here")
+		if m.Body != "still here" || !m.Read {
+			t.Errorf("Get after Read: body = %q, read = %t; want %q and true", m.Body, m.Read, "still here")
 		}
 	})
 

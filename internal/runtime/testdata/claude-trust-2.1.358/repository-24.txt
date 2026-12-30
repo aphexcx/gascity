@@ -1,0 +1,20 @@
+
+────────────────────────
+ Trust this repository?
+
+ │ /private/tmp/w8-_i54
+ │ 0l4i/home/code/r
+ │ Opened from
+ │ /private/tmp/w8-_i54
+ │ 0l4i/home/code/y
+
+ Files here can run
+ code without asking.
+ Learn more
+
+ ❯ No, exit
+   Yes, I trust this
+   repository
+
+ enter to confirm · esc
+ to cancel
