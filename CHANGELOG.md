@@ -187,8 +187,13 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   read` marked a mail read whoever ran it. A sender who checked that a mail was
   stored took it from the recipient's inbox, count and reminders that way. A
   session the mail is not for now sees it and leaves it unread, and is told so.
-  That was the rule with `[dispatch] confirm = "on"` alone. `gc mail mark-read`
-  marks any mail as before, and so does a person outside a session.
+  That was the rule with `[dispatch] confirm = "on"` alone. A session's read marks
+  nothing either when a failed look at the mail, the city's store or its
+  configuration leaves open whose the mail is: it ends with an error, or shows
+  the mail and says so. A mail script (`exec:`) comes under the rule as well when
+  it has the `get` operation; without `get` it can show a mail only by reading it.
+  `gc mail mark-read` marks any mail as before, and so does a person outside a
+  session.
 
 - **The request for a mail's turn outlasts a busy nudge queue.** When the queue's
   lock could not be had for 8 seconds, a mail that came through the API lost its
