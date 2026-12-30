@@ -784,7 +784,10 @@ func TestStoreWrappersSayWhichListsAreWhole(t *testing.T) {
 		store     beads.Store
 		closedToo bool
 	}{
-		{"a store of records", beads.NewMemStore(), true},
+		{"a store in memory", beads.NewMemStore(), true},
+		{"the native Dolt store", &beads.NativeDoltStore{}, true},
+		{"the native SQLite store", &beads.SQLiteStore{}, true},
+		{"the bd command", beads.NewBdStore(t.TempDir(), nil), true},
 		{"a script", beadsexec.NewStore("no-such-script"), false},
 	} {
 		policy := wrapStoreWithBeadPolicies(below.store, nil)

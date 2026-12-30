@@ -1,14 +1,15 @@
 package beads
 
 // WholeLister is an optional capability of a store: it tells which lists are sure
-// to have every bead that matches. A cache that fell behind and a script that
-// leaves closed beads out both give a shorter list and no error.
+// to have every bead that matches and that the store can decode. A cache that fell
+// behind and a script that leaves closed beads out both give a shorter list and no
+// error, and another question may bring up what is missing.
 type WholeLister interface {
 	ListsWhole(ListQuery) bool
 }
 
 // ListsWhole reports whether a List of the query that succeeds is sure to have
-// every bead that matches. A store that does not say is not sure.
+// every bead that matches (see WholeLister). A store that does not say is not sure.
 func ListsWhole(store Store, query ListQuery) bool {
 	lister, ok := store.(WholeLister)
 	return ok && lister.ListsWhole(query)

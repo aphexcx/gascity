@@ -439,6 +439,7 @@ esac
 		}
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("BD_BIN", "") // It would come before the bd on PATH.
 	return beadsexec.NewStoreForCity(filepath.Join(binDir, "gc-beads-bd"), scopeDir), func() []string {
 		text, err := os.ReadFile(updates)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
