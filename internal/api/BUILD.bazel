@@ -349,6 +349,7 @@ go_test(
         "handler_formula_write_test.go",
         "handler_formulas_test.go",
         "handler_lists_keyset_test.go",
+        "handler_mail_cache_test.go",
         "handler_mail_test.go",
         "handler_maintenance_test.go",
         "handler_named_suspend_test.go",
