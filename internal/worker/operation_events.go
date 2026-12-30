@@ -135,7 +135,8 @@ func (e *operationEvent) finish(err error) {
 	}
 	e.payload.FinishedAt = time.Now().UTC()
 	e.payload.DurationMs = e.payload.FinishedAt.Sub(e.payload.StartedAt).Milliseconds()
-	if err != nil {
+	// A nudge that was no longer due did not fail. Delivered says that it was not sent.
+	if err != nil && !errors.Is(err, runtime.ErrNudgeNotDue) {
 		e.payload.Result = operationResultFailed
 		e.payload.Error = err.Error()
 	} else {

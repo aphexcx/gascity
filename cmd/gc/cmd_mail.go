@@ -781,6 +781,7 @@ func injectMail(mp mail.Provider, target resolvedMailTarget, hookFormat string, 
 		return
 	}
 	endHookOutput(stdout)
+	noteListedMail(out, shown, stderr)
 	if afterWrite != nil {
 		afterWrite()
 	}

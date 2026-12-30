@@ -408,7 +408,10 @@ func (m *Manager) restoreConversation(dead *deadResume, b *beads.Bead, before Me
 		if tried {
 			before[FailedResumesMetadataKey] = ""
 		}
-		_, err = front.UpdateMetadataInfo(now, before)
+		// The swap has put the key back. A newer one that came since then stands.
+		rest := maps.Clone(before)
+		delete(rest, sessionKeyMetadataKey)
+		_, err = front.UpdateMetadataInfo(now, rest)
 	}
 	if err != nil {
 		return errors.Join(fmt.Errorf("putting the conversation %s back: %w", dead.info.SessionKey, err), startErr)
@@ -703,6 +706,22 @@ func (m *Manager) loadSessionBead(id string, allowClosed bool) (beads.Bead, stri
 
 func (m *Manager) sessionBead(id string) (beads.Bead, string, error) {
 	return m.loadSessionBead(id, false)
+}
+
+// messageSessionBead loads the session a message may be queued for or may start.
+// The record of a retired session stays open, but it takes no wake: a message for
+// it would wait in the queue unseen, or bring up a second runtime beside the seat's
+// new session. So it is refused like one for a closed session. An archived session
+// that may be continued still owns its seat and is not refused.
+func (m *Manager) messageSessionBead(id string) (beads.Bead, string, error) {
+	b, sessName, err := m.sessionBead(id)
+	if err != nil {
+		return beads.Bead{}, "", err
+	}
+	if state, conflict := LifecycleWakeConflictState(b.Status, b.Metadata); conflict && state == string(BaseStateArchived) {
+		return beads.Bead{}, "", fmt.Errorf("%w: %s", ErrSessionClosed, id)
+	}
+	return b, sessName, nil
 }
 
 // commitPendingContinuationReset resolves the continuation epoch a runtime
@@ -1331,7 +1350,7 @@ func (m *Manager) sendLocked(ctx context.Context, id string, b beads.Bead, sessN
 func (m *Manager) send(ctx context.Context, id, message, resumeCommand string, hints runtime.Config, immediate bool) (runtime.NudgeDelivery, error) {
 	var delivery runtime.NudgeDelivery
 	err := withSessionMutationLock(id, func() error {
-		b, sessName, err := m.sessionBead(id)
+		b, sessName, err := m.messageSessionBead(id)
 		if err != nil {
 			return err
 		}
@@ -1467,7 +1486,7 @@ func (m *Manager) SendImmediateLiveOnly(ctx context.Context, id, message string)
 func (m *Manager) TryWaitIdleNudge(ctx context.Context, id, source, message, resumeCommand string, hints runtime.Config) (runtime.NudgeDelivery, error) {
 	var delivery runtime.NudgeDelivery
 	err := withSessionMutationLock(id, func() error {
-		b, sessName, err := m.sessionBead(id)
+		b, sessName, err := m.messageSessionBead(id)
 		if err != nil {
 			return err
 		}

@@ -232,6 +232,40 @@ func TestMailTurnOfTheAPIOutlastsABusyNudgeQueue(t *testing.T) {
 	}
 }
 
+// TestSuspendedRecipientIsNotToldQueuedOfAReminderSetAside pins that the two lines
+// a sender gets for a suspended recipient do not contradict each other when the
+// queue's lock could not be had: its reminder lies beside the queue, not in it.
+func TestSuspendedRecipientIsNotToldQueuedOfAReminderSetAside(t *testing.T) {
+	cityPath, store := setupMailTurnCity(t, "[[agent]]\nname = \"alice\"\nstart_command = \"echo\"\nsuspended = true\n")
+	if _, err := store.Create(beads.Bead{
+		Type: session.BeadType, Labels: []string{session.LabelSession},
+		Metadata: map[string]string{"alias": "alice", "template": "alice", "session_name": "alice-session", "provider": "fake"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mailNotifyLockPatience = 20 * time.Millisecond
+	var stdout, stderr bytes.Buffer
+	managed, poke, warnings := nudgeCityUsesManagedReconciler, nudgePokeController, nudgeWarningWriter
+	nudgeCityUsesManagedReconciler = func(string) bool { return true }
+	nudgePokeController = func(string) error { return nil }
+	nudgeWarningWriter = &stderr
+	t.Cleanup(func() {
+		nudgeCityUsesManagedReconciler, nudgePokeController, nudgeWarningWriter = managed, poke, warnings
+	})
+	holdNudgeQueueLock(t, cityPath)
+
+	if code := cmdMailSendJSON([]string{"alice", "hello"}, true, false, "human", "", "", "", "", false, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit = %d, want 0; stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "the request for the turn waits beside it") {
+		t.Fatalf("stderr = %q, want the reminder set aside", stderr.String())
+	}
+	want := "gc session nudge: kept for alice, but its agent, rig or city is suspended; it waits for the resume, 24 hours at most"
+	if got := lastLine(stderr.String()); got != want {
+		t.Fatalf("last line =\n%s\nwant\n%s", got, want)
+	}
+}
+
 // TestDamagedReminderOfAnotherSessionStopsNoPrompt pins that a prompt gets its own
 // reminder while the file of another session's, set aside, cannot be read.
 func TestDamagedReminderOfAnotherSessionStopsNoPrompt(t *testing.T) {

@@ -90,6 +90,25 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
 
 ### Fixed
 
+- **A message for a retired session no longer reports success.** When gc gives a
+  named session's seat to a new session, the old record can stay open in the
+  state `archived`. A post at its id (`POST /session/{id}/messages` or `/submit`)
+  was queued for a session that never starts, or started a second one beside the
+  new one, and reported success. It now fails like a post at a closed session's
+  id: `request.failed` with `session is closed: <id>`. A chat line for a room
+  member that is such a record is now reported as failed, where it was reported
+  as queued, and was lost. An archived session that may be continued answers as
+  before.
+
+- **Two mails that arrive together no longer start two turns of a Claude Code
+  session.** Each `gc mail send --notify` types its own reminder. When the prompt
+  that the first one starts has already listed the second mail, the second
+  reminder is now dropped, by the sender and by the queue
+  (`mail-already-listed`). The prompt hook notes the mails it has listed under
+  the city runtime root (`inject/shown/`). A mail that was not listed in the
+  session's present conversation, or whose note cannot be read, keeps its
+  reminder. So does every mail of a session that runs another program.
+
 - **A session that fell asleep by its own idle sleep starts again when somebody
   asks for it.** With `sleep_after_idle`, or a city-wide `[session_sleep]`, a chat
   post, `gc mail send --notify`, `gc session nudge` and `gc session wake` recorded
@@ -164,6 +183,18 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   or Codex refuses, is replaced in the same start, as before. The log names the
   rule and the number of failed starts for each conversation that is dropped.
 
+- **A named session that is woken on demand comes up after a start that failed
+  before its launch.** Such a start, for example on a full disk or in `pre_start`,
+  used up the wake, and the session stayed down until somebody asked again. Only a
+  wake that the start used up comes back: a session that a pin or a ticket wanted
+  stays down once that is gone. A program that was gone by the end of its start
+  could also be reported as a good wake, because tmux keeps the session's names with
+  the dead pane. And when changed settings had started a session anew, one start
+  that died cost it its conversation. That start now counts as one of three, as any
+  other. A named session that has been up before also keeps its row when such a
+  start had no conversation to go on with, and when the controller stopped or was
+  killed while it started the session anew for changed settings.
+
 - **`gc-mail-relay` leaves a dead connection to the relay at once.** All
   requests share one HTTP/2 connection. When it went dead without closing,
   every read and every publish ran into its limit on that same connection for
@@ -204,7 +235,10 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   leaves such a file alone. A file that cannot go in, because it is damaged or
   because the queue has that nudge with another text, stops no other nudge: it
   is moved to `.gc/nudges/refused`, and the log names it. `gc mail notify --peer`
-  still fails on a busy queue, because the mail relay asks again by itself.
+  still fails on a busy queue, because the mail relay asks again by itself. The
+  notice of a comment on a held ticket keeps its request too, without a line to
+  the one who comments. The warning about a suspended recipient calls the
+  reminder kept, not queued.
 
 - **`gc hook` asks a city's stores side by side.** An
   agent of the city asked its own store and then every rig's, one after the

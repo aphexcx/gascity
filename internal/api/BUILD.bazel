@@ -365,6 +365,7 @@ go_test(
         "handler_services_test.go",
         "handler_session_agents_test.go",
         "handler_session_chat_test.go",
+        "handler_session_retired_test.go",
         "handler_session_stream_promotion_test.go",
         "handler_session_submit_test.go",
         "handler_session_transcript_cache_test.go",

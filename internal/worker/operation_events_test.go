@@ -364,6 +364,34 @@ func TestRuntimeHandleNudgeEventReportsLanded(t *testing.T) {
 	}
 }
 
+// A nudge that its sender took back at the last moment is no failed operation. The
+// event says that nothing was delivered.
+func TestNudgeNoLongerDueIsNoFailedOperation(t *testing.T) {
+	recorder := &recordingEventRecorder{}
+	sp := runtime.NewFake()
+	sp.WaitForIdleErrors["legacy-worker"] = nil
+	if err := sp.Start(t.Context(), "legacy-worker", runtime.Config{}); err != nil {
+		t.Fatal(err)
+	}
+	handle, err := NewRuntimeHandle(RuntimeHandleConfig{Provider: sp, SessionName: "legacy-worker", ProviderName: "claude", Recorder: recorder})
+	if err != nil {
+		t.Fatal(err)
+	}
+	errListed := errors.New("already listed")
+	ctx := runtime.WithNudgeStillDue(t.Context(), func() error { return errListed })
+	result, err := handle.Nudge(ctx, NudgeRequest{Text: "you have mail", Delivery: NudgeDeliveryWaitIdle, Wake: NudgeWakeLiveOnly})
+	if !errors.Is(err, errListed) || !errors.Is(err, runtime.ErrNudgeNotDue) || result.Landed() || sp.CountCalls("NudgeNow", "legacy-worker") != 0 {
+		t.Fatalf("result=%+v err=%v, want the sender's own answer and nothing typed", result, err)
+	}
+	var payload operationEventPayload
+	if err := json.Unmarshal(lastRecordedWorkerOperation(t, recorder).Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Result != operationResultSucceeded || payload.Error != "" || payload.Delivered == nil || *payload.Delivered {
+		t.Fatalf("event: %+v, want no failure and nothing delivered", payload)
+	}
+}
+
 // A message refused at a dialog the runtime could not answer is reported as an
 // event of its own, whichever way the message was sent: no sender can answer
 // that dialog. A permission prompt has someone to answer it and is not reported.
