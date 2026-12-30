@@ -1,7 +1,12 @@
 load("@rules_go//go:def.bzl", "go_test")
 
+# A large test has 900 s. On a hosted runner (2026-12-30) this target took 234 s
+# alone and ran into its former limit of 300 s beside the suite's other tests.
+# Shards cost more than they save here: the shards of 2 took 280 s together,
+# those of 4 took 507 s and those of 8 took 697 s.
 go_test(
     name = "scripts_test",
+    size = "large",
     srcs = [
         "add_testenv_import_test.go",
         "bazel_pilot_pins_test.go",
@@ -66,6 +71,7 @@ go_test(
     ) + [
         "//:.claude/skills/verify/SKILL.md",
         "//:CONTRIBUTING.md",
+        "//:MODULE.bazel",
         "//:Makefile",
         "//:go.mod",
         "//:repo_meta",
@@ -73,6 +79,7 @@ go_test(
         "//contrib:all_files",
         "//scripts/testdata/test-go-test-shard/env_required:pkg_files",
         "//scripts/testdata/test-go-test-shard/no_extra_env:pkg_files",
+        "//third_party/patches:beads_migrations.patch",
     ],
     deps = [
         "//internal/bazeltest",
