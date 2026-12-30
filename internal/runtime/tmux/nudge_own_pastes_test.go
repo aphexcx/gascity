@@ -373,6 +373,64 @@ func TestNudgeOwnPastesLeaveTheInputLine(t *testing.T) {
 		b.stillUntil = time.Now()
 		b.wantEachOnce(t, b.drain(t, 10*time.Minute, behind), first, behind)
 	})
+	// The queue comes again with the message that such a client may have unread.
+	// However many holds pass, it gets one copy of each message.
+	quietEnd := runtime.NudgeQuietClientFactor * DefaultConfig().NudgeUnseenPasteAge
+	for _, first := range []waiting{queuedReminder("queue-A"), {"queue-A", "Run gc hook --claim now."}} {
+		kind := map[bool]string{true: "a long one", false: "a short one"}[claudePastedLineCount(first.text) > 2]
+		for _, holds := range []int{1, 2, 3, 6} {
+			inBubble(fmt.Sprintf("one paste/the client draws nothing for %d holds of its own message/%s", holds, kind), func(t *testing.T, b *clientBox) {
+				b.stillUntil = time.Now().Add(48 * time.Hour)
+				b.attempt(t, first)
+				for range holds {
+					b.attempt(t, first)
+					<-time.After(quietEnd)
+					_, d, err := b.deliver(t, first)
+					if b.pastes != 1 || d.Held == nil || !errors.Is(err, runtime.ErrNudgePasteUnseen) || !strings.Contains(err.Error(), "ends when it draws again") {
+						t.Fatalf("pastes=%d delivery=%+v err=%v; want one copy, and a hold that says when it ends", b.pastes, d, err)
+					}
+				}
+				b.stillUntil = time.Now()
+				b.wantEachOnce(t, b.drain(t, 10*time.Minute, first, behind), first, behind)
+			})
+			inBubble(fmt.Sprintf("two pastes/the client draws nothing for %d holds of both messages/%s", holds, kind), func(t *testing.T, b *clientBox) {
+				second := queuedReminder("queue-B")
+				b.stillUntil = time.Now().Add(48 * time.Hour)
+				b.attempt(t, first)
+				b.attempt(t, second)
+				<-time.After(quietEnd)
+				b.attempt(t, second)
+				for range holds {
+					b.attempt(t, first)
+					<-time.After(quietEnd)
+					b.attempt(t, first)
+					b.attempt(t, second)
+				}
+				if b.pastes != 2 {
+					t.Fatalf("%d pastes, want one of each message", b.pastes)
+				}
+				b.stillUntil = time.Now()
+				b.wantEachOnce(t, b.drain(t, 10*time.Minute, first, second, behind), first, second, behind)
+			})
+		}
+		inBubble("one paste/the client draws nothing and paste recovery is off/"+kind, func(t *testing.T, b *clientBox) {
+			b.tm.cfg.DisableOpaquePasteRecovery = true
+			b.stillUntil = time.Now().Add(48 * time.Hour)
+			b.attempt(t, first)
+			if left := b.drain(t, 3*quietEnd, first); len(left) != 1 || b.pastes != 1 {
+				t.Fatalf("left=%d pastes=%d; want one copy, and its message waiting", len(left), b.pastes)
+			}
+		})
+		inBubble("one paste/lost in a client that draws nothing for hours, then draws/"+kind, func(t *testing.T, b *clientBox) {
+			b.stillUntil = time.Now().Add(48 * time.Hour)
+			b.attempt(t, first)
+			b.attempt(t, first)
+			<-time.After(2 * quietEnd)
+			b.attempt(t, first)
+			b.pieces, b.stillUntil = nil, time.Now()
+			b.wantEachOnce(t, b.drain(t, time.Minute, first, behind), first, behind)
+		})
+	}
 	// What another look saw in the line says nothing about a paste that it did
 	// not show. That one can still be in the terminal while the line is empty.
 	for _, draws := range []bool{false, true} {
@@ -547,6 +605,15 @@ func TestNudgeOwnPastesLeaveTheInputLine(t *testing.T) {
 		{"a row in a turn whose only sign is above a list of tasks", true, func(b *clientBox) {
 			b.loseEnter, b.transcript = true, []string{"✶ Fixing the build… (1h 2m 40s · ↓ 108.6k tokens)", "  ⎿  ☒ Read the log", "     ☐ Wait for build… (step 2 of 3)", "     ☐ Run the tests", "     ☐ Push", "", "                    ◐ medium · /effort"}
 		}, true},
+		{"a row in a turn whose only sign is the busy words above the line", true, func(b *clientBox) {
+			b.loseEnter, b.transcript = true, []string{"⏺ Reading the log.", "", "esc to interrupt"}
+		}, true},
+		{"a row in an idle pane whose last output ends in the busy words", true, func(b *clientBox) {
+			b.loseEnter, b.transcript = true, []string{"⏺ The row above the line reads", "  esc to interrupt", ""}
+		}, false},
+		{"a row in an idle pane with the busy words above a finished turn", true, func(b *clientBox) {
+			b.loseEnter, b.transcript = true, []string{"esc to interrupt", "✻ Worked for 4s", ""}
+		}, false},
 		{"one paste in a turn", false, func(b *clientBox) { b.runTurn(time.Hour) }, false},
 		{"one paste in a hook phase longer than the wait", false, func(b *clientBox) { b.pasteOpensHookPhase = time.Hour }, false},
 	} {

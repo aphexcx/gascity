@@ -3467,7 +3467,7 @@ func (t *Tmux) deliverNudgeIfDue(session, message, deliveryID string, sendText f
 				}
 			}
 			if waitForRender {
-				held, err := t.holdForUnseenNudgePaste(target, time.Now())
+				held, err := t.holdForUnseenNudgePaste(target, deliveryID, time.Now())
 				if err != nil {
 					return runtime.NudgeDelivery{Held: held}, err
 				}
@@ -5846,12 +5846,12 @@ func paneShowsPromptHookPhase(lines []string) bool {
 }
 
 // paneShowsRunningTurn reports whether a Claude Code pane's live rows say that
-// a turn runs: the footer, or the spinner just above the composer. Unlike
-// paneContainsBusyIndicator over a whole capture it reads no transcript, which
-// can quote the busy words on an idle pane.
+// a turn runs: the footer, or the spinner or the bare busy words just above the
+// composer. Unlike paneContainsBusyIndicator over a whole capture it reads no
+// transcript, which can quote the busy words on an idle pane.
 func paneShowsRunningTurn(lines []string) bool {
 	above, footer := claudeFrameRows(lines)
-	return paneContainsBusyIndicator(footer) || claudeSpinnerAbove(above)
+	return paneContainsBusyIndicator(footer) || claudeSpinnerAbove(above) || claudeBusyWordsAbove(above)
 }
 
 // claudeInputFrame returns the two rows that frame the composer of a Claude Code
@@ -5924,6 +5924,18 @@ func claudeSpinnerAbove(above []string) bool {
 			return true
 		}
 		read++
+	}
+	return false
+}
+
+// claudeBusyWordsAbove reports whether the last row above the composer that is not
+// blank is the busy words from column 0 and nothing else. Transcript text never is:
+// it is indented, or stands behind its marker.
+func claudeBusyWordsAbove(above []string) bool {
+	for i := len(above) - 1; i >= 0; i-- {
+		if row := strings.TrimRight(above[i], " \t"); row != "" {
+			return row == "esc to interrupt"
+		}
 	}
 	return false
 }

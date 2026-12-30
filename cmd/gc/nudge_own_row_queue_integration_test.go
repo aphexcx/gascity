@@ -44,6 +44,7 @@ func TestOwnPastesRowQueueTmux(t *testing.T) {
 		{"mixed", short, false, short + "[Pasted text #2 +", "turn 2"},
 		{"short", short, true, short + "<system-reminder>", "turn 2"},
 		{"long, a task under the spinner", long, false, "[Pasted text #1 +3 lines][Pasted text #2 +", "tasks 2"},
+		{"long, only the busy words above the line", long, false, "[Pasted text #1 +3 lines][Pasted text #2 +", "words 2"},
 	} {
 		t.Run("in a turn/"+row.name, func(t *testing.T) {
 			c := newOwnRowCity(t, row.inline)
@@ -105,6 +106,42 @@ func TestOwnPastesRowQueueTmux(t *testing.T) {
 			}
 			if got := c.submitted(t); len(got) != 0 {
 				t.Fatalf("the terminal took %q", got)
+			}
+		})
+	})
+	t.Run("in a program that draws nothing", func(t *testing.T) {
+		c := newOwnRowCity(t, false)
+		ahead := time.Now().Add(defaultQueuedNudgeTTL)
+		synctest.Test(t, func(t *testing.T) {
+			// tmux tells the real time of the terminal's last output. By gc's clock, a
+			// day ahead of it, the terminal has drawn nothing since the paste.
+			<-time.After(time.Until(ahead))
+			c.setTerminal(t, "hide")
+			reminder := c.enqueue(t, "the reminder it has not read")
+			c.poll(t) // pastes it
+			behind := c.enqueue(t, "the reminder behind it")
+			for hold := 1; hold <= defaultQueuedNudgeMaxAttempts+1; hold++ {
+				c.poll(t)
+				<-time.After(runtime.NudgeQuietClientFactor * tmux.DefaultConfig().NudgeUnseenPasteAge)
+				c.poll(t)
+				state := c.queue(t)
+				i := slices.IndexFunc(state.Pending, func(item queuedNudge) bool { return item.ID == reminder.ID })
+				if i < 0 || len(state.Pending) != 2 {
+					t.Fatalf("hold %d: pending=%+v dead=%+v; want the reminder and the one behind it waiting", hold, state.Pending, state.Dead)
+				}
+				if got := state.Pending[i]; got.Attempts-got.DraftHoldAttempts != 1 {
+					t.Errorf("hold %d: %d attempts spent, want the one that pasted it", hold, got.Attempts-got.DraftHoldAttempts)
+				}
+			}
+			c.setTerminal(t, "over")
+			waitNudgeProofPane(t, func() string { return c.screen(t) }, "[Pasted text #1 +") // it redraws in real time
+			c.poll(t)
+			c.poll(t)
+			if got := c.submitted(t); len(got) != 2 || strings.Count(got[0], reminder.Message) != 1 || strings.Contains(got[1], reminder.Message) || strings.Count(got[1], behind.Message) != 1 {
+				t.Fatalf("the terminal took %q; want the reminder once, and then the one behind it", got)
+			}
+			if state := c.queue(t); len(state.Pending)+len(state.InFlight)+len(state.Dead)+len(state.DraftHolds) != 0 {
+				t.Fatalf("the queue is not empty: %+v", state)
 			}
 		})
 	})

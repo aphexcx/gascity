@@ -292,16 +292,20 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   paste that a Claude session never showed, its reminders wait for
   `session.nudge_unseen_paste_age`. While the program drew nothing they waited
   without a limit; now they wait twelve times that long at most, one hour by
-  default. `gc nudge status` and the NUDGE HOLD mail say what a hold waits for and
-  when it ends. gc remembers eight to twenty pastes that the box has not shown,
-  by their size on record. With no room for another it pastes nothing more, and
-  says so.
+  default. A reminder whose own paste such a program may have unread waits
+  longer, and the reminders queued behind it wait with it: until the program
+  draws again, somebody attaches, or its day in the queue is over. It spends no
+  further attempt. More copies of it would block the box. `gc nudge status` and
+  the NUDGE HOLD mail say what a hold waits for and when it ends. gc remembers
+  eight to twenty pastes that the box has not shown, by their size on record.
+  With no room for another it pastes nothing more, and says so.
 
 - **Fewer ways to take the wrong text for gc's own unsent pastes.** A line break
   that somebody put between two of them makes the row a person's draft, and a row
   that gc has seen counts only while all of it stands there.
 
-- **A task shown under the spinner no longer hides a running turn from gc.** A
+- **A task shown under the spinner no longer hides a running turn from gc**, and
+  neither does a turn whose only sign is "esc to interrupt" above the box. A
   reminder that waited in the box for the end of such a turn used up its five
   delivery attempts and was given up. `gc session nudge` now hands such a wait to
   the queue without counting an attempt, as `gc mail` and `gc sling` do.

@@ -76,7 +76,7 @@ func checkClientLookKeepsWindow(t *testing.T, tm *Tmux) {
 			t.Fatal(err)
 		}
 		start := time.Now()
-		if held, err := tm.holdForUnseenNudgePaste(abc, start); held == nil || !errors.Is(err, runtime.ErrNudgePasteUnseen) {
+		if held, err := tm.holdForUnseenNudgePaste(abc, "", start); held == nil || !errors.Is(err, runtime.ErrNudgePasteUnseen) {
 			t.Fatalf("held=%+v err=%v; want the hold to begin", held, err)
 		}
 		direct, looked := tm.exec, false
@@ -90,7 +90,7 @@ func checkClientLookKeepsWindow(t *testing.T, tm *Tmux) {
 			}
 		}
 		tm.exec = interject
-		held, err := tm.holdForUnseenNudgePaste(abc, start.Add(tm.cfg.NudgeUnseenPasteAge))
+		held, err := tm.holdForUnseenNudgePaste(abc, "", start.Add(tm.cfg.NudgeUnseenPasteAge))
 		tm.exec = direct
 		if held == nil || (err != nil && !errors.Is(err, runtime.ErrNudgePasteUnseen)) || !looked {
 			t.Fatalf("held=%+v err=%v looked=%t; want a look", held, err, looked)
@@ -245,7 +245,7 @@ func checkUnseenPasteHoldTargets(t *testing.T, tm *Tmux, operation string) {
 
 	if operation == "hold missing" {
 		for _, at := range []time.Time{start, start.Add(2 * limit)} {
-			held, err := tm.holdForUnseenNudgePaste("abc", at)
+			held, err := tm.holdForUnseenNudgePaste("abc", "", at)
 			if !errors.Is(err, ErrNudgeDraftDeferred) || errors.Is(err, runtime.ErrNudgePasteUnseen) || held != nil {
 				t.Fatalf("absent abc at +%s: held=%+v err=%v; want a refusal that reaches no session", at.Sub(start), held, err)
 			}
@@ -264,7 +264,7 @@ func checkUnseenPasteHoldTargets(t *testing.T, tm *Tmux, operation string) {
 		t.Fatalf("staged shape %q records a rendering", shape)
 	}
 	for _, age := range []time.Duration{0, time.Minute, limit - time.Second} {
-		held, err := tm.holdForUnseenNudgePaste("abc", start.Add(age))
+		held, err := tm.holdForUnseenNudgePaste("abc", "", start.Add(age))
 		if !errors.Is(err, runtime.ErrNudgePasteUnseen) || !errors.Is(err, runtime.ErrNudgeDraftUnmatched) || held == nil ||
 			held.State != "own_paste" || !held.Since.Equal(start) || held.AgeMS != age.Milliseconds() {
 			t.Fatalf("hold at +%s: held=%+v err=%v", age, held, err)
@@ -279,7 +279,7 @@ func checkUnseenPasteHoldTargets(t *testing.T, tm *Tmux, operation string) {
 				t.Fatal(err)
 			}
 		}}
-		held, err := tm.holdForUnseenNudgePaste("abc", start.Add(limit))
+		held, err := tm.holdForUnseenNudgePaste("abc", "", start.Add(limit))
 		if !errors.Is(err, runtime.ErrNudgePasteUnseen) || held == nil {
 			t.Fatalf("restaged mark retired: held=%+v err=%v", held, err)
 		}
@@ -315,7 +315,7 @@ func checkUnseenPasteHoldTargets(t *testing.T, tm *Tmux, operation string) {
 	}
 	quietAfter("")
 	size := sizing()
-	held, err := tm.holdForUnseenNudgePaste("abc", start.Add(limit))
+	held, err := tm.holdForUnseenNudgePaste("abc", "", start.Add(limit))
 	if !errors.Is(err, runtime.ErrNudgePasteUnseen) || held == nil {
 		t.Fatalf("hold at the limit on a client that stands still: held=%+v err=%v", held, err)
 	}
@@ -323,7 +323,7 @@ func checkUnseenPasteHoldTargets(t *testing.T, tm *Tmux, operation string) {
 		t.Fatal(err)
 	}
 	quietAfter("ready")
-	held, err = tm.holdForUnseenNudgePaste("abc", start.Add(limit))
+	held, err = tm.holdForUnseenNudgePaste("abc", "", start.Add(limit))
 	if err != nil || held == nil {
 		t.Fatalf("hold at the limit: held=%+v err=%v; want the paste to make way", held, err)
 	}

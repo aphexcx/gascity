@@ -74,22 +74,23 @@ func formatEarlierPastes(pastes []earlierPaste) string {
 // it, and stay far below what one tmux command can carry.
 const maxEarlierPastesBytes = 1024
 
-// earlierPastesFull reports whether the list has no room for the current paste,
-// of this digest and shape. Another paste over it would cost the proof of one.
-func (t *Tmux) earlierPastesFull(target, digest, shape string) (bool, error) {
-	if t.cfg.DisableOpaquePasteRecovery {
-		return false, nil // no list is kept
-	}
-	earlier, err := t.earlierNudgePastes(context.Background(), target)
-	if err != nil {
-		return false, err
+// unseenPastes are the pastes on record that the client may have unread: the
+// listed ones, then the current one, of this digest and shape. With paste recovery
+// off no list is kept.
+func (t *Tmux) unseenPastes(target, digest, shape string) ([]earlierPaste, error) {
+	var pastes []earlierPaste
+	if !t.cfg.DisableOpaquePasteRecovery {
+		var err error
+		if pastes, err = t.earlierNudgePastes(context.Background(), target); err != nil {
+			return nil, err
+		}
 	}
 	identity, err := t.run("show-options", "-p", "-qv", "-t", exactPaneTarget(target), nudgeDraftIdentityOption)
 	if err != nil {
-		return false, fmt.Errorf("reading the retry owner of an unshown paste: %w", err)
+		return nil, fmt.Errorf("reading the retry owner of an unshown paste: %w", err)
 	}
 	owner := strings.TrimPrefix(strings.TrimSpace(identity), digest+":")
-	return len(formatEarlierPastes(append(earlier, earlierPaste{shape: shape, id: owner}))) > maxEarlierPastesBytes, nil
+	return append(pastes, earlierPaste{shape: shape, id: owner}), nil
 }
 
 func parseEarlierPastes(value string) ([]earlierPaste, error) {

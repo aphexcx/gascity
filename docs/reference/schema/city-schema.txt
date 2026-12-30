@@ -3035,7 +3035,7 @@
         },
         "nudge_unseen_paste_age": {
           "type": "string",
-          "description": "NudgeUnseenPasteAge bounds the hold on an empty composer after the\nterminal accepted a Claude paste that was never shown. Once the composer\nhas stayed empty that long with no client attached, the paste is treated\nas lost and delivery resumes. While Claude Code draws nothing, it may not\nhave read the paste yet, and the hold lasts twelve times as long.\nDefaults to \"5m\".",
+          "description": "NudgeUnseenPasteAge bounds the hold on an empty composer after the\nterminal accepted a Claude paste that was never shown. Once the composer\nhas stayed empty that long with no client attached, the paste is treated\nas lost and delivery resumes. While Claude Code draws nothing, it may not\nhave read the paste yet, and the hold lasts twelve times as long, or for\nthe message of that paste itself until Claude Code draws again.\nDefaults to \"5m\".",
           "default": "5m"
         },
         "nudge_reservation_age": {

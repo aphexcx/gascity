@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -34,6 +35,9 @@ const (
 // A client that draws nothing (lookAtClient) may not have read the paste yet. It
 // keeps the hold for runtime.NudgeQuietClientFactor times that age and no
 // longer: gc cannot tell it from one that reads its input and has nothing to draw.
+// Only for another message, though. A retry of a message that is among the unseen
+// pastes, under its retry identity id, waits until the client draws: another copy
+// of it would leave a row that gc cannot submit without running the message twice.
 //
 // A composer that has shown the paste (noteShownPaste) and is empty again was
 // cleared, and the wait ends at once. Empty readings alone do not say that, a
@@ -41,11 +45,11 @@ const (
 // and the caller reads the line once more after it. Other input that a delivery
 // met in the line says nothing about this paste.
 //
-// With no room to keep the paste on record (earlierPastesFull), nothing is pasted
+// With no room to keep the paste on record (maxEarlierPastesBytes), nothing is pasted
 // over it. That hold ends when the client shows its input or somebody attaches.
 //
 // A nil receipt with a nil error means no such hold applies.
-func (t *Tmux) holdForUnseenNudgePaste(target string, now time.Time) (*runtime.NudgeHeld, error) {
+func (t *Tmux) holdForUnseenNudgePaste(target, id string, now time.Time) (*runtime.NudgeHeld, error) {
 	mark := func(option, what string) (string, error) {
 		value, err := t.run("show-options", "-p", "-qv", "-t", exactPaneTarget(target), option)
 		if err != nil {
@@ -84,13 +88,18 @@ func (t *Tmux) holdForUnseenNudgePaste(target string, now time.Time) (*runtime.N
 	}
 	age := time.Duration(held.AgeMS) * time.Millisecond
 	overdue := age >= limit
-	quietEnd := held.Since.Add(runtime.NudgeQuietClientFactor * limit).Format(time.RFC3339)
-	ends := fmt.Sprintf("the hold ends at %s, or at %s if the client draws nothing until then", held.Since.Add(limit).Format(time.RFC3339), quietEnd)
-	full, err := t.earlierPastesFull(target, digest, shape)
+	ends := "the hold ends at " + held.Since.Add(limit).Format(time.RFC3339)
+	unseen, err := t.unseenPastes(target, digest, shape)
 	if err != nil {
 		return held, errors.Join(waiting(ends), err)
 	}
-	if full {
+	quietEnd := "at " + held.Since.Add(runtime.NudgeQuietClientFactor*limit).Format(time.RFC3339)
+	repeated := id != "" && slices.Contains(earlierPasteOwners(unseen), id)
+	if repeated {
+		quietEnd = "when it draws again, or when somebody attaches to the session; until then gc adds no second copy of this message, which may wait unread there"
+	}
+	ends += "; if gc sees by then that the client draws nothing, it ends " + quietEnd
+	if !t.cfg.DisableOpaquePasteRecovery && len(formatEarlierPastes(unseen)) > maxEarlierPastesBytes {
 		return held, waiting("no room is left to keep one more unshown paste on record; the hold ends when the client shows its input, or when somebody attaches to the session")
 	}
 	if !overdue && !wasShown {
@@ -113,8 +122,8 @@ func (t *Tmux) holdForUnseenNudgePaste(target string, now time.Time) (*runtime.N
 	case !overdue:
 		reason = "composer showed the paste and is empty after a redraw"
 		time.Sleep(lateSubmitConfirmDelay) // the caller's next look must not meet the middle of that redraw
-	case look == clientStill && age < runtime.NudgeQuietClientFactor*limit:
-		return held, waiting("the client draws nothing and may not have read the earlier paste yet; the hold ends at " + quietEnd)
+	case look == clientStill && (repeated || age < runtime.NudgeQuietClientFactor*limit):
+		return held, waiting("the client draws nothing and may not have read the earlier paste yet; the hold ends " + quietEnd)
 	}
 	log.Printf("nudge: %s; resuming delivery target=%q", reason, target)
 	return held, nil
