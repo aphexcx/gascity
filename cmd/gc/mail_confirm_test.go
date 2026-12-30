@@ -2,9 +2,11 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -19,6 +21,7 @@ import (
 	"github.com/gastownhall/gascity/internal/mail"
 	"github.com/gastownhall/gascity/internal/mail/beadmail"
 	"github.com/gastownhall/gascity/internal/nudgequeue"
+	beadslib "github.com/steveyegge/beads"
 )
 
 // asMailTestSession makes the rest of the test run as sess.
@@ -429,6 +432,64 @@ func TestMailSentFindsMailInEveryStoreLayout(t *testing.T) {
 			}
 			if !strings.Contains(stdout.String(), m.ID+" to worker: ") {
 				t.Errorf("unacked=%t: listing = %q, want %s", unacked, stdout.String(), m.ID)
+			}
+		}
+	})
+}
+
+// storingNativeStorage also takes new rows.
+type storingNativeStorage struct{ wispStepNativeStorage }
+
+func (s *storingNativeStorage) CreateIssue(_ context.Context, issue *beadslib.Issue, _ string) error {
+	issue.ID = fmt.Sprintf("m-new-%d", len(s.issues))
+	row := *issue
+	s.issues = append(s.issues, &row)
+	return nil
+}
+
+// Mail that a bd-backed store wrote can name its sender in the metadata alone.
+// When the native store takes over its rows, the commands know it by that name.
+func TestMailCommandsKnowASenderInMetadataOnly(t *testing.T) {
+	message := func(id, sender, metadata string) *beadslib.Issue {
+		return &beadslib.Issue{
+			ID: id, Title: id, IssueType: "message", Status: beadslib.StatusOpen, Assignee: "worker", Priority: 2, Ephemeral: true,
+			Sender: sender, Metadata: json.RawMessage(metadata), CreatedAt: time.Now().UTC().Add(-time.Hour),
+		}
+	}
+	storage := &storingNativeStorage{wispStepNativeStorage{issues: []*beadslib.Issue{
+		message("m-metadata", "", `{"from":"asker"}`),
+		message("m-both", "other", `{"from":"asker"}`),
+	}}}
+	store := beads.NewNativeDoltStoreWithStorage(storage, "test")
+
+	t.Run("sent", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		if code := runMailSent(dispatchScanOptions{MailStore: store}, false, "asker", false, &stdout, &stderr); code != 0 {
+			t.Fatalf("exit = %d; stderr=%q", code, stderr.String())
+		}
+		if got := stdout.String(); !strings.Contains(got, "m-metadata to worker: ") || strings.Contains(got, "m-both") {
+			t.Errorf("mail sent by asker = %q, want m-metadata alone", got)
+		}
+	})
+
+	// The command looks up where a reply goes before it stores one.
+	t.Run("reply", func(t *testing.T) {
+		provider := beadmail.New(store)
+		resolver := mailReplyResolver{cfg: &config.City{Agents: []config.Agent{{Name: "asker"}, {Name: "other"}}}}
+		for id, sender := range map[string]string{"m-metadata": "asker", "m-both": "other"} {
+			original, err := provider.Get(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if target, _, err := resolver.target(original, false, io.Discard); target != nil || err != nil {
+				t.Errorf("where a reply to %s goes: target=%v err=%v, want this city", id, target, err)
+			}
+			var stdout, stderr bytes.Buffer
+			if code := doMailReply(provider, events.Discard, id, "worker", "", "answer", nil, &stdout, &stderr); code != 0 {
+				t.Errorf("reply to %s: exit = %d; stderr=%q", id, code, stderr.String())
+			}
+			if got := stdout.String(); !strings.HasSuffix(got, " to "+sender+"\n") {
+				t.Errorf("reply to %s = %q, want it sent to %s", id, got, sender)
 			}
 		}
 	})
