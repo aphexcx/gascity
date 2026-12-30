@@ -6401,7 +6401,7 @@ func TestSplitQueuedNudgesForDelivery_BlocksCanceledWaitNudge(t *testing.T) {
 		t.Fatalf("create wait bead: %v", err)
 	}
 
-	deliverable, blocked, err := splitQueuedNudgesForDelivery(sessionFrontDoor(store), nil, []queuedNudge{{
+	deliverable, blocked, err := splitQueuedNudgesForDelivery(nudgeTarget{}, sessionFrontDoor(store), nil, []queuedNudge{{
 		ID:        "n1",
 		Agent:     "worker",
 		Source:    "wait",
@@ -6432,7 +6432,7 @@ func TestSplitQueuedNudgesForDelivery_AllowsReadyLegacyWaitNudge(t *testing.T) {
 		t.Fatalf("create legacy wait bead: %v", err)
 	}
 
-	deliverable, blocked, err := splitQueuedNudgesForDelivery(sessionFrontDoor(store), nil, []queuedNudge{{
+	deliverable, blocked, err := splitQueuedNudgesForDelivery(nudgeTarget{}, sessionFrontDoor(store), nil, []queuedNudge{{
 		ID:        "n1",
 		Agent:     "worker",
 		Source:    "wait",
@@ -8063,7 +8063,7 @@ func TestSplitQueuedNudgesForDelivery_MailNudges(t *testing.T) {
 		{ID: "n-missing", Agent: "worker", Source: "mail", Reference: &nudgeReference{Kind: "mail", ID: "gc-nope"}},
 	}
 
-	deliverable, blocked, err := splitQueuedNudgesForDelivery(nil, mp, items)
+	deliverable, blocked, err := splitQueuedNudgesForDelivery(nudgeTarget{}, nil, mp, items)
 	if err != nil {
 		t.Fatalf("splitQueuedNudgesForDelivery: %v", err)
 	}

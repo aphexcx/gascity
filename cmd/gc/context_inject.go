@@ -49,6 +49,8 @@ import (
 type hookStdinInput struct {
 	TranscriptPath string `json:"transcript_path"`
 	SessionID      string `json:"session_id"`
+	// AgentID is set for a nested agent, which can run under its parent's session.
+	AgentID string `json:"agent_id"`
 }
 
 // hookConversationID returns the provider's own session id from the hook

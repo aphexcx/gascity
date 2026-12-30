@@ -33,6 +33,24 @@ type promptHookScope struct {
 	stop *hookStop
 	// output is the one text the hook prints.
 	output atomic.Pointer[string]
+	// input is what the provider sent the hook, once it has been read.
+	input func() []byte
+}
+
+// hookInput returns what the provider sent the running hook. A hook's standard
+// input can be read once, and more than one part of the hook asks for it.
+func hookInput() []byte {
+	if scope := activePromptHook.Load(); scope != nil {
+		return scope.input()
+	}
+	return injectShownReadHookStdin()
+}
+
+// readSeat returns the session record the hook has read, nil if it has read none.
+func (scope *promptHookScope) readSeat() *ownSeat {
+	scope.mu.Lock()
+	defer scope.mu.Unlock()
+	return scope.seat
 }
 
 // noteHookOutput keeps the text the running hook prints.
@@ -62,7 +80,7 @@ var activePromptHook atomic.Pointer[promptHookScope]
 // function it returns.
 func beginPromptHook() func() {
 	endConfig := beginInvocationConfigMemo()
-	scope := &promptHookScope{}
+	scope := &promptHookScope{input: sync.OnceValue(func() []byte { return injectShownReadHookStdin() })}
 	endStop := func() {}
 	if outer := activePromptHook.Load(); outer != nil {
 		scope.stop = outer.stop

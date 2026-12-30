@@ -181,6 +181,9 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 	// spawns the child: gc hook run fails open to the timeout exit code in the
 	// timeout branch below instead of hanging before it spawns.
 	payload := drainHookStdin(ctx, stdin)
+	if hookEventName(payload) == "SessionStart" {
+		forgetListedMail(stderr)
+	}
 	cmd.Stdin = bytes.NewReader(payload)
 	// Buffer child stdout instead of streaming it straight to the provider so
 	// a wedged command cannot leak partial injectable output before the
@@ -200,10 +203,16 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 	ended()
 	output, found := cutHookOutput(childOut.Bytes(), commandFound)
 	output, complete := cutHookOutput(output, outputEnd)
+	// handOver gives the client the output, which counts as shown when the client
+	// gets it from a hook that ends with status 0.
+	handOver := func(exit int) {
+		_, err := stdout.Write(output)
+		settleListedMail(outputEnd, err == nil && exit == 0, stderr)
+	}
 	// A clean exit wins even if the deadline fired in the same instant: the
 	// child finished and produced complete output, so report success and flush.
 	if err == nil {
-		_, _ = stdout.Write(output) //nolint:errcheck
+		handOver(0)
 		mailAckPlan.Commit()
 		return 0
 	}
@@ -215,7 +224,7 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 		// that was not found in time may not exist, so the reader is not told of it.
 		switch {
 		case complete:
-			_, _ = stdout.Write(output) //nolint:errcheck
+			handOver(opts.TimeoutExitCode)
 		case found || !opts.OptionalPack:
 			_ = writeHookTimeoutNotice(stdout, args, timeout, payload)
 		}
@@ -224,7 +233,7 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 	}
 	// The child exited on its own with a non-zero status: its output is
 	// complete, so preserve it and propagate the exit code.
-	_, _ = stdout.Write(output) //nolint:errcheck
+	handOver(1)
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
 		return exitErr.ExitCode()
