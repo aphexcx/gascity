@@ -1,9 +1,10 @@
 load("@rules_go//go:def.bzl", "go_test")
 
-# A large test has 900 s. On a hosted runner (2026-12-30) this target took 234 s
-# alone and ran into its former limit of 300 s beside the suite's other tests.
-# Shards cost more than they save here: the shards of 2 took 280 s together,
-# those of 4 took 507 s and those of 8 took 697 s.
+# A large test has 900 s. On hosted runners (2026-12-30) this target took 238 s
+# alone. Beside the suite's other tests it took 272 s to 297 s or was cut at its
+# former limit of 300 s. It has no shards, because in 2, 4 or 8 of them
+# TestComplexityReportUpdateAndDiffUseStableJSONKeys fails: it needs the git
+# repository that an earlier test makes in the runfiles.
 go_test(
     name = "scripts_test",
     size = "large",
