@@ -90,6 +90,16 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
 
 ### Fixed
 
+- **A message for a retired session no longer reports success.** When gc gives a
+  named session's seat to a new session, the old record can stay open in the
+  state `archived`. A post at its id (`POST /session/{id}/messages` or `/submit`)
+  was queued for a session that never starts, or started a second one beside the
+  new one, and reported success. It now fails like a post at a closed session's
+  id: `request.failed` with `session is closed: <id>`. A chat line for a room
+  member that is such a record is now reported as failed, where it was reported
+  as queued, and was lost. An archived session that may be continued answers as
+  before.
+
 - **Two mails that arrive together no longer start two turns of a Claude Code
   session.** Each `gc mail send --notify` types its own reminder. When the prompt
   that the first one starts has already listed the second mail, the second

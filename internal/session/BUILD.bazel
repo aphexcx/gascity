@@ -149,6 +149,7 @@ go_test(
         "resolve_typed_lookup_test.go",
         "restart_cleanup_test.go",
         "restart_delivery_test.go",
+        "retired_message_test.go",
         "sleep_reason_test.go",
         "startup_content_test.go",
         "startup_health_test.go",
