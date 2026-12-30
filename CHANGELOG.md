@@ -345,6 +345,19 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   `[[named_session]]` says so, and names the agent's sessions if it has any,
   instead of `unknown recipient`.
 
+- **The session reconciler's trace has a retention switch of its own.** With
+  `GC_TRACE_RETENTION_APPLY=1` in the controller's environment, `gc` removes the
+  oldest closed segments of `.gc/runtime/session-reconciler-trace` that are older
+  than seven days or that take the folder over 200 MB. It read
+  `GC_RETENTION_APPLY` before, which also cuts the JSONL archive to its two
+  newest snapshots, so a city that kept its archive had no bound on the trace.
+  `GC_RETENTION_APPLY` no longer reaches the trace. Each removal still needs the
+  receipt folder in `GC_RETENTION_RECEIPTS`. Name both variables in
+  `GC_SUPERVISOR_ENV` when you write the supervisor's service file, or they do
+  not reach it. Without the switch the trace keeps everything, and the log gets
+  one `would-remove trace` line with the sum when the sum changes. It got one
+  line per segment every five minutes.
+
 - **The local Dolt backup no longer grows without end.** A sync only adds to
   `<city>/.dolt-backup/<db>`, so the folder kept everything the store had
   dropped, and Dolt's own prune does not remove it. The `mol-dog-backup` order
@@ -354,8 +367,9 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   after that removes it. `GC_DOLT_BACKUP_RENEW_FACTOR=0` turns this off. The
   order no longer runs or previews Dolt's prune, so it writes no `dolt` lines for
   `GC_RETENTION_APPLY` and `GC_RETENTION_RECEIPTS`; both still steer the JSONL
-  archive and the reconciler trace. The order's timeout is now 3900s, and an
-  offsite publication sends new pieces before the manifests that name them.
+  archive, and the second one the reconciler trace. The order's timeout is now
+  3900s, and an offsite publication sends new pieces before the manifests that
+  name them.
 
 - **`[mail] You have mail from …` reminders no longer echo after the mail
   is read.** A `gc mail send --notify` reminder was keyed on the send event

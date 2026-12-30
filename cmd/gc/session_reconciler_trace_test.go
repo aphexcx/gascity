@@ -22,39 +22,115 @@ import (
 	"github.com/gastownhall/gascity/internal/session"
 )
 
-func TestTraceRetentionPreview(t *testing.T) {
-	var report bytes.Buffer
-	s := &SessionReconcilerTraceStore{rootDir: t.TempDir(), stderr: &report}
-	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+// addTraceSegments writes count sparse 16 MiB segments into the store's folder,
+// one a minute and the last one a minute before now, numbered from first. It
+// returns the paths, oldest first.
+func addTraceSegments(t *testing.T, s *SessionReconcilerTraceStore, now time.Time, first, count int) []string {
+	t.Helper()
 	dir := filepath.Join(s.rootDir, sessionReconcilerTraceSegments, "2026", "12", "19")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	for i := range 13 {
-		path := filepath.Join(dir, fmt.Sprintf("segment-%06d.jsonl", i))
+	paths := make([]string, count)
+	for i := range count {
+		path := filepath.Join(dir, traceSegmentFileName(first+i))
 		if err := os.WriteFile(path, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Truncate(path, 16<<20); err != nil {
 			t.Fatal(err)
 		}
-		stamp := now.Add(time.Duration(i-13) * time.Minute)
+		stamp := now.Add(time.Duration(i-count) * time.Minute)
 		if err := os.Chtimes(path, stamp, stamp); err != nil {
 			t.Fatal(err)
 		}
-		if i == 0 {
-			s.currentPath = path // protect even on clock skew
+		paths[i] = path
+	}
+	return paths
+}
+
+func TestTraceRetentionPreview(t *testing.T) {
+	var report bytes.Buffer
+	s := &SessionReconcilerTraceStore{rootDir: t.TempDir(), stderr: &report}
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	paths := addTraceSegments(t, s, now, 1, 13)
+	s.currentPath = paths[0] // protect even on clock skew
+
+	// Every pass finds the same two segments; only the first one says so.
+	for range 3 {
+		if err := s.pruneOldSegments(now); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if err := s.pruneOldSegments(now); err != nil {
-		t.Fatal(err)
+	want := "would-remove trace 2026-12-19T11:48:00Z bytes=33554432 segments=2\n"
+	if report.String() != want {
+		t.Fatalf("preview = %q, want the one line %q", report.String(), want)
 	}
-	if strings.Count(report.String(), "would-remove trace") != 2 ||
-		!strings.Contains(report.String(), "bytes=16777216") || strings.Contains(report.String(), dir) {
-		t.Fatalf("expected two size-only previews, got %q", report.String())
+
+	// One more segment over the bound is one more line, with the new sum.
+	report.Reset()
+	addTraceSegments(t, s, now, 14, 1)
+	for range 2 {
+		if err := s.pruneOldSegments(now); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 13 {
+	want = "would-remove trace 2026-12-19T11:48:00Z bytes=50331648 segments=3\n"
+	if report.String() != want {
+		t.Fatalf("preview after one more segment = %q, want the one line %q", report.String(), want)
+	}
+	if entries, err := os.ReadDir(filepath.Dir(paths[0])); err != nil || len(entries) != 14 {
 		t.Fatalf("preview changed inventory: %d, %v", len(entries), err)
+	}
+}
+
+// The trace's removals follow a switch of their own. GC_RETENTION_APPLY steers
+// the ticket archive and must not reach the trace.
+func TestTraceRetentionFollowsItsOwnSwitch(t *testing.T) {
+	for name, tc := range map[string]struct {
+		env     map[string]string
+		removed int
+	}{
+		"no switch":            {},
+		"the archive's switch": {env: map[string]string{"GC_RETENTION_APPLY": "1"}},
+		"its own switch":       {env: map[string]string{"GC_TRACE_RETENTION_APPLY": "1"}, removed: 2},
+		"not 1":                {env: map[string]string{"GC_TRACE_RETENTION_APPLY": "true"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			receipts := t.TempDir()
+			t.Setenv("GC_RETENTION_RECEIPTS", receipts)
+			for key, value := range tc.env {
+				t.Setenv(key, value)
+			}
+			s := &SessionReconcilerTraceStore{rootDir: t.TempDir()}
+			defer s.Close() //nolint:errcheck
+			// 13 segments are 218 MB, two more than the 200 MB bound holds.
+			paths := addTraceSegments(t, s, time.Now(), 1, 13)
+			stranger := filepath.Join(filepath.Dir(paths[0]), "notes.jsonl")
+			if err := os.WriteFile(stranger, []byte("kept"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			// The append opens a segment of its own and then runs the pass.
+			if err := s.AppendBatch([]SessionReconcilerTraceRecord{newTraceRecord(TraceRecordCycleResult)}, TraceDurabilityMetadata); err != nil {
+				t.Fatal(err)
+			}
+
+			for i, path := range paths {
+				_, err := os.Stat(path)
+				if gone := os.IsNotExist(err); gone != (i < tc.removed) {
+					t.Errorf("segment %d of %d (oldest first): gone = %v, want %v (%v)", i+1, len(paths), gone, i < tc.removed, err)
+				}
+			}
+			for _, path := range []string{stranger, s.currentPath} {
+				if _, err := os.Stat(path); err != nil {
+					t.Errorf("%s must stay: %v", filepath.Base(path), err)
+				}
+			}
+			if got, err := filepath.Glob(filepath.Join(receipts, "receipt-*")); err != nil || len(got) != tc.removed {
+				t.Errorf("receipts = %d, want %d (%v)", len(got), tc.removed, err)
+			}
+		})
 	}
 }
 
@@ -75,7 +151,7 @@ func TestTraceRetentionRejectsUnsafeReceiptsBeforeRemoval(t *testing.T) {
 		"file": file, "symlink": link, "readonly": readOnly,
 	} {
 		t.Run(name, func(t *testing.T) {
-			t.Setenv("GC_RETENTION_APPLY", "1")
+			t.Setenv("GC_TRACE_RETENTION_APPLY", "1")
 			// TestMain already removes inherited GC_* settings.
 			if name != "unset" {
 				t.Setenv("GC_RETENTION_RECEIPTS", receipts)
