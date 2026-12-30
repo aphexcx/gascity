@@ -2909,6 +2909,11 @@ func beadFromNativeIssue(issue *beadslib.Issue) (Bead, error) {
 	if err != nil {
 		return Bead{}, fmt.Errorf("parsing metadata for bead %q: %w: %w", issue.ID, errNativeIssueMetadataParse, err)
 	}
+	// Rows that BdStore wrote carry the sender in their metadata alone.
+	from := issue.Sender
+	if from == "" {
+		from = metadata["from"]
+	}
 	status, indefinitelyDeferred := normalizedBdReadState(string(issue.Status), issue.DeferUntil)
 	b := Bead{
 		ID:                   issue.ID,
@@ -2919,7 +2924,7 @@ func beadFromNativeIssue(issue *beadslib.Issue) (Bead, error) {
 		CreatedAt:            issue.CreatedAt,
 		UpdatedAt:            issue.UpdatedAt,
 		Assignee:             issue.Assignee,
-		From:                 issue.Sender,
+		From:                 from,
 		Description:          issue.Description,
 		Labels:               append([]string(nil), issue.Labels...),
 		Metadata:             metadata,
