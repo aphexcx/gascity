@@ -995,14 +995,14 @@ func startLaunchedNothingInfo(info sessionpkg.Info) bool {
 }
 
 // keptConversationReason is the state_reason of a row in creating whose start
-// died on the stored conversation and left it in place. It names the start by its
-// generation, as unlaunchedStartReason does.
+// failed with a program that may have run, and left the stored conversation in
+// place. It names the start by its generation, as unlaunchedStartReason does.
 func keptConversationReason(generation string) string {
 	return "conversation-kept:" + strings.TrimSpace(generation)
 }
 
 // startKeptConversationInfo reports whether the start that left the row in
-// creating died on a conversation that the next start takes up again.
+// creating failed and left the conversation, when there is one, to the next start.
 func startKeptConversationInfo(info sessionpkg.Info) bool {
 	return strings.TrimSpace(info.MetadataState) == string(sessionpkg.StateCreating) &&
 		info.StateReason == keptConversationReason(info.Generation)

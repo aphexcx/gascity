@@ -310,14 +310,28 @@ about the conversation and uses up no try. Such an error carries a mark
 (`runtime.ErrNotLaunched`, `runtime.ErrPreStartFailed`). An error without the mark
 can come from a program that ran.
 
-A failed start uses up what asked for it, a wake or a create claim. For a named
-session that is not `always` the row therefore asks for the next start itself
-(`wake_request`): after a start that failed before its launch, with a conversation or
-without one, and after one that died on its conversation, whether that is tried again
-or was dropped at that death. It does not ask when a new conversation has died. The
-pace is that of any failed wake, with a quarantine after five in a row. When the
-program of a failed start is gone, the names that tmux keeps with its dead pane do not
-make it a wake.
+A start uses up what asks for it on the row: a wake by hand, a reset or a create
+claim. When it fails, a named session that is not `always` gets that wish back as a
+`wake_request`: after a start that failed before its launch, with a conversation or
+without one, after one that the controller's own end cut short, and after one that died
+on its conversation, whether that is tried again or was dropped at that death. It does
+not when a new conversation has died in the place of the old one, when a program with no
+conversation to try again stopped at its usage limit, or after an error that trying
+again cannot mend. After any
+other failure it gets the wish back until the quarantine. What the next pass finds
+anew, such as a pin, a ticket or routed work, is not written down: a session that only
+such a thing wanted stays down once that is gone. The pace is that of any failed wake,
+with a quarantine after five in a row.
+
+When the program of a failed start is gone, the names that tmux keeps with its dead
+pane do not make it a wake. One failed start does not close the row of a named session
+that has been up before, with a conversation or without one, except where a claimed
+start ends in an error that trying again cannot mend. Nor does a claimed start
+that never ended because its controller was killed: the claim runs out after about a
+minute and becomes the wish to start. Without a claim, as after a wake by hand, a kill
+still loses the wish, and `gc stop` in the few seconds in which gc looks at the new
+program still closes the row. A session whose very first start dies or never ends is
+rolled back as a create that failed.
 
 The count stands in `failed_resumes`
 with the key it belongs to, so it outlives a quarantine and ends with the

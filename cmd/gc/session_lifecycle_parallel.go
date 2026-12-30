@@ -275,6 +275,9 @@ type preparedStart struct {
 	workStartFailures *workStartFailurePolicy
 	triggerBeadID     string
 	triggerStoreRef   string
+	// wakeTaken is the wish to start that the preparation took off the row, if there
+	// was one (wakeOnRow). A failed start gives it back (askAgain).
+	wakeTaken sessionpkg.MetadataPatch
 }
 
 type startResult struct {
@@ -1050,6 +1053,7 @@ func prepareStartCandidateForCity(
 	stderr io.Writer,
 	workDirResolver taskWorkDirResolver,
 ) (*preparedStart, error) {
+	var wakeTaken sessionpkg.MetadataPatch
 	if id := strings.TrimSpace(candidate.info.ID); id != "" && store != nil {
 		if err := sessionpkg.WithSessionMutationLock(id, func() error {
 			sessFront := sessionFrontDoor(store)
@@ -1075,6 +1079,7 @@ func prepareStartCandidateForCity(
 			if err != nil {
 				return err
 			}
+			wakeTaken = wakeOnRow(current, clk)
 			candidate.info = current.ApplyPatch(fold)
 			return nil
 		}); err != nil {
@@ -1083,6 +1088,7 @@ func prepareStartCandidateForCity(
 	} else if _, _, fold, err := preWakeCommit(candidate.info, sessionFrontDoor(store), clk); err != nil {
 		return nil, err
 	} else {
+		wakeTaken = wakeOnRow(candidate.info, clk)
 		candidate.info = candidate.info.ApplyPatch(fold)
 	}
 	candidate = refreshConfiguredNamedStartCandidate(candidate, cityPath, cityName, cfg, sp, store, clk, stderr)
@@ -1096,7 +1102,23 @@ func prepareStartCandidateForCity(
 	// partial-Info second return is only load-bearing for recoverRunningPendingCreate's
 	// abort residue; here the prepared already carries it, so it is discarded.
 	prepared, _, err := buildPreparedStartWithWorkDirResolver(candidate, cityPath, cfg, store, workDirResolver)
+	if prepared != nil {
+		prepared.wakeTaken = wakeTaken
+	}
 	return prepared, err
+}
+
+// wakeOnRow is the wish to start that a session's row holds and that the
+// preparation of a start clears: a wake by hand that no run has served, or a
+// reset. The create claim is not among them, for it stays until the start ends.
+func wakeOnRow(info sessionpkg.Info, clk clock.Clock) sessionpkg.MetadataPatch {
+	switch {
+	case sessionpkg.ExplicitWakeUnserved(info):
+		return sessionpkg.MetadataPatch{"wake_request": info.WakeRequest, "wake_requested_at": info.WakeRequestedAt}
+	case resetPendingInfo(info):
+		return sessionpkg.RequestExplicitWakePatch(string(sessionpkg.WakeCauseExplicit), clk.Now())
+	}
+	return nil
 }
 
 func refreshConfiguredNamedStartCandidate(
@@ -1960,7 +1982,9 @@ func runPreparedStartCandidate(
 	deferred := livenessUnavailable || keyChangedBeforeLaunch
 	rollbackPending := err != nil && !deferred && shouldRollbackPendingCreateInfo(item.candidate.info)
 	rateLimitScreen := err != nil && !deferred && !triesConversationAgain(err) && startupRateLimitScreenDetected(item, cityPath, sp, store, cfg)
-	if err != nil && rollbackPending && !rateLimitScreen {
+	// A controller that goes down can leave the program up.
+	cutShort := errors.Is(err, context.Canceled) && isNamedSessionInfo(item.candidate.info)
+	if err != nil && (rollbackPending || cutShort) && !rateLimitScreen {
 		lives, observeErr := failedStartLives(item, sp)
 		if lives {
 			return startResult{
@@ -2254,7 +2278,11 @@ func commitAsyncStartResultWithContext(
 		if refreshed.err == nil && shouldRollbackPendingCreateInfo(refreshed.prepared.candidate.info) &&
 			releaseBeadScopedPoolRuntime(refreshed.prepared.candidate.info, sp, stderr) {
 			stopStaleAsyncStartRuntime(refreshed, sp, stderr)
-			rollbackPendingCreate(refreshed.prepared.candidate.info, sessFront, clk.Now().UTC(), stderr)
+			if namedSessionWasUp(refreshed.prepared.candidate.info) {
+				keepUnlaunchedStart(&refreshed.prepared, sessFront, clk, stderr)
+			} else {
+				rollbackPendingCreate(refreshed.prepared.candidate.info, sessFront, clk.Now().UTC(), stderr)
+			}
 		}
 		logLifecycleOutcome(stderr, "start", wave, name, template, "context_canceled", refreshed.started, time.Now(), ctx.Err(), refreshed.phases)
 		return false
@@ -3022,12 +3050,11 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 	info := result.prepared.candidate.info
 	name := result.prepared.candidate.name()
 	tp := result.prepared.candidate.tp
-	// The session layer kept the conversation the start died on, or the last look at
-	// the start found its program gone. A roll-back would close the row and lose the
-	// conversation with the row.
-	kept := errors.Is(result.err, sessionpkg.ErrConversationKept)
-	diedLate := !kept && result.diedDuringStartup && isNamedSessionInfo(info) && info.SessionKey != "" && info.StartedConfigHash != ""
-	if kept || diedLate {
+	// The session layer kept the conversation the start died on, or the program of a
+	// named session that has been up before is gone. A roll-back would close the row
+	// and lose the session with it, its conversation too when it has one.
+	kept, wasUp := errors.Is(result.err, sessionpkg.ErrConversationKept), namedSessionWasUp(info)
+	if kept || wasUp && result.diedDuringStartup {
 		result.rollbackPending = false
 	}
 	fmt.Fprintf(stderr, "session reconciler: starting %s: %s\n", name, formatLifecycleError(result.err)) //nolint:errcheck
@@ -3129,7 +3156,8 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 				}
 			}
 		}
-		if !result.prepared.candidate.configured || result.diedDuringStartup {
+		switch {
+		case !result.prepared.candidate.configured || result.diedDuringStartup:
 			// A configured named session (declared via [[named_session]]) must
 			// survive a single transient start failure mid pending-create (e.g.
 			// a gc suspend/resume cycle) so the reconciler can retry it, instead
@@ -3137,16 +3165,21 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 			// TestReconcileSessionBeads_RollsBackPendingCreatePreservesConfiguredNamedSession.
 			// An orphaned (unconfigured) pending-create still rolls back here,
 			// per TestReconcileSessionBeads_RollsBackPendingCreateOnProviderError.
-			// A configured session that DID start but then died during its
-			// post-start liveness check (diedDuringStartup) still rolls back
-			// here: it actually launched and exited, so the stale pending-create
-			// must clear for a fresh attempt next tick, matching base's fast
-			// recovery — see TestGastown_Reconciler_SessionRestartsAfterExit.
+			// A configured session whose very first start came up and then died
+			// during its post-start liveness check (diedDuringStartup) still
+			// rolls back here: it actually launched and exited, so the stale
+			// pending-create must clear for a fresh attempt next tick, matching
+			// base's fast recovery — see
+			// TestGastown_Reconciler_SessionRestartsAfterExit.
 			if releaseBeadScopedPoolRuntime(info, result.provider, stderr) {
 				rollbackPendingCreate(info, sessFront, clk.Now().UTC(), stderr)
 			}
-		} else if launchedNothing(result) {
+		case launchedNothing(result):
 			keepUnlaunchedStart(&result.prepared, sessFront, clk, stderr)
+		case wasUp:
+			// Left as it is, the row would wait until its claim has run out, or go
+			// with it where the session's old program still holds the name.
+			keepDeadConversation(&result.prepared, true, sessFront, clk, stderr)
 		}
 		logLifecycleOutcome(stderr, "start", wave, name, tp.TemplateName, string(result.outcome), result.started, result.finished, result.err, result.phases)
 		return
@@ -3184,8 +3217,11 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 		if result.diedDuringStartup {
 			_ = countFailedResume(failed, sessFront, name, clk, stderr)
 		}
-		if diedLate {
-			keepDeadConversation(&result.prepared, true, sessFront, clk, stderr)
+		if wasUp {
+			// Only a death on a conversation is counted, and that count ends the
+			// tries. After anything else the wish is given back until the quarantine.
+			counted := result.diedDuringStartup && info.SessionKey != "" && info.StartedConfigHash != ""
+			keepDeadConversation(&result.prepared, counted || failed.QuarantinedUntil == "", sessFront, clk, stderr)
 		}
 	}
 	if trace != nil {
@@ -3196,25 +3232,33 @@ func commitStartFailure(result startResult, sessFront *sessionpkg.Store, clk clo
 	logLifecycleOutcome(stderr, "start", wave, name, tp.TemplateName, string(result.outcome), result.started, result.finished, result.err, result.phases)
 }
 
+// namedSessionWasUp reports whether the row is that of a named session that has
+// been up before: creation_complete_at says so, which the preparation of a start
+// leaves alone. The row is its identity then, with a conversation or without one,
+// and one start that fails or never ends does not close it.
+func namedSessionWasUp(info sessionpkg.Info) bool {
+	return isNamedSessionInfo(info) && (info.CreationCompleteAt != "" || info.StartedConfigHash != "")
+}
+
 // keepUnlaunchedStart leaves the row of a session whose start ended before its
 // launch for the next start, with the conversation it has. It reports whether
-// there was anything to keep: a conversation, which a session that was never
-// confirmed started has not, or the wish to start (askAgain). The key this start
-// stored for its launch reached no process, so the earlier one goes back.
+// there was anything to keep: the row of a session that was up before, or the
+// wish to start (askAgain). The key this start stored for its launch reached no
+// process that lives, so the earlier one goes back.
 //
 // The row stays in creating, as any failed wake leaves it, so the next pass
 // treats it like one. That state alone makes healState drop the conversation
 // once it is old, so the row also says that this very start launched nothing.
-// A create claim goes: when its lease runs out, the pass rolls the whole row
-// back as a create that failed.
+// A create claim goes: the next start would wait until it has run out, and a
+// session that never was up would lose its row then.
 func keepUnlaunchedStart(item *preparedStart, sessFront *sessionpkg.Store, clk clock.Clock, stderr io.Writer) bool {
 	info := item.candidate.info
-	if info.StartedConfigHash == "" && len(askAgain(info, clk)) == 0 {
+	if info.StartedConfigHash == "" && !namedSessionWasUp(info) && len(askAgain(item, info, clk)) == 0 {
 		return false
 	}
 	err := restoreReusedSessionKey(item, sessFront)
 	err = errors.Join(err, patchFailedStart(info, sessFront, func(current sessionpkg.Info) sessionpkg.MetadataPatch {
-		patch := askAgain(current, clk)
+		patch := askAgain(item, current, clk)
 		patch["state_reason"] = unlaunchedStartReason(current.Generation)
 		patch["last_woke_at"] = ""
 		patch["pending_create_claim"] = ""
@@ -3253,25 +3297,33 @@ func triesConversationAgain(err error) bool {
 	return errors.Is(err, sessionpkg.ErrConversationKept) && !errors.Is(err, sessionpkg.ErrNewConversationDied)
 }
 
-// askAgain is the request for the next start of a named session whose start
-// failed. That start has used up what asked for it, a wake by hand or a create
-// claim, so a session that nothing else wants would stay down.
-func askAgain(info sessionpkg.Info, clk clock.Clock) sessionpkg.MetadataPatch {
-	if !isNamedSessionInfo(info) || namedSessionModeInfo(info) == "always" {
-		return sessionpkg.MetadataPatch{}
+// askAgain gives a named session whose start failed the wish to start back that
+// this start used up: what its preparation took off the row (wakeOnRow), and the
+// create claim, which the caller clears now. Without it a session that nothing
+// else wants would stay down. What the next pass finds anew by itself is not
+// written down, for it can be gone by then: a pin, a ticket, routed work, or that
+// the session is always wanted.
+func askAgain(item *preparedStart, current sessionpkg.Info, clk clock.Clock) sessionpkg.MetadataPatch {
+	patch := sessionpkg.MetadataPatch{}
+	switch {
+	case !isNamedSessionInfo(current) || namedSessionModeInfo(current) == "always":
+	case current.PendingCreateClaim:
+		patch = sessionpkg.RequestExplicitWakePatch(string(sessionpkg.WakeCauseExplicit), clk.Now())
+	default:
+		maps.Copy(patch, item.wakeTaken)
 	}
-	return sessionpkg.RequestExplicitWakePatch(string(sessionpkg.WakeCauseExplicit), clk.Now())
+	return patch
 }
 
-// keepDeadConversation leaves the row of a start that died on its conversation
-// for the next start. When the conversation is to be tried again, the row asks for
-// that start itself (askAgain): before, this same start brought the session up in
-// a new conversation.
+// keepDeadConversation leaves the row of a start whose program died, or was ended
+// by gc, for the next start, with the conversation when it has one. When the
+// session is to be tried again, it gets its wish to start back (askAgain): before,
+// this same start brought it up in a new conversation.
 func keepDeadConversation(item *preparedStart, again bool, sessFront *sessionpkg.Store, clk clock.Clock, stderr io.Writer) {
 	err := patchFailedStart(item.candidate.info, sessFront, func(current sessionpkg.Info) sessionpkg.MetadataPatch {
 		patch := sessionpkg.MetadataPatch{}
 		if again {
-			patch = askAgain(current, clk)
+			patch = askAgain(item, current, clk)
 		}
 		patch["state_reason"] = keptConversationReason(current.Generation)
 		patch["last_woke_at"] = ""
@@ -3279,16 +3331,17 @@ func keepDeadConversation(item *preparedStart, again bool, sessFront *sessionpkg
 		return patch
 	})
 	if err != nil {
-		fmt.Fprintf(stderr, "session reconciler: keeping the conversation of %s: %v\n", item.candidate.name(), err) //nolint:errcheck // best-effort stderr
+		fmt.Fprintf(stderr, "session reconciler: keeping the row of %s: %v\n", item.candidate.name(), err) //nolint:errcheck // best-effort stderr
 	}
 }
 
-// launchedNothing reports whether the start ended before its program ran, so that
-// it says nothing about the conversation. A pool worker's row waits for its
-// ticket's next try after a refused pre_start alone.
+// launchedNothing reports whether the start ended before its program ran, or with
+// the controller and no program left. Neither says anything about the conversation.
+// A pool worker's row waits for its ticket's next try after a refused pre_start
+// alone.
 func launchedNothing(result startResult) bool {
-	return errors.Is(result.err, runtime.ErrPreStartFailed) ||
-		errors.Is(result.err, runtime.ErrNotLaunched) && isNamedSessionInfo(result.prepared.candidate.info)
+	return errors.Is(result.err, runtime.ErrPreStartFailed) || isNamedSessionInfo(result.prepared.candidate.info) &&
+		(errors.Is(result.err, runtime.ErrNotLaunched) || errors.Is(result.err, context.Canceled))
 }
 
 // recoverRunningPendingCreate heals an already-active bead whose

@@ -24,6 +24,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/overlay"
 	"github.com/gastownhall/gascity/internal/runtime"
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/shellquote"
 )
 
@@ -235,6 +236,8 @@ type hookRollCity struct {
 	runtime runtime.Provider // what the passes start sessions on, env.sp when nil
 	async   bool             // the starts run beside the passes, as in the controller
 	ctx     context.Context  // the controller's own, the test's when nil
+	work    []beads.Bead     // the tickets the passes find assigned
+	routed  bool             // the passes find routed work for the session
 }
 
 const hookRollConversation = "conversation-1"
@@ -352,8 +355,9 @@ func (c *hookRollCity) pass(changes ...func(*TemplateParams)) string {
 	if ctx == nil {
 		ctx = c.t.Context()
 	}
-	reconcileSessionBeadsAtPath(ctx, c.path, rows, c.desired, names, env.cfg, sp, env.store, newDrainOps(sp), nil, nil, nil, env.dt,
-		nil, false, nil, "test-city", nil, env.clk, env.rec, 0, 0, io.Discard, &stderr, options...)
+	snap := newSessionBeadSnapshotFromReconcileRows(sessionpkg.ReconcileRowsFromBeads(rows))
+	reconcileSessionBeadsAtPathWithNamedDemand(ctx, c.path, snap.OpenForReconcile(), snap, c.desired, names, env.cfg, sp, env.store, newDrainOps(sp), c.work, nil, nil, env.dt,
+		nil, nil, nil, map[string]bool{"worker": c.routed}, false, nil, "test-city", nil, env.clk, env.rec, 0, 0, io.Discard, &stderr, options...)
 	if !starts.wait(time.Minute) {
 		c.t.Fatalf("a start did not end: %s", stderr.String())
 	}
