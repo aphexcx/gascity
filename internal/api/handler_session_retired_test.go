@@ -113,8 +113,27 @@ func TestInboundLineForRetiredRoomMemberFails(t *testing.T) {
 	if err := json.NewDecoder(rec.Body).Decode(&result); err != nil {
 		t.Fatal(err)
 	}
-	if result.Delivery == nil || result.Delivery.Status != extmsg.InboundDeliveryFailed {
-		t.Errorf("delivery = %+v, want failed", result.Delivery)
+	if result.Delivery == nil {
+		t.Fatal("the response has no receipt")
+	}
+	// On a busy machine the post is answered before the delivery has ended, with
+	// a receipt that is still pending. The receipt has the verdict afterwards.
+	ended := make(chan struct{})
+	go func() {
+		srv.waitForBackground()
+		close(ended)
+	}()
+	select {
+	case <-ended:
+	case <-time.After(hangBudget):
+		t.Fatal("the delivery did not end")
+	}
+	receipt, err := srv.inboundReceipts.ReadReceipt(fs.CityPath(), fs.CityName(), "", result.Delivery.ReceiptID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if receipt.Delivery == nil || receipt.Delivery.Status != extmsg.InboundDeliveryFailed {
+		t.Errorf("receipt = %+v, want a failed delivery", receipt)
 	}
 	queue, err := nudgequeue.LoadState(fs.cityPath)
 	if err != nil {
