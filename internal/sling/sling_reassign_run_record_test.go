@@ -356,13 +356,13 @@ func (failingRouter) Route(context.Context, RouteRequest) error {
 // a run-record key written in between is cleared too.
 func TestReassignReleaseClearsARunRecordWrittenAfterTheRead(t *testing.T) {
 	read := beads.Bead{ID: "wk-1", Status: "open"}
-	if _, ok := reassignmentRelease(read, "sess-caller").Metadata[beadmeta.OutcomeMetadataKey]; ok {
+	if _, ok := reassignmentRelease(read, "open", "", "sess-caller").Metadata[beadmeta.OutcomeMetadataKey]; ok {
 		t.Fatal("the release writes a key the ticket does not carry")
 	}
 	store := &conflictOnceStore{MemStore: beads.NewMemStoreFrom(0, []beads.Bead{
 		{ID: "wk-1", Title: "work", Type: "task", Status: "open", Metadata: map[string]string{beadmeta.OutcomeMetadataKey: beadmeta.OutcomeFail}},
 	}, nil)}
-	if err := reopenForReassignInStore(store, "wk-1", read, "sess-caller"); err != nil {
+	if err := reopenForReassignInStore(store, "wk-1", read, "", "sess-caller"); err != nil {
 		t.Fatal(err)
 	}
 	got, err := store.Get("wk-1")

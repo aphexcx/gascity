@@ -49,6 +49,7 @@ go_test(
         "sling_launch_chokepoint_test.go",
         "sling_on_idempotency_test.go",
         "sling_reassign_bd_test.go",
+        "sling_reassign_log_test.go",
         "sling_reassign_reopen_test.go",
         "sling_reassign_run_record_test.go",
         "sling_rootonly_hint_test.go",

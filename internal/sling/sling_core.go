@@ -139,7 +139,7 @@ func preflight(opts SlingOpts, deps SlingDeps, querier BeadQuerier) (SlingResult
 	// including a parked bead already routed to this pool. Active claims are
 	// refused by the release without changing their assignee or metadata.
 	if shouldReopenForReassign(opts) {
-		if err := reopenForReassign(opts.BeadOrFormula, deps); err != nil {
+		if err := reopenForReassign(opts.BeadOrFormula, writtenRoute(a, agentutil.RoutedToIdentity(&a), deps), deps); err != nil {
 			return result, fmt.Errorf("reopening %s for reassign: %w", opts.BeadOrFormula, err)
 		}
 		result.Released = []string{opts.BeadOrFormula}
@@ -2149,7 +2149,7 @@ func DoSlingBatch(opts SlingOpts, deps SlingDeps, querier BeadChildQuerier) (Sli
 		// routed to an unreachable store keeps every child's assignee, park and
 		// count (the mayor's gate r1 on #19).
 		if shouldReopenForReassign(opts) {
-			if err := reopenForReassign(child.ID, deps); err != nil {
+			if err := reopenForReassign(child.ID, writtenRoute(a, a.QualifiedName(), deps), deps); err != nil {
 				err = fmt.Errorf("reopening %s for reassign: %w", child.ID, err)
 				childResult.Failed = true
 				childResult.FailReason = err.Error()
@@ -2332,14 +2332,24 @@ func selectedStoreContainer(opts SlingOpts, deps SlingDeps) (beads.Bead, bool) {
 	return b, b.Type == "epic" || beads.IsContainerType(b.Type)
 }
 
+// writtenRoute is the gc.routed_to a sling to a writes for the route request's
+// target. It is empty when a's own sling_query decides what is written.
+func writtenRoute(a config.Agent, target string, deps SlingDeps) string {
+	if IsCustomSlingQuery(a) {
+		return ""
+	}
+	return agentutil.NormalizePoolRouteTarget(deps.Cfg, target)
+}
+
 // reopenForReassign releases an open, deferred, or blocked bead for routing,
 // preserving active claims. It resolves the owning store before updating it.
-func reopenForReassign(beadID string, deps SlingDeps) error {
+// newRoute is the writtenRoute of the sling it makes way for.
+func reopenForReassign(beadID, newRoute string, deps SlingDeps) error {
 	store, b, err := beadStoreForAssignment(beadID, deps)
 	if err != nil || store == nil {
 		return err
 	}
-	return reopenForReassignInStore(store, beadID, b, deps.Actor)
+	return reopenForReassignInStore(store, beadID, b, newRoute, deps.Actor)
 }
 
 // beadStoreForAssignment finds the bead in the primary or source-workflow
@@ -2402,14 +2412,14 @@ func validateReassignState(beadID string, b beads.Bead) error {
 }
 
 // reopenForReassignInStore clears holds, prior work outcomes and the ended run's
-// record in one update, which also logs the holder it took the bead from and what
-// it cleared of that record.
+// record in one update, which also logs all it cleared and the route that newRoute
+// is about to be written over.
 // An in_progress bead must be released by its owner before it can be reassigned.
-func reopenForReassignInStore(store beads.Store, beadID string, b beads.Bead, actor string) error {
+func reopenForReassignInStore(store beads.Store, beadID string, b beads.Bead, newRoute, actor string) error {
 	if err := validateReassignState(beadID, b); err != nil {
 		return err
 	}
-	err := updateReassignment(store, beadID, b, actor)
+	err := updateReassignment(store, beadID, b, newRoute, actor)
 	var conflict *beads.PreconditionFailedError
 	if !errors.As(err, &conflict) {
 		return err
@@ -2427,53 +2437,72 @@ func reopenForReassignInStore(store beads.Store, beadID string, b beads.Bead, ac
 	if current.Status != b.Status || current.Assignee != b.Assignee {
 		return fmt.Errorf("bead %s changed status or assignee during reassignment (now %s, assigned to %q): %w", beadID, current.Status, current.Assignee, err)
 	}
-	return updateReassignment(store, beadID, current, actor)
+	return updateReassignment(store, beadID, current, newRoute, actor)
 }
 
-// reassignmentRelease is the write that releases b as it was read. The holder it
-// takes b from and what it clears of the ended run's record it adds to the ticket's
-// reassign log, so both stay readable on the ticket in every store.
-func reassignmentRelease(b beads.Bead, actor string) beads.UpdateOpts {
+// reassignmentRelease is the write that releases b as it was read, with rawStatus
+// the status its store holds. Every value it clears, and the old route unless it is
+// newRoute, it adds to the ticket's reassign log, so they stay readable on the ticket
+// in every store.
+func reassignmentRelease(b beads.Bead, rawStatus, newRoute, actor string) beads.UpdateOpts {
 	var update beads.UpdateOpts
+	var cleared strings.Builder
+	clears := func(field, old string) { fmt.Fprintf(&cleared, " %s=%q", field, old) }
 	if strings.TrimSpace(b.Assignee) != "" {
 		empty := ""
 		update.Assignee = &empty
+		clears("assignee", b.Assignee)
 	}
 	// Native stores normalize richer hold statuses to open on read. Write
 	// open explicitly so those underlying holds are released as well.
 	if b.Status == "open" || b.Status == "deferred" || b.Status == "blocked" {
 		open := "open"
 		update.Status = &open
+		if rawStatus != open {
+			clears("status", rawStatus)
+		}
 	}
 	// A re-dispatch is the hand act that releases a pool park and its
 	// start-failure count (cmd/gc/pool_start_backoff.go): clear every park and
 	// counter key in the same update, so the target pool starts it with a
-	// clean count. All eight keys are written empty on every release, not only
+	// clean count. Every key is written empty on every release, not only
 	// the ones the read saw: a park committed between this read and this
 	// write must be cleared too (codex r3 finding 3). Nothing in the
 	// reconciler clears these.
 	update.Metadata = make(map[string]string, len(ParkReleaseMetadataKeys))
 	for _, key := range ParkReleaseMetadataKeys {
 		update.Metadata[key] = ""
+		if old := b.Metadata[key]; old != "" {
+			clears(key, old)
+		}
 	}
 	update.Metadata[beadmeta.WorkOutcomeMetadataKey] = ""
 	update.Metadata[beadmeta.WorkCommitMetadataKey] = ""
-	// The other run-record keys are cleared only where this read saw them. The
-	// holder and every value it saw go in the log line.
-	var cleared strings.Builder
-	if update.Assignee != nil {
-		fmt.Fprintf(&cleared, " assignee=%q", b.Assignee)
-	}
+	// The other run-record keys are cleared only where this read saw them.
 	for _, key := range RunRecordMetadataKeys {
 		if old := b.Metadata[key]; old != "" {
 			update.Metadata[key] = ""
-			fmt.Fprintf(&cleared, " %s=%q", key, old)
+			clears(key, old)
 		}
 	}
+	log, note := b.Metadata[beadmeta.ReassignLogMetadataKey], ""
 	if cleared.Len() > 0 {
-		line := fmt.Sprintf("%s reassigned by %s; cleared%s",
-			time.Now().UTC().Format(time.RFC3339), cmp.Or(strings.TrimSpace(actor), "an unnamed caller"), cleared.String())
-		if log := b.Metadata[beadmeta.ReassignLogMetadataKey]; log != "" {
+		note = "; cleared" + cleared.String()
+	}
+	if old := b.Metadata[beadmeta.RoutedToMetadataKey]; old != "" && old != newRoute {
+		oldRoute := fmt.Sprintf("; old route %s=%q", beadmeta.RoutedToMetadataKey, old)
+		// A sling can leave the old route in place: its route write fails, a graph
+		// workflow keeps the ticket's own route, or the lane's sling_query writes
+		// something else. So a route that the log already names last adds no line for
+		// itself alone, or every further --reassign would add one.
+		if note != "" || !strings.HasSuffix(log, oldRoute) {
+			note += oldRoute
+		}
+	}
+	if note != "" {
+		line := fmt.Sprintf("%s reassigned by %s%s",
+			time.Now().UTC().Format(time.RFC3339), cmp.Or(strings.TrimSpace(actor), "an unnamed caller"), note)
+		if log != "" {
 			line = log + "\n" + line
 		}
 		update.Metadata[beadmeta.ReassignLogMetadataKey] = line
@@ -2485,9 +2514,20 @@ func reassignmentRelease(b beads.Bead, actor string) beads.UpdateOpts {
 // the store guards only the assignment, the release is built from the store's own
 // later read, whose metadata may be newer than expected's. Such a store does not
 // fence a metadata edit made between that read and the write.
-func updateReassignment(store beads.Store, beadID string, expected beads.Bead, actor string) error {
+func updateReassignment(store beads.Store, beadID string, expected beads.Bead, newRoute, actor string) error {
+	release := func(read beads.Bead) (beads.UpdateOpts, error) {
+		rawStatus, err := beads.RawStatus(store, read)
+		if err != nil {
+			return beads.UpdateOpts{}, fmt.Errorf("reading the status of %s before its release: %w", beadID, err)
+		}
+		return reassignmentRelease(read, rawStatus, newRoute, actor), nil
+	}
 	if writer, ok := beads.ConditionalWriterFor(store); ok {
-		err := writer.UpdateIfMatch(beadID, expected.Revision, reassignmentRelease(expected, actor))
+		update, err := release(expected)
+		if err != nil {
+			return err
+		}
+		err = writer.UpdateIfMatch(beadID, expected.Revision, update)
 		if !errors.Is(err, beads.ErrConditionalWriteUnsupported) {
 			return err
 		}
@@ -2503,7 +2543,11 @@ func updateReassignment(store beads.Store, beadID string, expected beads.Bead, a
 		if current.Status != expected.Status || current.Assignee != expected.Assignee {
 			return fmt.Errorf("bead %s changed status or assignee during reassignment (now %s, assigned to %q)", beadID, current.Status, current.Assignee)
 		}
-		updated, err := writer.UpdateIfAssignmentMatches(beadID, current, reassignmentRelease(current, actor))
+		update, err := release(current)
+		if err != nil {
+			return err
+		}
+		updated, err := writer.UpdateIfAssignmentMatches(beadID, current, update)
 		if err != nil {
 			return err
 		}
@@ -2517,7 +2561,8 @@ func updateReassignment(store beads.Store, beadID string, expected beads.Bead, a
 
 // ParkReleaseMetadataKeys are the pool start-failure park and counter keys a
 // --reassign clears before routing (the same set `gc bd update
-// --unset-metadata` releases in place).
+// --unset-metadata` releases in place). It keeps their old values in
+// beadmeta.ReassignLogMetadataKey.
 var ParkReleaseMetadataKeys = []string{
 	beadmeta.ParkedAtMetadataKey,
 	beadmeta.ParkReasonMetadataKey,
