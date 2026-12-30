@@ -15,6 +15,11 @@ import (
 // when the model's API refuses a prompt that no longer fits the context window.
 const claudePromptTooLong = "prompt_too_long"
 
+// claudeAgentWaits ends the summary of a notification that says "completed" of an agent
+// whose own background work still runs. The agent goes on by itself when that is done, and
+// only a later notification without these words is its end.
+const claudeAgentWaits = "is waiting on its own background work"
+
 // ConversationEnd is how a conversation stands by the provider's own record of it.
 type ConversationEnd struct {
 	// ID is the conversation's. It is not that of the transcript that was asked for
@@ -145,7 +150,8 @@ func (r *conversationReading) take(raw json.RawMessage, agents map[string]string
 // takeNotification takes the end of every task that a notification names. The names stand
 // before the status, and what a task has printed after it.
 func (r *conversationReading) takeNotification(text string, at time.Time) {
-	if _, status := taskNotificationText(text); !terminalTaskStatus(status) {
+	_, status := taskNotificationText(text)
+	if !terminalTaskStatus(status) || strings.HasSuffix(xmlTagValue(text, "summary"), claudeAgentWaits) {
 		return
 	}
 	head, _, _ := strings.Cut(text, "<status>")

@@ -22,6 +22,7 @@ const (
 
 	endRunAgent     = `{"type":"assistant","timestamp":"2026-12-30T08:02:11Z","message":{"content":[{"type":"tool_use","id":"toolu_9","name":"Agent","input":{"description":"Long audit","prompt":"look"}}]}}`
 	endAgentEnds    = `{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-30T08:02:22Z","content":"<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n<result>one</result>\n</task-notification>"}`
+	endAgentWaits   = `{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-30T08:02:23Z","content":"<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n<summary>Agent \"Long audit\" is waiting on its own background work</summary>\n<note>This agent stopped with background work of its own still running.</note>\n<result>one</result>\n</task-notification>"}`
 	endAgentTold    = `{"type":"attachment","timestamp":"2026-12-30T08:02:25Z","attachment":{"prompt":"<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n<result>one</result>\n</task-notification>"}}`
 	endAgentResumed = `{"type":"user","timestamp":"2026-12-30T08:02:24Z","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_10","content":"resumed"}]},"toolUseResult":{"success":true,"message":"Agent resumed","resumedAgentId":"a1"}}`
 	endAgentAgain   = `{"type":"queue-operation","operation":"enqueue","timestamp":"2026-12-30T08:02:28Z","content":"<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n<result>two</result>\n</task-notification>"}`
@@ -98,6 +99,8 @@ func TestReadConversationEnd(t *testing.T) {
 
 		"an agent runs":                                {records: []string{endRunAgent, endRefusal}, full: true, running: []string{"Long audit since 08:02:11"}},
 		"the agent has ended":                          {records: []string{endRunAgent, endAgentEnds, endAgentTold, endRefusal}, full: true},
+		"it waits on work of its own":                  {records: []string{endRunAgent, endAgentWaits, endRefusal}, full: true, running: []string{"Long audit since 08:02:11"}},
+		"and has ended after that":                     {records: []string{endRunAgent, endAgentWaits, endAgentAgain, endRefusal}, full: true},
 		"it was resumed":                               {records: []string{endRunAgent, endAgentEnds, endAgentTold, endAgentResumed, endRefusal}, full: true, running: []string{"Long audit since 08:02:24"}},
 		"resumed before that is told":                  {records: []string{endRunAgent, endAgentEnds, endAgentResumed, endAgentTold, endRefusal}, full: true, running: []string{"Long audit since 08:02:24"}},
 		"it has ended again":                           {records: []string{endRunAgent, endAgentEnds, endAgentResumed, endAgentAgain, endRefusal}, full: true},
