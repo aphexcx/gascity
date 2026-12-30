@@ -3042,6 +3042,21 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		}
 		restartRequested := providerRestartRequested || infoByID[id].RestartRequested == "true"
 
+		// The full-window lane's own request. Nobody has asked for that restart, and it
+		// may have waited here for long, so the session is looked at again. Only the
+		// snapshot takes it up as an explicit reset: the record gets nothing that a
+		// later pass would carry out without looking.
+		fullWindowRestart := false
+		if infoByID[id].FullWindowRestart != "" && !restartRequested && reconcileOpts.mayStopFullWindow != nil {
+			if left := reconcileOpts.mayStopFullWindow(ctx, id); left != "" {
+				tick.applyStore(id, sessFront, sessionpkg.MetadataPatch{"full_window_restart": ""})
+				fmt.Fprintf(stderr, "session reconciler: %s is not restarted for its full context window: %s\n", name, left) //nolint:errcheck
+			} else {
+				fullWindowRestart, restartRequested = true, true
+				tick.apply(id, sessionpkg.MetadataPatch{"restart_requested": "true", "continuation_reset_pending": "true"})
+			}
+		}
+
 		// A provider may refuse turns while its process remains alive. Park
 		// an unattended pool session before progress recycling can turn that
 		// refusal into repeated fresh starts. Persist the hold before stopping
@@ -3222,7 +3237,13 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					continue
 				}
 				if runtimeRunning {
-					if err := workerKillSessionTargetWithConfig("", store, sp, cfg, name); err != nil {
+					var err error
+					if fullWindowRestart {
+						err = verifiedStop(infoByID[id], store, sp, cfg)
+					} else {
+						err = workerKillSessionTargetWithConfig("", store, sp, cfg, name)
+					}
+					if err != nil {
 						fmt.Fprintf(stderr, "session reconciler: stopping restart-requested %s: %v\n", name, err) //nolint:errcheck
 						continue
 					}
@@ -3245,6 +3266,12 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				batch := sessionpkg.RestartRequestPatch(newSessionKey, clk.Now())
 				if hasCapability && newSessionKey == "" {
 					batch["session_key"] = ""
+				}
+				if infoByID[id].FullWindowRestart != "" {
+					batch["full_window_restart"] = ""
+				}
+				if fullWindowRestart {
+					batch["full_window_restarted_at"] = clk.Now().UTC().Format(time.RFC3339)
 				}
 				if err := sessionFrontDoor(store).ApplyPatch(id, batch); err != nil {
 					fmt.Fprintf(stderr, "session reconciler: recording restart handoff for %s: %v\n", name, err) //nolint:errcheck

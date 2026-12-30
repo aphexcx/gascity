@@ -33,6 +33,7 @@ go_library(
         "staging.go",
         "startup_hints.go",
         "startup_menu.go",
+        "terminal.go",
         "worker.go",
         "workspace_trust.go",
     ],

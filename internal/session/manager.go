@@ -467,6 +467,13 @@ type Info struct {
 	// pending restart on the awake scan. Under raw-refresh coexistence the mirror
 	// reflects the in-memory value; Step 6 handles the Get-cutover intra-tick carrier.
 	RestartRequested string // restart_requested (raw)
+	// FullWindowRestart is the controller's own request to restart the session because
+	// its context window is full. Its value is the instance token of the runtime that
+	// was found so: it goes for no other. Unlike RestartRequested nobody has asked for
+	// it, so the tick looks at the session again before it acts on it.
+	FullWindowRestart string // full_window_restart (raw)
+	// FullWindowRestartedAt is when the last such restart was carried out.
+	FullWindowRestartedAt string // full_window_restarted_at (raw RFC3339)
 	// SessionIDFlag is the RAW session_id_flag metadata. freshRestartSessionKey
 	// (cmd/gc) reads it (trimmed != "") to decide whether the provider can inject a
 	// fresh session ID on a restart handoff. Additive mirror so that read can move off

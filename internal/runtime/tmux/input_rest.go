@@ -9,7 +9,8 @@ import (
 
 // InputState reports whether a Claude Code session waits at its input line: the
 // framed line is on screen, no turn runs, and the line is empty or holds a paste
-// of gc's own that still waits for its submit. For other providers it returns
+// of gc's own that still waits for its submit, which has a state of its own. For
+// other providers it returns
 // [runtime.ErrInteractionUnsupported]: none of their resting screens is known to
 // go on drawing.
 //
@@ -57,5 +58,5 @@ func (t *Tmux) InputState(session string) (runtime.InputState, error) {
 	if mark = strings.TrimSpace(mark); mark == "" || strings.HasPrefix(mark, "attached:") {
 		return runtime.InputHoldsText, nil
 	}
-	return runtime.InputAtRest, nil
+	return runtime.InputHoldsOwnPaste, nil
 }

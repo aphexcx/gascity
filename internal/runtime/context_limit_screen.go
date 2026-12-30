@@ -2,12 +2,14 @@ package runtime
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 )
 
 const (
 	claudeResultMark = "⎿"
+	claudePromptMark = "❯"
 	// claudeRuleMinWidth is the shortest run of box-drawing dashes read as one of
 	// the two rules around the prompt box.
 	claudeRuleMinWidth = 20
@@ -24,6 +26,9 @@ var (
 	// claudeClearHint is the right-aligned hint Claude Code draws between its output
 	// and the prompt box of a long session, without its spaces.
 	claudeClearHint = regexp.MustCompile(`newtask\?/cleartosave[0-9.,]+[a-zA-Z]?tokens$`)
+	// claudeCommandRow heads the output of a tool ("⏺ Bash(cat notes)") or of a
+	// command that a person ran ("! cat notes").
+	claudeCommandRow = regexp.MustCompile(`^(⏺ [^"]*\(|!)`)
 )
 
 // ContainsContextLimitScreen reports whether a pane ends on the refusal Claude
@@ -33,7 +38,12 @@ var (
 //
 // Only the last result above the prompt box counts, and only while no turn runs:
 // the same words further up are history or a quotation, and a running turn or a
-// later answer stands below them.
+// later answer stands below them. Neither does the output of a command count. And
+// the box has to be the live one: with Claude Code's prompt in it, and with nothing
+// under it but the foot, whose rows are all indented.
+//
+// It reads a screen, so it can be wrong: some other program may draw the same rows.
+// Whoever ends a session on it needs a second sign from elsewhere.
 //
 // In a narrow pane the refusal, the hint and the foot each take several rows, cut
 // between words by Claude Code or anywhere by the terminal. So they are read
@@ -47,7 +57,12 @@ func ContainsContextLimitScreen(content string) bool {
 			boxTop, boxBottom = boxBottom, i
 		}
 	}
-	if boxTop < 0 || strings.Contains(withoutSpaces(lines[boxBottom+1:]), withoutSpaces([]string{claudeRunningTurnFoot})) {
+	if boxTop < 0 || boxTop+1 == boxBottom || !strings.HasPrefix(strings.TrimSpace(lines[boxTop+1]), claudePromptMark) {
+		return false
+	}
+	foot := lines[boxBottom+1:]
+	if strings.Contains(withoutSpaces(foot), withoutSpaces([]string{claudeRunningTurnFoot})) ||
+		slices.ContainsFunc(foot, func(row string) bool { return strings.TrimSpace(row) != "" && !strings.HasPrefix(row, " ") }) {
 		return false
 	}
 	for i := boxTop - 1; i >= 0; i-- {
@@ -59,7 +74,23 @@ func ContainsContextLimitScreen(content string) bool {
 			end++
 		}
 		result, after := withoutClearHint(lines[i:end]), withoutClearHint(lines[end:boxTop])
-		return after == "" && claudeContextLimitResult.MatchString(result)
+		return after == "" && claudeContextLimitResult.MatchString(result) && !isCommandOutput(lines[:i])
+	}
+	return false
+}
+
+// isCommandOutput reports whether a result right under these rows is the first one of
+// a command. The refusal of the turn that a command was part of comes after the
+// command's own result, or under a row that sums several commands up.
+func isCommandOutput(above []string) bool {
+	for i := len(above) - 1; i >= 0; i-- {
+		row := above[i]
+		switch {
+		case strings.TrimSpace(row) == "", strings.HasPrefix(strings.TrimSpace(row), claudeResultMark):
+			return false
+		case !strings.HasPrefix(row, " "):
+			return claudeCommandRow.MatchString(row)
+		}
 	}
 	return false
 }

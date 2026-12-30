@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/runtime"
 )
@@ -36,7 +37,7 @@ func TestInputAtRest(t *testing.T) {
 		{name: "the memory survey stands over a boxed line", pane: feedbackSurveyMemoryFixture, want: runtime.InputAtRest},
 		{name: "somebody writes in a boxed line", pane: strings.Replace(feedbackSurveySessionFixture, "│ ❯             ", "│ ❯ half a thought", 1), want: runtime.InputHoldsText},
 		{name: "somebody writes", fixture: "background-agent-typed-draft", want: runtime.InputHoldsText},
-		{name: "gc's own paste waits for its submit", fixture: "background-agent-typed-draft", mark: payload, want: runtime.InputAtRest},
+		{name: "gc's own paste waits for its submit", fixture: "background-agent-typed-draft", mark: payload, want: runtime.InputHoldsOwnPaste},
 		{name: "a client was attached since gc's paste", fixture: "background-agent-typed-draft", mark: "attached:" + payload, want: runtime.InputHoldsText},
 		{
 			name: "the transcript quotes a running turn",
@@ -102,4 +103,47 @@ func inputRestTmux(answer func(args []string) (string, error)) *Tmux {
 	tm := NewTmuxWithConfig(DefaultConfig())
 	tm.exec = &fakeExecutor{fn: answer}
 	return tm
+}
+
+// Two terminals on one session are as much a person as one is.
+func TestObserveTerminal(t *testing.T) {
+	made := time.Date(2026, 12, 30, 8, 0, 0, 0, time.UTC)
+	for name, tc := range map[string]struct {
+		attached string // tmux's answer
+		created  string
+		want     bool
+		wantErr  bool
+	}{
+		"nobody":                  {attached: "seat|0", created: "1798617600"},
+		"one terminal":            {attached: "seat|1", created: "1798617600", want: true},
+		"two terminals":           {attached: "seat|2", created: "1798617600", want: true},
+		"an answer cut short":     {attached: "seat|", created: "1798617600", wantErr: true},
+		"another session answers": {attached: "seat-2|0", created: "1798617600", wantErr: true},
+		"no answer":               {wantErr: true},
+		"no time":                 {attached: "seat|0", wantErr: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := NewProviderWithConfig(DefaultConfig())
+			p.tm = inputRestTmux(func(args []string) (string, error) {
+				answer := tc.attached
+				if strings.Contains(strings.Join(args, " "), "session_created") {
+					answer = tc.created
+				}
+				if answer == "" {
+					return "", errors.New("the server is busy")
+				}
+				return answer, nil
+			})
+			got, err := p.ObserveTerminal("seat")
+			if tc.wantErr {
+				if !errors.Is(err, runtime.ErrRuntimeUnavailable) {
+					t.Fatalf("ObserveTerminal = %+v, %v, want ErrRuntimeUnavailable", got, err)
+				}
+				return
+			}
+			if err != nil || got.Attached != tc.want || !got.CreatedAt.Equal(made) {
+				t.Fatalf("ObserveTerminal = %+v, %v, want attached %v, made at %s", got, err, tc.want, made)
+			}
+		})
+	}
 }

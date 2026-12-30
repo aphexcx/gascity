@@ -133,10 +133,11 @@ func TestPollerReachesSessionAtRestBehindAMovingScreen(t *testing.T) {
 // the whole quiescence, and a session at work is never typed into.
 func TestPollerWaitsUntilTheInputLineHasRested(t *testing.T) {
 	for name, tc := range map[string]struct {
-		looks string // one look per poll: r at rest, w at work, e unreadable
+		looks string // one look per poll: r at rest, p with a paste of gc's own in it, w at work, e unreadable
 		want  int    // the poll that delivers, 0 for none
 	}{
 		"at rest":                       {looks: "rrrr", want: 3},
+		"at rest over an earlier paste": {looks: "pppp", want: 3},
 		"a tool gap that looks like it": {looks: "wrwrrwwrw"},
 		"rest starts again after work":  {looks: "rrwrrr", want: 6},
 		"an unreadable pane":            {looks: "reerrr", want: 6},
@@ -151,6 +152,8 @@ func TestPollerWaitsUntilTheInputLineHasRested(t *testing.T) {
 						return runtime.InputAtRest, errors.New("the server is busy")
 					case 'r':
 						return runtime.InputAtRest, nil
+					case 'p':
+						return runtime.InputHoldsOwnPaste, nil
 					}
 					return runtime.InputTurnRuns, nil
 				})

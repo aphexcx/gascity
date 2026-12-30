@@ -1616,7 +1616,8 @@ type SessionConfig struct {
 	// empty, or when the send fails, the bead is parked all the same and the
 	// park stamps gc.park_mail_failed on it plus one loud supervisor-log line.
 	// The park never depends on the mail. The same identity receives one mail
-	// when a proxy_process service has not been ready for five minutes.
+	// when a proxy_process service has not been ready for five minutes, and one
+	// when a session with a full context window has been left alone for 30 minutes.
 	ParkAlertTo string `toml:"park_alert_to,omitempty"`
 	// NudgeReadyTimeout is how long to wait for the agent to be ready before
 	// sending nudge text. Duration string. Defaults to "10s".

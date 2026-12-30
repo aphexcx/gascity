@@ -53,6 +53,7 @@ var (
 	_ runtime.ProcessTableScanner           = (*Provider)(nil)
 	_ runtime.ServerLifecycleProvider       = (*Provider)(nil)
 	_ runtime.SessionRosterProvider         = (*Provider)(nil)
+	_ runtime.TerminalObserver              = (*Provider)(nil)
 )
 
 // NewProvider returns a [Provider] backed by a real tmux installation
@@ -388,6 +389,20 @@ func (p *Provider) IsDeadRuntimeSession(name string) (bool, error) {
 // IsAttached reports whether a user terminal is connected to the named session.
 func (p *Provider) IsAttached(name string) bool {
 	return p.tm.IsSessionAttached(name)
+}
+
+// ObserveTerminal reports whether any client is attached to the named session, and when
+// the session was made. It implements [runtime.TerminalObserver].
+func (p *Provider) ObserveTerminal(name string) (runtime.TerminalObservation, error) {
+	attached, err := p.tm.SessionAttachedWithError(name)
+	if err != nil {
+		return runtime.TerminalObservation{}, err
+	}
+	created, err := p.tm.GetSessionCreatedUnix(name)
+	if err != nil {
+		return runtime.TerminalObservation{}, fmt.Errorf("reading when session %q was made: %w: %w", name, runtime.ErrRuntimeUnavailable, err)
+	}
+	return runtime.TerminalObservation{Attached: attached, CreatedAt: time.Unix(created, 0)}, nil
 }
 
 // ProcessAlive reports whether the named session has a live agent

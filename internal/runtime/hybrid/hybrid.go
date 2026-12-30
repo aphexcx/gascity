@@ -24,6 +24,7 @@ var (
 	_ runtime.InteractionProvider           = (*Provider)(nil)
 	_ runtime.IdleSnapshotProvider          = (*Provider)(nil)
 	_ runtime.InputRestProvider             = (*Provider)(nil)
+	_ runtime.TerminalObserver              = (*Provider)(nil)
 	_ runtime.ToolBoundaryProvider          = (*Provider)(nil)
 	_ runtime.InterruptBoundaryWaitProvider = (*Provider)(nil)
 	_ runtime.InterruptedTurnResetProvider  = (*Provider)(nil)
@@ -160,6 +161,11 @@ func (p *Provider) InputState(name string) (runtime.InputState, error) {
 		return rp.InputState(name)
 	}
 	return runtime.InputNotShown, runtime.ErrInteractionUnsupported
+}
+
+// ObserveTerminal asks the routed backend, which may have no such answer.
+func (p *Provider) ObserveTerminal(name string) (runtime.TerminalObservation, error) {
+	return runtime.ObserveTerminal(p.route(name), name)
 }
 
 // OfferAtToolBoundary delegates to the routed backend when it can hand a message

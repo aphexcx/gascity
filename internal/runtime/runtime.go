@@ -379,8 +379,7 @@ type InputState int
 const (
 	// InputNotShown means that no input line is on the screen.
 	InputNotShown InputState = iota
-	// InputAtRest means that no turn runs, and that the line is empty or holds a
-	// paste of gc's own that still waits for its submit.
+	// InputAtRest means that no turn runs, and that the line is empty.
 	InputAtRest
 	// InputTurnRuns means that a turn runs.
 	InputTurnRuns
@@ -391,6 +390,9 @@ const (
 	InputPermissionPrompt
 	// InputHoldsText means that the line holds text that is no paste of gc's own.
 	InputHoldsText
+	// InputHoldsOwnPaste means that no turn runs, and that the line holds a paste of
+	// gc's own that still waits for its submit.
+	InputHoldsOwnPaste
 )
 
 // InputRestProvider is an optional extension for runtimes that can report, in

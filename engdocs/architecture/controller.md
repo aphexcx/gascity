@@ -139,6 +139,30 @@ Each tick of `controllerLoop()` (`cmd/gc/controller.go:268-320`) performs:
    others have left uncommitted. So on such a ledger no lease is renewed, and
    every worker has to run `gc bd heartbeat`, which makes no version.
 
+   The full-window handover (`runFullWindowLoop()`) runs beside the ticks too. Every
+   five minutes it asks `sessionStuck()` about each running session, with or without
+   a claim. For one whose context window is full at two looks in a row it writes a
+   request on the session's record: `full_window_restart`, with the instance token of
+   the runtime it goes for. The next tick carries that out as `gc handoff` would, with
+   a handoff mail and a fresh restart.
+
+   Nobody has asked for this restart, so both the round and the tick, right before the
+   stop, look for a reason against it (`whyLeft()`), and what cannot be read is one.
+   The session is left alone when it is draining, suspended, waiting
+   (`gc session wait`) or quarantined, under a `gc runtime heartbeat` hold, or was
+   handed over within the last hour; when the runtime under its name does not say
+   that it is this session's, by city, session ID and instance token; when Claude
+   Code's transcript does not end on the refusal (`worker.ReadConversationEnd()`), so
+   that words on a screen are not enough; when its input box is not empty; when a
+   terminal is attached; and while a background agent or command of its own runs,
+   unless that is older than the terminal and so died with an earlier process. A
+   Monitor only watches and does not count. A `/clear` goes on in a new transcript
+   without a word to gc, so the reader follows it there. The
+   tick then takes the request back, and the lane asks again once nothing stands
+   against it. The request is not `restart_requested`: a later pass carries that out
+   without looking. After 30 minutes one mail about the session goes to
+   `[session] park_alert_to`.
+
 4. **Wisp GC** (`wg.runGC()`): If enabled (`wisp_gc_interval` and
    `wisp_ttl` both set), queries closed molecules via `bd list` and
    deletes those older than the TTL cutoff.
@@ -290,6 +314,7 @@ All controller implementation lives in `cmd/gc/`:
 | `cmd/gc/idle_tracker.go` | `idleTracker` interface, `memoryIdleTracker` |
 | `cmd/gc/claim_lease_renewal.go` | `claimLeaseLane` (renews the claim leases of live holders, off the tick) |
 | `cmd/gc/claim_lease_holder.go` | `claimLeaseHolder()`, `claimLeaseHolderLives()` (whose claim it is, and whether that session's agent is at work) |
+| `cmd/gc/full_window_handoff.go` | `fullWindowLane` (hands over sessions whose context window is full, off the tick) |
 | `cmd/gc/session_stuck.go` | `sessionStuck()` (whether a running session can still work) |
 | `cmd/gc/cmd_agent_drain.go` | `drainOps` interface, `providerDrainOps` (session metadata-backed drain signals) |
 

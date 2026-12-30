@@ -50,6 +50,8 @@ var allProjectedMetadataKeys = []string{
 	"session_name_explicit", "wake_request", "wake_requested_at", "restart_requested",
 	"session_id_flag", "template_overrides", "wake_attempts",
 	"wake_refused_event_at",
+	"full_window_restart",
+	"full_window_restarted_at",
 	MetadataLastNudgeDeliveredAt, "provider_kind", "builtin_ancestor",
 	"sleep_policy_fingerprint", "requested_sleep_after_idle",
 	"effective_sleep_after_idle", "sleep_policy_source", "sleep_capability",
