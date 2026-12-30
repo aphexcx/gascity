@@ -715,8 +715,8 @@ func TestCachingStoreUpdateReflectsWriteIntentWhenRefreshFails(t *testing.T) {
 func TestCachingStoreLocalWriteIgnoresDelayedStaleEvent(t *testing.T) {
 	mem := beads.NewMemStore()
 	original, err := mem.Create(beads.Bead{
-		Title:  "mail",
-		Type:   "message",
+		Title:  "ticket",
+		Type:   "task",
 		Labels: []string{"thread:abc"},
 	})
 	if err != nil {
@@ -759,8 +759,8 @@ func TestCachingStoreLocalWriteIgnoresDelayedStaleEvent(t *testing.T) {
 func TestCachingStoreLocalWriteIgnoresDelayedStaleEventAfterLiveRefresh(t *testing.T) {
 	mem := beads.NewMemStore()
 	original, err := mem.Create(beads.Bead{
-		Title:  "mail",
-		Type:   "message",
+		Title:  "ticket",
+		Type:   "task",
 		Labels: []string{"thread:abc"},
 	})
 	if err != nil {
@@ -788,7 +788,7 @@ func TestCachingStoreLocalWriteIgnoresDelayedStaleEventAfterLiveRefresh(t *testi
 		t.Fatalf("Mark unread update: %v", err)
 	}
 
-	if _, err := cs.List(beads.ListQuery{Live: true, Type: "message", AllowScan: true}); err != nil {
+	if _, err := cs.List(beads.ListQuery{Live: true, Type: "task", AllowScan: true}); err != nil {
 		t.Fatalf("Live list refresh: %v", err)
 	}
 
@@ -813,9 +813,9 @@ func TestCachingStoreLocalWriteIgnoresDelayedStaleEventAfterLiveRefresh(t *testi
 func TestCachingStoreLiveListDoesNotOverwriteRecentLocalWriteWithStaleBackingRows(t *testing.T) {
 	mem := beads.NewMemStore()
 	original, err := mem.Create(beads.Bead{
-		Title:  "mail",
+		Title:  "ticket",
 		Status: "open",
-		Type:   "message",
+		Type:   "task",
 		Labels: []string{"thread:abc"},
 	})
 	if err != nil {
@@ -838,7 +838,7 @@ func TestCachingStoreLiveListDoesNotOverwriteRecentLocalWriteWithStaleBackingRow
 	}
 	store.setStaleListCount(1)
 
-	items, err := cs.List(beads.ListQuery{Live: true, Type: "message", Status: "open", AllowScan: true})
+	items, err := cs.List(beads.ListQuery{Live: true, Type: "task", Status: "open", AllowScan: true})
 	if err != nil {
 		t.Fatalf("Live list refresh: %v", err)
 	}
@@ -2516,7 +2516,7 @@ func TestCachingStoreApplyEventAcceptsWrappedHookPayload(t *testing.T) {
 			"id":         created.ID,
 			"title":      "message",
 			"status":     "open",
-			"issue_type": "message",
+			"issue_type": "task",
 			"metadata": map[string]any{
 				"mail.read": false,
 			},
@@ -2534,8 +2534,8 @@ func TestCachingStoreApplyEventAcceptsWrappedHookPayload(t *testing.T) {
 	}
 
 	got := requireCachedBead(t, cs, created.ID, false)
-	if got.Type != "message" {
-		t.Fatalf("Type = %q, want message", got.Type)
+	if got.Type != "task" {
+		t.Fatalf("Type = %q, want task", got.Type)
 	}
 	if got.Metadata["mail.read"] != "false" {
 		t.Fatalf("mail.read = %q, want false; metadata=%v", got.Metadata["mail.read"], got.Metadata)

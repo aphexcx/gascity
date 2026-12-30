@@ -68,6 +68,17 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   succeeded, claims nothing about what the model saw, and is pruned after
   48 h idle; if it cannot be read or written the hook falls back to the
   previous full injection. Fable 5.1 prompt audit, jadegate scan G-3.
+- **The controller no longer keeps mail in memory.** Its bead cache read every
+  open mail again at each pass, though open mail can outnumber open work many
+  times over. The load and the passes now leave mail out, and no event, write or
+  live list brings one in. Inbox, count, thread and one mail by id, the sweep of
+  read mail and the mail routes of the API are answered by the store, so they
+  also show at once what another process did. `GET /v0/city/{city}/beads`
+  without `type` still lists the mail and asks the store for the mail of the page
+  it shows, or for all of it where the store cannot count: over the `bd` command,
+  and with `status=open`. A mail that
+  another process sent, changed or closed no longer gives a `bead.*` event of its
+  own from a pass. No mail is changed, closed or deleted by this.
 - **`pool-worker.md` (the bundled default worker prompt when `formula_v2`
   is off) drops the shouting register.** `YOU RUN IT`, `THE RULE`,
   `CRITICAL`, `MANDATORY`/`MUST`/"not optional" and the nine `Do NOT`s are

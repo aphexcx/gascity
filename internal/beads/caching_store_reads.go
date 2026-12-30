@@ -14,7 +14,8 @@ import (
 // cache when available. IncludeClosed queries merge cached active results with
 // backing-store history when possible, preserving partial backing rows when bd
 // reports corrupt entries and returning partial-result errors when backing
-// history cannot be fully read.
+// history cannot be fully read. A query for mail is the backing store's to answer,
+// and one that names no type is answered from cache without mail (ListWithMail).
 func (c *CachingStore) List(query ListQuery) ([]Bead, error) {
 	if query.BDBothPlanes {
 		return c.backing.List(query) // Rows with nothing but an ID are not beads to cache.
@@ -244,7 +245,7 @@ func (c *CachingStore) ObservedList(query ListQuery) ([]Bead, CacheObservation, 
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	if !c.observationAdmissibleLocked() {
+	if !c.observationAdmissibleLocked() || c.asksForMailLocked(query) {
 		return nil, CacheObservation{}, false
 	}
 	return c.collectCachedListLocked(query), CacheObservation{owner: c, revision: c.observationRevision}, true
@@ -296,9 +297,9 @@ func (c *CachingStore) collectCachedListLocked(query ListQuery) []Bead {
 // cacheServableForListQueryLocked refuses to treat PrimeActive's open and
 // in-progress subset as a complete answer to a broader nonclosed query. A full
 // prime may answer every nonclosed status; a partial prime may answer only the
-// two status filters it actually loaded. Caller must hold c.mu.
+// two status filters it actually loaded. Neither holds mail. Caller must hold c.mu.
 func (c *CachingStore) cacheServableForListQueryLocked(query ListQuery) bool {
-	if !c.cacheServableLocked() {
+	if !c.cacheServableLocked() || c.asksForMailLocked(query) {
 		return false
 	}
 	if c.state == cacheLive {
@@ -353,6 +354,13 @@ func (c *CachingStore) refreshCachedBeads(query ListQuery, startSeq uint64, item
 	refreshed := make([]Bead, 0, len(items))
 	for _, item := range items {
 		if c.deletedSeq[item.ID] > startSeq {
+			continue
+		}
+		if isMailBead(item) {
+			// The cache has no newer row of a mail to answer with.
+			if query.Matches(item) {
+				refreshed = append(refreshed, item)
+			}
 			continue
 		}
 		if c.beadSeq[item.ID] > startSeq {
@@ -558,7 +566,7 @@ func (c *CachingStore) Get(id string) (Bead, error) {
 			case c.deletedSeq[id] > startSeq:
 				c.mu.Unlock()
 				return Bead{}, ErrNotFound
-			case c.beadSeq[id] > startSeq:
+			case c.beadSeq[id] > startSeq && !isMailBead(fresh):
 				if _, stillDirty := c.dirty[id]; stillDirty {
 					c.mu.Unlock()
 					return c.backing.Get(id)

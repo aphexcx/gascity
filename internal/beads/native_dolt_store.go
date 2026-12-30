@@ -3077,6 +3077,9 @@ func nativeIssueFilterFromListQuery(query ListQuery) beadslib.IssueFilter {
 		issueType := beadslib.IssueType(query.Type)
 		filter.IssueType = &issueType
 	}
+	for _, typ := range query.ExcludeTypes {
+		filter.ExcludeTypes = append(filter.ExcludeTypes, beadslib.IssueType(typ))
+	}
 	if query.Label != "" {
 		filter.Labels = []string{query.Label}
 	}

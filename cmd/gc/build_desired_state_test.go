@@ -206,7 +206,7 @@ func (s *demandListCountingStore) List(query beads.ListQuery) ([]beads.Bead, err
 	if !query.Live && query.AllowScan && query.SkipLabels && query.TierMode == beads.TierBoth {
 		s.fullPrimeLists++
 	}
-	if query.Live && query.Status == "in_progress" {
+	if query.Live && query.Status == "in_progress" && query.Type != "message" { // the cache holds no mail
 		switch query.TierMode {
 		case beads.TierWisps:
 			s.liveInProgressWispLists++
@@ -236,7 +236,7 @@ func (s *demandRefreshFailStore) Get(id string) (beads.Bead, error) {
 }
 
 func (s *demandRefreshFailStore) List(query beads.ListQuery) ([]beads.Bead, error) {
-	if query.Live && query.Status == "in_progress" {
+	if query.Live && query.Status == "in_progress" && query.Type != "message" { // the cache holds no mail
 		switch query.TierMode {
 		case beads.TierWisps:
 			s.liveInProgressWispLists++

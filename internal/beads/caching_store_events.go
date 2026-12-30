@@ -57,6 +57,10 @@ func (c *CachingStore) applyEvent(eventType string, payload json.RawMessage, dep
 	if !c.ownsBeadID(patch.ID) {
 		return
 	}
+	if isMailBead(patch) {
+		c.applyMailEvent(eventType, patch)
+		return
+	}
 	if edges := depsFromBeadFields(patch); hasReadyBlockingEdge(edges) {
 		// Noted before any of the checks below can drop the event.
 		c.mu.Lock()
@@ -197,6 +201,10 @@ func (c *CachingStore) applyEvent(eventType string, payload json.RawMessage, dep
 		} else if !errors.Is(err, ErrNotFound) {
 			c.recordProblem(fmt.Sprintf("refresh %s event", eventType), err)
 		}
+	}
+	if isMailBead(b) { // the payload did not say so
+		c.applyMailEvent(eventType, b)
+		return
 	}
 
 	if c.applyEventBeforeCommitForTest != nil {

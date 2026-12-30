@@ -1727,8 +1727,8 @@ func TestCachingStoreNoOpUpdatedEventPreservesCachedMetadataMap(t *testing.T) {
 func TestCachingStoreApplyEventRechecksLocalMutationBeforeCommit(t *testing.T) {
 	backing := NewMemStore()
 	bead, err := backing.Create(Bead{
-		Title:    "mail",
-		Type:     "message",
+		Title:    "ticket",
+		Type:     "task",
 		Labels:   []string{"thread:abc"},
 		Metadata: map[string]string{"mail.read": "false"},
 	})

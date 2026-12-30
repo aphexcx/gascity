@@ -58,6 +58,9 @@ var recordCacheScanLarge = telemetry.RecordCacheScanLarge
 //   - IncludeClosed is pinned false. The scan cost is O(active beads) by
 //     design; closed history grows without bound and would multiply the
 //     per-cycle bd payload without changing the diff result.
+//
+// The active universe of a cache is the work: listForCache, which runs this
+// query, leaves mail out.
 func cacheFullScanQuery() ListQuery {
 	return ListQuery{AllowScan: true, SkipLabels: true, IncludeClosed: false, TierMode: TierBoth}
 }
@@ -296,7 +299,7 @@ func (c *CachingStore) runReconciliation() {
 	c.mu.RUnlock()
 
 	bdStart := time.Now()
-	fresh, err := c.backing.List(cacheFullScanQuery())
+	fresh, err := c.listForCache(cacheFullScanQuery())
 	if err != nil {
 		bdLatency := time.Since(bdStart)
 		c.mu.Lock()
@@ -633,6 +636,11 @@ func (c *CachingStore) mergeSnapshotLocked(
 	// 2. Eviction loop — over c.beads \ freshByID. Deleting the current key
 	//    inside range c.beads is safe per the Go spec.
 	for id, cached := range c.beads {
+		if isMailBead(cached) {
+			// The scan leaves mail out, so its absence says nothing about it.
+			c.evictLocked(id)
+			continue
+		}
 		if c.pendingCloses[id] > 0 {
 			continue
 		}
@@ -843,7 +851,7 @@ func (c *CachingStore) recoverMissingFromList(freshByID map[string]Bead) (confir
 		if _, ok := freshByID[id]; ok {
 			continue
 		}
-		if b.Status == "closed" {
+		if b.Status == "closed" || isMailBead(b) {
 			continue
 		}
 		candidates[id] = cloneBead(b)

@@ -273,6 +273,61 @@ func TestBdStoreExcludeLabelsStayGoSideForOtherReads(t *testing.T) {
 	}
 }
 
+// bd leaves an excluded type out of both of its planes, so its rows are never sent.
+// A type bd cannot be told is dropped from what it sent.
+func TestBdStoreTellsBdWhichTypesToLeaveOut(t *testing.T) {
+	rows := []beads.Bead{
+		{ID: "a-first", Status: "closed", Type: "task"},
+		{ID: "work", Status: "open", Type: "task"},
+		{ID: "wisp", Status: "open", Type: "chore", Ephemeral: true},
+		{ID: "mail", Status: "open", Type: "message", Ephemeral: true},
+		{ID: "note", Status: "open", Type: "message"},
+		{ID: "a-odd", Status: "open", Type: "a,b"},
+		{ID: "a-wisp", Status: "open", Type: "a,b", Ephemeral: true},
+	}
+	for _, tc := range []struct {
+		exclude, want []string
+		sent          int
+	}{
+		{[]string{"message"}, []string{"a-odd", "a-wisp", "wisp", "work"}, 6}, // a wisp comes from both questions
+		{[]string{"a,b"}, []string{"mail", "note", "wisp", "work"}, 9},
+		{[]string{"message", "chore"}, []string{"a-odd", "a-wisp", "work"}, 4},
+	} {
+		bd := beadstest.NewBDStandIn(rows)
+		got, err := beads.NewBdStore(t.TempDir(), bd.Run).List(beads.ListQuery{AllowScan: true, TierMode: beads.TierBoth, ExcludeTypes: tc.exclude})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ids := slices.Sorted(slices.Values(beadIDs(got))); !slices.Equal(ids, tc.want) {
+			t.Errorf("without %v: got %v, want %v", tc.exclude, ids, tc.want)
+		}
+		if sent := bd.RowsSent(); sent != tc.sent {
+			t.Errorf("without %v: bd sent %d rows, want %d", tc.exclude, sent, tc.sent)
+		}
+		// bd may cut only an answer that is already without them.
+		for _, query := range []beads.ListQuery{{TierMode: beads.TierBoth, BDListOnly: true}, {TierMode: beads.TierWisps}} {
+			query.Status, query.ExcludeTypes, query.Limit = "open", tc.exclude, 1
+			first, err := beads.NewBdStore(t.TempDir(), bd.Run).List(query)
+			if err != nil || len(first) != 1 {
+				t.Errorf("without %v, %+v: one row = %v, %v", tc.exclude, query, beadIDs(first), err)
+			}
+		}
+		// The question for wisps has to hold by itself: the list beside it can fail.
+		if slices.Contains(tc.exclude, "chore") {
+			continue // which leaves no wisp bd can name
+		}
+		alone, err := beads.NewBdStore(t.TempDir(), func(dir, name string, args ...string) ([]byte, error) {
+			if args[0] == "list" {
+				return nil, errors.New("exit status 1: Error: unexpected end of data")
+			}
+			return bd.Run(dir, name, args...)
+		}).List(beads.ListQuery{Status: "open", ExcludeTypes: tc.exclude, Limit: 1, TierMode: beads.TierWisps})
+		if !beads.IsPartialResult(err) || len(alone) != 1 {
+			t.Errorf("without %v, wisps alone: %v, %v; want one row of a partial result", tc.exclude, beadIDs(alone), err)
+		}
+	}
+}
+
 // Without the list of IDs in both planes no row is proven to be the only copy.
 func TestBdStoreUpdatedBeforeAsksWithoutTheDateWhenTheProofFails(t *testing.T) {
 	bound := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)

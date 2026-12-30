@@ -3431,6 +3431,9 @@ func filterNativeIssuesForTest(issues []*beadslib.Issue, filter beadslib.IssueFi
 		if filter.IssueType != nil && issue.IssueType != *filter.IssueType {
 			continue
 		}
+		if slices.Contains(filter.ExcludeTypes, issue.IssueType) {
+			continue
+		}
 		if len(filter.Statuses) > 0 && !slices.Contains(filter.Statuses, issue.Status) {
 			continue
 		}

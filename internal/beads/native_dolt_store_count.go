@@ -81,7 +81,7 @@ func (s *NativeDoltStore) Count(ctx context.Context, query ListQuery, excludeTyp
 // TierWisps stays unsupported: its ephemeral||no-history membership is
 // resolved Go-side and has no exact filter translation.
 func nativeDoltCountSupported(query ListQuery, excludeTypes []string) bool {
-	return len(excludeTypes) == 0 &&
+	return len(excludeTypes) == 0 && len(query.ExcludeTypes) == 0 &&
 		(query.TierMode == TierIssues || query.TierMode == TierBoth) &&
 		query.Status != "open" &&
 		len(query.Assignees) == 0 &&

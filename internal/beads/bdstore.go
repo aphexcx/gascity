@@ -3155,7 +3155,7 @@ func isIDOnlyExactListQuery(query ListQuery) bool {
 		return false
 	}
 	if query.Status != "" || query.Type != "" || query.EmptyType || query.Label != "" ||
-		len(query.ExcludeLabels) > 0 || query.Assignee != "" || len(query.Assignees) > 0 ||
+		len(query.ExcludeLabels) > 0 || len(query.ExcludeTypes) > 0 || query.Assignee != "" || len(query.Assignees) > 0 ||
 		query.ParentID != "" || len(query.ParentIDs) > 0 || len(query.Metadata) > 0 ||
 		!query.CreatedBefore.IsZero() || !query.UpdatedBefore.IsZero() || query.SeekAfter != nil {
 		return false
@@ -3326,6 +3326,9 @@ func (s *BdStore) listViaBDList(query ListQuery) ([]Bead, error) {
 	if query.SkipLabels && serverQuery.Label == "" && s.listSkipLabelsEnabled {
 		args = append(args, "--skip-labels")
 	}
+	for _, typ := range bdExcludableTypes(serverQuery.ExcludeTypes) {
+		args = append(args, "--exclude-type="+typ)
+	}
 
 	out, err := s.runBDTransientRead(args...)
 	if err != nil {
@@ -3384,6 +3387,11 @@ func bdListRequiresClientLimit(query, serverQuery ListQuery, clientFilteredAssig
 	if serverQuery.SeekAfter != nil {
 		return true
 	}
+	// bd is told only of the types it can name (bdExcludableTypes); the rest
+	// are dropped after bd's cut.
+	if len(serverQuery.ExcludeTypes) > 0 {
+		return true
+	}
 	// IDs is a Go-side-only residual filter (see ListQuery.Matches): bd list
 	// has no --id flag, so a bd-side limit could truncate before the
 	// matching IDs are even fetched.
@@ -3417,6 +3425,14 @@ func bdUpdatedBefore(bound time.Time) string {
 // part, so any other label would select or exclude different rows.
 func bdFlagNamesLabel(label string) bool {
 	return label != "" && label == strings.TrimSpace(label) && !strings.ContainsAny(label, ",\"\r\n")
+}
+
+// bdExcludableTypes returns those of types that bd list and bd query can be told
+// to leave out. Matches drops the others from the answer.
+func bdExcludableTypes(types []string) []string {
+	return slices.DeleteFunc(slices.Clone(types), func(typ string) bool {
+		return typ == "" || !isBareBdQueryValue(typ)
+	})
 }
 
 func bdListShouldIncludeTemplates(query ListQuery) bool {
@@ -3468,6 +3484,9 @@ func (s *BdStore) listEphemeral(query ListQuery) ([]Bead, error) {
 	clauses, serverFilteredOnly = appendBdQueryClause(clauses, serverFilteredOnly, "parent", serverQuery.ParentID)
 	if !serverQuery.UpdatedBefore.IsZero() {
 		clauses = append(clauses, "updated<"+bdUpdatedBefore(serverQuery.UpdatedBefore))
+	}
+	for _, typ := range bdExcludableTypes(serverQuery.ExcludeTypes) {
+		clauses = append(clauses, "NOT type="+typ)
 	}
 
 	args := []string{"query", "--json", strings.Join(clauses, " AND ")}
@@ -3610,7 +3629,8 @@ func canApplyWispsServerLimit(query ListQuery) bool {
 	// (identical tie-break to the in-memory sort), not via a bd query flag, so
 	// a bd-side limit would cut rows before that filter runs — same class as
 	// CreatedBefore.
-	return len(query.ExcludeLabels) == 0 && (query.Sort == SortDefault || query.Sort == SortCreatedDesc) &&
+	return len(query.ExcludeLabels) == 0 && len(query.ExcludeTypes) == 0 &&
+		(query.Sort == SortDefault || query.Sort == SortCreatedDesc) &&
 		query.CreatedBefore.IsZero() &&
 		query.UpdatedBefore.IsZero() &&
 		len(query.Metadata) == 0 &&
