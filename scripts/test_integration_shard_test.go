@@ -1,6 +1,7 @@
 package scripts_test
 
 import (
+	"fmt"
 	"go/ast"
 	"go/build"
 	"go/parser"
@@ -125,16 +126,7 @@ func assertRuntimeTmuxIntegrationShardUsesDynamicDiscoveryOnShard(t *testing.T, 
 		t.Fatalf("%s runtime-tmux integration shard failed: %v\n%s", platform, err, out)
 	}
 
-	captured, err := os.ReadFile(fixture.capturePath)
-	if err != nil {
-		t.Fatalf("read captured %s go invocations: %v", platform, err)
-	}
-	encodedInvocations := strings.TrimSuffix(string(captured), "\x00\x00")
-	encoded := strings.Split(encodedInvocations, "\x00\x00")
-	var invocations [][]string
-	for _, invocation := range encoded {
-		invocations = append(invocations, strings.Split(invocation, "\x00"))
-	}
+	invocations := fixture.invocations(t)
 	want := [][]string{
 		{
 			"test",
@@ -167,6 +159,59 @@ func TestRuntimeTmuxIntegrationShardClearsAmbientManifestOnDynamicFallback(t *te
 		"TestDarwinAlpha",
 		"GO_TEST_MANIFEST="+manifest,
 	)
+}
+
+// A shard asks whether a name stands in a list. The reader ends at the first
+// match, and with a list longer than a pipe holds, a writer to a pipe always
+// dies of that. The answer must be the same.
+func TestIntegrationShardFindsNamesInALongList(t *testing.T) {
+	t.Parallel()
+	filler := make([]string, 8000)
+	for i := range filler {
+		filler[i] = fmt.Sprintf("TestFillerThatMakesTheListLong_%d", i)
+	}
+
+	t.Run("a listed test is not missing", func(t *testing.T) {
+		t.Parallel()
+		fixture := newIntegrationShardFixture(t)
+		fixture.list(t, append([]string{"TestAdoptPRFormulaCompileAndRun", "TestPersonalWorkFormulaCompileAndRun"}, filler...)...)
+		fixture.requireSelected(t, "review-formulas-basic", "TestAdoptPRFormulaCompileAndRun", "TestPersonalWorkFormulaCompileAndRun")
+	})
+	t.Run("a missing test is named", func(t *testing.T) {
+		t.Parallel()
+		fixture := newIntegrationShardFixture(t)
+		fixture.list(t, append([]string{"TestAdoptPRFormulaCompileAndRun"}, filler...)...)
+		out, err := fixture.runShard(t, "review-formulas-basic")
+		var missing []string
+		for line := range strings.Lines(string(out)) {
+			if strings.HasPrefix(line, "missing integration test") {
+				missing = append(missing, line)
+			}
+		}
+		want := []string{"missing integration test for shard review-formulas-basic: TestPersonalWorkFormulaCompileAndRun\n"}
+		if err == nil || !slices.Equal(missing, want) {
+			t.Fatalf("err %v, missing %q, want a red end and %q\n%s", err, missing, want, out)
+		}
+	})
+	t.Run("a test of another shard is left out", func(t *testing.T) {
+		t.Parallel()
+		fixture := newIntegrationShardFixture(t)
+		fixture.root = filepath.Join(t.TempDir(), "clone")
+		copyHeavySlotFiles(t, fixture.root, "go.mod", "scripts/test-integration-shard", "scripts/test-path", "scripts/test-gitconfig-path",
+			"scripts/lib/go-toolchain.sh", "scripts/lib/common.sh", "scripts/lib/test-slice.sh", "scripts/lib/harness-reap.sh")
+		runner := filepath.Join(fixture.root, "scripts", "test-integration-shard")
+		body, err := os.ReadFile(runner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const smoke = "\nrest_smoke_tests=(\n"
+		if got := strings.Count(string(body), smoke); got != 1 {
+			t.Fatalf("%d declarations of rest_smoke_tests in %s, want 1", got, runner)
+		}
+		writeExecutable(t, runner, strings.Replace(string(body), smoke, smoke+strings.Join(filler, "\n")+"\n", 1))
+		fixture.list(t, "TestAdoptPRFormulaCompileAndRun", "TestOfNoOtherShard")
+		fixture.requireSelected(t, "rest-full", "TestOfNoOtherShard")
+	})
 }
 
 func TestCmdGCIntegrationManifestMatchesTaggedDeclarations(t *testing.T) {
@@ -441,6 +486,8 @@ func cmdGCIntegrationManifestDrift(manifest, declared []string) []string {
 }
 
 type integrationShardFixture struct {
+	root        string
+	listedPath  string
 	binDir      string
 	homeDir     string
 	capturePath string
@@ -458,12 +505,19 @@ func newIntegrationShardFixtureForPlatform(t *testing.T, goos, goarch string) in
 	if err := os.Mkdir(binDir, 0o755); err != nil {
 		t.Fatalf("mkdir fake bin: %v", err)
 	}
-	capturePath := filepath.Join(tmp, "go-test.capture")
+	fixture := integrationShardFixture{
+		root:        repoRoot(t),
+		listedPath:  filepath.Join(tmp, "listed"),
+		binDir:      binDir,
+		homeDir:     filepath.Join(tmp, "home"),
+		capturePath: filepath.Join(tmp, "go-test.capture"),
+	}
+	fixture.list(t, "TestDarwinAlpha", "TestDarwinBeta", "TestDarwinGamma")
 
 	writeExecutable(t, filepath.Join(binDir, "go"), `#!/usr/bin/env bash
 set -euo pipefail
 
-capture_path=`+shellQuote(capturePath)+`
+capture_path=`+shellQuote(fixture.capturePath)+`
 modeled_goos=`+shellQuote(goos)+`
 modeled_goarch=`+shellQuote(goarch)+`
 
@@ -490,7 +544,7 @@ case "$1" in
     printf '%s\0' "$@" >> "$capture_path"
     printf '\0' >> "$capture_path"
     if [[ "$is_list" == "1" ]]; then
-      printf '%s\n' TestDarwinAlpha TestDarwinBeta TestDarwinGamma 'ok  github.com/gastownhall/gascity/internal/runtime/tmux  0.001s'
+      cat `+shellQuote(fixture.listedPath)+`
     fi
     ;;
   *)
@@ -500,10 +554,40 @@ case "$1" in
 esac
 `)
 
-	return integrationShardFixture{
-		binDir:      binDir,
-		homeDir:     filepath.Join(tmp, "home"),
-		capturePath: capturePath,
+	return fixture
+}
+
+// list sets the tests that the stand-in Go lists.
+func (f integrationShardFixture) list(t *testing.T, names ...string) {
+	t.Helper()
+	writeTestFile(t, f.listedPath, strings.Join(names, "\n")+"\nok  \tgithub.com/gastownhall/gascity/example\t0.001s\n")
+}
+
+// invocations returns the arguments of each go test that the runner started.
+func (f integrationShardFixture) invocations(t *testing.T) [][]string {
+	t.Helper()
+	captured, err := os.ReadFile(f.capturePath)
+	if err != nil {
+		t.Fatalf("read captured go invocations: %v", err)
+	}
+	var invocations [][]string
+	for _, invocation := range strings.Split(strings.TrimSuffix(string(captured), "\x00\x00"), "\x00\x00") {
+		invocations = append(invocations, strings.Split(invocation, "\x00"))
+	}
+	return invocations
+}
+
+// requireSelected runs a shard and wants exactly these tests run.
+func (f integrationShardFixture) requireSelected(t *testing.T, shard string, tests ...string) {
+	t.Helper()
+	out, err := f.runShard(t, shard)
+	if err != nil {
+		t.Fatalf("shard %s: %v\n%s", shard, err, out)
+	}
+	invocations := f.invocations(t)
+	last := invocations[len(invocations)-1]
+	if want := "^(" + strings.Join(tests, "|") + ")$"; last[len(last)-1] != want {
+		t.Fatalf("shard %s ran %.300q, want %q", shard, last[len(last)-1], want)
 	}
 }
 
@@ -517,12 +601,11 @@ func (f integrationShardFixture) runShard(t *testing.T, shard string) ([]byte, e
 
 func (f integrationShardFixture) runShardWithEnv(t *testing.T, shard string, extraEnv ...string) ([]byte, error) {
 	t.Helper()
-	repo := repoRoot(t)
 	cmd := exec.Command(
-		filepath.Join(repo, "scripts", "test-integration-shard"),
+		filepath.Join(f.root, "scripts", "test-integration-shard"),
 		shard,
 	)
-	cmd.Dir = repo
+	cmd.Dir = f.root
 	cmd.Env = append([]string{
 		"PATH=" + f.binDir + string(os.PathListSeparator) + os.Getenv("PATH"),
 		"HOME=" + f.homeDir,
