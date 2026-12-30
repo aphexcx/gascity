@@ -73,6 +73,8 @@ type Config struct {
 	// http to a loopback host. Empty means the relay signs in pinned cities
 	// only. The list is copied once at Open and after each ReloadInterval.
 	RegistryURL string
+	// RegistryKey signs every read of the registry; nil leaves them unsigned.
+	RegistryKey ed25519.PrivateKey
 	// RegistryAllowEmpty lets an empty list remove every registry key. Without
 	// it an empty list is a bad copy and changes nothing.
 	RegistryAllowEmpty bool
@@ -145,8 +147,9 @@ func (s *Server) publish(set *trust) {
 
 // Open validates settings, opens the durable store and loads the initial
 // trusted keys. The hub must have a pinned key, which is checked before any
-// registry request. With a registry address set it copies the registry once;
-// a bad copy leaves the relay on pinned keys.
+// registry request. With a registry address set it logs whether its reads are
+// signed and copies the registry once; a bad copy leaves the relay on pinned
+// keys.
 func Open(cfg Config, out io.Writer) (*Server, error) {
 	return openServer(cfg, out, keysDirectory(cfg.KeysDir))
 }
@@ -162,7 +165,7 @@ func openServer(cfg Config, out io.Writer, pins pinSource) (*Server, error) {
 	case cfg.PostsPerMinute <= 0 || cfg.ReloadInterval <= 0 || cfg.MaxWait <= 0 || cfg.MaxWait > maxWaitCeiling:
 		return nil, errors.New("post rate and reload interval must be positive and maximum wait must be in (0, 300s]")
 	}
-	registry, err := newRegistryCopy(cfg.RegistryURL, cfg.RegistryTransport)
+	registry, err := newRegistryCopy(cfg.RegistryURL, cfg.RegistryKey, cfg.RegistryTransport)
 	if err != nil {
 		return nil, err
 	}
@@ -189,6 +192,9 @@ func openServer(cfg Config, out io.Writer, pins pinSource) (*Server, error) {
 	pairsAfterPins := s.readAfterPins(keysRead)
 	if s.pinned[cfg.Hub] == nil {
 		return nil, errors.Join(fmt.Errorf("hub city %q has no pinned signing key in the keys directory", cfg.Hub), st.db.Close())
+	}
+	if registry != nil {
+		s.logger.Print(registry.signing())
 	}
 	listed, readErr := s.readRegistry(context.Background())
 	s.copyRegistry(context.Background(), listed, readErr, true)
