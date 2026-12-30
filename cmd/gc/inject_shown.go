@@ -36,6 +36,7 @@ import (
 // Files per session under <city>/.gc/inject/shown/:
 //   - <hash>.mail.json          (owned by the mail hook / SessionStart prime)
 //   - <hash>.step.json          (reserved for the nudge/step hook)
+//   - <hash>.mail-listed.json   (whatever hook_text says, see mail_listed_note.go)
 //   - <hash>.context-lost.json  (monotonically increasing counter, never cleared or pruned)
 
 const (
@@ -301,8 +302,8 @@ func saveInjectShownMailRecord(cityPath, sessionKey string, rec *injectShownMail
 	pruneInjectShownRecords(filepath.Dir(path), path, injectShownNow())
 }
 
-// pruneInjectShownRecords opportunistically removes stale .mail.json and
-// .step.json files older than injectShownStateTTL. It never removes
+// pruneInjectShownRecords opportunistically removes stale .mail.json, .step.json
+// and .mail-listed.json files older than injectShownStateTTL. It never removes
 // .context-lost.json files or the just-written keep file.
 func pruneInjectShownRecords(dir, keep string, now time.Time) {
 	entries, err := os.ReadDir(dir)
@@ -332,7 +333,7 @@ func isPrunableInjectShownFile(name string) bool {
 	if strings.HasSuffix(name, injectShownContextLostSuffix) {
 		return false
 	}
-	return strings.HasSuffix(name, injectShownMailSuffix) || strings.HasSuffix(name, injectShownStepSuffix)
+	return strings.HasSuffix(name, injectShownMailSuffix) || strings.HasSuffix(name, injectShownStepSuffix) || strings.HasSuffix(name, mailListedSuffix)
 }
 
 func newInjectHookTag() (tag, tagHash string, ok bool) {
@@ -888,7 +889,7 @@ func prepareMailCheckInjection(target resolvedMailTarget, hookFormat string, mes
 	}
 
 	var stdinIn hookStdinInput
-	if raw := injectShownReadHookStdin(); len(raw) > 0 {
+	if raw := hookInput(); len(raw) > 0 {
 		_ = json.Unmarshal(raw, &stdinIn)
 	}
 	hookSessionID := strings.TrimSpace(stdinIn.SessionID)

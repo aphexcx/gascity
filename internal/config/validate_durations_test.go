@@ -519,7 +519,7 @@ func TestValidateDurationsSetupMaxTimeoutChangesSetupTimeoutMeaning(t *testing.T
 func TestValidateDurationsSaneSessionSetupConfigNoWarnings(t *testing.T) {
 	cfg := &City{
 		Session: SessionConfig{
-			SetupTimeout:    "10s",
+			SetupTimeout:    "35s",
 			SetupMaxTimeout: "",
 			StartupTimeout:  "60s",
 		},
@@ -528,6 +528,62 @@ func TestValidateDurationsSaneSessionSetupConfigNoWarnings(t *testing.T) {
 	if len(warnings) != 0 {
 		t.Errorf("expected no warnings for sane session setup config, got: %v", warnings)
 	}
+}
+
+func TestValidateDurationsNonPositiveSessionSetupTimeout(t *testing.T) {
+	for _, raw := range []string{"0s", "-5s"} {
+		cfg := &City{Session: SessionConfig{SetupTimeout: raw}}
+		warnings := ValidateDurations(cfg, "city.toml")
+		if len(warnings) != 1 || !strings.Contains(warnings[0], "must be a positive duration") {
+			t.Errorf("SetupTimeout=%q warnings = %v, want positive-duration warning", raw, warnings)
+		}
+	}
+}
+
+func TestValidateDurationsAgentSetupTimeout(t *testing.T) {
+	t.Run("valid below startup_timeout", func(t *testing.T) {
+		cfg := &City{
+			Session: SessionConfig{StartupTimeout: "60s"},
+			Agents:  []Agent{{Name: "mayor", SetupTimeout: "45s"}},
+		}
+		if warnings := ValidateDurations(cfg, "city.toml"); len(warnings) != 0 {
+			t.Errorf("unexpected warnings: %v", warnings)
+		}
+	})
+	t.Run("invalid string", func(t *testing.T) {
+		cfg := &City{
+			Agents: []Agent{{Name: "mayor", SetupTimeout: "bogus"}},
+		}
+		warnings := ValidateDurations(cfg, "city.toml")
+		if len(warnings) != 1 || !strings.Contains(warnings[0], `agent "mayor" setup_timeout`) {
+			t.Errorf("warnings = %v, want agent setup_timeout parse warning", warnings)
+		}
+	})
+	t.Run("non-positive warns", func(t *testing.T) {
+		cfg := &City{
+			Agents: []Agent{{Name: "mayor", SetupTimeout: "0s"}},
+		}
+		warnings := ValidateDurations(cfg, "city.toml")
+		if len(warnings) != 1 || !strings.Contains(warnings[0], "must be a positive duration") {
+			t.Errorf("warnings = %v, want positive-duration warning", warnings)
+		}
+	})
+	t.Run("at or above startup_timeout emits advisory", func(t *testing.T) {
+		cfg := &City{
+			Session: SessionConfig{StartupTimeout: "60s"},
+			Agents:  []Agent{{Name: "mayor", SetupTimeout: "90s"}},
+		}
+		warnings := ValidateDurations(cfg, "city.toml")
+		if len(warnings) != 1 {
+			t.Fatalf("warnings = %v, want 1 advisory", warnings)
+		}
+		if !IsSessionSetupTimeoutAdvisory(warnings[0]) {
+			t.Errorf("warning %q not recognized by IsSessionSetupTimeoutAdvisory", warnings[0])
+		}
+		if !strings.Contains(warnings[0], `agent "mayor" setup_timeout`) {
+			t.Errorf("warning %q should name agent setup_timeout", warnings[0])
+		}
+	})
 }
 
 func TestValidateDurationsBadChatSessionsGracePeriod(t *testing.T) {

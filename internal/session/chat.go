@@ -35,6 +35,16 @@ func waitForStaleKeyDetection(ctx context.Context, _ string) error {
 
 const waitIdleNudgeTimeout = 30 * time.Second
 
+// ErrConversationKept reports that a start died on a configured named session's
+// stored conversation and that the conversation is still the session's. The next
+// start takes it up again.
+var ErrConversationKept = errors.New("the conversation is kept")
+
+// ErrNewConversationDied comes with ErrConversationKept when a new conversation
+// died in the same start. Only then do the program's last words tell of the
+// session and not of what the old conversation had on its screen.
+var ErrNewConversationDied = errors.New("a new conversation died as well")
+
 // ErrStateSync reports that the runtime reached the requested lifecycle
 // boundary but persisting the corresponding bead metadata failed.
 var ErrStateSync = errors.New("session state sync failed")
@@ -243,6 +253,21 @@ func freshStartCommandFromMetadata(metadata map[string]string, fallback string) 
 	return fallback
 }
 
+// newConversationCommand returns the command for a new conversation after one that
+// could not be taken up. An explicit resume_command is a command of its own, with
+// arguments that can be what failed, so the new conversation never runs what is
+// left of it without the key. stripped is right only for a resume that gc built
+// from the launch command.
+func newConversationCommand(metadata map[string]string, launchCommand, stripped string) string {
+	if launch := strings.TrimSpace(launchCommand); launch != "" && !strings.Contains(launch, metadata["session_key"]) {
+		return launch
+	}
+	if metadata["resume_command"] != "" {
+		return freshStartCommandFromMetadata(metadata, stripped)
+	}
+	return stripped
+}
+
 func (m *Manager) clearStaleResumeMetadata(id string, b *beads.Bead) error {
 	if err := m.store.SetMetadata(id, "session_key", ""); err != nil {
 		return fmt.Errorf("clearing stale resume metadata session_key: %w", err)
@@ -272,15 +297,163 @@ func (m *Manager) clearStaleResumeMetadata(id string, b *beads.Bead) error {
 	return nil
 }
 
+// deadResume is what gc makes of a start that died while it took a stored
+// conversation up.
+type deadResume struct {
+	info   Info   // the row as this start found it
+	failed int    // starts in a row that died on the conversation, this one too
+	rule   string // why it is dropped, "" when the next start tries it again
+	onDisk bool   // a configured named session's own, whose key goes on the record
+	trial  bool   // it comes back when a new conversation dies as well
+}
+
+// judgeDeadResume looks at a start that died with startErr after command. It
+// returns nil when the command took no stored conversation up.
+//
+// Why a program ended cannot be told in general, so a configured named session
+// tries a conversation whose file is there again, up to MaxFailedResumes starts in
+// a row, unless the program itself says that it cannot take the conversation up.
+// Other sessions have no count that would end such tries.
+func (m *Manager) judgeDeadResume(b beads.Bead, sessName, command, workDir string, startErr error) *deadResume {
+	info := infoFromPersistedBead(b)
+	if info.SessionKey == "" || !strings.Contains(command, info.SessionKey) ||
+		stripSessionIDFlag(command, info.SessionIDFlag, info.SessionKey) != command {
+		return nil
+	}
+	dead := &deadResume{info: info, failed: FailedResumes(info) + 1}
+	if !workertranscript.KeyedFileExists(sessionlog.MergeSearchPaths(m.transcriptSearchPaths), ProviderFamilyFromInfo(info, ""), workDir, info.SessionKey) {
+		dead.rule = ConversationFileGone
+		return dead
+	}
+	if !info.ConfiguredNamedSession {
+		dead.rule = "only a configured named session tries it again"
+		return dead
+	}
+	dead.onDisk = true
+	// Best effort: a session that is gone altogether has no screen, and the error
+	// holds the last words then.
+	screen, _ := m.sp.Peek(sessName, deadScreenLines)
+	screen = startErr.Error() + "\n" + screen
+	switch {
+	case runtime.ContainsConversationRefusal(screen, info.SessionKey):
+		dead.rule = "the program refused it"
+	case dead.failed >= MaxFailedResumes:
+		dead.rule, dead.trial = "every start died on it, and a new conversation lives", true
+	}
+	return dead
+}
+
+// deadScreenLines is how much of a dead program's screen judgeDeadResume reads.
+const deadScreenLines = 120
+
+// keepConversation counts a start that died on the conversation and returns the
+// error for it.
+func (m *Manager) keepConversation(dead *deadResume, b *beads.Bead, startErr error) error {
+	patch := FailedResumesPatch(dead.info, dead.failed)
+	if err := m.store.SetMetadataBatch(dead.info.ID, patch); err != nil {
+		return errors.Join(fmt.Errorf("counting a failed start of the conversation: %w", err), startErr)
+	}
+	foldMetadata(b, patch)
+	return fmt.Errorf("%w, start %d of %d died on it: %w", ErrConversationKept, dead.failed, MaxFailedResumes, startErr)
+}
+
+// giveUpConversation drops the conversation before a new one is started. The key
+// has to be gone by then: the new program stores its own only where none is. It
+// returns what the row held, for restoreConversation.
+func (m *Manager) giveUpConversation(dead *deadResume, b *beads.Bead) (MetadataPatch, error) {
+	patch := GiveUpConversationPatch(dead.info, m.now())
+	before := make(MetadataPatch, len(patch))
+	for key := range patch {
+		before[key] = b.Metadata[key]
+	}
+	if _, err := m.PersistedStore().UpdateMetadataInfo(dead.info, patch); err != nil {
+		return nil, fmt.Errorf("giving up the conversation: %w", err)
+	}
+	foldMetadata(b, patch)
+	return before, nil
+}
+
+// restoreConversation puts back a conversation that was dropped for a new one. It
+// returns the error for the start. When the new one died as well, the cause is not
+// the old one, so its count begins again. When no new one was tried, the count
+// stays where it was before this start.
+//
+// The hook of the new program stores the program's own key, from a process of its
+// own, and that key goes. A reset that somebody asked for meanwhile stands, and so
+// does a newer start: it has another instance token, or its program runs, or it
+// left a key where this start brought no program up that could have.
+func (m *Manager) restoreConversation(dead *deadResume, b *beads.Bead, before MetadataPatch, tried bool, startErr error) error {
+	front, sessName := m.PersistedStore(), dead.info.SessionNameMetadata
+	var now Info
+	var key string
+	var err error
+	for range 3 { // the hook can write between the look and the swap, and a store may not answer
+		if now, err = front.GetLive(dead.info.ID); err != nil {
+			continue
+		}
+		newer := now.InstanceToken != b.Metadata["instance_token"] || !tried && now.SessionKey != "" || tried && m.sp.IsRunning(sessName)
+		if newer || now.ResetCommittedAt != dead.info.ResetCommittedAt || strings.TrimSpace(now.RestartRequested) == "true" {
+			LogDroppedConversation(sessName, dead.failed, "a reset or a newer start came in between", dead.info.SessionKey)
+			return startErr
+		}
+		if key, err = front.CompareAndSwapSessionKey(dead.info.ID, now.SessionKey, dead.info.SessionKey); err == nil && key == dead.info.SessionKey {
+			break
+		}
+	}
+	if err == nil && key != dead.info.SessionKey {
+		LogDroppedConversation(sessName, dead.failed, "a newer key came in between", dead.info.SessionKey)
+		return startErr
+	}
+	if err == nil {
+		if tried {
+			before[FailedResumesMetadataKey] = ""
+		}
+		// The swap has put the key back. A newer one that came since then stands.
+		rest := maps.Clone(before)
+		delete(rest, sessionKeyMetadataKey)
+		_, err = front.UpdateMetadataInfo(now, rest)
+	}
+	if err != nil {
+		return errors.Join(fmt.Errorf("putting the conversation %s back: %w", dead.info.SessionKey, err), startErr)
+	}
+	foldMetadata(b, before)
+	if !tried {
+		return fmt.Errorf("%w, no new one could be tried: %w", ErrConversationKept, startErr)
+	}
+	log.Printf("session: kept the conversation of %s: a new conversation died as well (failed starts in a row: %d, key=%s)", sessName, dead.failed, dead.info.SessionKey)
+	return fmt.Errorf("%w, %w: %w", ErrConversationKept, ErrNewConversationDied, startErr)
+}
+
+func foldMetadata(b *beads.Bead, patch MetadataPatch) {
+	if b.Metadata == nil {
+		b.Metadata = make(map[string]string, len(patch))
+	}
+	maps.Copy(b.Metadata, patch)
+}
+
+// retryFreshStartAfterStaleKey follows a start that died with startErr, during
+// the start or right after it. A conversation that judgeDeadResume keeps ends the
+// start with ErrConversationKept. Otherwise the session starts afresh at once.
+// launchCommand is what the session launches with when it has no conversation, ""
+// when the caller has not resolved it.
 func (m *Manager) retryFreshStartAfterStaleKey(
 	ctx context.Context,
 	id string,
 	b *beads.Bead,
 	sessName,
-	resumeCommand string,
+	resumeCommand,
+	launchCommand string,
 	cfg runtime.Config,
 	unroute func(),
+	startErr error,
 ) (bool, error) {
+	dead := m.judgeDeadResume(*b, sessName, resumeCommand, cfg.WorkDir, startErr)
+	if dead != nil && dead.rule == "" {
+		if unroute != nil {
+			unroute()
+		}
+		return false, fmt.Errorf("resuming session: %w", m.keepConversation(dead, b, startErr))
+	}
 	// An empty session_key does not mean there is nothing to recover. The
 	// command can still carry a generated resume shape, because it was built
 	// while the key was present and the key was cleared before this start ran.
@@ -341,6 +514,9 @@ func (m *Manager) retryFreshStartAfterStaleKey(
 			freshCmd = stripResumeFlagArg(resumeCommand, resumeFlag, b.Metadata["resume_style"])
 		}
 	}
+	if dead != nil {
+		freshCmd = newConversationCommand(b.Metadata, launchCommand, freshCmd)
+	}
 	// On the empty-key path there is no stale key to clear and no orphan of our
 	// own to sweep, so a command that the strips left untouched carries no
 	// resume shape at all. Relaunching it verbatim repeats the same failure at the
@@ -352,11 +528,22 @@ func (m *Manager) retryFreshStartAfterStaleKey(
 	if sessionKey == "" && freshCmd == resumeCommand {
 		return false, nil
 	}
-	if err := m.clearStaleResumeMetadata(id, b); err != nil {
+	var before MetadataPatch
+	var dropErr error
+	if dead != nil && dead.onDisk {
+		before, dropErr = m.giveUpConversation(dead, b)
+	} else {
+		dropErr = m.clearStaleResumeMetadata(id, b)
+	}
+	if dropErr != nil {
 		if unroute != nil {
 			unroute()
 		}
-		return false, err
+		return false, dropErr
+	}
+	trial := dead != nil && dead.trial
+	if dead != nil && !trial {
+		LogDroppedConversation(sessName, dead.failed, dead.rule, dead.info.SessionKey)
 	}
 	cfg.Command = freshCmd
 	cfg.Env = maps.Clone(cfg.Env)
@@ -372,15 +559,42 @@ func (m *Manager) retryFreshStartAfterStaleKey(
 		if unroute != nil {
 			unroute()
 		}
-		return false, fmt.Errorf("pre-start orphan cleanup: %w", orphanErr)
+		err := fmt.Errorf("pre-start orphan cleanup: %w", orphanErr)
+		if trial {
+			err = m.restoreConversation(dead, b, before, false, errors.Join(err, startErr))
+		}
+		return false, err
 	}
-	if err := m.sp.Start(ctx, sessName, cfg); err != nil {
+	err := m.sp.Start(ctx, sessName, cfg)
+	started := err == nil
+	if started && trial {
+		if err = m.staleKeyDetectionWaiter(ctx, sessName); err == nil && !m.sp.IsRunning(sessName) {
+			started, err = false, diedRightAfterStart(sessName)
+		}
+	}
+	if err != nil {
 		if unroute != nil {
 			unroute()
 		}
-		return false, fmt.Errorf("fresh start after stale key: %w", err)
+		err = fmt.Errorf("fresh start after stale key: %w", err)
+		if trial && !m.sp.IsRunning(sessName) {
+			tried := !errors.Is(err, runtime.ErrNotLaunched) && !errors.Is(err, runtime.ErrPreStartFailed)
+			if !tried {
+				err = errors.Join(err, startErr)
+			}
+			return false, m.restoreConversation(dead, b, before, tried, err)
+		}
 	}
-	return true, nil
+	if trial {
+		LogDroppedConversation(sessName, dead.failed, dead.rule, dead.info.SessionKey)
+	}
+	return started, err
+}
+
+// diedRightAfterStart is the error for a program that came up and was gone at the
+// first look after its start.
+func diedRightAfterStart(sessName string) error {
+	return fmt.Errorf("%w: session %q", runtime.ErrSessionDiedDuringStartup, sessName)
 }
 
 var (
@@ -494,6 +708,22 @@ func (m *Manager) sessionBead(id string) (beads.Bead, string, error) {
 	return m.loadSessionBead(id, false)
 }
 
+// messageSessionBead loads the session a message may be queued for or may start.
+// The record of a retired session stays open, but it takes no wake: a message for
+// it would wait in the queue unseen, or bring up a second runtime beside the seat's
+// new session. So it is refused like one for a closed session. An archived session
+// that may be continued still owns its seat and is not refused.
+func (m *Manager) messageSessionBead(id string) (beads.Bead, string, error) {
+	b, sessName, err := m.sessionBead(id)
+	if err != nil {
+		return beads.Bead{}, "", err
+	}
+	if state, conflict := LifecycleWakeConflictState(b.Status, b.Metadata); conflict && state == string(BaseStateArchived) {
+		return beads.Bead{}, "", fmt.Errorf("%w: %s", ErrSessionClosed, id)
+	}
+	return b, sessName, nil
+}
+
 // commitPendingContinuationReset resolves the continuation epoch a runtime
 // start should publish, consuming a pending conversation reset on the way.
 //
@@ -569,7 +799,7 @@ func (m *Manager) ensureRunning(ctx context.Context, id string, b beads.Bead, se
 		return fmt.Errorf("%w: %s", ErrResumeRequired, id)
 	}
 
-	cfg := hints
+	cfg, launchCommand := hints, hints.Command
 	cfg.Command = resumeCommand
 	if cfg.WorkDir == "" {
 		cfg.WorkDir = b.Metadata["work_dir"]
@@ -617,12 +847,12 @@ func (m *Manager) ensureRunning(ctx context.Context, id string, b beads.Bead, se
 			if unroute != nil {
 				unroute()
 			}
-			return fmt.Errorf("pre-start orphan cleanup: %w", orphanErr)
+			return runtime.NotLaunched(fmt.Errorf("pre-start orphan cleanup: %w", orphanErr))
 		}
 	}
 	if err := m.sp.Start(ctx, sessName, cfg); err != nil {
 		if errors.Is(err, runtime.ErrSessionDiedDuringStartup) {
-			retried, retryErr := m.retryFreshStartAfterStaleKey(ctx, id, &b, sessName, resumeCommand, cfg, unroute)
+			retried, retryErr := m.retryFreshStartAfterStaleKey(ctx, id, &b, sessName, resumeCommand, launchCommand, cfg, unroute, err)
 			if retryErr != nil {
 				return retryErr
 			}
@@ -667,12 +897,20 @@ func (m *Manager) ensureRunning(ctx context.Context, id string, b beads.Bead, se
 			return err
 		}
 		if !m.sp.IsRunning(sessName) {
-			retried, err := m.retryFreshStartAfterStaleKey(ctx, id, &b, sessName, resumeCommand, cfg, unroute)
+			retried, err := m.retryFreshStartAfterStaleKey(ctx, id, &b, sessName, resumeCommand, launchCommand, cfg, unroute, diedRightAfterStart(sessName))
 			if err != nil {
 				return err
 			}
 			started = retried
 		}
+	}
+	if started && b.Metadata[FailedResumesMetadataKey] != "" {
+		// The program was seen alive after its start. A controller cannot end the count
+		// for this start: it ends the one of a session that it woke itself.
+		if err := m.store.SetMetadata(id, FailedResumesMetadataKey, ""); err != nil {
+			return fmt.Errorf("%w: ending the count of failed starts: %w", ErrStateSync, err)
+		}
+		b.Metadata[FailedResumesMetadataKey] = ""
 	}
 	if b.Metadata["transport"] == "" && (started || transportVerified) {
 		m.persistTransport(id, b.Metadata["provider"], transport)
@@ -706,7 +944,7 @@ func (m *Manager) ensureRunningRuntimeOnly(ctx context.Context, id string, b bea
 		return false, fmt.Errorf("%w: %s", ErrResumeRequired, id)
 	}
 
-	cfg := hints
+	cfg, launchCommand := hints, hints.Command
 	cfg.Command = resumeCommand
 	if cfg.WorkDir == "" {
 		cfg.WorkDir = b.Metadata["work_dir"]
@@ -749,7 +987,7 @@ func (m *Manager) ensureRunningRuntimeOnly(ctx context.Context, id string, b bea
 			if unroute != nil {
 				unroute()
 			}
-			return false, err
+			return false, runtime.NotLaunched(err)
 		}
 		// The preparation may store launch metadata, such as the session key
 		// this launch's command carries. Re-read the bead so the stale-key
@@ -758,7 +996,7 @@ func (m *Manager) ensureRunningRuntimeOnly(ctx context.Context, id string, b bea
 			if unroute != nil {
 				unroute()
 			}
-			return false, err
+			return false, runtime.NotLaunched(err)
 		}
 	}
 	started := false
@@ -770,12 +1008,12 @@ func (m *Manager) ensureRunningRuntimeOnly(ctx context.Context, id string, b bea
 		if unroute != nil {
 			unroute()
 		}
-		return false, fmt.Errorf("pre-start orphan cleanup: %w", orphanErr)
+		return false, runtime.NotLaunched(fmt.Errorf("pre-start orphan cleanup: %w", orphanErr))
 	}
 	if err := m.sp.Start(ctx, sessName, cfg); err != nil {
 		switch {
 		case errors.Is(err, runtime.ErrSessionDiedDuringStartup):
-			retried, retryErr := m.retryFreshStartAfterStaleKey(ctx, id, &b, sessName, resumeCommand, cfg, unroute)
+			retried, retryErr := m.retryFreshStartAfterStaleKey(ctx, id, &b, sessName, resumeCommand, launchCommand, cfg, unroute, err)
 			if retryErr != nil {
 				return false, retryErr
 			}
@@ -807,7 +1045,7 @@ func (m *Manager) ensureRunningRuntimeOnly(ctx context.Context, id string, b bea
 			return started, err
 		}
 		if !m.sp.IsRunning(sessName) {
-			if _, err := m.retryFreshStartAfterStaleKey(ctx, id, &b, sessName, resumeCommand, cfg, unroute); err != nil {
+			if _, err := m.retryFreshStartAfterStaleKey(ctx, id, &b, sessName, resumeCommand, launchCommand, cfg, unroute, diedRightAfterStart(sessName)); err != nil {
 				return started, err
 			}
 		}
@@ -1112,7 +1350,7 @@ func (m *Manager) sendLocked(ctx context.Context, id string, b beads.Bead, sessN
 func (m *Manager) send(ctx context.Context, id, message, resumeCommand string, hints runtime.Config, immediate bool) (runtime.NudgeDelivery, error) {
 	var delivery runtime.NudgeDelivery
 	err := withSessionMutationLock(id, func() error {
-		b, sessName, err := m.sessionBead(id)
+		b, sessName, err := m.messageSessionBead(id)
 		if err != nil {
 			return err
 		}
@@ -1248,7 +1486,7 @@ func (m *Manager) SendImmediateLiveOnly(ctx context.Context, id, message string)
 func (m *Manager) TryWaitIdleNudge(ctx context.Context, id, source, message, resumeCommand string, hints runtime.Config) (runtime.NudgeDelivery, error) {
 	var delivery runtime.NudgeDelivery
 	err := withSessionMutationLock(id, func() error {
-		b, sessName, err := m.sessionBead(id)
+		b, sessName, err := m.messageSessionBead(id)
 		if err != nil {
 			return err
 		}

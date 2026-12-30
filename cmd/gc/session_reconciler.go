@@ -1317,6 +1317,10 @@ func pendingCreateNeverStartedLeaseExpiredInfo(i sessionpkg.Info, clk clock.Cloc
 	return now.After(anchor.Add(pendingCreateNeverStartedTimeout))
 }
 
+// pendingCreateLeaseExpired is the reason code of a roll-back for a create claim
+// that ran out with no live runtime.
+const pendingCreateLeaseExpired = "pending_create_lease_expired"
+
 // pendingCreateLeaseExpiredForRollbackInfo reports whether a pending-create
 // lease has expired such that the reconciler should roll it back. Each sub-leaf
 // it composes (pendingCreateStartInFlightInfo, pendingCreateNeverStartedExpiredInfo,
@@ -1395,6 +1399,27 @@ func pendingResumePreservingNamedRestartInfo(i sessionpkg.Info, clk clock.Clock,
 	return true
 }
 
+// explicitWakePendingInfo reports whether somebody asked for this session and
+// has not got it yet. A session that is up has what the request asked for, so
+// the request does not keep it from its idle sleep.
+func explicitWakePendingInfo(info sessionpkg.Info) bool {
+	return !sessionUpInfo(info) && sessionpkg.ExplicitWakeUnserved(info)
+}
+
+// resetPendingInfo reports whether the row asks for the fresh start of a committed
+// reset. The preparation of that start clears the request.
+func resetPendingInfo(info sessionpkg.Info) bool {
+	return strings.TrimSpace(info.ContinuationResetPending) == "true" && strings.TrimSpace(info.ResetCommittedAt) != ""
+}
+
+// sessionUpInfo reports whether the row says that the session is up.
+func sessionUpInfo(info sessionpkg.Info) bool {
+	state := sessionpkg.State(strings.TrimSpace(info.MetadataState))
+	return state == sessionpkg.StateActive || state == sessionpkg.StateAwake
+}
+
+// wakeDemandOverridesSleepSuppression reports whether a wake that the awake set
+// wants counts more than the session's own idle sleep.
 func wakeDemandOverridesSleepSuppression(
 	decision AwakeDecision,
 	eval wakeEvaluation,
@@ -1406,7 +1431,7 @@ func wakeDemandOverridesSleepSuppression(
 	if hasExplicitSleepIntent {
 		return false
 	}
-	if eval.HasAssignedWork {
+	if eval.HasAssignedWork || decision.ExplicitWake {
 		return true
 	}
 	// Routed demand wakes the canonical alias holder. Alias suppression
@@ -1870,6 +1895,22 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		if !releaseBeadScopedPoolRuntime(info, sp, stderr) {
 			return nil
 		}
+		if action == pendingCreateLeaseExpired && configuredNames[name] && namedSessionWasUp(info) {
+			// The controller that wanted this start ended before it did. As after any
+			// failed start, the row stays and its claim becomes the wish to start.
+			patch := askAgain(&preparedStart{}, info, clk)
+			patch["state_reason"] = unlaunchedStartReason(info.Generation)
+			patch["last_woke_at"], patch["pending_create_claim"], patch["pending_create_started_at"] = "", "", ""
+			applied, err := sessFront.ApplyPatchIfLifecycleUnchanged(info, patch)
+			fmt.Fprintf(stderr, "session reconciler: keeping the row of %s: %s (written=%v, error=%v)\n", name, detail, applied, err) //nolint:errcheck
+			if err != nil || !applied {
+				return nil
+			}
+			if trace != nil {
+				trace.RecordDecision(TraceSiteReconcilerPendingCreate, TraceReasonCode(action), TraceOutcomeKeptOpen, templateName, name, nil)
+			}
+			return patch
+		}
 		rollbacksThisTick++
 		var batch map[string]string
 		if clearClaim {
@@ -2093,7 +2134,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						// destructive rollback for now.
 						fmt.Fprintf(stderr, "session reconciler: skipping pending-create rollback of '%s': liveness observation failed: %v\n", name, livenessErr) //nolint:errcheck
 						if trace != nil {
-							trace.RecordDecision(TraceSiteReconcilerPendingCreate, TraceReasonCode("pending_create_lease_expired"), TraceOutcomeSkippedLivenessError, template, name, traceRecordPayload{
+							trace.RecordDecision(TraceSiteReconcilerPendingCreate, TraceReasonCode(pendingCreateLeaseExpired), TraceOutcomeSkippedLivenessError, template, name, traceRecordPayload{
 								"liveness_error": livenessErr.Error(),
 							})
 						}
@@ -2112,7 +2153,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					// Fold the rollback's mirrored metadata onto the snapshot (Step 6d
 					// write-returns-Info; no Closed change — store-only close).
 					// Pre-pass-masked (STEP6-PREPASS-AUDIT group 2).
-					action, detail := "pending_create_lease_expired", "lease expired and no live runtime"
+					action, detail := pendingCreateLeaseExpired, "lease expired and no live runtime"
 					if refused {
 						action, detail = "pool_start_limit", "routed start limit reached and no live runtime"
 					}
@@ -2840,7 +2881,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				}
 				// Fold the rollback's mirrored metadata onto the snapshot (Step 6d;
 				// no Closed change — store-only close). STEP6-PREPASS-AUDIT group 2.
-				tick.apply(id, attemptRollbackPendingCreate(infoByID[id], tp.TemplateName, name, "pending_create_lease_expired", "lease expired and no live runtime", false))
+				tick.apply(id, attemptRollbackPendingCreate(infoByID[id], tp.TemplateName, name, pendingCreateLeaseExpired, "lease expired and no live runtime", false))
 				continue
 			}
 		}
@@ -4243,7 +4284,9 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			// from before gc stop must not cancel the post-start guarantee.
 			// Interactive sessions honor their idle window against
 			// pool-scale demand — an idle chat session should still sleep
-			// to release resources.
+			// to release resources. A pending explicit wake overrides for
+			// every class: a person, a message or a sling asked for this
+			// session, and the idle sleep holds back configuration alone.
 			// Explicit sleep_intent always wins — if the session has
 			// signaled it wants to sleep, honor that regardless of demand.
 			template := normalizedSessionTemplateInfo(info, cfg)
@@ -6651,7 +6694,9 @@ func namedSessionActiveUseReasonInfo(info sessionpkg.Info, sp runtime.Provider, 
 // treated alike, for nothing shows then that a resume would work.
 //
 // A conversation that ended right after its last start is not tried again under a
-// new configuration. A start that failed before its launch does not count.
+// new configuration. A start that failed before its launch does not count. Nor does
+// one that died and left its conversation to the next start: the changed
+// configuration can be the one that it died on, and the count of such starts goes on.
 func conversationLostReason(info sessionpkg.Info, tp TemplateParams, cfg *config.City, driftedFields []string, cityPath string) string {
 	key := strings.TrimSpace(info.SessionKey)
 	provider := tp.ResolvedProvider
@@ -6660,7 +6705,7 @@ func conversationLostReason(info sessionpkg.Info, tp TemplateParams, cfg *config
 		return "no_conversation"
 	case info.WakeMode == "fresh":
 		return "wake_mode_fresh"
-	case failedResumes(info) > 0:
+	case sessionpkg.FailedResumes(info) > 0 && info.StateReason != keptConversationReason(info.Generation):
 		return "last_start_died"
 	case startedOnOtherTemplate(info, tp, cfg, driftedFields):
 		return "template_changed"
@@ -6697,13 +6742,8 @@ func conversationOnDisk(cfg *config.City, provider, workDir, key string) bool {
 		return present // the next start asks the same and would drop the key
 	}
 	// The next start resumes the others without a look, so look wherever their
-	// files can be. They name the folder the session ran in by its real path.
-	searchPaths := worker.MergeSearchPaths(cfg.Daemon.ObservePaths)
-	if workertranscript.DiscoverKeyedPath(searchPaths, provider, workDir, key) != "" {
-		return true
-	}
-	realDir, err := filepath.EvalSymlinks(workDir)
-	return err == nil && realDir != workDir && workertranscript.DiscoverKeyedPath(searchPaths, provider, realDir, key) != ""
+	// files can be.
+	return workertranscript.KeyedFileExists(worker.MergeSearchPaths(cfg.Daemon.ObservePaths), provider, workDir, key)
 }
 
 // acceptConfigAtRest records agentCfg as the configuration of a session that is
@@ -7484,7 +7524,7 @@ func relaunchAgentForLaunchDrift(
 		// genuine failure (e.g. the warm box vanished → ErrSessionNotFound). Fall
 		// back to the full restart so the launch change is still applied.
 		if !errors.Is(err, runtime.ErrRelaunchUnsupported) {
-			fmt.Fprintf(stderr, "session reconciler: relaunch %s: %v; falling back to full restart\n", name, err) //nolint:errcheck
+			fmt.Fprintf(stderr, "session reconciler: relaunch %s: %s; falling back to full restart\n", name, formatLifecycleError(err)) //nolint:errcheck
 		}
 		// No process received the key stored for this relaunch.
 		if restoreErr := restoreReusedSessionKey(prepared, sessFront); restoreErr != nil {

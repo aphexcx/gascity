@@ -41,9 +41,7 @@ func writeProviderHookContextForEvent(stdout io.Writer, format, eventName, conte
 // model. On Stop, a Codex hook speaks by refusing the stop (codexHookOutput), so
 // a slow store would keep the session from ending.
 func writeHookTimeoutNotice(stdout io.Writer, args []string, timeout time.Duration, payload []byte) error {
-	var input primeHookInput
-	_ = json.Unmarshal(payload, &input) // a payload that is no JSON names no event
-	event := strings.TrimSpace(input.HookEventName)
+	event := hookEventName(payload)
 	switch event {
 	case "beforeSubmitPrompt", "Stop":
 		return nil
@@ -53,6 +51,14 @@ func writeHookTimeoutNotice(stdout io.Writer, args []string, timeout time.Durati
 	command := strings.Join(strings.Fields(strings.Join(args, " ")), " ")
 	return writeProviderHookContextForEvent(stdout, hookFormatArg(args), event, fmt.Sprintf(
 		"gc hook run: gc %s ran out of time after %s and its output was dropped; mail or work may be waiting\n", command, timeout))
+}
+
+// hookEventName returns the event that payload, what the provider sent a hook,
+// names. A payload that is no JSON names none.
+func hookEventName(payload []byte) string {
+	var input primeHookInput
+	_ = json.Unmarshal(payload, &input)
+	return strings.TrimSpace(input.HookEventName)
 }
 
 // hookFormatArg returns the --hook-format among the arguments of a gc command.

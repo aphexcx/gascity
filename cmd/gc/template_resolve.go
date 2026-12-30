@@ -783,6 +783,7 @@ func resolveTemplate(p *agentBuildParams, cfgAgent *config.Agent, qualifiedName 
 		MouseOn:                cfgAgent.MouseModeOn(),
 		Nudge:                  nudge,
 		PreStart:               expandedPreStart,
+		SetupTimeout:           cfgAgent.SetupTimeoutDuration(),
 		SessionSetup:           expandedSetup,
 		SessionSetupScript:     resolvedScript,
 		SessionLive:            expandedLive,

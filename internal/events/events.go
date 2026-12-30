@@ -417,6 +417,14 @@ const (
 	// text.
 	ExtMsgInboundNotSubmitted = "extmsg.inbound_not_submitted"
 
+	// ExtMsgInboundUndelivered fires when gc gives up an inbound message for a
+	// member session: it waited its two minutes for a session that took no
+	// input, or it could not be typed at all. The member's receipt row says
+	// failed, so a second post of the message is clean. Subject is the session,
+	// empty when gc failed before it knew the members; the payload names the
+	// message and the reason, never the text.
+	ExtMsgInboundUndelivered = "extmsg.inbound_undelivered"
+
 	// EventsRotated is the forensic anchor written as the first event in
 	// a freshly-rotated active log. Its payload carries the prior
 	// archive's filename and seq range so log readers can stitch back
@@ -575,6 +583,7 @@ var KnownEventTypes = []string{
 	ExtMsgInboundDropped,
 	ExtMsgInboundDuplicate,
 	ExtMsgInboundNotSubmitted,
+	ExtMsgInboundUndelivered,
 	EventsRotated,
 	StoreMaintenanceDone, StoreMaintenanceFailed,
 	StoreDiskWarn, StoreDiskCritical,

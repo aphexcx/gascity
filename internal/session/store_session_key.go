@@ -46,7 +46,7 @@ func (s *Store) CompareAndSwapSessionKey(id, expected, next string) (string, err
 }
 
 func (s *Store) currentSessionKey(id string) (string, error) {
-	info, err := s.Get(id)
+	info, err := s.GetLive(id) // the other writer can be another process
 	if err != nil {
 		return "", fmt.Errorf("reading session key of %q: %w", id, err)
 	}

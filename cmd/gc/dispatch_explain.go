@@ -654,7 +654,7 @@ func explainTargetLaneSessions(in dispatchExplainInput, base dispatchExplanation
 		base.SessionID = a.ID
 		base.Incarnation = strings.TrimSpace(a.ContinuationEpoch)
 		wakeNote := "no wake requested"
-		if strings.TrimSpace(a.WakeRequest) != "" || in.WakeRequested {
+		if sessionpkg.ExplicitWakeUnserved(a) || in.WakeRequested {
 			wakeNote = "wake requested"
 		}
 		state := "is asleep"

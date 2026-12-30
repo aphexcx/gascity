@@ -1,9 +1,12 @@
 package extmsg
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
@@ -200,4 +203,257 @@ func TestInboundAdmissionFailsClosed(t *testing.T) {
 	if _, turn, err := NewInboundReceiptStore().Admit(root, "city", msg, nil); err == nil || turn != nil {
 		t.Fatal("accepted without a durable receipt")
 	}
+}
+
+// repostAfterDeath says whether the sender's next post would be taken if the
+// turn's process ended now.
+func repostAfterDeath(t *testing.T, root string, turn *InboundTurn, routed ...string) bool {
+	t.Helper()
+	db, err := openInboundReceipts(root, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeInboundReceipts(db)
+	st, err := scanReceipt(db.QueryRow("SELECT status FROM receipt WHERE id=?", turn.status.ReceiptID), "")
+	if err != nil || st.State != InboundReceiptPending || st.Delivery != nil || !slices.Equal(st.SessionIDs, routed) {
+		t.Fatalf("stored %+v, %v", st, err)
+	}
+	liveInboundAttempts.Delete(turn.attempt)
+	defer liveInboundAttempts.Store(turn.attempt, struct{}{})
+	return st.retryable()
+}
+
+// A member that ended with nothing of the line leaves it open to a second post,
+// in whichever order the members come to their end.
+func TestInboundAdmissionSettledMemberBesideAWaitingOne(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		done InboundDeliveryMember
+		want bool
+	}{
+		{"held", InboundDeliveryMember{SessionID: "done", Status: InboundDeliveryHeld}, true},
+		{"held with a byte", InboundDeliveryMember{SessionID: "done", Status: InboundDeliveryHeld, DeliveredBytes: 1}, false},
+		{"failed", InboundDeliveryMember{SessionID: "done", Status: InboundDeliveryFailed}, true},
+		{"partial", InboundDeliveryMember{SessionID: "done", Status: InboundDeliveryPartial, DeliveredBytes: 1}, false},
+		{"pending", InboundDeliveryMember{SessionID: "done", Status: InboundDeliveryPending}, false},
+		{"delivered", InboundDeliveryMember{SessionID: "done", Status: InboundDeliveryDelivered, DeliveredBytes: 1}, false},
+	} {
+		for _, settledFirst := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, settled first %t", tc.name, settledFirst), func(t *testing.T) {
+				root := t.TempDir()
+				msg := ExternalInboundMessage{Conversation: testConversationRef(), ProviderMessageID: "item"}
+				_, turn, err := NewInboundReceiptStore().Admit(root, "city", msg, nil)
+				if err != nil || turn == nil {
+					t.Fatal(err)
+				}
+				defer turn.Finish()
+				if err := errors.Join(turn.Route([]string{"done", "waits"}), turn.Enter("done"), turn.Enter("waits")); err != nil {
+					t.Fatal(err)
+				}
+				settle, refuse := func() error { return turn.Settle(tc.done) }, func() error { return turn.Refused("waits") }
+				steps := []func() error{settle, refuse}
+				if !settledFirst {
+					slices.Reverse(steps)
+				}
+				if err := steps[0](); err != nil {
+					t.Fatal(err)
+				}
+				if repostAfterDeath(t, root, turn, "done", "waits") {
+					t.Fatal("open to a second post while a member is still being typed into")
+				}
+				if err := steps[1](); err != nil {
+					t.Fatal(err)
+				}
+				if got := repostAfterDeath(t, root, turn, "done", "waits"); got != tc.want {
+					t.Fatalf("a post after the owner's death is taken = %t, want %t", got, tc.want)
+				}
+				if got := turn.Settled(); len(got) != 1 || got["done"] != tc.done {
+					t.Fatalf("settled %+v, want %+v", got, tc.done)
+				}
+				// The next try for the waiting member closes the line again.
+				if err := turn.Enter("waits"); err != nil {
+					t.Fatal(err)
+				}
+				if repostAfterDeath(t, root, turn, "done", "waits") {
+					t.Fatal("open to a second post during the next try")
+				}
+			})
+		}
+	}
+}
+
+// Receipts name the session that the conversation is bound to first.
+func TestInboundAdmissionRouteListsTheTargetFirst(t *testing.T) {
+	for _, tc := range []struct {
+		target string
+		want   []string
+	}{
+		{"", []string{"a", "b", "z"}},
+		{"a", []string{"a", "b", "z"}},
+		{"z", []string{"z", "b", "a"}},
+		{"elsewhere", []string{"a", "b", "z"}},
+	} {
+		t.Run(tc.target, func(t *testing.T) {
+			root, store := t.TempDir(), NewInboundReceiptStore()
+			msg := ExternalInboundMessage{Conversation: testConversationRef(), ProviderMessageID: "item"}
+			st, turn, err := store.Admit(root, "city", msg, nil)
+			if err != nil || turn == nil {
+				t.Fatal(err)
+			}
+			defer turn.Finish()
+			ids := []string{"a", "b", "z"}
+			turn.Target = tc.target
+			if err := turn.Route(ids); err != nil {
+				t.Fatal(err)
+			}
+			got, err := store.ReadReceipt(root, "city", "", st.ReceiptID)
+			if err != nil || !slices.Equal(got.SessionIDs, tc.want) || !slices.Equal(ids, []string{"a", "b", "z"}) {
+				t.Fatalf("listed %v, %v, want %v and the caller's list as it was: %v", got.SessionIDs, err, tc.want, ids)
+			}
+		})
+	}
+}
+
+// While every member's pane has turned the line away, nothing of it can stand
+// anywhere: a process that dies then leaves a receipt whose next post is taken.
+func TestInboundAdmissionWaitingLineSurvivesItsProcess(t *testing.T) {
+	root := t.TempDir()
+	now := time.Now().UTC()
+	msg := ExternalInboundMessage{Conversation: testConversationRef(), ProviderMessageID: "item"}
+	first, turn, err := newTestReceiptStore(&now).Admit(root, "city", msg, nil)
+	if err != nil || turn == nil {
+		t.Fatalf("admit: %+v, %v", first, err)
+	}
+	if err := turn.Route([]string{"s1", "s2"}); err != nil {
+		t.Fatal(err)
+	}
+	// repost says whether a post after the owner's death would be taken.
+	repost := func() bool {
+		t.Helper()
+		return repostAfterDeath(t, root, turn, "s1", "s2")
+	}
+	steps := []struct {
+		name string
+		do   func() error
+		want bool
+	}{
+		{"routed, both panes may be touched", func() error { return nil }, false},
+		{"one refused, the other still being typed into", func() error { return turn.Refused("s1") }, false},
+		{"both refused", func() error { return turn.Refused("s2") }, true},
+		{"one is tried again", func() error { return turn.Enter("s1") }, false},
+		{"and refused again", func() error { return turn.Refused("s1") }, true},
+		{"tried again and typed", func() error { return turn.Enter("s1") }, false},
+		{"the other tried and refused", func() error { return errors.Join(turn.Enter("s2"), turn.Refused("s2")) }, false},
+	}
+	for _, step := range steps {
+		if err := step.do(); err != nil {
+			t.Fatalf("%s: %v", step.name, err)
+		}
+		if got := repost(); got != step.want {
+			t.Fatalf("%s: a post after the owner's death is taken = %t, want %t", step.name, got, step.want)
+		}
+		// The live owner keeps the line, whatever the row says.
+		if st, again, err := newTestReceiptStore(&now).Admit(root, "city", msg, nil); err != nil || again != nil || st.ReceiptID != first.ReceiptID {
+			t.Fatalf("%s: a second post beside the live owner got %+v, %v", step.name, st, err)
+		}
+	}
+	turn.Finish()
+}
+
+// The owner of a line that another process took over must not type it.
+func TestInboundAdmissionFencesWaitingTurn(t *testing.T) {
+	root := t.TempDir()
+	now := time.Now().UTC()
+	msg := ExternalInboundMessage{Conversation: testConversationRef(), ProviderMessageID: "item"}
+	_, old, err := newTestReceiptStore(&now).Admit(root, "city", msg, nil)
+	if err != nil || old == nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(old.Route([]string{"s1"}), old.Refused("s1")); err != nil {
+		t.Fatal(err)
+	}
+	old.Finish()
+	_, next, err := newTestReceiptStore(&now).Admit(root, "city", msg, nil)
+	if err != nil || next == nil {
+		t.Fatalf("the waiting line of a dead process was refused: %v", err)
+	}
+	defer next.Finish()
+	if err := old.Enter("s1"); err == nil {
+		t.Fatal("two owners could type the line")
+	}
+}
+
+// Each session has a queue of its own for the conversation's messages.
+func TestInboundAdmissionQueuesPerSession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		root, store := t.TempDir(), NewInboundReceiptStore()
+		admit := func(id string) *InboundTurn {
+			t.Helper()
+			_, turn, err := store.Admit(root, "city", ExternalInboundMessage{Conversation: testConversationRef(), ProviderMessageID: id}, nil)
+			if err != nil || turn == nil {
+				t.Fatalf("admit %s: %v", id, err)
+			}
+			return turn
+		}
+		// after says whether step has returned once everything stands still.
+		after := func(step func()) func() bool {
+			done := make(chan struct{})
+			go func() { step(); close(done) }()
+			return func() bool {
+				synctest.Wait()
+				select {
+				case <-done:
+					return true
+				default:
+					return false
+				}
+			}
+		}
+		enter := func(turn *InboundTurn, session string) func() bool {
+			return after(func() {
+				if err := turn.Enter(session); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		first, second := admit("one"), admit("two")
+		routed := after(second.Wait)
+		if routed() {
+			t.Fatal("the second message was routed before the first")
+		}
+		if err := first.Route([]string{"busy", "free"}); err != nil {
+			t.Fatal(err)
+		}
+		if !routed() {
+			t.Fatal("the first message was routed and still holds the conversation")
+		}
+		if err := errors.Join(second.Route([]string{"busy", "free"}), first.Enter("busy"), first.Enter("free")); err != nil {
+			t.Fatal(err)
+		}
+		db, err := openInboundReceipts(root, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored, err := scanReceipt(db.QueryRow("SELECT status FROM receipt WHERE id=?", second.status.ReceiptID), "")
+		closeInboundReceipts(db)
+		if err != nil || stored.Unrouted == "" || stored.Routed != "" {
+			t.Fatalf("a message behind another one everywhere is stored as %+v, %v", stored, err)
+		}
+		first.Leave("free")
+		free, busy := enter(second, "free"), enter(second, "busy")
+		if !free() || busy() {
+			t.Fatalf("entered: free %t, busy %t, want the free session alone", free(), busy())
+		}
+		if second.untouched() {
+			t.Fatal("a message whose turn has come counts as untouched")
+		}
+		first.Finish()
+		if !busy() {
+			t.Fatal("a finished message still holds a session")
+		}
+		second.Finish()
+		if len(store.tails) != 0 {
+			t.Fatalf("queues left behind: %v", store.tails)
+		}
+	})
 }

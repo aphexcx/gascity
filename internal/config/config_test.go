@@ -5968,8 +5968,8 @@ func TestDefaultSlingTargetsRoundTrip(t *testing.T) {
 func TestSessionSetupTimeoutDefault(t *testing.T) {
 	s := SessionConfig{}
 	got := s.SetupTimeoutDuration()
-	if got != 10*time.Second {
-		t.Errorf("SetupTimeoutDuration() = %v, want 10s", got)
+	if got != DefaultSessionSetupTimeout {
+		t.Errorf("SetupTimeoutDuration() = %v, want %v", got, DefaultSessionSetupTimeout)
 	}
 }
 
@@ -5984,8 +5984,67 @@ func TestSessionSetupTimeoutCustom(t *testing.T) {
 func TestSessionSetupTimeoutInvalid(t *testing.T) {
 	s := SessionConfig{SetupTimeout: "not-a-duration"}
 	got := s.SetupTimeoutDuration()
-	if got != 10*time.Second {
-		t.Errorf("SetupTimeoutDuration() = %v, want 10s (default for invalid)", got)
+	if got != DefaultSessionSetupTimeout {
+		t.Errorf("SetupTimeoutDuration() = %v, want %v (default for invalid)", got, DefaultSessionSetupTimeout)
+	}
+}
+
+func TestSessionSetupTimeoutNonPositiveFallsBackToDefault(t *testing.T) {
+	for _, raw := range []string{"0s", "-5s"} {
+		s := SessionConfig{SetupTimeout: raw}
+		if got := s.SetupTimeoutDuration(); got != DefaultSessionSetupTimeout {
+			t.Errorf("SetupTimeoutDuration(%q) = %v, want %v", raw, got, DefaultSessionSetupTimeout)
+		}
+	}
+}
+
+func TestAgentSetupTimeoutDuration(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want time.Duration
+	}{
+		{"", 0},
+		{"45s", 45 * time.Second},
+		{"2m", 2 * time.Minute},
+		{"not-a-duration", 0},
+		{"0s", 0},
+		{"-5s", 0},
+	}
+	for _, tc := range cases {
+		a := Agent{SetupTimeout: tc.raw}
+		if got := a.SetupTimeoutDuration(); got != tc.want {
+			t.Errorf("Agent{SetupTimeout: %q}.SetupTimeoutDuration() = %v, want %v", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestAgentSetupTimeoutTOML(t *testing.T) {
+	input := `
+[workspace]
+name = "test"
+
+[session]
+setup_timeout = "40s"
+
+[[agent]]
+name = "mayor"
+setup_timeout = "50s"
+
+[[agent]]
+name = "worker"
+`
+	cfg, err := Parse([]byte(input))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if got := cfg.Session.SetupTimeoutDuration(); got != 40*time.Second {
+		t.Errorf("Session.SetupTimeoutDuration() = %v, want 40s", got)
+	}
+	if got := cfg.Agents[0].SetupTimeoutDuration(); got != 50*time.Second {
+		t.Errorf("Agents[0].SetupTimeoutDuration() = %v, want 50s", got)
+	}
+	if got := cfg.Agents[1].SetupTimeoutDuration(); got != 0 {
+		t.Errorf("Agents[1].SetupTimeoutDuration() = %v, want 0 (inherit city)", got)
 	}
 }
 

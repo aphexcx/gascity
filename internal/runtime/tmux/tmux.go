@@ -172,10 +172,10 @@ type Config struct {
 	NudgeReceiptSink runtime.NudgeReceiptSink
 }
 
-// DefaultConfig returns a Config with the original hardcoded values.
+// DefaultConfig returns a Config with the default timeouts and intervals.
 func DefaultConfig() Config {
 	return Config{
-		SetupTimeout:        10 * time.Second,
+		SetupTimeout:        35 * time.Second,
 		NudgeReadyTimeout:   10 * time.Second,
 		NudgeRetryInterval:  500 * time.Millisecond,
 		NudgeLockTimeout:    30 * time.Second,
@@ -265,9 +265,9 @@ var (
 	// consumer of delivery evidence ([runtime.NudgeDelivery]) translates to
 	// the same error; this name is kept for existing errors.Is callers.
 	ErrNudgeSubmitUnconfirmed = runtime.ErrNudgeSubmitUnconfirmed
-	// ErrNudgeDraftDeferred means the composer could not safely accept a paste.
-	// Startup preserves the live session and records the unresolved nudge.
-	ErrNudgeDraftDeferred = errors.New("nudge: preserved draft deferred delivery")
+	// ErrNudgeDraftDeferred is [runtime.ErrNudgeDraftDeferred]. Startup
+	// preserves the live session and records the unresolved nudge.
+	ErrNudgeDraftDeferred = runtime.ErrNudgeDraftDeferred
 	// errPartialPasteDelivery means one or more chunks reached the provider
 	// before a later chunk failed. Startup callers must discard that session so
 	// reconciliation cannot accept an agent with a truncated role prompt.
@@ -856,7 +856,7 @@ func (t *Tmux) NewSessionWithCommandAndEnv(name, workDir, command string, env ma
 		return err
 	}
 	if err := t.probeServerAlive(); err != nil {
-		return err
+		return runtime.NotLaunched(err)
 	}
 	args := []string{"new-session", "-d", "-s", name}
 	if workDir != "" {
@@ -887,7 +887,7 @@ func (t *Tmux) NewSessionWithCommandAndEnv(name, workDir, command string, env ma
 	// Add the command as the last argument
 	args = append(args, t.wrapPaneCommand(command))
 	if err := t.runNewSession(args, env); err != nil {
-		return err
+		return runtime.NotLaunched(err)
 	}
 	// Carry the CREDENTIAL withholding into the session environment, so it
 	// survives into every later process — above all respawn-pane, which the
@@ -3027,7 +3027,13 @@ func (t *Tmux) nudgeSessionDeliveryWithIdentity(session, message, deliveryID str
 // NudgeSession's looks for a pending permission prompt (#2892): the delivery
 // every live nudge goes through.
 func (t *Tmux) nudgeSessionDeliveryGuarded(session, message, deliveryID string, sendText func(string, string, time.Duration) (int, error)) (runtime.NudgeDelivery, error) {
-	return nudgeDeliveryAfterRender(t.deliverNudge(session, message, deliveryID, sendText, t.pendingPromptRecheck(session)))
+	return t.nudgeSessionDeliveryIfDue(session, message, deliveryID, sendText, nil)
+}
+
+// nudgeSessionDeliveryIfDue is nudgeSessionDeliveryGuarded for a nudge that can
+// become pointless while it waits (deliverNudgeIfDue).
+func (t *Tmux) nudgeSessionDeliveryIfDue(session, message, deliveryID string, sendText func(string, string, time.Duration) (int, error), stillDue func() error) (runtime.NudgeDelivery, error) {
+	return nudgeDeliveryAfterRender(t.deliverNudgeIfDue(session, message, deliveryID, sendText, t.pendingPromptRecheck(session), stillDue))
 }
 
 func nudgeDeliveryAfterRender(delivery runtime.NudgeDelivery, err error) (runtime.NudgeDelivery, error) {
@@ -3091,12 +3097,24 @@ func (g *nudgePromptGuard) key() error {
 	return nil
 }
 
+func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(string, string, time.Duration) (int, error), noPendingPrompt func(target string) error) (runtime.NudgeDelivery, error) {
+	return t.deliverNudgeIfDue(session, message, deliveryID, sendText, noPendingPrompt, nil)
+}
+
+// deliverNudgeIfDue is the body of every nudge.
+//
 // noPendingPrompt, when set, is checked under the nudge lock before the first
 // key, immediately before the paste, and immediately before every submit key,
 // the Enters that submit an earlier paste of the nudge's own included
 // (recoverEarlierNudgePaste); its error aborts the nudge with no further keys
 // sent.
-func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(string, string, time.Duration) (int, error), noPendingPrompt func(target string) error) (delivery runtime.NudgeDelivery, deliveryErr error) {
+//
+// stillDue, when set, is asked under the nudge lock too, once the pane is seen
+// ready for the paste. The lock can be held for seconds by another delivery to
+// this session, whose prompt may have made this nudge pointless. Its error ends
+// the nudge with nothing typed. A nudge whose text already stands in the input
+// line is not asked about: it must be sent, or it would stay there.
+func (t *Tmux) deliverNudgeIfDue(session, message, deliveryID string, sendText func(string, string, time.Duration) (int, error), noPendingPrompt func(target string) error, stillDue func() error) (delivery runtime.NudgeDelivery, deliveryErr error) {
 	// Serialize nudges to this session to prevent interleaving.
 	// Use a timed lock to avoid permanent blocking if a previous nudge hung.
 	unlock, ok := t.lockNudges(session, t.cfg.NudgeLockTimeout)
@@ -3498,6 +3516,13 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			heldDraft = ""
 			log.Printf("tmux nudge: target=%q digest=%s reason=hook_phase; the pane shows a prompt's UserPromptSubmit hooks running, nothing pasted or submitted", target, runtime.NudgePayloadDigest(message))
 			return runtime.NudgeDelivery{}, fmt.Errorf("%w: target %q", ErrNudgePromptHookPhase, target)
+		}
+	}
+	// After the look for running prompt hooks: when they are done, what they
+	// told the session is on record.
+	if stillDue != nil && !resumeDraft {
+		if err := stillDue(); err != nil {
+			return runtime.NudgeDelivery{}, err
 		}
 	}
 
@@ -5772,12 +5797,8 @@ func codexTranscriptTailContainsTurnAborted(tail string) bool {
 // "(main)", "⏱️ Jun 4 02:57:04", or the "✻ Worked for 3m 38s" done marker.
 var claudeBusySpinnerRe = regexp.MustCompile(`\([0-9]+[ms][^)]*[·•]`)
 
-// ErrNudgePromptHookPhase is a plain deferral: the pane showed a prompt's
-// UserPromptSubmit hooks running, so this attempt pasted and submitted
-// nothing. Like every plain [ErrNudgeDraftDeferred] the queue requeues it
-// with no attempt spent. It carries no draft-hold error: a hook phase is a
-// few seconds of an ordinary turn, not input preserved for an operator.
-var ErrNudgePromptHookPhase = fmt.Errorf("%w: the pane shows a prompt's UserPromptSubmit hooks running", ErrNudgeDraftDeferred)
+// ErrNudgePromptHookPhase is [runtime.ErrNudgePromptHookPhase].
+var ErrNudgePromptHookPhase = runtime.ErrNudgePromptHookPhase
 
 // claudePromptHookPhase is what Claude Code's spinner shows while a prompt's
 // UserPromptSubmit hooks run: "(running UserPromptSubmit hook · 5s)" for one

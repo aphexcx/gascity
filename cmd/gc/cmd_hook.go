@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"time"
 
@@ -180,6 +181,9 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 	// spawns the child: gc hook run fails open to the timeout exit code in the
 	// timeout branch below instead of hanging before it spawns.
 	payload := drainHookStdin(ctx, stdin)
+	if hookEventName(payload) == "SessionStart" {
+		forgetListedMail(stderr)
+	}
 	cmd.Stdin = bytes.NewReader(payload)
 	// Buffer child stdout instead of streaming it straight to the provider so
 	// a wedged command cannot leak partial injectable output before the
@@ -199,10 +203,16 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 	ended()
 	output, found := cutHookOutput(childOut.Bytes(), commandFound)
 	output, complete := cutHookOutput(output, outputEnd)
+	// handOver gives the client the output, which counts as shown when the client
+	// gets it from a hook that ends with status 0.
+	handOver := func(exit int) {
+		_, err := stdout.Write(output)
+		settleListedMail(outputEnd, err == nil && exit == 0, stderr)
+	}
 	// A clean exit wins even if the deadline fired in the same instant: the
 	// child finished and produced complete output, so report success and flush.
 	if err == nil {
-		_, _ = stdout.Write(output) //nolint:errcheck
+		handOver(0)
 		mailAckPlan.Commit()
 		return 0
 	}
@@ -214,7 +224,7 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 		// that was not found in time may not exist, so the reader is not told of it.
 		switch {
 		case complete:
-			_, _ = stdout.Write(output) //nolint:errcheck
+			handOver(opts.TimeoutExitCode)
 		case found || !opts.OptionalPack:
 			_ = writeHookTimeoutNotice(stdout, args, timeout, payload)
 		}
@@ -223,7 +233,7 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 	}
 	// The child exited on its own with a non-zero status: its output is
 	// complete, so preserve it and propagate the exit code.
-	_, _ = stdout.Write(output) //nolint:errcheck
+	handOver(1)
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
 		return exitErr.ExitCode()
@@ -800,6 +810,15 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 		discovered, selected, err := selectStoreWithWorkRetrying(workQuery, remaining, primary, run)
 		if err != nil {
 			emitFailure(workQuery, err)
+			var unread *unreadTiersError
+			if errors.As(err, &unread) {
+				// The own store had its second try (hookStoreSearch.askOwn). It may
+				// fail for this tier every time, and a worker that never drains
+				// would hold its seat for good, so the search ends as it does over
+				// empty stores. The event above carries the cause.
+				fmt.Fprintf(stderr, "gc hook --claim: warning: %s\n", unread.line()) //nolint:errcheck // best-effort stderr
+				break
+			}
 			fmt.Fprintf(stderr, "gc hook --claim: %v\n", err) //nolint:errcheck // best-effort stderr
 			// Deliberately NO drain result and NO drain-ack. A failed read is not
 			// an idle store: the controller counted demand for this seat, so
@@ -868,10 +887,13 @@ var (
 
 // selectStoreWithWorkRetrying is bestStoreWithWork with a bounded retry around
 // the ERROR case only. It returns the first successful selection, or the last
-// error once the budget is spent.
+// error once the budget is spent. Unread tiers are not tried again here: each
+// round asks every store, and four rounds over slow stores outlast the tool call
+// that waits for the claim.
 func selectStoreWithWorkRetrying(workQuery string, stores []hookStore, primary hookStore, run hookStoreRunner) (string, hookStore, error) {
 	out, selected, err := bestStoreWithWork(workQuery, stores, primary, run)
-	for attempt := 0; err != nil && attempt < hookClaimQueryRetryAttempts; attempt++ {
+	var unread *unreadTiersError
+	for attempt := 0; err != nil && !errors.As(err, &unread) && attempt < hookClaimQueryRetryAttempts; attempt++ {
 		time.Sleep(hookClaimQueryRetryInterval)
 		out, selected, err = bestStoreWithWork(workQuery, stores, primary, run)
 	}
@@ -1079,7 +1101,7 @@ func shellWorkQueryForCity(city, command, dir string, env []string) (string, err
 	if err != nil {
 		msg := strings.TrimSpace(stderr.String())
 		if msg != "" {
-			return "", fmt.Errorf("running work query %q: %w: %s", command, err, msg)
+			return "", asUnreadTiersError(fmt.Errorf("running work query %q: %w: %s", command, err, msg), err, msg)
 		}
 		return "", fmt.Errorf("running work query %q: %w", command, err)
 	}
@@ -1169,6 +1191,13 @@ func doHook(workQuery, dir string, inject bool, runner WorkQueryRunner, stdout, 
 		if normalized := normalizeWorkQueryOutput(strings.TrimSpace(output)); normalized != "" {
 			fmt.Fprint(stdout, normalized) //nolint:errcheck // best-effort stdout
 		}
+		var unread *unreadTiersError
+		if errors.As(err, &unread) {
+			// A warning: nothing on stdout and exit 1 is discovery's no-work
+			// answer, on which a worker of such a store must be able to drain.
+			fmt.Fprintf(stderr, "gc hook: warning: %s\n", unread.line()) //nolint:errcheck // best-effort stderr
+			return 1
+		}
 		fmt.Fprintf(stderr, "gc hook: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
@@ -1190,13 +1219,13 @@ func doHook(workQuery, dir string, inject bool, runner WorkQueryRunner, stdout, 
 	return 0
 }
 
+// bdNoReadyWorkLine matches the human-readable line that newer bd versions print
+// to stdout instead of staying silent: bd's sign, colored or not, and the words.
+// In a ticket's text the words stand behind its ID or a JSON quote.
+var bdNoReadyWorkLine = regexp.MustCompile(`(?m)^(?:\x1b\[[0-9;]*m|[^\pL\pN"\n])*No ready work found`)
+
 func workQueryHasReadyWork(output string) bool {
 	if output == "" {
-		return false
-	}
-	// Newer bd versions print a human-readable no-work line to stdout instead
-	// of staying silent. Treat that as "no work" for hooks and WakeWork.
-	if strings.Contains(output, "No ready work found") {
 		return false
 	}
 	var decoded any
@@ -1209,8 +1238,9 @@ func workQueryHasReadyWork(output string) bool {
 		case nil:
 			return false
 		}
+		return true
 	}
-	return true
+	return !bdNoReadyWorkLine.MatchString(output)
 }
 
 // filterUnreadyHookCandidates strips beads from work_query output that fail

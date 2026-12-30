@@ -2,6 +2,7 @@
 package transcript
 
 import (
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -154,6 +155,19 @@ func HasKeyedTranscript(searchPaths []string, provider, workDir, sessionKey stri
 		return false, false
 	}
 	return DiscoverKeyedPath(searchPaths, provider, workDir, sessionKey) != "", true
+}
+
+// KeyedFileExists reports whether the file of the conversation sessionKey lies
+// where provider keeps it. Unlike HasKeyedTranscript it answers for every family
+// with a lookup by key, Codex among them, so false may also mean that gc was not
+// told of the folder. Some programs name the folder a session ran in by its real
+// path, so a work folder behind a link is looked up under both names.
+func KeyedFileExists(searchPaths []string, provider, workDir, sessionKey string) bool {
+	if DiscoverKeyedPath(searchPaths, provider, workDir, sessionKey) != "" {
+		return true
+	}
+	realDir, err := filepath.EvalSymlinks(workDir)
+	return err == nil && realDir != workDir && DiscoverKeyedPath(searchPaths, provider, realDir, sessionKey) != ""
 }
 
 // providerHasKeyedTranscript reports whether the provider family can use keyed

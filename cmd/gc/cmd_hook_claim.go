@@ -1350,9 +1350,7 @@ func hookClaimStillStands(ticket beads.Bead, opts hookClaimOptions, now time.Tim
 }
 
 // hookTicketReady puts one ticket through the filter every work query's rows go
-// through: closed, shipped, deferred, blocked or on hold. It asks whether the row
-// is left, not workQueryHasReadyWork, which also searches the text for bd's
-// no-work line and would find it in a ticket's title.
+// through: closed, shipped, deferred, blocked or on hold.
 func hookTicketReady(ticket beads.Bead, now time.Time) bool {
 	row, err := json.Marshal([]beads.Bead{ticket})
 	return err == nil && filterUnreadyHookCandidates(string(row), now) != "[]"
