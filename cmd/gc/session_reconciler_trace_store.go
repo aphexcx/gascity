@@ -47,6 +47,7 @@ type SessionReconcilerTraceStore struct {
 	disabled       bool
 	lowSpace       bool
 	lastPrune      time.Time
+	lastPreview    string
 }
 
 type sessionReconcilerTraceHead struct {
@@ -505,6 +506,11 @@ func (s *SessionReconcilerTraceStore) Close() error {
 	return nil
 }
 
+// pruneOldSegments holds the trace to its two bounds: seven days, and 200 MB
+// for all segments together. It removes the oldest closed segments first, each
+// with a receipt in GC_RETENTION_RECEIPTS, and only when
+// GC_TRACE_RETENTION_APPLY is 1. That switch steers nothing but the trace.
+// Without it every segment stays, and one line sums up what would go.
 func (s *SessionReconcilerTraceStore) pruneOldSegments(now time.Time) error {
 	if s == nil {
 		return nil
@@ -550,7 +556,8 @@ func (s *SessionReconcilerTraceStore) pruneOldSegments(now time.Time) error {
 		return segments[i].info.ModTime().Before(segments[j].info.ModTime())
 	})
 	receipts := os.Getenv("GC_RETENTION_RECEIPTS")
-	apply := os.Getenv("GC_RETENTION_APPLY") == "1"
+	apply := os.Getenv("GC_TRACE_RETENTION_APPLY") == "1"
+	var preview []os.FileInfo
 	for _, seg := range segments {
 		tooOld := now.Sub(seg.info.ModTime()) > sessionReconcilerTraceMaxAge
 		tooLarge := totalBytes > sessionReconcilerTraceMaxTotalBytes
@@ -562,9 +569,7 @@ func (s *SessionReconcilerTraceStore) pruneOldSegments(now time.Time) error {
 		}
 		totalBytes -= seg.info.Size()
 		if !apply {
-			if s.stderr != nil {
-				fmt.Fprintf(s.stderr, "would-remove trace %s bytes=%d\n", seg.info.ModTime().UTC().Format(time.RFC3339), seg.info.Size()) //nolint:errcheck
-			}
+			preview = append(preview, seg.info)
 			continue
 		}
 		rel, err := filepath.Rel(s.rootDir, seg.path)
@@ -595,7 +600,25 @@ func (s *SessionReconcilerTraceStore) pruneOldSegments(now time.Time) error {
 			return fmt.Errorf("trace retention stopped: could not publish receipt")
 		}
 	}
+	s.reportPreview(preview)
 	return nil
+}
+
+// reportPreview writes one line for all the segments a pass would remove, given
+// oldest first. A pass that finds the same as the last one writes nothing.
+func (s *SessionReconcilerTraceStore) reportPreview(segments []os.FileInfo) {
+	var line string
+	if len(segments) > 0 {
+		var total int64
+		for _, info := range segments {
+			total += info.Size()
+		}
+		line = fmt.Sprintf("would-remove trace %s bytes=%d segments=%d\n", segments[0].ModTime().UTC().Format(time.RFC3339), total, len(segments))
+	}
+	if line != "" && line != s.lastPreview && s.stderr != nil {
+		fmt.Fprint(s.stderr, line) //nolint:errcheck
+	}
+	s.lastPreview = line
 }
 
 func stageTraceReceipt(directory, line string) (string, error) {

@@ -13,6 +13,15 @@ Use this workflow when the session reconciler does something unexpected:
 - acceptance or integration tests fail in controller or lifecycle paths
 
 The trace stream is persisted locally under `.gc/runtime/session-reconciler-trace/`.
+It grows without a bound by default. With `GC_TRACE_RETENTION_APPLY=1` and a
+receipt folder in `GC_RETENTION_RECEIPTS`, the controller keeps the newest 200 MB
+of it, and nothing older than seven days. Save the records of an incident before
+they age out.
+
+For a supervisor that runs as a service, set both variables and name them in
+`GC_SUPERVISOR_ENV`. Do this in every shell that runs `gc supervisor install`,
+`gc start` or `gc register`: each writes the service file again from its own
+environment, and without them the trace grows without a bound again.
 
 If you see `gc convoy control --serve` warning about a legacy control-dispatcher
 trace path at `${GC_CITY}/control-dispatcher-trace.log`, treat it as a rollout

@@ -935,14 +935,23 @@ wrappers.
 V1 uses one simple retention policy for the whole trace stream:
 
 - maximum age: 7 days
-- maximum total size per city: 1 GiB
+- maximum total size per city: 200 MB
+
+Nothing is removed unless the controller's environment has
+`GC_TRACE_RETENTION_APPLY=1` and names a writable receipt folder in
+`GC_RETENTION_RECEIPTS`. The switch steers the trace alone. Without it, the
+controller's log gets one `would-remove trace` line with the sum whenever the
+sum changes.
 
 Retention prunes oldest day files first until both constraints are
 satisfied, but with two protections:
 
 - pruning runs in a maintenance pass outside the reconcile critical path
-- files containing the last 24 hours of detailed anomaly windows are
-  protected unless the city is already in emergency low-space mode
+- the open segment is never removed
+
+Recent segments with detailed anomaly windows have no protection of their
+own. A city that writes more than 200 MB in a day loses that day's first
+segments.
 
 If the host reaches low-space mode, the tracer emits explicit
 `low_space` and `retention_emergency` markers and degrades to baseline
