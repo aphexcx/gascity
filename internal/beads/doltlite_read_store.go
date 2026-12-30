@@ -1324,6 +1324,10 @@ func (s *DoltliteReadStore) buildDoltliteTableQuery(query ListQuery, tables dolt
 		where = append(where, "i.issue_type = ?")
 		args = append(args, query.Type)
 	}
+	if excludeWhere, excludeArgs := doltliteExcludeTypesPredicate(query.ExcludeTypes); excludeWhere != "" {
+		where = append(where, excludeWhere)
+		args = append(args, excludeArgs...)
+	}
 	if len(query.IDs) > 0 {
 		ids := compactStrings(query.IDs)
 		if len(ids) == 0 {

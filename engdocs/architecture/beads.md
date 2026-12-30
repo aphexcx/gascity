@@ -413,6 +413,15 @@ beads_rust (br) binary as a real external provider (build tag:
   the same second-precision timestamp). ListByLabel returns newest-first
   across all implementations.
 
+- **A CachingStore holds no mail.** Its loads and reconcile passes leave
+  beads of type `"message"` out, and no event, write or live list puts one
+  in: open mail outnumbers open work, and every pass would read all of it.
+  A List or Count with that type, and a Get of a mail, go to the backing
+  store. A List that names no type is answered from memory without mail;
+  a reader that wants both calls `beads.ListWithMail`, as `GET /beads` and
+  the controller's assigned-work snapshot do. The cache announces the mail
+  writes made through it, and no other change of mail.
+
 ## See Also
 
 - [Architecture glossary](glossary.md) -- authoritative definitions of

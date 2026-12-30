@@ -423,8 +423,9 @@ func (c *CachingStore) CloseAll(ids []string, metadata map[string]string) (int, 
 		if item.bead.Status == "closed" {
 			c.clearDependentReadyProjectionsLocked(item.id)
 		}
-		// CloseAll announces only closes of rows it had cached or had queued.
-		if announce && (hadPrevious || queued) {
+		// CloseAll announces only closes of rows it had cached or had queued, and
+		// of mail, which is never cached.
+		if announce && (hadPrevious || queued || isMailBead(item.bead)) {
 			notifications = append(notifications, cacheNotification{
 				eventType: "bead.closed",
 				bead:      cloneBead(item.bead),

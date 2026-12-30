@@ -3,6 +3,7 @@ package beads
 import (
 	"context"
 	"errors"
+	"slices"
 	"sort"
 	"time"
 )
@@ -110,7 +111,10 @@ type ListQuery struct {
 	Label     string
 	// ExcludeLabels rejects a row carrying any of these labels.
 	ExcludeLabels []string
-	Assignee      string
+	// ExcludeTypes rejects a row of any of these types, spelled as the store
+	// keeps them.
+	ExcludeTypes []string
+	Assignee     string
 	// Assignees matches beads assigned to any listed assignee.
 	// It is mutually exclusive with Assignee; call Validate to enforce that contract.
 	Assignees []string
@@ -300,6 +304,9 @@ func (q ListQuery) Matches(b Bead) bool {
 		if beadHasLabel(b, label) {
 			return false
 		}
+	}
+	if slices.Contains(q.ExcludeTypes, b.Type) {
+		return false
 	}
 	if q.Assignee != "" && b.Assignee != q.Assignee {
 		return false

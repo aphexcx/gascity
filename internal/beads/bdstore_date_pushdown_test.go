@@ -273,6 +273,44 @@ func TestBdStoreExcludeLabelsStayGoSideForOtherReads(t *testing.T) {
 	}
 }
 
+// bd leaves an excluded type out of both of its planes, so its rows are never sent.
+// A type bd cannot be told is dropped from what it sent.
+func TestBdStoreTellsBdWhichTypesToLeaveOut(t *testing.T) {
+	rows := []beads.Bead{
+		{ID: "a-first", Status: "closed", Type: "task"},
+		{ID: "work", Status: "open", Type: "task"},
+		{ID: "wisp", Status: "open", Type: "chore", Ephemeral: true},
+		{ID: "mail", Status: "open", Type: "message", Ephemeral: true},
+		{ID: "note", Status: "open", Type: "message"},
+		{ID: "odd", Status: "open", Type: "a,b"},
+	}
+	for _, tc := range []struct {
+		exclude, want []string
+		sent          int
+	}{
+		{[]string{"message"}, []string{"odd", "wisp", "work"}, 4}, // the wisp comes from both questions
+		{[]string{"a,b"}, []string{"mail", "note", "wisp", "work"}, 7},
+		{[]string{"message", "chore"}, []string{"odd", "work"}, 2},
+	} {
+		bd := beadstest.NewBDStandIn(rows)
+		got, err := beads.NewBdStore(t.TempDir(), bd.Run).List(beads.ListQuery{AllowScan: true, TierMode: beads.TierBoth, ExcludeTypes: tc.exclude})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ids := slices.Sorted(slices.Values(beadIDs(got))); !slices.Equal(ids, tc.want) {
+			t.Errorf("without %v: got %v, want %v", tc.exclude, ids, tc.want)
+		}
+		if sent := bd.RowsSent(); sent != tc.sent {
+			t.Errorf("without %v: bd sent %d rows, want %d", tc.exclude, sent, tc.sent)
+		}
+		// bd may cut only an answer that is already without them.
+		first, err := beads.NewBdStore(t.TempDir(), bd.Run).List(beads.ListQuery{Status: "open", ExcludeTypes: tc.exclude, Limit: 1, TierMode: beads.TierBoth, BDListOnly: true})
+		if err != nil || len(first) != 1 {
+			t.Errorf("without %v: one row = %v, %v", tc.exclude, beadIDs(first), err)
+		}
+	}
+}
+
 // Without the list of IDs in both planes no row is proven to be the only copy.
 func TestBdStoreUpdatedBeforeAsksWithoutTheDateWhenTheProofFails(t *testing.T) {
 	bound := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)

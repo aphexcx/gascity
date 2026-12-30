@@ -10,7 +10,9 @@ import (
 // CachedReader is the cache-only eventual-consistency read handle for active
 // beads. Get may return ErrNotFound for closed-but-existing beads because the
 // cache does not retain complete closed history; use Live.Get for closed or
-// historical lookups. List reads across both bead tiers regardless of the
+// historical lookups. It holds no mail either: Get does not find one, a List for
+// mail is ErrCacheUnavailable, and a List that names no type leaves mail out.
+// List reads across both bead tiers regardless of the
 // caller's TierMode; use the underlying Store directly for intentionally
 // tier-scoped list queries.
 type CachedReader interface {
@@ -134,6 +136,9 @@ func (r cachedStoreReader) Get(id string) (Bead, error) {
 }
 
 func (r cachedStoreReader) List(query ListQuery) ([]Bead, error) {
+	if query.Type == mailBeadType { // a full prime would not help
+		return nil, fmt.Errorf("listing mail from cache: %w", ErrCacheUnavailable)
+	}
 	rows, err := r.store.cachedListOnly(logicalCachedListQuery(query))
 	if err == nil || !errors.Is(err, ErrCacheUnavailable) {
 		return rows, err

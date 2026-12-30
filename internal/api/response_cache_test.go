@@ -651,8 +651,9 @@ func TestHandleBeadListAllCachesAcrossIndexChanges(t *testing.T) {
 			t.Fatalf("open beads #%d = %d, want 200", i, rec.Code)
 		}
 	}
-	if store.listCalls != 3 {
-		t.Fatalf("List calls after open-only reads = %d, want 3 (open reads must not be response-cached)", store.listCalls)
+	// Each asks once more for the mail, which a CachingStore does not hold.
+	if store.listCalls != 5 {
+		t.Fatalf("List calls after open-only reads = %d, want 5 (open reads must not be response-cached)", store.listCalls)
 	}
 }
 

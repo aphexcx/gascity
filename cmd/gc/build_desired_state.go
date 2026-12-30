@@ -1751,8 +1751,10 @@ func collectAssignedWorkBeadsWithStores(
 			// In-progress beads with an assignee (active work), plus stranded
 			// unassigned pool work that needs to be reopened. This pass runs
 			// across every store before any ready handoff probes, so already
-			// active work never waits behind unrelated ready scans.
-			if inProgress, err := listBothTiersForControllerDemand(source.store, beads.ListQuery{Status: "in_progress"}); err == nil {
+			// active work never waits behind unrelated ready scans. A mail that its
+			// reader has taken up is among them (appendWorkUnique); the cached tier
+			// holds no mail, so the store is asked for it.
+			if inProgress, err := listBothTiersWithMailForControllerDemand(source.store, beads.ListQuery{Status: "in_progress"}); err == nil {
 				appendInProgressWorkUnique(cfg, &result, &resultStores, &resultStoreRefs, readyIDs, inProgress, seen, source.store, source.ref)
 			} else {
 				errs = append(errs, fmt.Errorf("List(in_progress): %w", err))
@@ -2734,6 +2736,14 @@ func listBothTiersForControllerDemand(store beads.Store, query beads.ListQuery) 
 		return handles.Live.List(query)
 	}
 	return rows, err
+}
+
+// listBothTiersWithMailForControllerDemand is listBothTiersForControllerDemand for
+// a reader that wants the mail among the rows as well.
+func listBothTiersWithMailForControllerDemand(store beads.Store, query beads.ListQuery) ([]beads.Bead, error) {
+	return beads.ListWithMail(func(q beads.ListQuery) ([]beads.Bead, error) {
+		return listBothTiersForControllerDemand(store, q)
+	}, query)
 }
 
 // listOpenForControllerDemandLive reads open work for the controller-demand and

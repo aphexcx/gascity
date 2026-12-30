@@ -73,3 +73,25 @@ func TestDoltliteReadStoreDeclinesBdPages(t *testing.T) {
 		t.Fatal("DoltliteReadStore claimed the page capability of its BdStore")
 	}
 }
+
+// Both planes leave an excluded type out, and a bounded read is filled with what is
+// left.
+func TestDoltliteListLeavesOutTypes(t *testing.T) {
+	at := func(minute int) time.Time { return time.Date(2026, 7, 11, 12, minute, 0, 0, time.UTC) }
+	store := newDoltliteStoreWithRows(t, []testDoltliteIssue{
+		{ID: "gc-1", Title: "work", Status: "open", IssueType: "task", CreatedAt: at(1)},
+		{ID: "gc-2", Title: "note", Status: "open", IssueType: "message", CreatedAt: at(2)},
+	}, []testDoltliteIssue{
+		{ID: "gc-3", Title: "chore", Status: "open", IssueType: "chore", CreatedAt: at(3)},
+		{ID: "gc-4", Title: "mail", Status: "open", IssueType: "message", CreatedAt: at(4)},
+	})
+	for _, limit := range []int{0, 2} {
+		rows, err := store.List(ListQuery{Status: "open", ExcludeTypes: []string{"message"}, TierMode: TierBoth, Sort: SortCreatedAsc, Limit: limit})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) != 2 || rows[0].ID != "gc-1" || rows[1].ID != "gc-3" {
+			t.Errorf("limit %d: got %v, want gc-1 and gc-3", limit, rows)
+		}
+	}
+}

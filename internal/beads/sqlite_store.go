@@ -1408,6 +1408,10 @@ func sqliteListSQL(q ListQuery, projection string) (string, []any) {
 		where = append(where, residual("b.issue_type")+"=?")
 		args = append(args, q.Type)
 	}
+	for _, typ := range q.ExcludeTypes {
+		where = append(where, residual("b.issue_type")+" <> ?")
+		args = append(args, typ)
+	}
 	if q.Assignee != "" {
 		where = append(where, residual("b.assignee")+"=?")
 		args = append(args, q.Assignee)

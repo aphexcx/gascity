@@ -5,6 +5,7 @@ package beadstest
 
 import (
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -447,6 +448,52 @@ func RunStoreTestsWithOptions(t *testing.T, newStore func() beads.Store, opts Op
 		for i, b := range got {
 			if b.ID != want[i].ID {
 				t.Fatalf("row %d=%s, want %s", i, b.ID, want[i].ID)
+			}
+		}
+	})
+
+	t.Run("ListExcludesTypes", func(t *testing.T) {
+		s := newStore()
+		var kept []string
+		for i, typ := range []string{"message", "task", "message", "bug", "task"} {
+			b, err := s.Create(beads.Bead{Title: "typed record", Type: typ, Labels: []string{"type-test"}, Ephemeral: i%2 == 0})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if typ != "message" {
+				kept = append(kept, b.ID)
+			}
+		}
+		q := beads.ListQuery{AllowScan: true, ExcludeTypes: []string{"message"}, TierMode: beads.TierBoth, Sort: beads.SortCreatedAsc}
+		for _, tc := range []struct {
+			name  string
+			query func(*beads.ListQuery)
+			want  []string
+		}{
+			{"scan", func(*beads.ListQuery) {}, kept},
+			{"by label", func(q *beads.ListQuery) { q.Label = "type-test" }, kept},
+			{"first two", func(q *beads.ListQuery) { q.Limit = 2 }, kept[:2]},
+			{"and a type", func(q *beads.ListQuery) { q.ExcludeTypes = []string{"message", "bug"} }, []string{kept[0], kept[2]}},
+			{"the type asked for", func(q *beads.ListQuery) { q.Type = "message" }, nil},
+		} {
+			query := q
+			tc.query(&query)
+			rows, err := s.List(query)
+			if err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			var got []string
+			for _, b := range rows {
+				got = append(got, b.ID)
+			}
+			// Rows made within one tick of a store's clock tie, and a tie is
+			// settled by id: compare what came, not the order.
+			slices.Sort(got)
+			if want := slices.Sorted(slices.Values(tc.want)); tc.name != "first two" && !slices.Equal(got, want) {
+				t.Errorf("%s: got %v, want %v", tc.name, got, want)
+			}
+			if tc.name == "first two" && (len(got) != 2 || !slices.Contains(kept, got[0]) || !slices.Contains(kept, got[1])) {
+				t.Errorf("%s: got %v, want two of %v", tc.name, got, kept)
 			}
 		}
 	})

@@ -20,6 +20,10 @@ import (
 // Reads are served from memory when the cache is live. Writes pass
 // through to the backing store and update the cache on success.
 //
+// Mail is not cached: a question for it goes to the backing store, and an answer
+// from memory to a question that names no type leaves it out. See
+// caching_store_mail.go and ListWithMail.
+//
 // External writes (agents running bd directly) are picked up via the
 // bd hook -> gc event emit -> event bus path. Call ApplyEvent when the
 // event bus delivers bead.created/updated/closed events. The background
@@ -540,11 +544,20 @@ type absorbOpts struct {
 // opts.closeAnnounced owns the bead.closed announcement for this absorb (see
 // trackCloseTransitionLocked); callers that do not announce ignore it. Caller
 // must hold c.mu in write mode.
+//
+// A mail is not installed. What the cache knew of the id goes, in case the row was
+// something else before, and the fences and marks are treated as for any row.
 func (c *CachingStore) absorbFreshLocked(id string, bead Bead, now time.Time, opts absorbOpts) (announceClose bool) {
 	c.advanceObservationLocked()
 	previous, hadPrevious := c.beads[id]
-	bead = c.absorbReadyProjectionLocked(id, bead, opts)
-	c.beads[id] = cloneBead(bead)
+	if isMailBead(bead) {
+		delete(c.beads, id)
+		delete(c.readyProjectionLost, id)
+		opts.depsMode = depsDrop
+	} else {
+		bead = c.absorbReadyProjectionLocked(id, bead, opts)
+		c.beads[id] = cloneBead(bead)
+	}
 	announceClose = c.trackCloseTransitionLocked(id, previous, hadPrevious, bead, opts.closeAnnounced)
 	switch opts.depsMode {
 	case depsExplicit:
@@ -1036,7 +1049,7 @@ func (c *CachingStore) PrimeActive() error {
 	var all []Bead
 	var partialErr error
 	for _, status := range partialPrimeStatuses {
-		beads, err := c.backing.List(ListQuery{Status: status, TierMode: TierBoth})
+		beads, err := c.listForCache(ListQuery{Status: status, TierMode: TierBoth})
 		if err != nil {
 			if !IsPartialResult(err) {
 				return fmt.Errorf("prime active (%s): %w", status, err)
@@ -1138,7 +1151,7 @@ func (c *CachingStore) prime(ctx context.Context) error {
 	var err error
 	var partialErr error
 	for attempt := 1; attempt <= 3; attempt++ {
-		all, err = c.backing.List(cacheFullScanQuery()) // active beads only; see cacheFullScanQuery
+		all, err = c.listForCache(cacheFullScanQuery()) // active beads only; see cacheFullScanQuery
 		if err == nil {
 			break
 		}

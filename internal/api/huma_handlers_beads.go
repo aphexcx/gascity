@@ -155,7 +155,9 @@ func (s *Server) humaHandleBeadList(ctx context.Context, input *BeadListInput) (
 				query.SeekAfter = seek
 			}
 			pa.attempt()
-			list, err := leg.store.List(query)
+			// The controller's cache holds no mail, and this list has always
+			// shown it: a list that names no type asks the store for the mail.
+			list, err := beads.ListWithMail(leg.store.List, query)
 			if err != nil {
 				if leg.graph {
 					// The graph leg is the execution DAG, not a rig: any degraded

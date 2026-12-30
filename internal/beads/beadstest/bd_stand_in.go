@@ -193,6 +193,7 @@ func bdPriority(b beads.Bead) int {
 type bdFilter struct {
 	status, issueType, assignee  string
 	labels, excludeLabels        []string
+	excludeTypes                 []string
 	createdBefore, updatedBefore time.Time
 	all, ephemeral               bool
 	limit                        int
@@ -203,6 +204,7 @@ func (f bdFilter) admits(b beads.Bead) bool {
 	case f.status != "" && b.Status != f.status,
 		f.status == "" && !f.all && b.Status == "closed",
 		f.issueType != "" && b.Type != f.issueType,
+		slices.Contains(f.excludeTypes, b.Type),
 		f.assignee != "" && b.Assignee != f.assignee,
 		f.ephemeral && !b.Ephemeral,
 		// bd compares strictly before the bound.
@@ -254,6 +256,8 @@ func (f *bdFilter) set(flag, value string) (err error) {
 		err = appendBDLabels(&f.labels, value)
 	case "exclude-label":
 		err = appendBDLabels(&f.excludeLabels, value)
+	case "exclude-type":
+		f.excludeTypes = append(f.excludeTypes, strings.Split(value, ",")...)
 	case "limit":
 		f.limit, err = strconv.Atoi(value)
 	case "created-before":
@@ -310,6 +314,9 @@ func parseBDQueryArgs(args []string) (bdFilter, error) {
 }
 
 func (f *bdFilter) setClause(clause string) error {
+	if typ, ok := strings.CutPrefix(clause, "NOT type="); ok {
+		return f.set("exclude-type", typ)
+	}
 	at := strings.IndexAny(clause, "=<>")
 	if at < 0 {
 		return fmt.Errorf("expected an operator in %q", clause)
