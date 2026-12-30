@@ -186,6 +186,8 @@ type ContentBlock struct {
 	Text    string `json:"text,omitempty"` // for type=text
 	Path    string `json:"path,omitempty"` // for type=file_path (server-side path)
 	nudgeID string
+	// nudgeStillDue is the caller's last question before the text is typed.
+	nudgeStillDue func() error
 }
 
 // TextContent is a convenience constructor for a single text block.

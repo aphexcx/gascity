@@ -90,6 +90,15 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
 
 ### Fixed
 
+- **Two mails that arrive together no longer start two turns of a Claude Code
+  session.** Each `gc mail send --notify` types its own reminder. When the prompt
+  that the first one starts has already listed the second mail, the second
+  reminder is now dropped, by the sender and by the queue
+  (`mail-already-listed`). The prompt hook notes the mails it has listed under
+  the city runtime root (`inject/shown/`). A mail that was not listed in the
+  session's present conversation, or whose note cannot be read, keeps its
+  reminder. So does every mail of a session that runs another program.
+
 - **A session that fell asleep by its own idle sleep starts again when somebody
   asks for it.** With `sleep_after_idle`, or a city-wide `[session_sleep]`, a chat
   post, `gc mail send --notify`, `gc session nudge` and `gc session wake` recorded
@@ -163,6 +172,18 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   back if that one dies too. A conversation whose file is gone, or that Claude Code
   or Codex refuses, is replaced in the same start, as before. The log names the
   rule and the number of failed starts for each conversation that is dropped.
+
+- **A named session that is woken on demand comes up after a start that failed
+  before its launch.** Such a start, for example on a full disk or in `pre_start`,
+  used up the wake, and the session stayed down until somebody asked again. Only a
+  wake that the start used up comes back: a session that a pin or a ticket wanted
+  stays down once that is gone. A program that was gone by the end of its start
+  could also be reported as a good wake, because tmux keeps the session's names with
+  the dead pane. And when changed settings had started a session anew, one start
+  that died cost it its conversation. That start now counts as one of three, as any
+  other. A named session that has been up before also keeps its row when such a
+  start had no conversation to go on with, and when the controller stopped or was
+  killed while it started the session anew for changed settings.
 
 - **`gc-mail-relay` leaves a dead connection to the relay at once.** All
   requests share one HTTP/2 connection. When it went dead without closing,

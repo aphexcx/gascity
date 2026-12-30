@@ -636,11 +636,10 @@ func recordWakeFailure(info sessionpkg.Info, sessFront *sessionpkg.Store, clk cl
 	// untouched either way, so a genuinely broken session still escalates.
 	if info.SessionKey != "" || info.StartedConfigHash != "" {
 		if keeps, rule := wakeFailureKeepsConversation(info); !keeps {
-			if info.SessionKey != "" && info.StartedConfigHash != "" {
+			reset := sessionpkg.ConversationResetPatch(true)
+			if err := sessFront.ApplyPatch(info.ID, reset); err == nil && info.SessionKey != "" && info.StartedConfigHash != "" {
 				sessionpkg.LogDroppedConversation(info.SessionNameMetadata, sessionpkg.FailedResumes(info)+1, rule, info.SessionKey)
 			}
-			reset := sessionpkg.ConversationResetPatch(true)
-			_ = sessFront.ApplyPatch(info.ID, reset)
 			info = info.ApplyPatch(reset)
 		}
 	}
@@ -755,9 +754,10 @@ func recordChurn(info sessionpkg.Info, sessFront *sessionpkg.Store, clk clock.Cl
 	// re-hitting the same wall. Best-effort store write (error ignored, as
 	// before) with an unconditional Info fold.
 	if info.SessionKey != "" {
-		sessionpkg.LogDroppedConversation(info.SessionNameMetadata, sessionpkg.FailedResumes(info), "the session ended before it had worked for a while", info.SessionKey)
 		reset := sessionpkg.ConversationResetPatch(false)
-		_ = sessFront.ApplyPatch(info.ID, reset)
+		if err := sessFront.ApplyPatch(info.ID, reset); err == nil {
+			sessionpkg.LogDroppedConversation(info.SessionNameMetadata, sessionpkg.FailedResumes(info), "the session ended before it had worked for a while", info.SessionKey)
+		}
 		info = info.ApplyPatch(reset)
 	}
 
@@ -995,14 +995,14 @@ func startLaunchedNothingInfo(info sessionpkg.Info) bool {
 }
 
 // keptConversationReason is the state_reason of a row in creating whose start
-// died on the stored conversation and left it in place. It names the start by its
-// generation, as unlaunchedStartReason does.
+// failed with a program that may have run, and left the stored conversation in
+// place. It names the start by its generation, as unlaunchedStartReason does.
 func keptConversationReason(generation string) string {
 	return "conversation-kept:" + strings.TrimSpace(generation)
 }
 
 // startKeptConversationInfo reports whether the start that left the row in
-// creating died on a conversation that the next start takes up again.
+// creating failed and left the conversation, when there is one, to the next start.
 func startKeptConversationInfo(info sessionpkg.Info) bool {
 	return strings.TrimSpace(info.MetadataState) == string(sessionpkg.StateCreating) &&
 		info.StateReason == keptConversationReason(info.Generation)

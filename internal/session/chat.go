@@ -408,7 +408,10 @@ func (m *Manager) restoreConversation(dead *deadResume, b *beads.Bead, before Me
 		if tried {
 			before[FailedResumesMetadataKey] = ""
 		}
-		_, err = front.UpdateMetadataInfo(now, before)
+		// The swap has put the key back. A newer one that came since then stands.
+		rest := maps.Clone(before)
+		delete(rest, sessionKeyMetadataKey)
+		_, err = front.UpdateMetadataInfo(now, rest)
 	}
 	if err != nil {
 		return errors.Join(fmt.Errorf("putting the conversation %s back: %w", dead.info.SessionKey, err), startErr)

@@ -726,7 +726,7 @@ func (p *Provider) NudgeNowDelivered(name string, content []runtime.ContentBlock
 	if message == "" {
 		return runtime.NudgeDelivery{}, nil
 	}
-	return p.nudgeNowDelivered(name, message, runtime.NudgeIdentity(content))
+	return p.nudgeNowDelivered(name, message, runtime.NudgeIdentity(content), runtime.NudgeStillDue(content))
 }
 
 // nudgeNowDelivered is NudgeNow's body plus what NudgeNow's error return
@@ -735,7 +735,10 @@ func (p *Provider) NudgeNowDelivered(name string, content []runtime.ContentBlock
 //
 // Immediate callers retain absence errors. The routine wake-up methods Nudge
 // and NudgeDelivered apply their best-effort absence policy at their boundary.
-func (p *Provider) nudgeNowDelivered(name, message, deliveryID string) (runtime.NudgeDelivery, error) {
+//
+// stillDue is asked once the wait for another delivery to this session is over
+// ([runtime.WithNudgeStillDue]). Nil asks nothing.
+func (p *Provider) nudgeNowDelivered(name, message, deliveryID string, stillDue func() error) (runtime.NudgeDelivery, error) {
 	// Never type into a pending permission prompt: Enter would pick the
 	// highlighted option ("Yes") and digits would pick others (#2892). A
 	// missing session keeps its typed absence error, as on the send below.
@@ -756,7 +759,7 @@ func (p *Provider) nudgeNowDelivered(name, message, deliveryID string) (runtime.
 		return delivery, err
 	}
 
-	delivery, err := p.tm.nudgeSessionDeliveryGuarded(name, message, deliveryID, p.tm.sendKeysLiteralWithRetry)
+	delivery, err := p.tm.nudgeSessionDeliveryIfDue(name, message, deliveryID, p.tm.sendKeysLiteralWithRetry, stillDue)
 	if err != nil {
 		// Whatever evidence the send produced before failing rides along.
 		return delivery, err
@@ -785,7 +788,7 @@ func (p *Provider) NudgeDelivered(name string, content []runtime.ContentBlock) (
 		// either, so it cannot be vouched for as delivered.
 		return runtime.NudgeDelivery{}, nil
 	}
-	delivery, err := p.nudgeNowDelivered(name, message, runtime.NudgeIdentity(content))
+	delivery, err := p.nudgeNowDelivered(name, message, runtime.NudgeIdentity(content), runtime.NudgeStillDue(content))
 	if errors.Is(err, ErrSessionNotFound) || errors.Is(err, ErrNoServer) {
 		return runtime.NudgeDelivery{}, nil
 	}
@@ -1808,7 +1811,7 @@ func failIfSessionDiedDuringStartupProbe(ops startOps, name string) error {
 // session_setup, session_setup_script, and pre_start commands.
 func doStartSession(ctx context.Context, ops startOps, name string, cfg runtime.Config, setupTimeout time.Duration) error {
 	if err := ctx.Err(); err != nil {
-		return err
+		return runtime.NotLaunched(err)
 	}
 	if cfg.SetupTimeout > 0 {
 		setupTimeout = cfg.SetupTimeout
@@ -1819,7 +1822,7 @@ func doStartSession(ctx context.Context, ops startOps, name string, cfg runtime.
 		return fmt.Errorf("running pre_start: %w", err)
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return runtime.NotLaunched(err)
 	}
 
 	// Step 1: Ensure fresh session (zombie detection).

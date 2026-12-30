@@ -3027,7 +3027,13 @@ func (t *Tmux) nudgeSessionDeliveryWithIdentity(session, message, deliveryID str
 // NudgeSession's looks for a pending permission prompt (#2892): the delivery
 // every live nudge goes through.
 func (t *Tmux) nudgeSessionDeliveryGuarded(session, message, deliveryID string, sendText func(string, string, time.Duration) (int, error)) (runtime.NudgeDelivery, error) {
-	return nudgeDeliveryAfterRender(t.deliverNudge(session, message, deliveryID, sendText, t.pendingPromptRecheck(session)))
+	return t.nudgeSessionDeliveryIfDue(session, message, deliveryID, sendText, nil)
+}
+
+// nudgeSessionDeliveryIfDue is nudgeSessionDeliveryGuarded for a nudge that can
+// become pointless while it waits (deliverNudgeIfDue).
+func (t *Tmux) nudgeSessionDeliveryIfDue(session, message, deliveryID string, sendText func(string, string, time.Duration) (int, error), stillDue func() error) (runtime.NudgeDelivery, error) {
+	return nudgeDeliveryAfterRender(t.deliverNudgeIfDue(session, message, deliveryID, sendText, t.pendingPromptRecheck(session), stillDue))
 }
 
 func nudgeDeliveryAfterRender(delivery runtime.NudgeDelivery, err error) (runtime.NudgeDelivery, error) {
@@ -3091,12 +3097,24 @@ func (g *nudgePromptGuard) key() error {
 	return nil
 }
 
+func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(string, string, time.Duration) (int, error), noPendingPrompt func(target string) error) (runtime.NudgeDelivery, error) {
+	return t.deliverNudgeIfDue(session, message, deliveryID, sendText, noPendingPrompt, nil)
+}
+
+// deliverNudgeIfDue is the body of every nudge.
+//
 // noPendingPrompt, when set, is checked under the nudge lock before the first
 // key, immediately before the paste, and immediately before every submit key,
 // the Enters that submit an earlier paste of the nudge's own included
 // (recoverEarlierNudgePaste); its error aborts the nudge with no further keys
 // sent.
-func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(string, string, time.Duration) (int, error), noPendingPrompt func(target string) error) (delivery runtime.NudgeDelivery, deliveryErr error) {
+//
+// stillDue, when set, is asked under the nudge lock too, once the pane is seen
+// ready for the paste. The lock can be held for seconds by another delivery to
+// this session, whose prompt may have made this nudge pointless. Its error ends
+// the nudge with nothing typed. A nudge whose text already stands in the input
+// line is not asked about: it must be sent, or it would stay there.
+func (t *Tmux) deliverNudgeIfDue(session, message, deliveryID string, sendText func(string, string, time.Duration) (int, error), noPendingPrompt func(target string) error, stillDue func() error) (delivery runtime.NudgeDelivery, deliveryErr error) {
 	// Serialize nudges to this session to prevent interleaving.
 	// Use a timed lock to avoid permanent blocking if a previous nudge hung.
 	unlock, ok := t.lockNudges(session, t.cfg.NudgeLockTimeout)
@@ -3498,6 +3516,13 @@ func (t *Tmux) deliverNudge(session, message, deliveryID string, sendText func(s
 			heldDraft = ""
 			log.Printf("tmux nudge: target=%q digest=%s reason=hook_phase; the pane shows a prompt's UserPromptSubmit hooks running, nothing pasted or submitted", target, runtime.NudgePayloadDigest(message))
 			return runtime.NudgeDelivery{}, fmt.Errorf("%w: target %q", ErrNudgePromptHookPhase, target)
+		}
+	}
+	// After the look for running prompt hooks: when they are done, what they
+	// told the session is on record.
+	if stillDue != nil && !resumeDraft {
+		if err := stillDue(); err != nil {
+			return runtime.NudgeDelivery{}, err
 		}
 	}
 
