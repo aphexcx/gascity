@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -577,7 +578,16 @@ func writeManagedMetadataProjectID(metadataPath, projectID string) (bool, error)
 }
 
 func seedDatabaseProjectID(ctx context.Context, db *sql.DB, projectID string) (bool, error) {
-	existing, ok, err := readDatabaseProjectID(ctx, db)
+	// Dolt DDL survives rollback. Create the table before the seed transaction.
+	if _, err := db.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS metadata (`key` VARCHAR(255) PRIMARY KEY, value LONGTEXT)"); err != nil {
+		return false, fmt.Errorf("ensure metadata table: %w", err)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("begin database _project_id seed: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck // No changes remain after commit.
+	existing, ok, err := readDatabaseProjectID(ctx, tx)
 	if err != nil {
 		return false, err
 	}
@@ -587,21 +597,33 @@ func seedDatabaseProjectID(ctx context.Context, db *sql.DB, projectID string) (b
 		}
 		return false, nil
 	}
-	if err := ensureDatabaseMetadataTable(ctx, db); err != nil {
-		return false, err
+	// DOLT_ADD stages the whole table and DOLT_COMMIT includes everything staged.
+	// An empty new metadata table is the expected state after CREATE or a retry.
+	const conflictingChanges = `SELECT table_name FROM dolt_status
+		WHERE staged OR (table_name = 'metadata' AND
+			(status <> 'new table' OR EXISTS (SELECT 1 FROM metadata)))
+		LIMIT 1`
+	var dirtyTable string
+	err = tx.QueryRowContext(ctx, conflictingChanges).Scan(&dirtyTable)
+	if err == nil {
+		return false, fmt.Errorf("cannot seed database _project_id without committing existing changes to %q", dirtyTable)
 	}
-	if _, err := db.ExecContext(ctx, "INSERT INTO metadata (`key`, value) VALUES ('_project_id', ?) ON DUPLICATE KEY UPDATE value = VALUES(value)", projectID); err != nil {
+	if !errors.Is(err, sql.ErrNoRows) {
+		return false, fmt.Errorf("inspect Dolt working set before seeding _project_id: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO metadata (`key`, value) VALUES ('_project_id', ?) ON DUPLICATE KEY UPDATE value = VALUES(value)", projectID); err != nil {
 		return false, fmt.Errorf("seed database _project_id: %w", err)
 	}
-	return true, nil
-}
-
-func ensureDatabaseMetadataTable(ctx context.Context, db *sql.DB) error {
-	_, err := db.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS metadata (`key` VARCHAR(255) PRIMARY KEY, value LONGTEXT)")
-	if err != nil {
-		return fmt.Errorf("ensure metadata table: %w", err)
+	if _, err := tx.ExecContext(ctx, "CALL DOLT_ADD('metadata')"); err != nil {
+		return false, fmt.Errorf("stage database _project_id: %w", err)
 	}
-	return nil
+	if _, err := tx.ExecContext(ctx, "CALL DOLT_COMMIT('-m', 'gc: seed beads project identity', '--author', 'gascity-builder <builder@gascity.local>')"); err != nil {
+		return false, fmt.Errorf("commit database _project_id: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("finish database _project_id seed: %w", err)
+	}
+	return true, nil
 }
 
 func generateLocalProjectID() (string, error) {
