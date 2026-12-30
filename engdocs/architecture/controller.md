@@ -141,13 +141,25 @@ Each tick of `controllerLoop()` (`cmd/gc/controller.go:268-320`) performs:
 
    The full-window handover (`runFullWindowLoop()`) runs beside the ticks too. Every
    five minutes it asks `sessionStuck()` about each running session, with or without
-   a claim. One whose context window is full at two looks in a row gets what
-   `gc handoff` does: a handoff mail and the request for a fresh restart, which the
-   next tick carries out. A `gc runtime heartbeat` hold is lifted, because it would
-   keep the successor from starting. The handover leaves a session alone that is
-   draining, suspended, waiting (`gc session wait`) or quarantined, that a person has
-   open, whose runtime belongs to another session, whose background agents still run
-   (for up to 30 minutes), or that it handed over within the last hour.
+   a claim. For one whose context window is full at two looks in a row it writes a
+   request on the session's record: `full_window_restart`, with the instance token of
+   the runtime it goes for. The next tick carries that out as `gc handoff` would, with
+   a handoff mail and a fresh restart.
+
+   Nobody has asked for this restart, so both the round and the tick, right before the
+   stop, look for a reason against it (`whyLeft()`), and what cannot be read is one.
+   The session is left alone when it is draining, suspended, waiting
+   (`gc session wait`) or quarantined, under a `gc runtime heartbeat` hold, or was
+   handed over within the last hour; when the runtime under its name does not say
+   that it is this session's, by city, session ID and instance token; when Claude
+   Code's transcript does not end on the refusal (`worker.ReadConversationEnd()`), so
+   that words on a screen are not enough; when its input box is not empty; when a
+   terminal is attached; and while a background agent or command of its own runs,
+   unless that is older than the terminal and so died with an earlier process. The
+   tick then takes the request back, and the lane asks again once nothing stands
+   against it. The request is not `restart_requested`: a later pass carries that out
+   without looking. After 30 minutes one mail about the session goes to
+   `[session] park_alert_to`.
 
 4. **Wisp GC** (`wg.runGC()`): If enabled (`wisp_gc_interval` and
    `wisp_ttl` both set), queries closed molecules via `bd list` and

@@ -155,6 +155,8 @@ func infoFromPersistedBeadFrozen(b beads.Bead) Info {
 		TemplateOverrides:              b.Metadata["template_overrides"],
 		WakeAttemptsMetadata:           b.Metadata["wake_attempts"],
 		WakeRefusedEventAt:             b.Metadata["wake_refused_event_at"],
+		FullWindowRestart:              b.Metadata["full_window_restart"],
+		FullWindowRestartedAt:          b.Metadata["full_window_restarted_at"],
 		ProviderKind:                   b.Metadata["provider_kind"],
 		BuiltinAncestor:                b.Metadata["builtin_ancestor"],
 

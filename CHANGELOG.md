@@ -51,9 +51,14 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   finds one full twice in a row it sends the session a handoff mail and restarts
   it with a new conversation, as `gc handoff` would. The session stays the same
   one, with the tickets assigned to it. This goes for pinned and on-demand named
-  sessions too, and it lifts a `gc runtime heartbeat` hold. A session that a person
-  has open is left to them, one with running background agents waits for them up
-  to 30 minutes, and no session is handed over twice within an hour.
+  sessions too. The screen alone is not enough: Claude Code's own transcript has to
+  end on the refusal as well. A session is left alone while a person has it open,
+  while its input box holds text, while a background agent or command of its own
+  runs, during a `gc runtime heartbeat` hold, for an hour after its last handover,
+  and whenever gc cannot tell. All of that is looked at again right before the stop.
+  After 30 minutes the identity in `[session] park_alert_to` gets one mail about a
+  session that is still left alone. Only sessions on tmux are handed over: no other
+  runtime can show gc an empty input box.
 
 - Agents can set `mail_wake_from` to request reminders for local mail from
   selected senders. Set `mail_wake_start` to let those reminders start an

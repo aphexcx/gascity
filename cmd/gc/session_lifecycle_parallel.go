@@ -416,6 +416,9 @@ type startExecutionOptions struct {
 	// dependencyMisses is the controller's memory of dependencies that do not come
 	// up. Nil means none, and then no wait for a dependency ends for that reason.
 	dependencyMisses *dependencyMisses
+	// mayStopFullWindow says why a session must not be restarted on the request of the
+	// full-window lane, "" when it may be. Nil leaves every such request alone.
+	mayStopFullWindow func(ctx context.Context, id string) (left string)
 }
 
 type startExecutionOption func(*startExecutionOptions)
@@ -431,6 +434,12 @@ func withAsyncStartExecution() startExecutionOption {
 func withAsyncStartFollowUp(fn func()) startExecutionOption {
 	return func(opts *startExecutionOptions) {
 		opts.asyncFollowUp = fn
+	}
+}
+
+func withFullWindowRestarts(mayStop func(ctx context.Context, id string) (left string)) startExecutionOption {
+	return func(opts *startExecutionOptions) {
+		opts.mayStopFullWindow = mayStop
 	}
 }
 

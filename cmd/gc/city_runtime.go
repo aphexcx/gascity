@@ -3088,6 +3088,7 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, result DesiredStat
 		withAsyncStartLimiter(cr.ensureAsyncStartLimiter()),
 		withAsyncStartTracker(&cr.asyncStarts),
 		withDependencyMisses(&cr.dependencyMisses),
+		withFullWindowRestarts(cr.mayStopFullWindow),
 		withRowsReadAt(sessionBeads.ReadAt()),
 		withAsyncDrainAckStopTracker(&cr.asyncStops),
 		withMaxSessionAgeTracker(cr.mat),
