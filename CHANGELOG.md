@@ -54,11 +54,11 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   sessions too. The screen alone is not enough: Claude Code's own transcript has to
   end on the refusal as well. A session is left alone while a person has it open,
   while its input box holds text, while a background agent or command of its own
-  runs (a Monitor does not count), during a `gc runtime heartbeat` hold, for an hour after its last handover,
-  and whenever gc cannot tell. All of that is looked at again right before the stop.
-  After 30 minutes the identity in `[session] park_alert_to` gets one mail about a
-  session that is still left alone. Only sessions on tmux are handed over: no other
-  runtime can show gc an empty input box.
+  runs (a Monitor does not count), during a `gc runtime heartbeat` hold, for an
+  hour after its last handover, and whenever gc cannot tell. All of that is looked
+  at again right before the stop. After 30 minutes the identity in `[session]
+  park_alert_to` gets one mail about a session that is still left alone. Only
+  sessions on tmux are handed over: no other runtime can show gc an empty input box.
 
 - Agents can set `mail_wake_from` to request reminders for local mail from
   selected senders. Set `mail_wake_start` to let those reminders start an

@@ -251,6 +251,8 @@ func (city fullWindowCity) whyLeft(ctx context.Context, info sessionpkg.Info, cl
 	switch {
 	case err != nil:
 		return "", "", fmt.Errorf("reading its transcript: %w", err)
+	case !end.WindowFull && key != "" && end.ID != key:
+		return "", "the conversation that a /clear has begun in its folder since, " + end.ID + ", does not end on the provider's refusal", nil
 	case !end.WindowFull:
 		return "", "its transcript does not end on the provider's refusal", nil
 	}
@@ -363,23 +365,24 @@ func (l *fullWindowLane) mayStop(ctx context.Context, city fullWindowCity, id st
 	if left != "" || err != nil {
 		return left, err
 	}
-	if l.mailed[id] == current.InstanceToken {
-		return "", nil // there was no stop after that mail
-	}
 	address := sessionpkg.MailboxAddressFromInfo(current)
-	var failure bytes.Buffer
-	if _, ok := createHandoffMail(city.mail, city.sessions, city.rec, controllerMailIdentity, address,
-		[]string{"HANDOFF: the context window was full", fullWindowHandoffBody(conversation)}, "", []string{"priority:1"}, &failure); !ok {
-		return "", errors.New(strings.TrimSpace(failure.String()))
+	if l.mailed[id] != current.InstanceToken {
+		var failure bytes.Buffer
+		if _, ok := createHandoffMail(city.mail, city.sessions, city.rec, controllerMailIdentity, address,
+			[]string{"HANDOFF: the context window was full", fullWindowHandoffBody(conversation)}, "", []string{"priority:1"}, &failure); !ok {
+			return "", errors.New(strings.TrimSpace(failure.String()))
+		}
+		if l.mailed == nil {
+			l.mailed = make(map[string]string)
+		}
+		l.mailed[id] = current.InstanceToken
+		// A mail can take seconds to store, long enough for a person to come.
+		if _, left, err := city.lookForAPerson(strings.TrimSpace(current.SessionNameMetadata)); left != "" || err != nil {
+			return left, err
+		}
 	}
-	if l.mailed == nil {
-		l.mailed = make(map[string]string)
-	}
-	l.mailed[id] = current.InstanceToken
 	city.rec.Record(events.Event{Type: events.SessionDraining, Actor: controllerMailIdentity, Subject: address, Message: "handoff"})
-	// A mail can take seconds to store, long enough for a person to come.
-	_, left, err = city.lookForAPerson(strings.TrimSpace(current.SessionNameMetadata))
-	return left, err
+	return "", nil
 }
 
 // fullWindowHandoffBody tells the new conversation what gc knows of the old one.

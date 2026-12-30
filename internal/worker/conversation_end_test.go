@@ -84,12 +84,26 @@ func TestReadConversationEnd(t *testing.T) {
 		"the command has ended":            {records: []string{endRunShell, endShellRuns, endShellEnds, endRefusal}, full: true},
 		"the session stopped the command":  {records: []string{endRunShell, endShellRuns, endShellStops, endRefusal}, full: true},
 
-		"an agent runs":               {records: []string{endRunAgent, endRefusal}, full: true, running: []string{"Long audit since 08:02:11"}},
-		"the agent has ended":         {records: []string{endRunAgent, endAgentEnds, endAgentTold, endRefusal}, full: true},
-		"it was resumed":              {records: []string{endRunAgent, endAgentEnds, endAgentTold, endAgentResumed, endRefusal}, full: true, running: []string{"Long audit since 08:02:24"}},
-		"resumed before that is told": {records: []string{endRunAgent, endAgentEnds, endAgentResumed, endAgentTold, endRefusal}, full: true, running: []string{"Long audit since 08:02:24"}},
-		"it has ended again":          {records: []string{endRunAgent, endAgentEnds, endAgentResumed, endAgentAgain, endRefusal}, full: true},
-		"it is only told at the turn": {records: []string{endRunAgent, endAgentTold, endRefusal}, full: true},
+		"its end is on record first":               {records: []string{endShellEnds, endRunShell, endShellRuns, endRefusal}, full: true},
+		"its end is even stamped before its start": {records: []string{strings.Replace(endShellEnds, "08:02:20", "08:02:09", 1), endRunShell, endShellRuns, endRefusal}, full: true},
+		"it says something before its end":         {records: []string{endRunShell, endShellRuns, strings.Replace(endShellEnds, "completed", "running", 1), endRefusal}, full: true, running: []string{suite}},
+		"one end names two commands": {
+			records: []string{endRunShell, endShellRuns, strings.ReplaceAll(endShellRuns, "b69gk9v2e", "b2"), strings.Replace(endShellEnds, "<task-id>", "<task-id>b2</task-id>\\n<task-id>", 1), endRefusal},
+			full:    true,
+		},
+		"another task's output names the command": {
+			records: []string{endRunShell, endShellRuns, strings.Replace(endAgentEnds, "<result>", "<result><task-id>b69gk9v2e</task-id>", 1), endRefusal},
+			full:    true, running: []string{suite},
+		},
+
+		"an agent runs":                                {records: []string{endRunAgent, endRefusal}, full: true, running: []string{"Long audit since 08:02:11"}},
+		"the agent has ended":                          {records: []string{endRunAgent, endAgentEnds, endAgentTold, endRefusal}, full: true},
+		"it was resumed":                               {records: []string{endRunAgent, endAgentEnds, endAgentTold, endAgentResumed, endRefusal}, full: true, running: []string{"Long audit since 08:02:24"}},
+		"resumed before that is told":                  {records: []string{endRunAgent, endAgentEnds, endAgentResumed, endAgentTold, endRefusal}, full: true, running: []string{"Long audit since 08:02:24"}},
+		"it has ended again":                           {records: []string{endRunAgent, endAgentEnds, endAgentResumed, endAgentAgain, endRefusal}, full: true},
+		"resumed, and the first end is on record late": {records: []string{endRunAgent, endAgentResumed, endAgentEnds, endRefusal}, full: true, running: []string{"Long audit since 08:02:24"}},
+		"the last end is on record early":              {records: []string{endRunAgent, endAgentAgain, endAgentEnds, endAgentResumed, endRefusal}, full: true},
+		"it is only told at the turn":                  {records: []string{endRunAgent, endAgentTold, endRefusal}, full: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			path := endOf(t, t.TempDir(), "first", tc.records...)

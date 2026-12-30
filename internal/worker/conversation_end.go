@@ -38,7 +38,10 @@ type ConversationEnd struct {
 // caller needs a sign from the session itself beside it. An error means that the record
 // says nothing.
 func ReadConversationEnd(transcript string) (ConversationEnd, error) {
-	reading := conversationReading{running: make(map[string]InFlightSubagent), names: make(map[string]string), told: make(map[string]bool)}
+	reading := conversationReading{
+		commands: make(map[string]InFlightSubagent), agents: make(map[string]InFlightSubagent), ends: make(map[string]time.Time),
+		names: make(map[string]string), queued: make(map[string]bool),
+	}
 	if err := reading.read(transcript); err != nil {
 		return ConversationEnd{}, err
 	}
@@ -54,19 +57,33 @@ func ReadConversationEnd(transcript string) (ConversationEnd, error) {
 		}
 	}
 	end := reading.end
-	for _, task := range reading.running {
-		end.Running = append(end.Running, task)
+	for id, command := range reading.commands {
+		if _, ended := reading.ends[id]; !ended {
+			end.Running = append(end.Running, command)
+		}
+	}
+	for id, agent := range reading.agents {
+		if ended := reading.ends[id]; !ended.After(agent.StartedAt) {
+			end.Running = append(end.Running, agent)
+		}
 	}
 	slices.SortFunc(end.Running, func(a, b InFlightSubagent) int { return a.StartedAt.Compare(b.StartedAt) })
 	return end, nil
 }
 
-// conversationReading is what the records read so far, in their order, add up to.
+// conversationReading is what the records read so far add up to.
+//
+// Their order in the file is not that of the events: Claude Code writes the notification
+// of an end at once, and the start that came before it some lines later. A command starts
+// once, so any end is its end. An agent can be resumed after its end, and there the later
+// of the two counts.
 type conversationReading struct {
-	end     ConversationEnd
-	running map[string]InFlightSubagent // by task ID
-	names   map[string]string           // tool use ID, and agent ID, to what it is for
-	told    map[string]bool             // the notifications of an end that were queued
+	end      ConversationEnd
+	commands map[string]InFlightSubagent // by task ID
+	agents   map[string]InFlightSubagent // by task ID, with the last start
+	ends     map[string]time.Time        // by task ID, the last one
+	names    map[string]string           // tool use ID, and agent ID, to what it is for
+	queued   map[string]bool             // the notifications that were queued
 }
 
 func (r *conversationReading) read(transcript string) error {
@@ -95,6 +112,7 @@ func (r *conversationReading) read(transcript string) error {
 func (r *conversationReading) take(raw json.RawMessage, agents map[string]string) error {
 	var record struct {
 		Type       string          `json:"type"`
+		Timestamp  time.Time       `json:"timestamp"`
 		Operation  string          `json:"operation"`
 		Content    json.RawMessage `json:"content"`
 		Attachment json.RawMessage `json:"attachment"`
@@ -108,8 +126,8 @@ func (r *conversationReading) take(raw json.RawMessage, agents map[string]string
 	case "queue-operation":
 		var text string
 		if record.Operation == "enqueue" && json.Unmarshal(record.Content, &text) == nil {
-			r.takeNotification(text)
-			r.told[text] = true
+			r.takeNotification(text, record.Timestamp)
+			r.queued[text] = true
 		}
 	case "attachment":
 		// The notification of an end is queued first and shown to the session later. In
@@ -117,16 +135,29 @@ func (r *conversationReading) take(raw json.RawMessage, agents map[string]string
 		var shown struct {
 			Prompt string `json:"prompt"`
 		}
-		if json.Unmarshal(record.Attachment, &shown) == nil && !r.told[shown.Prompt] {
-			r.takeNotification(shown.Prompt)
+		if json.Unmarshal(record.Attachment, &shown) == nil && !r.queued[shown.Prompt] {
+			r.takeNotification(shown.Prompt, record.Timestamp)
 		}
 	}
 	return nil
 }
 
-func (r *conversationReading) takeNotification(text string) {
-	if id, status := taskNotificationText(text); terminalTaskStatus(status) {
-		delete(r.running, id)
+// takeNotification takes the end of every task that a notification names. The names stand
+// before the status, and what a task has printed after it.
+func (r *conversationReading) takeNotification(text string, at time.Time) {
+	if _, status := taskNotificationText(text); !terminalTaskStatus(status) {
+		return
+	}
+	head, _, _ := strings.Cut(text, "<status>")
+	for _, part := range strings.Split(head, "<task-id>")[1:] {
+		id, _, _ := strings.Cut(part, "</task-id>")
+		r.ended(strings.TrimSpace(id), at)
+	}
+}
+
+func (r *conversationReading) ended(id string, at time.Time) {
+	if last, ok := r.ends[id]; !ok || at.After(last) {
+		r.ends[id] = at
 	}
 }
 
@@ -146,9 +177,11 @@ func (r *conversationReading) takeEntry(raw json.RawMessage, agents map[string]s
 	if !entry.Sidechain {
 		r.end.WindowFull, r.end.At = entry.APIError == claudePromptTooLong, entry.Timestamp
 	}
-	start := func(id, name string) {
+	agentStarts := func(id, name string) {
 		r.names[id] = name
-		r.running[id] = InFlightSubagent{AgentID: id, Description: name, StartedAt: entry.Timestamp}
+		if !entry.Timestamp.Before(r.agents[id].StartedAt) {
+			r.agents[id] = InFlightSubagent{AgentID: id, Description: name, StartedAt: entry.Timestamp}
+		}
 	}
 	var blocks []struct {
 		rawSubagentToolUse
@@ -162,7 +195,7 @@ func (r *conversationReading) takeEntry(raw json.RawMessage, agents map[string]s
 			continue
 		}
 		if background, name := backgroundTaskInput(block.Input); block.Name == "Agent" && background && agents[block.ID] != "" {
-			start(agents[block.ID], name)
+			agentStarts(agents[block.ID], name)
 		}
 		r.names[block.ID] = shellCommandName(block.Input)
 	}
@@ -174,11 +207,11 @@ func (r *conversationReading) takeEntry(raw json.RawMessage, agents map[string]s
 	_ = json.Unmarshal(entry.ToolUseResult, &result) // a failed tool's result is a text
 	switch {
 	case result.BackgroundTaskID != "":
-		start(result.BackgroundTaskID, r.names[call])
+		r.commands[result.BackgroundTaskID] = InFlightSubagent{AgentID: result.BackgroundTaskID, Description: r.names[call], StartedAt: entry.Timestamp}
 	case result.ResumedAgentID != "":
-		start(result.ResumedAgentID, r.names[result.ResumedAgentID])
+		agentStarts(result.ResumedAgentID, r.names[result.ResumedAgentID])
 	case result.TaskID != "":
-		delete(r.running, result.TaskID)
+		r.ended(result.TaskID, entry.Timestamp)
 	}
 	return nil
 }

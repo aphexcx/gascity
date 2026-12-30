@@ -245,6 +245,7 @@ func (f *fullWindowFixture) cleared() {
 
 func (f *fullWindowFixture) ends(task string) {
 	f.t.Helper()
+	f.clk.Advance(time.Second)
 	f.write(`{"type":"queue-operation","operation":"enqueue","content":"<task-notification><task-id>` + task + `</task-id><status>completed</status></task-notification>"}`)
 }
 
@@ -607,10 +608,19 @@ func TestFullWindowPersonComesDuringTheMail(t *testing.T) {
 	f.mail.during = func() { f.rt.clients = 2 }
 	f.looks(4)
 	f.want("a person came", 0, 1)
+	draining := func() bool {
+		return slices.ContainsFunc(f.events.Events, func(e events.Event) bool { return e.Type == events.SessionDraining })
+	}
+	if draining() {
+		t.Error("a session that is not stopped is on record as draining")
+	}
 	f.mail.during = nil
 	f.rt.clients = 0
 	f.looks(2)
 	f.want("they have left", 1, 1)
+	if !draining() {
+		t.Error("the handover is not on record")
+	}
 }
 
 // After a /clear the record still names the old conversation.
@@ -621,6 +631,7 @@ func TestFullWindowAfterAClear(t *testing.T) {
 	f.sp.SetPeekOutput(f.name, fullWindowPane)
 	f.looks(4)
 	f.wantLives("only the old conversation was full")
+	f.wantLog(1, "/clear", "after-the-clear")
 
 	f.startsCommand()
 	f.looks(4)
