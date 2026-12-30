@@ -231,6 +231,95 @@ func TestNativeDoltStoreConvertsDefaultPriorityAsUnset(t *testing.T) {
 	}
 }
 
+// The bd-backed stores keep a bead's sender in its metadata and leave the row's
+// sender column empty. A city that changes to the native store keeps those rows,
+// so every read has to name the sender from there.
+func TestNativeDoltStoreReadsSenderFromMetadataWhenColumnIsEmpty(t *testing.T) {
+	created := time.Date(2026, 5, 17, 11, 0, 0, 0, time.UTC)
+	rows := map[string]*beadslib.Issue{
+		"gc-metadata": {Metadata: json.RawMessage(`{"from":"alice"}`)},
+		"gc-both":     {Sender: "bob", Metadata: json.RawMessage(`{"from":"alice"}`)},
+		"gc-column":   {Sender: "carol"},
+		"gc-neither":  {Metadata: json.RawMessage(`{"other":"value"}`)},
+	}
+	want := map[string]string{"gc-metadata": "alice", "gc-both": "bob", "gc-column": "carol", "gc-neither": ""}
+	for id, row := range rows {
+		row.ID, row.Title, row.Assignee, row.CreatedAt = id, id, "worker", created
+		row.Status, row.IssueType, row.Priority = beadslib.StatusOpen, beadslib.TypeTask, 2
+	}
+	all := func() []*beadslib.Issue {
+		out := make([]*beadslib.Issue, 0, len(rows))
+		for _, id := range slices.Sorted(maps.Keys(rows)) {
+			out = append(out, cloneNativeIssueForTest(rows[id]))
+		}
+		return out
+	}
+	closed := map[string]bool{}
+	store := newNativeDoltStoreForTest(&nativeDoltStorageSpy{
+		searchIssues: func(_ context.Context, _ string, filter beadslib.IssueFilter) ([]*beadslib.Issue, error) {
+			return slices.DeleteFunc(all(), func(row *beadslib.Issue) bool {
+				return len(filter.IDs) > 0 && !slices.Contains(filter.IDs, row.ID)
+			}), nil
+		},
+		getReadyWork: func(context.Context, beadslib.WorkFilter) ([]*beadslib.Issue, error) {
+			return all(), nil
+		},
+		getIssue: func(_ context.Context, id string) (*beadslib.Issue, error) {
+			row := cloneNativeIssueForTest(rows[id])
+			if closed[id] {
+				row.Status = beadslib.StatusClosed
+			}
+			return row, nil
+		},
+		closeIssue: func(_ context.Context, id, _, _, _ string) error {
+			closed[id] = true
+			return nil
+		},
+	})
+	each := func(read func(id string) (Bead, error)) func() ([]Bead, error) {
+		return func() ([]Bead, error) {
+			var out []Bead
+			for id := range rows {
+				b, err := read(id)
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, b)
+			}
+			return out, nil
+		}
+	}
+	list := func(q ListQuery) func() ([]Bead, error) {
+		return func() ([]Bead, error) { return store.List(q) }
+	}
+	for _, road := range []struct {
+		name string
+		read func() ([]Bead, error)
+	}{
+		{"get", each(store.Get)},
+		{"list", list(ListQuery{AllowScan: true})},
+		{"list of one assignee", list(ListQuery{Assignee: "worker"})},
+		{"list of several assignees", list(ListQuery{Assignees: []string{"worker", "other"}})},
+		{"list by exact page", list(ListQuery{AllowScan: true, Sort: SortCreatedDescIDAsc, Limit: len(rows)})},
+		{"ready", func() ([]Bead, error) { return store.Ready() }},
+		{"fenced close", each(func(id string) (Bead, error) { return store.CloseWithMetadataIfMatch(id, 0, nil) })},
+	} {
+		t.Run(road.name, func(t *testing.T) {
+			beads, err := road.read()
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := make(map[string]string, len(beads))
+			for _, b := range beads {
+				got[b.ID] = b.From
+			}
+			if !maps.Equal(got, want) {
+				t.Errorf("senders = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
 func TestNativeDoltStoreMapsUpstreamStatusesToGasCityContract(t *testing.T) {
 	tests := []struct {
 		upstream           beadslib.Status
