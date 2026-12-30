@@ -655,32 +655,34 @@ func TestMailReadGoesByOneIdentity(t *testing.T) {
 // the sender's read would then take the mail from its recipient's inbox. The
 // recipient itself is not told that the mail is somebody else's.
 func TestMailReadOfAnUnprovedOwnerMarksNothing(t *testing.T) {
+	const unproved = " stays unread: whether it is for you cannot be told (read it again later; if it is yours, gc mail mark-read "
 	for _, tt := range []struct {
 		name string
 		// breaks makes a look fail for the mail id, in a city at cityPath.
 		breaks func(t *testing.T, cityPath, id string)
 		code   int
 		stderr string
+		lasts  bool // reading it again later ends the same
 	}{
 		{"no session can be read", func(t *testing.T, _, id string) {
 			wrapScopeStoresForTest(t, func(result beads.StoreOpenResult, err error) (beads.StoreOpenResult, error) {
 				result.Store = onlyRecordStore{Store: result.Store, id: id}
 				return result, err
 			})
-		}, 0, "stays unread: whether it is for you cannot be told: "},
+		}, 0, unproved, false},
 		{"the first look at the mail fails", func(t *testing.T, _, id string) {
 			looks := 0
 			wrapScopeStoresForTest(t, func(result beads.StoreOpenResult, err error) (beads.StoreOpenResult, error) {
 				result.Store = firstLookFailsStore{Store: result.Store, id: id, looks: &looks}
 				return result, err
 			})
-		}, 1, "gc mail read: beadmail get: the store is busy\n"},
+		}, 1, "gc mail read: beadmail get: the store is busy\n", false},
 		{"the store opens once", func(t *testing.T, _, _ string) {
 			openStoreOnceForTest(t)
-		}, 0, "stays unread: whether it is for you cannot be told: "},
+		}, 0, unproved, false},
 		{"the configuration is damaged", func(t *testing.T, cityPath, _ string) {
 			appendToMailTestCityConfig(t, cityPath, "\n[[agent]]\nname = 42\n")
-		}, 0, "stays unread: whether it is for you cannot be told: "},
+		}, 0, unproved, true},
 	} {
 		for i := range 4 {
 			confirmOn, caller := i%2 == 1, []string{"sender", "reader"}[i/2]
@@ -705,6 +707,13 @@ func TestMailReadOfAnUnprovedOwnerMarksNothing(t *testing.T) {
 					if ev.Type == events.MailRead {
 						t.Errorf("a mail.read event of %s, want none", ev.Subject)
 					}
+				}
+				if !tt.lasts {
+					return
+				}
+				mustRunMailTestCommand(t, "mail", "mark-read", m.ID)
+				if b, err := store.Get(m.ID); err != nil || !beadmail.IsRead(b) {
+					t.Errorf("mail %s is read=%t, %v after the command that the line names; want it read", m.ID, beadmail.IsRead(b), err)
 				}
 			})
 		}
@@ -801,37 +810,57 @@ func (s firstLookFailsStore) Get(id string) (beads.Bead, error) {
 
 // TestMailReadThroughAMailScriptIsTheRecipientsToMark pins the same rule for a
 // mail provider that is a script and keeps the mail itself. A script without the
-// get operation shows a mail only by reading it, so there the read stays one.
+// get operation shows a mail only by reading it, so there the read stays one. A
+// get that fails is another matter, and so is a city that was named and not found.
 func TestMailReadThroughAMailScriptIsTheRecipientsToMark(t *testing.T) {
 	const script = `#!/bin/sh
 dir=${0%/*}
 case "$1" in
-  get) [ -e "$dir/no-get" ] && exit 2 ;;
+  get) . "$dir/get" ;;
   read) echo "$2" >>"$dir/marked" ;;
   *) exit 2 ;;
 esac
 printf '{"id":"%s","from":"sender","to":"%s","body":"go on"}\n' "$2" "$(cat "$dir/to")"
 `
-	const notForYou = "gc mail read: 7 stays unread: it is for reader, not for you\n"
+	const (
+		notForYou = "gc mail read: 7 stays unread: it is for reader, not for you\n"
+		unproved  = "gc mail read: 7 stays unread: whether it is for you cannot be told (read it again later; if it is yours, gc mail mark-read 7 marks it): "
+	)
+	outside := func(t *testing.T) {
+		cityFlag = ""
+		t.Setenv("GC_CITY", "")
+		t.Setenv("GC_CITY_PATH", "")
+		t.Chdir(t.TempDir())
+	}
 	for _, tt := range []struct {
 		name, session string // whose GC_SESSION_ID the caller has: an alias, or a name without a record
 		alias         string // GC_ALIAS and GC_AGENT
 		to            string
-		noGet, noCity bool
+		get           string             // what the script does first at a get
+		leave         func(t *testing.T) // takes the caller out of the city
+		flags         []string
 		marks         bool
-		stderr        string
+		code          int
+		stderr        string // the whole of it, or how it begins when no line end closes it
 	}{
 		{name: "its sender", session: "sender", alias: "sender", to: "reader", stderr: notForYou},
-		{name: "its sender, without get", session: "sender", alias: "sender", to: "reader", noGet: true, marks: true},
+		{name: "its sender, without get", session: "sender", alias: "sender", to: "reader", get: "exit 2", marks: true},
+		{name: "its sender, with a get that answers nothing", session: "sender", alias: "sender", to: "reader", get: "exit 0", marks: true},
+		{name: "its sender, with a get that fails as an unknown operation does", session: "sender", alias: "sender", to: "reader", get: "echo 'no answer' >&2; exit 2", code: 1, stderr: "gc mail read: exec mail provider "},
 		{name: "its recipient", session: "reader", alias: "reader", to: "reader", marks: true},
 		{name: "its recipient, whose ID has no record", session: "gc-999", alias: "reader", to: "reader", marks: true},
 		{name: "its recipient, of whom the city knows nothing", session: "gc-999", alias: "guest", to: "guest", marks: true},
-		{name: "its recipient, outside a city", session: "gc-999", alias: "guest", to: "guest", noCity: true, marks: true},
-		{name: "somebody else, outside a city", session: "gc-999", alias: "guest", to: "reader", noCity: true, stderr: notForYou},
+		{name: "its recipient, outside a city", session: "gc-999", alias: "guest", to: "guest", leave: outside, marks: true},
+		{name: "somebody else, outside a city", session: "gc-999", alias: "guest", to: "reader", leave: outside, stderr: notForYou},
+		{name: "a session that carries another's alias, in a city --city does not find", session: "", alias: "reader", to: "reader", flags: []string{"--city", "/no/such/city"}, stderr: unproved + "not a city directory: "},
+		{name: "a session that carries another's alias, in a city GC_CITY does not find", session: "", alias: "reader", to: "reader", leave: func(t *testing.T) {
+			outside(t)
+			t.Setenv("GC_CITY", "/no/such/city")
+		}, stderr: unproved + "not in a city directory "},
 		{name: "a session without an alias that carries another's", session: "", alias: "reader", to: "reader", stderr: notForYou},
 		{name: "a session called human", session: "gc-999", alias: "human", to: "human", stderr: "gc mail read: 7 stays unread: it is for human, not for you\n"},
-		{name: "a session called human, outside a city", session: "gc-999", alias: "human", to: "human", noCity: true, stderr: "gc mail read: 7 stays unread: it is for human, not for you\n"},
-		{name: "a mail for nobody", session: "reader", alias: "reader", stderr: "gc mail read: 7 stays unread: whether it is for you cannot be told: it names no recipient\n"},
+		{name: "a session called human, outside a city", session: "gc-999", alias: "human", to: "human", leave: outside, stderr: "gc mail read: 7 stays unread: it is for human, not for you\n"},
+		{name: "a mail for nobody", session: "reader", alias: "reader", stderr: "gc mail read: 7 stays unread: it names no recipient (if it is yours, gc mail mark-read 7 marks it)\n"},
 		{name: "a person", session: "person", to: "reader", marks: true},
 	} {
 		// The switch is about acknowledgements in the city's store, which a script
@@ -844,11 +873,7 @@ printf '{"id":"%s","from":"sender","to":"%s","body":"go on"}\n' "$2" "$(cat "$di
 					ids[alias] = createTestSessionBead(t, store, alias, "sender", "asleep", "1", "").ID
 				}
 				dir := t.TempDir()
-				files := map[string]string{"mail": script, "to": tt.to}
-				if tt.noGet {
-					files["no-get"] = ""
-				}
-				for name, text := range files {
+				for name, text := range map[string]string{"mail": script, "to": tt.to, "get": tt.get} {
 					if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o755); err != nil {
 						t.Fatal(err)
 					}
@@ -861,15 +886,13 @@ printf '{"id":"%s","from":"sender","to":"%s","body":"go on"}\n' "$2" "$(cat "$di
 				t.Setenv("GC_SESSION_ID", id)
 				t.Setenv("GC_ALIAS", tt.alias)
 				t.Setenv("GC_AGENT", tt.alias)
-				if tt.noCity {
-					cityFlag = ""
-					t.Setenv("GC_CITY", "")
-					t.Setenv("GC_CITY_PATH", "")
-					t.Chdir(dir)
+				if tt.leave != nil {
+					tt.leave(t)
 				}
-				stdout, stderr, code := runMailTestCommand("mail", "read", "7")
-				if code != 0 || !strings.Contains(stdout, "go on") || stderr != tt.stderr {
-					t.Errorf("gc mail read = %d; stdout=%q stderr=%q; want it shown and %q", code, stdout, stderr, tt.stderr)
+				stdout, stderr, code := runMailTestCommand(append([]string{"mail", "read", "7"}, tt.flags...)...)
+				said := stderr == tt.stderr || tt.stderr != "" && !strings.HasSuffix(tt.stderr, "\n") && strings.HasPrefix(stderr, tt.stderr)
+				if code != tt.code || strings.Contains(stdout, "go on") != (code == 0) || !said {
+					t.Errorf("gc mail read = %d; stdout=%q stderr=%q; want %d and %q", code, stdout, stderr, tt.code, tt.stderr)
 				}
 				marked, err := os.ReadFile(filepath.Join(dir, "marked"))
 				if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -881,6 +904,99 @@ printf '{"id":"%s","from":"sender","to":"%s","body":"go on"}\n' "$2" "$(cat "$di
 			})
 		}
 	}
+}
+
+// TestMailReadGoesByALowerNameOnlyAfterEveryLook pins that a session is not taken
+// for another one because a look at its own seat failed. The caller has the name
+// of a configured seat without a record, and behind it a name that is another
+// session's by now. Each look at the city's store fails in turn, and then the
+// second load of its configuration.
+func TestMailReadGoesByALowerNameOnlyAfterEveryLook(t *testing.T) {
+	cityPath, store := setupMailAckTestCity(t, false, "desk", "slot")
+	appendToMailTestCityConfig(t, cityPath, "\n[[named_session]]\ntemplate = \"desk\"\n")
+	createTestSessionBead(t, store, "slot", "slot", "asleep", "1", "")
+	t.Setenv("GC_MAIL", "exec:the test asks the provider itself")
+	t.Setenv("GC_SESSION_ID", "gc-999")
+	t.Setenv("GC_ALIAS", "desk")
+	t.Setenv("GC_AGENT", "slot")
+	mp := mail.NewFake()
+
+	// read reports whether the caller's read goes on to mark a mail to that address.
+	read := func(t *testing.T, to string) (marks bool, stderr string) {
+		t.Helper()
+		m, err := mp.Send("sender", to, "", "go on")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out, errOut bytes.Buffer
+		code, answered := tryMailReadForCaller(mp, events.Discard, []string{m.ID}, false, &out, &errOut)
+		if code != 0 || answered && !strings.Contains(out.String(), "go on") {
+			t.Errorf("the read of a mail to %s = %d; stdout=%q stderr=%q; want it shown", to, code, out.String(), errOut.String())
+		}
+		return !answered, errOut.String()
+	}
+	for to, own := range map[string]bool{"desk": true, "slot": false} {
+		t.Run("a mail for "+to, func(t *testing.T) {
+			looks, fails := 0, 0
+			wrapScopeStoresForTest(t, func(result beads.StoreOpenResult, err error) (beads.StoreOpenResult, error) {
+				result.Store = failingLookStore{Store: result.Store, look: func() error {
+					if looks++; looks == fails {
+						return errors.New("the store is busy")
+					}
+					return nil
+				}}
+				return result, err
+			})
+			for fails = 1; ; fails++ {
+				looks = 0
+				marks, stderr := read(t, to)
+				if looks < fails {
+					if marks != own || strings.Contains(stderr, "it is for "+to+", not for you") == own {
+						t.Errorf("no look failed: marked=%t stderr=%q; want it marked: %t", marks, stderr, own)
+					}
+					break
+				}
+				if marks && !own || !marks && own && !strings.Contains(stderr, "cannot be told") {
+					t.Errorf("look %d failed: marked=%t stderr=%q; want no mail of another's marked, and the seat not told that its own is", fails, marks, stderr)
+				}
+			}
+			if fails < 3 {
+				t.Errorf("%d looks at the store, want several to fail in turn", fails-1)
+			}
+		})
+	}
+
+	t.Run("the configuration loads once", func(t *testing.T) {
+		opens := 0
+		wrapScopeStoresForTest(t, func(result beads.StoreOpenResult, err error) (beads.StoreOpenResult, error) {
+			opens++
+			appendToMailTestCityConfig(t, cityPath, "\n[[agent]]\nname = 42\n")
+			return result, err
+		})
+		if marks, stderr := read(t, "slot"); marks || opens != 1 {
+			t.Errorf("a mail for slot: marked=%t after %d opened stores, stderr=%q; want it left unread after one", marks, opens, stderr)
+		}
+	})
+}
+
+// failingLookStore asks look before each read of a record or of a list.
+type failingLookStore struct {
+	beads.Store
+	look func() error
+}
+
+func (s failingLookStore) Get(id string) (beads.Bead, error) {
+	if err := s.look(); err != nil {
+		return beads.Bead{}, err
+	}
+	return s.Store.Get(id)
+}
+
+func (s failingLookStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	if err := s.look(); err != nil {
+		return nil, err
+	}
+	return s.Store.List(q)
 }
 
 // TestMailReadUnderAFormerNameOfTwoSessions pins which mail a session marks when

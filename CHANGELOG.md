@@ -223,6 +223,9 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   configuration leaves open whose the mail is: it ends with an error, or shows
   the mail and says so. A mail script (`exec:`) comes under the rule as well when
   it has the `get` operation; without `get` it can show a mail only by reading it.
+  Such a script answers `get` with status 2, or with 0 and nothing, and must write
+  nothing to stderr: with a message there `get` counts as failed, and `gc mail
+  read` and `gc mail reply` end with that message.
   `gc mail mark-read` marks any mail as before, and so does a person outside a
   session.
 

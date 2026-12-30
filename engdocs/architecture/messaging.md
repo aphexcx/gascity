@@ -164,7 +164,10 @@ The exec provider runs a user-supplied script for each mail operation,
 allowing integration with external messaging systems. For a session,
 `gc mail read` calls the script's `get` first and `read` only when the
 message's `to` is one of the caller's own addresses. A script without
-`get` (exit 2) gets the `read` whoever asks.
+`get` gets the `read` whoever asks. It says that it has none by ending
+with status 2, or with 0 and no answer, and by writing nothing to stderr.
+A `get` that fails must end with another status or say why on stderr.
+`gc mail read` then ends with that error and marks nothing.
 
 ## Testing
 

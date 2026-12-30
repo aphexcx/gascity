@@ -200,6 +200,9 @@ func RunProviderTests(t *testing.T, newProvider func(t *testing.T) mail.Provider
 		if m.Body != "read me" {
 			t.Errorf("Body = %q, want %q", m.Body, "read me")
 		}
+		if !m.Read {
+			t.Error("Read = false in the message Read returned, want true")
+		}
 	})
 
 	t.Run("Read_MarksAsRead", func(t *testing.T) {
