@@ -305,16 +305,16 @@ attempt_trivial_conflict_resolution() {
 
     # Guard: if NOTHING was resolved but git still reports unmerged files, the
     # porcelain parse missed something — treat as real conflict, don't claim
-    # success on an unresolved tree.
-    if (( resolved_count == 0 )) && git ls-files --unmerged 2>/dev/null | grep -q .; then
+    # success on an unresolved tree. No pipe into grep -q, here and below: it
+    # ends at the first line, and under the caller's pipefail a git that is
+    # still writing then turns "found" into "clean".
+    if (( resolved_count == 0 )) && [[ -n "$(git ls-files --unmerged 2>/dev/null)" ]]; then
         return 1
     fi
 
     # Final safety net: no conflict markers may remain in any tracked file.
     if git -c core.pager=cat grep -lE '^(<<<<<<< |=======$|>>>>>>> )' -- . >/dev/null 2>&1; then
-        if git -c core.pager=cat grep -lE '^(<<<<<<< |=======$|>>>>>>> )' -- . 2>/dev/null | grep -q .; then
-            return 1
-        fi
+        return 1
     fi
 
     return 0
@@ -445,7 +445,7 @@ attempt_bounded_self_rebase() {
     fi
 
     # Belt-and-suspenders: no conflict markers may remain anywhere.
-    if git -c core.pager=cat grep -lE '^(<<<<<<< |=======$|>>>>>>> )' -- . 2>/dev/null | grep -q .; then
+    if git -c core.pager=cat grep -lE '^(<<<<<<< |=======$|>>>>>>> )' -- . >/dev/null 2>&1; then
         git rebase --abort >/dev/null 2>&1 || true
         return 12
     fi

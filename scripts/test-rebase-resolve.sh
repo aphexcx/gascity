@@ -109,6 +109,22 @@ write_conflict_file() {
     } > "$path"
 }
 
+# add_leftover_markers <repo>: stage 700 files that each hold a conflict marker.
+# Their names together are longer than a pipe holds, so a reader that ends at
+# the first name always leaves the writer behind.
+add_leftover_markers() {
+    local long i
+    long="$(printf 'd%.0s' {1..200})"
+    (
+        cd "$1" || exit 1
+        mkdir -p "$long/$long"
+        for ((i = 0; i < 700; i++)); do
+            echo "=======" > "$long/$long/leftover-$i.go"
+        done
+        git add -- "$long"
+    )
+}
+
 # ---------------------------------------------------------------------------
 # is_additive_keepboth_path classification (ported — see file header)
 # ---------------------------------------------------------------------------
@@ -375,6 +391,45 @@ test_git_delete_modify_refused() {
         record_fail "git/delete-modify-refused" "resolver wrongly resolved a delete/modify conflict"
     else
         record_pass "git/delete-modify-refused (structural conflict routed)"
+    fi
+    rm -rf "$d"
+}
+
+# The guard for unmerged files that the porcelain parse did not see: git status
+# names none here, and the index holds thousands.
+test_git_unseen_unmerged_refused() {
+    local d blob i
+    d="$(new_repo)"
+    blob="$(echo x | git -C "$d" hash-object -w --stdin)"
+    for ((i = 0; i < 3000; i++)); do
+        printf '100644 %s 2\tpkg/file_%d.go\n100644 %s 3\tpkg/file_%d.go\n' "$blob" "$i" "$blob" "$i"
+    done | git -C "$d" update-index --index-info
+    if (
+        cd "$d" || exit 1
+        # shellcheck disable=SC2317,SC2329 # the lib calls it
+        git() { [[ "$1" == status ]] || command git "$@"; }
+        attempt_trivial_conflict_resolution
+    ); then
+        record_fail "git/unseen-unmerged-refused" "resolver called a tree with 3000 unmerged files resolved"
+    else
+        record_pass "git/unseen-unmerged-refused"
+    fi
+    rm -rf "$d"
+}
+
+test_git_leftover_markers_refused() {
+    local d
+    d="$(make_conflict_repo "pkg/widget_test.go" \
+        $'package widget\n' \
+        $'package widget\n\nfunc TestFeatureA(t *testing.T) { /* a */ }\n' \
+        $'package widget\n\nfunc TestFeatureB(t *testing.T) { /* b */ }\n')"
+    add_leftover_markers "$d"
+    if ( cd "$d" && attempt_trivial_conflict_resolution ); then
+        record_fail "git/leftover-markers-refused" "resolver passed a tree with conflict markers in 700 files"
+    elif grep -q '^<<<<<<< ' "$d/pkg/widget_test.go"; then
+        record_fail "git/leftover-markers-refused" "refused before it resolved the conflict, so the last check was not reached"
+    else
+        record_pass "git/leftover-markers-refused"
     fi
     rm -rf "$d"
 }
@@ -773,6 +828,40 @@ test_bounded_rebase_restricted_fetch_refspec_still_pushes() {
     rm -rf "$remote" "$work" "$seed"
 }
 
+# A rebase without a conflict never asks the resolver, so the check right before
+# the push is the only one that can see markers that were committed.
+test_bounded_rebase_leftover_markers_not_pushed() {
+    local remote work
+    remote="$(new_bare_remote)"
+    work="$(mktemp -d "${TMPDIR:-/tmp}/gc-deployer-rebase-work.XXXXXX")"
+    git clone -q "$remote" "$work" 2>/dev/null
+    (
+        cd "$work" || exit 1
+        git config commit.gpgsign false
+        printf 'base\n' > f.txt; git add -A; git commit -qm base
+        git push -q origin main
+        git checkout -q -b feature
+        add_leftover_markers .
+        git commit -qm "feature commits conflict markers"
+        git push -q origin feature
+        git checkout -q main
+        printf 'main file\n' > main-only.txt; git add -A; git commit -qm "main adds main-only.txt"
+        git push -q origin main
+        git checkout -q feature
+    )
+    local remote_before remote_after output rc
+    remote_before="$(remote_sha "$remote" refs/heads/feature)"
+    output="$(cd "$work" && attempt_bounded_self_rebase feature main 2>&1)"; rc=$?
+    remote_after="$(remote_sha "$remote" refs/heads/feature)"
+    if [[ $rc -eq 12 && -n "$remote_before" && "$remote_after" == "$remote_before" ]]; then
+        record_pass "bounded/leftover-markers-not-pushed (rc=12, remote unchanged)"
+    else
+        record_fail "bounded/leftover-markers-not-pushed" \
+            "expected rc=12 and no push, got rc=$rc remote_before=$remote_before remote_after=$remote_after output=$output"
+    fi
+    rm -rf "$remote" "$work"
+}
+
 # ---------------------------------------------------------------------------
 # Runner
 # ---------------------------------------------------------------------------
@@ -790,6 +879,8 @@ run_all() {
     test_git_identical_take_one
     test_git_real_conflict_refused
     test_git_delete_modify_refused
+    test_git_unseen_unmerged_refused
+    test_git_leftover_markers_refused
     test_push_never_bare_force
     test_bounded_rebase_uses_force_with_lease
     test_bounded_rebase_protected_branch_refused
@@ -801,6 +892,7 @@ run_all() {
     test_bounded_rebase_real_conflict_refused_untouched
     test_bounded_rebase_stale_lease_returns_13
     test_bounded_rebase_restricted_fetch_refspec_still_pushes
+    test_bounded_rebase_leftover_markers_not_pushed
 
     echo
     echo "pass=$pass fail=$fail"
