@@ -469,8 +469,6 @@ const (
 	depsFromFieldsIfCarried
 	// depsKeepCached leaves the cached deps row untouched.
 	depsKeepCached
-	// depsDrop removes the deps row.
-	depsDrop
 )
 
 // absorbSeqMode selects how absorbFreshLocked treats the beadSeq/localBeadAt
@@ -557,8 +555,6 @@ func (c *CachingStore) absorbFreshLocked(id string, bead Bead, now time.Time, op
 		}
 	case depsKeepCached:
 		// leave c.deps[id] untouched
-	case depsDrop:
-		delete(c.deps, id)
 	}
 	c.noteBlockingEdgesLocked(c.deps[id])
 	c.noteBlockingEdgesLocked(depsFromBeadFields(bead)) // not every mode installs them
@@ -736,8 +732,6 @@ func effectiveAbsorbDeps(cached []Dep, bead Bead, opts absorbOpts) []Dep {
 			return depsFromBeadFields(bead)
 		}
 		return cached
-	case depsDrop:
-		return nil
 	default: // depsKeepCached
 		return cached
 	}

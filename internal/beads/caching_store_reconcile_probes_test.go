@@ -20,7 +20,7 @@ func TestReconcileMergeDeltas_AreReal(t *testing.T) {
 	// Markers for fixtures that are GENUINE deltas vs the reference branch.
 	// Quiescent stale-orphan GC cases are ≡ to Branch B (both wipe), so they are
 	// deliberately NOT listed here.
-	deltaMarkers := []string{"D5", "D4", "D2", "D3prime", "D1prime", "recent_kept", "orphan_gc", "fences_gc"}
+	deltaMarkers := []string{"D5", "D4", "D2", "D3prime", "D1prime", "recent_kept", "orphan_gc", "fences_gc", "filled_hole"}
 	var checked int
 	for _, f := range mergeFixtures() {
 		isDelta := false

@@ -40,8 +40,8 @@ import (
 // ---------------------------------------------------------------------------
 
 // storeState is the pre-merge cache state the seam reads: the six per-row maps
-// plus the two scalars that steer it (depsComplete is written, mutationSeq
-// selects the OLD regime). backingIsBd drives depsForReconcileLocked's
+// plus the two scalars that steer it (depsComplete lets the scan fill a hole and
+// is written, mutationSeq selects the OLD regime). backingIsBd drives depsForReconcileLocked's
 // off-BdStore cached-deps fallback and is a shared input to all three
 // implementations.
 type storeState struct {

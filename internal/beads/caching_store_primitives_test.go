@@ -140,16 +140,6 @@ func TestAbsorbFreshLockedDepsModes(t *testing.T) {
 				}
 			},
 		},
-		{
-			name: "drop",
-			bead: blocking,
-			opts: absorbOpts{depsMode: depsDrop, seqMode: seqKeep, clearDirty: true},
-			wantDeps: func(t *testing.T, deps []Dep, present bool) {
-				if present {
-					t.Fatalf("depsDrop: deps should be absent, got %v", deps)
-				}
-			},
-		},
 	}
 
 	for _, tc := range cases {

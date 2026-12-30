@@ -24,6 +24,7 @@ package beads
 // power against a matrix misread.
 
 import (
+	"fmt"
 	"sort"
 	"testing"
 	"time"
@@ -76,12 +77,27 @@ const (
 	deltaD4RecencyKept            // quiescent absorb recencyKeep: NEW keeps cached deps
 	deltaD5RecentAbsorb           // quiescent absorb, recent, no recencyKeep: NEW keeps fences
 	deltaD1RecentOrphan           // quiescent orphan with recent localAt: NEW keeps everything
+	deltaFilledHole               // fenced closed row without an entry: NEW takes the scan's edges
 )
+
+// fillsHole reports whether id is a row the snapshot lists, a write fenced, and
+// the cache holds as closed without an entry of its edges, in a list that was
+// complete before a scan that brought all edges.
+func fillsHole(st storeState, in snapshotInputs, id string) bool {
+	cached, held := st.beads[id]
+	_, listed := in.freshByID[id]
+	_, known := st.deps[id]
+	fenced := st.deletedSeq[id] > in.startSeq || st.beadSeq[id] > in.startSeq
+	return held && listed && fenced && !known && cached.Status == "closed" && st.depsComplete && in.useFreshDeps
+}
 
 // classifyDelta derives the delta for id from the INPUT (st, in) and the
 // post-preserve fresh view. It is written from the §2 matrix and shares no
 // code with reconcileMergeDecision or mergeSnapshotLocked.
 func classifyDelta(st storeState, in snapshotInputs, postPreserveFresh map[string]Bead, refEnd mergeEndState, id string) deltaKind {
+	if fillsHole(st, in, id) {
+		return deltaFilledHole
+	}
 	if in.quiescent(st) {
 		freshBead, f := in.freshByID[id]
 		_ = freshBead
@@ -154,7 +170,7 @@ func stateHasAnyOrphanEntry(end mergeEndState, id string) bool {
 
 // expectedNewView returns the per-id view NEW must produce, transforming the
 // reference view per the classified delta.
-func expectedNewView(st storeState, _ snapshotInputs, refEnd mergeEndState, id string, kind deltaKind) perIDView {
+func expectedNewView(st storeState, in snapshotInputs, refEnd mergeEndState, id string, kind deltaKind) perIDView {
 	base := viewOf(refEnd, id)
 	switch kind {
 	case deltaNone:
@@ -173,6 +189,9 @@ func expectedNewView(st storeState, _ snapshotInputs, refEnd mergeEndState, id s
 	case deltaD1RecentOrphan:
 		// NEW keeps every input orphan entry; B wiped them.
 		return viewOfState(st, id)
+	case deltaFilledHole:
+		base.deps, base.hasDeps = in.depMap[id], true
+		return base
 	default:
 		return base
 	}
@@ -257,8 +276,9 @@ func expectedReadyLost(st storeState, endBeads map[string]Bead) map[string]struc
 // fold: it starts at useFreshDeps and drops to false on any absorb-cell (fresh
 // present) skip over a cached row that leaves a deps hole — a fence or recency
 // skip whose row has no cached deps entry, or a recency-keep that retains cached
-// deps diverging from the fresh snapshot. Fence beats recency, matching the
-// decision's arm ordering. Derived from input state + shared pure helpers only.
+// deps diverging from the fresh snapshot. A hole the scan's edges fill
+// (fillsHole) is none. Fence beats recency, matching the decision's arm
+// ordering. Derived from input state + shared pure helpers only.
 func expectedNextDepsComplete(st storeState, in snapshotInputs, postPreserveFresh map[string]Bead) bool {
 	freshDepsByID := computeFreshDepsByID(st, in, postPreserveFresh)
 	complete := in.useFreshDeps
@@ -270,7 +290,7 @@ func expectedNextDepsComplete(st storeState, in snapshotInputs, postPreserveFres
 		cachedDeps, hasCachedDeps := st.deps[id]
 		switch {
 		case st.deletedSeq[id] > in.startSeq || st.beadSeq[id] > in.startSeq:
-			if !hasCachedDeps {
+			if !hasCachedDeps && !fillsHole(st, in, id) {
 				complete = false
 			}
 		case recentLocalMutation(st.localBeadAt[id], in.now) && beadChanged(cached, fresh, true):
@@ -473,8 +493,17 @@ func assertNewEndInvariants(t *testing.T, name string, end mergeEndState, in sna
 // implementation is run twice on fresh clones (Go randomizes map iteration per
 // range) to detect any order dependence before cross-comparing — an
 // order-dependent divergence would otherwise surface as an unreproducible CI
-// flake.
+// flake. Every case runs with the dependency list complete before the pass and
+// marked incomplete before it.
 func assertDifferential(t *testing.T, name string, st storeState, in snapshotInputs) {
+	t.Helper()
+	for _, complete := range []bool{false, true} {
+		st.depsComplete = complete
+		assertDifferentialFrom(t, fmt.Sprintf("%s/complete=%v", name, complete), st, in)
+	}
+}
+
+func assertDifferentialFrom(t *testing.T, name string, st storeState, in snapshotInputs) {
 	t.Helper()
 
 	// Normalize inputs exactly as the seam does before any implementation or the
