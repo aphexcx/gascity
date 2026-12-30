@@ -18,6 +18,7 @@ func TestRefusalOf(t *testing.T) {
 		{runtime.ErrPendingInteraction, RefusedPermissionPrompt},
 		{runtime.ErrSessionNotFound, RefusedSessionGone},
 		{runtime.ErrNudgePromptHookPhase, RefusedPromptHooks},
+		{errors.Join(runtime.ErrNudgeDraftDeferred, runtime.ErrNudgeDraftUnmatched, runtime.ErrNudgePasteUnseen), RefusedUnseenPaste},
 		{runtime.ErrNudgeDraftDeferred, RefusedInput},
 		{errors.New("tmux says: rm -rf private"), RefusedUnfinished},
 	} {

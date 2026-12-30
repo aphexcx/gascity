@@ -3144,6 +3144,7 @@ func (t *Tmux) deliverNudgeIfDue(session, message, deliveryID string, sendText f
 	}
 	heldDraft, heldState := "", "unowned_draft"
 	var heldSince time.Time
+	waitForRender := false
 	defer func() {
 		if errors.Is(deliveryErr, ErrNudgeDraftDeferred) && !delivery.Landed() && (heldDraft != "" || heldState == "unreadable_composer") {
 			if errors.Is(deliveryErr, runtime.ErrNudgeDraftUnowned) {
@@ -3152,6 +3153,9 @@ func (t *Tmux) deliverNudgeIfDue(session, message, deliveryID string, sendText f
 			held, err := t.nudgeHeldReceipt(target, heldDraft, heldState, heldSince, time.Now())
 			delivery.Held = held
 			deliveryErr = errors.Join(deliveryErr, err)
+			if waitForRender && heldDraft != "" {
+				deliveryErr = errors.Join(deliveryErr, t.noteShownPaste(target, heldDraft))
+			}
 		}
 	}()
 
@@ -3173,7 +3177,6 @@ func (t *Tmux) deliverNudgeIfDue(session, message, deliveryID string, sendText f
 	submitted := false
 	renderingRecorded := false
 	var rendering nudgeRendering
-	waitForRender := false
 	verifySubmit := false
 	guardOwnedDraft := false
 	ownershipLost := false
@@ -3464,7 +3467,7 @@ func (t *Tmux) deliverNudgeIfDue(session, message, deliveryID string, sendText f
 				}
 			}
 			if waitForRender {
-				held, err := t.holdForUnseenNudgePaste(target, time.Now())
+				held, err := t.holdForUnseenNudgePaste(target, deliveryID, time.Now())
 				if err != nil {
 					return runtime.NudgeDelivery{Held: held}, err
 				}
@@ -5838,17 +5841,17 @@ var (
 // top frame; the walk up to it stops at a finished turn's row or a
 // transcript row, so text quoting the words is never read.
 func paneShowsPromptHookPhase(lines []string) bool {
-	status, footer := claudeLiveRows(lines)
-	return paneContainsBusyIndicator(footer) && claudeHookPhaseStatusRe.MatchString(status)
+	above, footer := claudeFrameRows(lines)
+	return paneContainsBusyIndicator(footer) && claudeHookPhaseStatusRe.MatchString(claudeStatusRow(above))
 }
 
 // paneShowsRunningTurn reports whether a Claude Code pane's live rows say that
-// a turn runs: the footer, or the spinner just above the composer. Unlike
-// paneContainsBusyIndicator over a whole capture it reads no transcript, which
-// can quote the busy words on an idle pane.
+// a turn runs: the footer, or the spinner or the bare busy words just above the
+// composer. Unlike paneContainsBusyIndicator over a whole capture it reads no
+// transcript, which can quote the busy words on an idle pane.
 func paneShowsRunningTurn(lines []string) bool {
-	status, footer := claudeLiveRows(lines)
-	return paneContainsBusyIndicator(footer) || claudeSpinnerRe.MatchString(status)
+	above, footer := claudeFrameRows(lines)
+	return paneContainsBusyIndicator(footer) || claudeSpinnerAbove(above) || claudeBusyWordsAbove(above)
 }
 
 // claudeInputFrame returns the two rows that frame the composer of a Claude Code
@@ -5868,30 +5871,73 @@ func claudeInputFrame(lines []string) (top, bottom int) {
 	return top, bottom
 }
 
-// claudeLiveRows returns the spinner row just above the composer of a Claude
-// Code pane, if there is one, and the footer rows under it. Both are empty when
-// the composer's frame is not on screen.
-func claudeLiveRows(lines []string) (status string, footer []string) {
+// claudeFrameRows returns the rows above the composer's frame of a Claude Code
+// pane and the footer rows under it. Both are empty when the frame is not on
+// screen.
+func claudeFrameRows(lines []string) (above, footer []string) {
 	top, bottom := claudeInputFrame(lines)
 	if top < 0 {
-		return "", nil
+		return nil, nil
 	}
-	footer = lines[bottom+1:]
+	return lines[:top], lines[bottom+1:]
+}
+
+// claudeTranscriptRow reports whether row, above the composer, is a transcript
+// row or the one a finished turn leaves: all above it is transcript.
+func claudeTranscriptRow(row string) bool {
+	return strings.HasPrefix(row, "⏺") || strings.HasPrefix(row, "❯") || claudeTurnDoneRe.MatchString(row)
+}
+
+// claudeStatusRow returns the lowest row above the composer that is drawn like a
+// status, if one is near it.
+func claudeStatusRow(above []string) string {
 	read := 0
-	for i := top - 1; i >= 0 && read < claudeStatusRows; i-- {
-		row := strings.TrimRight(lines[i], " \t")
+	for i := len(above) - 1; i >= 0 && read < claudeStatusRows; i-- {
+		row := strings.TrimRight(above[i], " \t")
 		if strings.TrimSpace(row) == "" {
 			continue
 		}
 		read++
 		switch {
-		case strings.HasPrefix(row, "⏺"), strings.HasPrefix(row, "❯"), claudeTurnDoneRe.MatchString(row):
-			return "", footer // a transcript row or a finished turn's row: all above it is transcript
+		case claudeTranscriptRow(row):
+			return ""
 		case strings.Contains(row, "… ("):
-			return row, footer
+			return row
 		}
 	}
-	return "", footer
+	return ""
+}
+
+// claudeSpinnerAbove reports whether a turn's spinner stands above the composer.
+// The rows between the two, a tip or the turn's tasks, are indented. They belong
+// to the spinner, however many they are and whatever they say.
+func claudeSpinnerAbove(above []string) bool {
+	read := 0
+	for i := len(above) - 1; i >= 0 && read < claudeStatusRows; i-- {
+		row := strings.TrimRight(above[i], " \t")
+		switch {
+		case row == "" || strings.HasPrefix(row, " "):
+			continue
+		case claudeTranscriptRow(row) || strings.HasPrefix(row, "●"): // ⏺ on Linux
+			return false
+		case claudeSpinnerRe.MatchString(row):
+			return true
+		}
+		read++
+	}
+	return false
+}
+
+// claudeBusyWordsAbove reports whether the last row above the composer that is not
+// blank is the busy words from column 0 and nothing else. Transcript text never is:
+// it is indented, or stands behind its marker.
+func claudeBusyWordsAbove(above []string) bool {
+	for i := len(above) - 1; i >= 0; i-- {
+		if row := strings.TrimRight(above[i], " \t"); row != "" {
+			return row == "esc to interrupt"
+		}
+	}
+	return false
 }
 
 // paneContainsBusyIndicator checks captured pane lines for signs that the agent

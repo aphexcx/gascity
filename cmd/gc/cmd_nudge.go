@@ -569,6 +569,9 @@ func cmdNudgeStatus(args []string, jsonOutput bool, stdout, stderr io.Writer) in
 		target.agentKey(), len(pending), len(inFlight), len(dead), target.sessionName)
 	_ = tw.Flush()
 
+	if hold := queue.DraftHold; hold != nil {
+		_, _ = fmt.Fprintf(stdout, "\nheld     since=%s  %s\n", hold.Since.UTC().Format(time.RFC3339), draftHoldReason(*hold, pending))
+	}
 	if len(pending) > 0 {
 		fmt.Fprintln(stdout, "") //nolint:errcheck
 		for _, item := range pending {
@@ -598,6 +601,22 @@ func cmdNudgeStatus(args []string, jsonOutput bool, stdout, stderr io.Writer) in
 		}
 	}
 	return 0
+}
+
+// draftHoldReason is what the last refused delivery of the held nudges said: what
+// the hold waits for, and until when if it ends by itself. There is none to show
+// while a delivery of all of them runs, or once they have left the queue.
+func draftHoldReason(hold nudgequeue.DraftHold, pending []queuedNudge) string {
+	var last queuedNudge
+	for _, item := range pending {
+		if slices.Contains(hold.Items, item.ID) && item.LastError != "" && !item.LastAttemptAt.Before(last.LastAttemptAt) {
+			last = item
+		}
+	}
+	if last.LastError == "" {
+		return "the next delivery will say what it waits for"
+	}
+	return strings.Join(strings.Fields(last.LastError), " ")
 }
 
 // sortedNudgeDispatchSkipReasons returns counts's keys in deterministic
@@ -1530,7 +1549,7 @@ func deliverSessionNudgeWithWorker(target nudgeTarget, store beads.Store, sp run
 			// route and the nudge queued for a bounded retry; keep that
 			// outcome (the ga-bwm trade-off) rather than surfacing an error
 			// for a nudge that may be sitting drafted in the composer.
-			return queueSessionNudgeWithWorker(target, store, sp, message, mode, jsonOutput, "submit_unconfirmed", stdout, stderr, retryID)
+			return queueSessionNudge(target, store, sp, message, mode, jsonOutput, "submit_unconfirmed", liveNudgeAttempt{id: retryID, unconfirmed: err}, stdout, stderr)
 		}
 		if errors.Is(err, runtime.ErrPendingInteraction) {
 			// The prompt appeared between the probe above and delivery; the
@@ -1641,7 +1660,7 @@ func describeWorkerPendingInteraction(pending *worker.PendingInteraction) string
 func refuseOrQueueNudgeBehindPendingInteraction(target nudgeTarget, store beads.Store, sp runtime.Provider, message string, mode nudgeDeliveryMode, jsonOutput bool, what string, pasted bool, deliveryID string, stdout, stderr io.Writer) int {
 	if mode == nudgeDeliveryWaitIdle {
 		// An empty deliveryID queues under a fresh identity.
-		return queueSessionNudge(target, store, sp, message, mode, jsonOutput, worker.NudgeUndeliveredPendingInteraction, deliveryID, pasted, stdout, stderr)
+		return queueSessionNudge(target, store, sp, message, mode, jsonOutput, worker.NudgeUndeliveredPendingInteraction, liveNudgeAttempt{id: deliveryID, pastedBehindPrompt: pasted}, stdout, stderr)
 	}
 	if pasted {
 		fmt.Fprintf(stderr, "gc session nudge: %s is waiting on a permission prompt (%s). The nudge's text was typed before the prompt appeared: it is in the input line, not submitted, and no key was sent once the prompt was up. Approve or deny the prompt first (POST .../session/{id}/respond). Do not send the message again: the text in the input line is submitted with the next nudge delivered to this session, so a second copy would arrive twice\n", target.agentKey(), what) //nolint:errcheck
@@ -2072,24 +2091,34 @@ func queueSessionNudgeWithWorker(target nudgeTarget, store beads.Store, sp runti
 	if len(deliveryID) > 0 {
 		id = deliveryID[0]
 	}
-	return queueSessionNudge(target, store, sp, message, mode, jsonOutput, undelivered, id, false, stdout, stderr)
+	return queueSessionNudge(target, store, sp, message, mode, jsonOutput, undelivered, liveNudgeAttempt{id: id}, stdout, stderr)
 }
 
-// queueSessionNudge is queueSessionNudgeWithWorker with the two facts a live
-// attempt leaves behind: deliveryID, the identity the queued nudge keeps (empty
-// queues under a fresh one), and pastedBehindPrompt, which says that attempt's
-// text is in the input line and a permission prompt refused its Enter (see
-// queuedAfterLivePaste).
-func queueSessionNudge(target nudgeTarget, store beads.Store, sp runtime.Provider, message string, mode nudgeDeliveryMode, jsonOutput bool, undelivered worker.NudgeUndeliveredReason, deliveryID string, pastedBehindPrompt bool, stdout, stderr io.Writer) int {
+// liveNudgeAttempt is what the live attempt of a nudge leaves behind for the
+// queue.
+type liveNudgeAttempt struct {
+	// id is the identity the queued nudge keeps. Empty queues under a fresh one.
+	id string
+	// unconfirmed is the attempt's own error when its text landed and its submit
+	// was not confirmed. The queue accounts for it as for one of its own attempts:
+	// some of these errors spend none (runtime.ErrNudgeAwaitsTurnEnd).
+	unconfirmed error
+	// pastedBehindPrompt says that the text is in the input line and a permission
+	// prompt refused its Enter (see queuedAfterLivePaste).
+	pastedBehindPrompt bool
+}
+
+// queueSessionNudge is queueSessionNudgeWithWorker after a live attempt.
+func queueSessionNudge(target nudgeTarget, store beads.Store, sp runtime.Provider, message string, mode nudgeDeliveryMode, jsonOutput bool, undelivered worker.NudgeUndeliveredReason, live liveNudgeAttempt, stdout, stderr io.Writer) int {
 	now := time.Now()
 	opts := queuedNudgeOptionsFromTarget(target)
-	opts.ID = deliveryID
+	opts.ID = live.id
 	item := newQueuedNudgeWithOptions(target.agentKey(), message, firstNonEmpty(target.holdSource, "session"), now, opts)
 	item.HoldKey = target.holdKey
-	if undelivered == "submit_unconfirmed" {
-		item, _ = failedQueuedNudge(item, runtime.ErrNudgeSubmitUnconfirmed, now)
+	if live.unconfirmed != nil {
+		item, _ = failedQueuedNudge(item, live.unconfirmed, now)
 	}
-	if pastedBehindPrompt {
+	if live.pastedBehindPrompt {
 		item = queuedAfterLivePaste(item, now)
 	}
 	if err := enqueueQueuedNudge(target.cityPath, item); err != nil {

@@ -21,6 +21,8 @@ func RefusalOf(cause error) Refusal {
 		return RefusedSessionGone
 	case errors.Is(cause, runtime.ErrNudgePromptHookPhase):
 		return RefusedPromptHooks
+	case errors.Is(cause, runtime.ErrNudgePasteUnseen):
+		return RefusedUnseenPaste
 	case errors.Is(cause, runtime.ErrNudgeDraftDeferred):
 		return RefusedInput
 	default:
