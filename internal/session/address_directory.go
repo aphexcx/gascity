@@ -39,6 +39,9 @@ func (s *Store) ListAddresses(includeClosed bool) ([]Info, error) {
 // from: every one that is not closed. ListAddresses(false) leaves out those a
 // store does not call open. It asks the store what that pass asks it, less the
 // address, so a store that kept the answer need not look again.
+//
+// Whoever is not in the listing is taken for no owner of an address, so a store
+// that is not sure to have them all, as a cache is not, reads its records for it.
 func (s *Store) ListLiveAddresses() ([]Info, error) {
 	store := s.beadStore()
 	if store == nil {
@@ -47,6 +50,7 @@ func (s *Store) ListLiveAddresses() ([]Info, error) {
 	withoutType, typed := sessionHalves(beads.ListQuery{TierMode: beads.TierBoth})
 	var rows []beads.Bead
 	for _, half := range []beads.ListQuery{withoutType, typed} {
+		half.Live = !beads.ListsWhole(store, half)
 		items, err := store.List(half)
 		if err != nil {
 			return nil, newAddressDirectoryError("listing live sessions failed", err)

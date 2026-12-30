@@ -3010,6 +3010,68 @@ func TestRecipientRoutesOfAFormerNameListClosedSessionsOnlyWithoutALiveOwner(t *
 	}
 }
 
+// labelSkippingStore leaves the labels out of a list that asks for none, as a bd
+// store does from bd 1.0.5 on. A cache fills itself with such a list.
+type labelSkippingStore struct {
+	*beads.MemStore
+}
+
+func (s labelSkippingStore) List(query beads.ListQuery) ([]beads.Bead, error) {
+	rows, err := s.MemStore.List(query)
+	if query.SkipLabels {
+		for i := range rows {
+			rows[i].Labels = nil
+		}
+	}
+	return rows, err
+}
+
+// A former name that two live sessions had is nobody's: it reads no mail sent to
+// the id of either. The controller's cache may lack the second of them, without
+// saying so, and must not make the first one the only owner.
+func TestAFormerNameOfTwoLiveSessionsReadsNeitherOnesMailThroughACache(t *testing.T) {
+	owner := func(id, typ string) beads.Bead {
+		return beads.Bead{ID: id, Type: typ, Status: "open", Labels: []string{session.LabelSession}, Metadata: map[string]string{
+			"alias": id + "-now", "alias_history": "former", "session_name": id + "-runtime",
+		}}
+	}
+	for _, tc := range []struct {
+		name          string
+		before, after []beads.Bead // the second owner, by when the cache was filled
+		want          int
+	}{
+		{"the second lost its type, and the cache has no labels", []beads.Bead{owner("s-second", "")}, nil, 0},
+		{"the second is newer than the cache", nil, []beads.Bead{owner("s-second", session.BeadType)}, 0},
+		{"there is no second", nil, nil, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := append([]beads.Bead{owner("s-first", session.BeadType)}, tc.before...)
+			backing := labelSkippingStore{beads.NewMemStoreFrom(len(rows), rows, nil)}
+			cache := beads.NewCachingStoreForTest(backing, nil)
+			if err := cache.Prime(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			for _, b := range tc.after {
+				if _, err := backing.Create(b); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := cache.Create(beads.Bead{Type: "message", Title: "to the first alone", From: "human", Assignee: "s-first"}); err != nil {
+				t.Fatal(err)
+			}
+
+			msgs, err := NewCached(cache).Inbox("former")
+			if err != nil || len(msgs) != tc.want {
+				t.Errorf("Inbox(former) = %+v, %v; want %d messages", msgs, err, tc.want)
+			}
+			total, unread, err := NewCached(cache).Count("former")
+			if err != nil || total != tc.want || unread != tc.want {
+				t.Errorf("Count(former) = %d, %d, %v; want %d", total, unread, err, tc.want)
+			}
+		})
+	}
+}
+
 // Fixture 2: the same contention as a SENDER. Sender resolution is targeting,
 // and canonical session_name owns the identifier.
 func TestSenderResolvesToTheSessionNameOwnerWhenAnAliasContendsForIt(t *testing.T) {
