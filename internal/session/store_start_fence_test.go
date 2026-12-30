@@ -59,3 +59,38 @@ func TestStartAndRollbackHoldMutationLockAcrossReadAndWrite(t *testing.T) {
 		t.Fatalf("reads=%d writes=%d, want 2 and 1", store.reads, store.writes)
 	}
 }
+
+func TestApplyPatchIfIncarnation(t *testing.T) {
+	seed := func(status string) (*Store, beads.Store, string) {
+		b := sessionBeadFixture("incarnation-fence", status, map[string]string{"instance_token": "token-2"})
+		store := beads.NewMemStoreFrom(1, []beads.Bead{b}, nil)
+		return NewStore(beads.SessionStore{Store: store}), store, b.ID
+	}
+	for _, tc := range []struct {
+		name, status, readToken string
+		want                    bool
+	}{
+		{name: "same incarnation", status: "open", readToken: "token-2", want: true},
+		{name: "a newer wake owns the row", status: "open", readToken: "token-1"},
+		{name: "closed row", status: "closed", readToken: "token-2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			front, store, id := seed(tc.status)
+			applied, err := front.ApplyPatchIfIncarnation(Info{ID: id, InstanceToken: tc.readToken}, MetadataPatch{"instance_token": "token-of-the-runtime"})
+			if err != nil || applied != tc.want {
+				t.Fatalf("applied=%v err=%v, want applied=%v", applied, err, tc.want)
+			}
+			row, err := store.Get(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "token-2"
+			if tc.want {
+				want = "token-of-the-runtime"
+			}
+			if got := row.Metadata["instance_token"]; got != want {
+				t.Fatalf("instance_token = %q, want %q", got, want)
+			}
+		})
+	}
+}

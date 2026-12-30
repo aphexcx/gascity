@@ -367,6 +367,7 @@ func retirePoolSlotAtDrainDeadline(
 	processNames []string,
 	storeQueryPartial bool,
 	deferClosesOnBoot bool,
+	alert cityAlert,
 	clk clock.Clock,
 	rec events.Recorder,
 	stderr io.Writer,
@@ -407,7 +408,7 @@ func retirePoolSlotAtDrainDeadline(
 		return nil, false
 	}
 
-	stopped, performedStop := poolSlotRuntimeStoppedForRetire(cityPath, cfg, sp, store, rigStores, info, name, processNames, stderr)
+	stopped, performedStop := poolSlotRuntimeStoppedForRetire(cityPath, cfg, sp, store, rigStores, info, name, processNames, alert, clk, stderr)
 	if !stopped {
 		return nil, false
 	}
@@ -515,6 +516,8 @@ func poolSlotRuntimeStoppedForRetire(
 	info sessionpkg.Info,
 	name string,
 	processNames []string,
+	alert cityAlert,
+	clk clock.Clock,
 	stderr io.Writer,
 ) (confirmedGone bool, performedStop bool) {
 	obs, err := workerObserveSessionTargetWithRuntimeHintsWithConfig(cityPath, store, sp, cfg, info.ID, processNames)
@@ -525,11 +528,8 @@ func poolSlotRuntimeStoppedForRetire(
 	if !obs.Running && !obs.Alive {
 		return true, false
 	}
-	if expected := strings.TrimSpace(info.InstanceToken); expected != "" {
-		if actual, _ := sp.GetMeta(name, "GC_INSTANCE_TOKEN"); actual != "" && actual != expected {
-			fmt.Fprintf(stderr, "session reconciler: drain-deadline retire of %s skipped: instance token mismatch (session was replaced)\n", name) //nolint:errcheck
-			return false, false
-		}
+	if drainStopFenced(sp, store, info, name, alert, clk, stderr) {
+		return false, false
 	}
 	claimed, err := poolSlotRetireHasAssignedWork(cityPath, cfg, store, rigStores, info)
 	if err != nil {

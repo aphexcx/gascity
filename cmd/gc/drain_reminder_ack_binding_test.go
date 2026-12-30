@@ -120,6 +120,13 @@ func TestDrainReminderRemindsWhenAckCarriesNoIncarnation(t *testing.T) {
 	if got := e.remind(); got != drainReminderDelivered {
 		t.Fatalf("outcome = %v, want delivered: an unbindable ack is not proof this incarnation answered", got)
 	}
+	// It did acknowledge, so neither the agent nor the journal is told otherwise.
+	if msg := e.nudges()[0].Message; strings.Contains(msg, "unacknowledged") || !strings.Contains(msg, drainAckRequesterInstanceTokenKey) {
+		t.Errorf("nudge %q calls the drain unacknowledged or does not name what was read", msg)
+	}
+	if log := e.out.String(); strings.Contains(log, "unacked") {
+		t.Errorf("journal calls the drain unacked: %s", log)
+	}
 }
 
 // An UNREADABLE binding is different from an absent one: it holds, and unlike

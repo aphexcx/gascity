@@ -598,12 +598,21 @@ func TestFinalizeDrainAckStopPendingRemindsTheLiveWedgeOnly(t *testing.T) {
 			}
 			e.setMeta(map[string]string{"work_dir": t.TempDir(), "provider": "claude"})
 			cfg := &config.City{Agents: []config.Agent{{Name: "worker", StartCommand: "true"}}}
+			oldPoke := drainAckAsyncStopPokeController
+			drainAckAsyncStopPokeController = func(string) error { return nil }
+			t.Cleanup(func() { drainAckAsyncStopPokeController = oldPoke })
 
+			// The stop of the living runtime runs beside the pass and writes
+			// into the city folder, so it has to end before the folder goes.
+			stops := &asyncStartTracker{}
 			finalizeDrainAckStopPendingSessions(
 				t.TempDir(), cfg, e.sp, beads.SessionStore{Store: e.store}, nil,
-				[]sessionpkg.Info{e.info()}, nil, newDrainTracker(), &asyncStartTracker{},
-				e.clk, nil, e.out,
+				[]sessionpkg.Info{e.info()}, nil, newDrainTracker(), stops,
+				cityAlert{}, e.clk, nil, e.out,
 			)
+			if !stops.wait(testStopWait) {
+				t.Fatal("the queued stop did not end")
+			}
 
 			if n := len(e.nudges()); n != tc.wantNudges {
 				t.Errorf("nudge count = %d, want %d", n, tc.wantNudges)

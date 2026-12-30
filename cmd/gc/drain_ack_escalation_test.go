@@ -50,6 +50,8 @@ type escalationEnv struct {
 	// poke counts controller pokes. It is a pointer so escalationEnv stays
 	// copyable (the constructor assigns through *env).
 	poke *callCounter
+	// alert is where a drain that the token fence refuses is reported.
+	alert cityAlert
 }
 
 // callCounter counts calls made from the detached termination goroutine, which
@@ -185,7 +187,7 @@ func (e *escalationEnv) finalize() {
 	finalizeDrainAckStopPendingSessions(
 		e.cityPath, e.cfg, e.sp, beads.SessionStore{Store: e.store}, nil,
 		[]sessionpkg.Info{e.info()}, nil, newDrainTracker(), tracker,
-		e.clk, e.rec, e.out,
+		e.alert, e.clk, e.rec, e.out,
 	)
 	tracker.wait(10 * time.Second)
 }
@@ -199,7 +201,7 @@ func (e *escalationEnv) finalizeOnTick() time.Duration {
 	finalizeDrainAckStopPendingSessions(
 		e.cityPath, e.cfg, e.sp, beads.SessionStore{Store: e.store}, nil,
 		[]sessionpkg.Info{e.info()}, nil, newDrainTracker(), tracker,
-		e.clk, e.rec, e.out,
+		e.alert, e.clk, e.rec, e.out,
 	)
 	elapsed := time.Since(start)
 	tracker.wait(10 * time.Second)

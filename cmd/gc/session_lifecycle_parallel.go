@@ -178,6 +178,11 @@ type startCandidate struct {
 	// (relaunchAgentForLaunchDrift, recoverRunningPendingCreate), which
 	// never produce a startResult and so never read it.
 	configured bool
+
+	// tokenBeforeWake is the instance token the row named before this start's
+	// wake stored a new one. A living runtime that holds it is this session's,
+	// whatever row it was launched for.
+	tokenBeforeWake string
 }
 
 // name reads the RAW session_name metadata off the typed twin
@@ -286,6 +291,12 @@ type startResult struct {
 	rollbackPending bool
 	rateLimitScreen bool
 	reusedRuntime   bool
+	// adoptedRuntime is true when the row had to be given the incarnation of a
+	// runtime that was already at work before this start. Discarding the start
+	// must not stop that runtime.
+	adoptedRuntime bool
+	// deferredBecause is why settleStartIncarnation deferred the start.
+	deferredBecause error
 	// diedDuringStartup is true when the session started and then died
 	// before it was confirmed alive, detected either of two ways: (1) the
 	// provider/resume layer returns runtime.ErrSessionDiedDuringStartup
@@ -1075,6 +1086,7 @@ func prepareStartCandidateForCity(
 			if err != nil {
 				return err
 			}
+			candidate.tokenBeforeWake = strings.TrimSpace(current.InstanceToken)
 			candidate.info = current.ApplyPatch(fold)
 			return nil
 		}); err != nil {
@@ -1961,7 +1973,7 @@ func runPreparedStartCandidate(
 	rollbackPending := err != nil && !deferred && shouldRollbackPendingCreateInfo(item.candidate.info)
 	rateLimitScreen := err != nil && !deferred && !triesConversationAgain(err) && startupRateLimitScreenDetected(item, cityPath, sp, store, cfg)
 	if err != nil && rollbackPending && !rateLimitScreen && runningSessionMatchesPendingCreateInfo(item.candidate.info, item.candidate.name(), sp) {
-		return startResult{
+		return settleStartIncarnation(startResult{
 			prepared:          item,
 			err:               nil,
 			outcome:           TraceOutcomeStartErrorConverged,
@@ -1971,7 +1983,7 @@ func runPreparedStartCandidate(
 			reusedRuntime:     reusedRuntime,
 			diedDuringStartup: diedDuringStartup,
 			phases:            phases,
-		}
+		}, sp, store)
 	}
 	var outcome TraceOutcomeCode
 	switch {
@@ -2023,7 +2035,7 @@ func runPreparedStartCandidate(
 			err = errors.Join(err, restoreReusedStartupContent(&item, sessionFrontDoor(store)))
 		}
 	}
-	return startResult{
+	return settleStartIncarnation(startResult{
 		prepared:          item,
 		err:               err,
 		outcome:           outcome,
@@ -2035,7 +2047,7 @@ func runPreparedStartCandidate(
 		diedDuringStartup: diedDuringStartup,
 		provider:          sp,
 		phases:            phases,
-	}
+	}, sp, store)
 }
 
 func startOutcomeDefersCommit(outcome TraceOutcomeCode) bool {
@@ -2378,9 +2390,10 @@ func clearPendingStartInFlightLease(handle string, sessFront *sessionpkg.Store, 
 // this box again (ga-vcjr9). For those rows an UNREADABLE attribution — an
 // exec pack without get-meta, a k8s pod whose tmux is not up yet — still
 // stops by name. Only a runtime that positively reports a different
-// generation of the same bead (a newer instance token) is left alone.
+// generation of the same bead (a newer instance token) is left alone, and one
+// that was at work before this start and only taken over by it.
 func stopStaleAsyncStartRuntime(result startResult, sp runtime.Provider, stderr io.Writer) {
-	if sp == nil || strings.TrimSpace(result.prepared.candidate.info.ID) == "" {
+	if sp == nil || result.adoptedRuntime || strings.TrimSpace(result.prepared.candidate.info.ID) == "" {
 		return
 	}
 	name := result.prepared.candidate.name()
@@ -2828,7 +2841,7 @@ func commitStartResultTraced(
 			// place in the queue.
 			setMeta(sessFront, info.ID, sessionpkg.StartQueuedAtKey, pendingCreateStartedAtNow(clk.Now()), stderr) //nolint:errcheck // logged by setMeta
 		}
-		logLifecycleOutcome(stderr, "start", wave, name, tp.TemplateName, string(result.outcome), result.started, result.finished, nil, result.phases)
+		logLifecycleOutcome(stderr, "start", wave, name, tp.TemplateName, string(result.outcome), result.started, result.finished, result.deferredBecause, result.phases)
 		return startCommitFailed
 	}
 	if result.err != nil {

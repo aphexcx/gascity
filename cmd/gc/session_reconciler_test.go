@@ -1559,7 +1559,7 @@ func TestFinalizeDrainAckStopPendingSessionsClosesStoppedPoolBeforeAllocation(t 
 
 	finalized := finalizeDrainAckStopPendingSessions(
 		"", env.cfg, env.sp, beads.SessionStore{Store: env.store}, nil, []sessionpkg.Info{env.sessionInfo(session.ID)},
-		newFakeDrainOps(), env.dt, nil, env.clk, env.rec, &env.stderr,
+		newFakeDrainOps(), env.dt, nil, cityAlert{}, env.clk, env.rec, &env.stderr,
 	)
 	if finalized != 1 {
 		t.Fatalf("finalized = %d, want 1", finalized)
@@ -1649,7 +1649,7 @@ func TestFinalizeDrainAckStopPendingSessionsConfirmsProcessNameSurvivor(t *testi
 	tracker := &asyncStartTracker{}
 	finalized := finalizeDrainAckStopPendingSessions(
 		"", env.cfg, sp, beads.SessionStore{Store: env.store}, nil, []sessionpkg.Info{env.sessionInfo(session.ID)},
-		newFakeDrainOps(), env.dt, tracker, env.clk, env.rec, &env.stderr,
+		newFakeDrainOps(), env.dt, tracker, cityAlert{}, env.clk, env.rec, &env.stderr,
 	)
 	if finalized != 0 {
 		t.Fatalf("finalized = %d, want 0 (a process-name survivor must not free the pool slot)", finalized)

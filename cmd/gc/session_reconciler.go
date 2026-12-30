@@ -256,6 +256,27 @@ func cancelSelfInitiatedDrainAckAtMinFloor(
 	template, name, id string,
 	stderr io.Writer,
 ) bool {
+	if !selfInitiatedDrainAckAtMinFloor(infoByID, cfg, dops, sp, dt, template, name, id) {
+		return false
+	}
+	if err := dops.clearDrain(name); err != nil {
+		fmt.Fprintf(stderr, "session reconciler: clearing min-floor drain-ack for '%s': %v\n", name, err) //nolint:errcheck
+		return false
+	}
+	telemetry.RecordDrainTransition(context.Background(), name, "min-floor", "cancel")
+	return true
+}
+
+// selfInitiatedDrainAckAtMinFloor holds every precondition of
+// cancelSelfInitiatedDrainAckAtMinFloor. It changes nothing.
+func selfInitiatedDrainAckAtMinFloor(
+	infoByID map[string]sessionpkg.Info,
+	cfg *config.City,
+	dops drainOps,
+	sp runtime.Provider,
+	dt *drainTracker,
+	template, name, id string,
+) bool {
 	if dops == nil || cfg == nil || sp == nil || name == "" || id == "" {
 		return false
 	}
@@ -276,15 +297,7 @@ func cancelSelfInitiatedDrainAckAtMinFloor(
 	if dt != nil && dt.get(id) != nil {
 		return false
 	}
-	if !isMinFloorProtectedDrainAckSession(infoByID, cfg, template, id) {
-		return false
-	}
-	if err := dops.clearDrain(name); err != nil {
-		fmt.Fprintf(stderr, "session reconciler: clearing min-floor drain-ack for '%s': %v\n", name, err) //nolint:errcheck
-		return false
-	}
-	telemetry.RecordDrainTransition(context.Background(), name, "min-floor", "cancel")
-	return true
+	return isMinFloorProtectedDrainAckSession(infoByID, cfg, template, id)
 }
 
 func assignedWorkDrainCancelReason(session beads.Bead, sp runtime.Provider, dt *drainTracker, name string) string {
@@ -943,7 +956,12 @@ func reconcileDrainAckStopPending(
 		// Async-stop: queueDrainAckAsyncStop takes the session ID and mutates only
 		// the async tracker, so the snapshot stays coherent — a zero result (applyTo
 		// no-op) matches the unmutated session. The token fence reads the typed
-		// instance_token off the Info snapshot (mirrors verifiedStop).
+		// instance_token off the Info snapshot (mirrors verifiedStop). A stop the
+		// fence would refuse is not queued: finalizeDrainAckStopPendingSessions
+		// reports that row.
+		if _, fenced := runtimeHoldsOtherToken(sp, name, info.InstanceToken); fenced {
+			return true, drainAckFinalizeResult{}
+		}
 		queueDrainAckAsyncStop(cityPath, store, sp, cfg, info.ID, name, info.InstanceToken, tp.Hints.ProcessNames, asyncStopTracker, stderr)
 		return true, drainAckFinalizeResult{}
 	}
@@ -982,6 +1000,7 @@ func finalizeDrainAckStopPendingSessions(
 	dops drainOps,
 	dt *drainTracker,
 	asyncStopTracker *asyncStartTracker,
+	alert cityAlert,
 	clk clock.Clock,
 	rec events.Recorder,
 	stderr io.Writer,
@@ -1017,6 +1036,11 @@ func finalizeDrainAckStopPendingSessions(
 			continue
 		}
 		if obs.Running || obs.Alive {
+			// No stop, reminder or escalation gets past the token fence, so none
+			// is tried. A person is told instead, once.
+			if drainStopFenced(sp, store, info, name, alert, clk, stderr) {
+				continue
+			}
 			// The stop was already queued and the runtime is still here. This is
 			// the one drain state with no exit of its own: the loop re-queues the
 			// same stop every tick, nothing in it ever tells the AGENT anything,
@@ -1990,7 +2014,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		// cannot route around its own name, so the template falls to zero seats
 		// until someone kills the pane by hand. See
 		// retirePoolSlotAtDrainDeadline for the gates.
-		if fold, retired := retirePoolSlotAtDrainDeadline(cityPath, cfg, sp, store, rigStores, info, tp.TemplateName, tp.Hints.ProcessNames, storeQueryPartial, reconcileOpts.deferSessionClosesOnBoot, clk, rec, stderr); retired {
+		if fold, retired := retirePoolSlotAtDrainDeadline(cityPath, cfg, sp, store, rigStores, info, tp.TemplateName, tp.Hints.ProcessNames, storeQueryPartial, reconcileOpts.deferSessionClosesOnBoot, reconcileOpts.workStartFailures.cityAlert(), clk, rec, stderr); retired {
 			tick.apply(id, fold)
 			tick.markClosed(id)
 			if shadowTick != nil {
@@ -2073,6 +2097,9 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				}
 				fmt.Fprintf(stderr, "session reconciler: skipping close of '%s': liveness observation failed: %v\n", name, livenessErr) //nolint:errcheck
 				continue
+			}
+			if providerAlive && !reconcileOpts.asyncTracker.startActiveSince(id, reconcileOpts.rowsReadAt) {
+				info = tick.apply(id, settleUnconfirmedWake(info, name, sp, sessFront, stderr))
 			}
 			// Run this before configured named-session preservation. A stale
 			// state=creating bead with an expired pending-create lease would
@@ -2451,7 +2478,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 							// honoring a self-initiated ack here would drop the template
 							// below min_active_sessions, and min_fill would immediately boot
 							// a replacement that acks again. Keep the floor seat warm instead.
-							if cancelSelfInitiatedDrainAckAtMinFloor(infoByID, cfg, dops, sp, dt, template, name, id, stderr) {
+							if cancelDrainAckAtMinFloor(infoByID, cfg, dops, sp, store, dt, reconcileOpts, clk, template, name, id, stderr) {
 								fmt.Fprintf(stdout, "Canceled drain-acked session '%s' (min_active_sessions floor)\n", name) //nolint:errcheck
 								if trace != nil {
 									trace.RecordDecision(TraceSiteDrainCancel, TraceReasonMinFloorIdleWorker, TraceOutcomeCancelMinFloor, template, name, nil)
@@ -2833,6 +2860,10 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			tick.apply(id, attemptRollbackPendingCreate(infoByID[id], tp.TemplateName, name, "pending_create_rollback", "live runtime belongs to another session", false))
 			continue
 		}
+		// Ahead of the drain-ack below, whose stop is fenced on the row's token.
+		if alive && !reconcileOpts.asyncTracker.startActiveSince(id, reconcileOpts.rowsReadAt) {
+			infoPostZombie = tick.apply(id, settleUnconfirmedWake(infoPostZombie, name, sp, sessFront, stderr))
+		}
 		// Desired-branch counterpart to pendingCreateSessionStillLeasedInfo: a
 		// session bead in the desired set with pending_create_claim=true but
 		// no live runtime AND no active lease is stuck. Without this rollback,
@@ -2989,7 +3020,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					// "acknowledged", outcome stop_pending, once per boot. It sits after
 					// the config-drift and pending-interaction arms so a drain that must
 					// be honored has already been handled and returned.
-					if alive && cancelSelfInitiatedDrainAckAtMinFloor(infoByID, cfg, dops, sp, dt, tp.TemplateName, name, id, stderr) {
+					if alive && cancelDrainAckAtMinFloor(infoByID, cfg, dops, sp, store, dt, reconcileOpts, clk, tp.TemplateName, name, id, stderr) {
 						fmt.Fprintf(stdout, "Canceled drain-acked session '%s' (min_active_sessions floor)\n", name) //nolint:errcheck
 						if trace != nil {
 							trace.RecordDecision(TraceSiteDrainCancel, TraceReasonMinFloorIdleWorker, TraceOutcomeCancelMinFloor, tp.TemplateName, name, nil)

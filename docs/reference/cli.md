@@ -4472,6 +4472,12 @@ socket so the reconciler stops the session immediately rather than on
 its next patrol tick. Call this after the session has finished its
 current work in response to a drain signal.
 
+The controller stops a session only when the running session and its record
+hold the same instance token. When they differ, this command says so and exits
+with 1: the acknowledgement is recorded, but it cannot end the session. The
+controller reports such a session to [session] park_alert_to. A process of an
+earlier start of the session is refused, and nothing is recorded.
+
 ```
 gc runtime drain-ack [name] [flags]
 ```
