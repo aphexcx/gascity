@@ -145,3 +145,47 @@ func TestServeHelpNamesThePairList(t *testing.T) {
 		t.Fatalf("serve's help does not describe the allowed-pairs file:\n%s", help)
 	}
 }
+
+func TestServeReadsTheRegistryKeyFromTheEnvironmentAlone(t *testing.T) {
+	seed := []byte("TEST ONLY: a seed of 32 bytes.\x00\x01")
+	key := base64.StdEncoding.EncodeToString(seed)
+	public := base64.StdEncoding.EncodeToString(ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey))
+	keys := keysDir(t, "hub")
+	signed, unsigned := "registry reads signed reader=mail-relay public_key="+public+"\n", "registry reads not signed"
+	for _, tc := range []struct {
+		name, value, logged, refused string
+	}{
+		{"a key", key, signed, ""},
+		{"a key with the line break of a pasted value", key + "\n", signed, ""},
+		{"set and empty", "", unsigned, ""},
+		{"not a key", key[:40], "", "invalid setting GC_MAIL_RELAY_REGISTRY_KEY"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GC_MAIL_RELAY_REGISTRY_KEY", tc.value)
+			// Nothing listens on loopback port 1, so the one read is refused at once.
+			var log strings.Builder
+			cmd := newCommand()
+			cmd.SetArgs([]string{"serve", "--hub", "hub", "--listen", "no-port", "--store", filepath.Join(t.TempDir(), "relay.db"), "--keys-dir", keys, "--registry-url", "https://127.0.0.1:1/v1/cities"})
+			cmd.SetOut(&log)
+			cmd.SetErr(&log)
+			err := cmd.Execute()
+			if err == nil || !strings.Contains(err.Error(), tc.refused) {
+				t.Fatalf("got %v, want an error that holds %q", err, tc.refused)
+			}
+			if !strings.Contains(log.String(), tc.logged) || tc.logged == "" && log.Len() != 0 {
+				t.Fatalf("got the log %q, want %q", log.String(), tc.logged)
+			}
+			if value := strings.TrimSpace(tc.value); value != "" && strings.Contains(log.String()+err.Error(), value) {
+				t.Fatal("the private key was written out")
+			}
+		})
+	}
+
+	serve, _, err := newCommand().Find([]string{"serve"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if serve.Flags().Lookup("registry-key") != nil {
+		t.Fatal("the registry key has a flag, so it would stand in the process list")
+	}
+}

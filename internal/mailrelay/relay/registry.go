@@ -33,18 +33,21 @@ type copyError struct {
 func (e *copyError) Error() string { return e.reason }
 
 // registryCopy reads the key registry's list of city signing keys from one
-// address. A read sends no cookies and no credentials, follows no redirect,
-// and reads at most 1 MiB in 10 seconds.
+// address. A read sends no cookies and no credentials but the grant it signs
+// when the relay holds a key, follows no redirect, and reads at most 1 MiB in
+// 10 seconds.
 type registryCopy struct {
 	address string
+	key     ed25519.PrivateKey // signs every read; nil leaves them unsigned
 	client  *http.Client
 }
 
 // newRegistryCopy checks the registry address and builds its client. An empty
 // address means no registry and returns nil. The address must be https, or
-// http to a loopback host as gc's client contexts allow. transport carries
-// every read; nil means http.DefaultTransport, as for any http.Client.
-func newRegistryCopy(address string, transport http.RoundTripper) (*registryCopy, error) {
+// http to a loopback host as gc's client contexts allow. key signs every read;
+// nil leaves them unsigned. transport carries every read; nil means
+// http.DefaultTransport, as for any http.Client.
+func newRegistryCopy(address string, key ed25519.PrivateKey, transport http.RoundTripper) (*registryCopy, error) {
 	if address == "" {
 		return nil, nil
 	}
@@ -59,6 +62,8 @@ func newRegistryCopy(address string, transport http.RoundTripper) (*registryCopy
 		return nil, errors.New("registry URL has no host")
 	case u.User != nil:
 		return nil, errors.New("registry URL must not carry a user name or password")
+	case key != nil && len(key) != ed25519.PrivateKeySize:
+		return nil, errors.New("registry key is not an Ed25519 private key")
 	}
 	client := &http.Client{
 		Transport: transport,
@@ -67,7 +72,17 @@ func newRegistryCopy(address string, transport http.RoundTripper) (*registryCopy
 		// is, and its status makes the copy bad.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	return &registryCopy{address: address, client: client}, nil
+	return &registryCopy{address: address, key: key, client: client}, nil
+}
+
+// signing says whether the reads are signed and with which key, by its public
+// half, which the registry must hold for this reader.
+func (r *registryCopy) signing() string {
+	if r.key == nil {
+		return "registry reads not signed: no registry key is set"
+	}
+	public := r.key.Public().(ed25519.PublicKey)
+	return fmt.Sprintf("registry reads signed reader=%s public_key=%s", registryReader, base64.StdEncoding.EncodeToString(public))
 }
 
 // isLoopbackHost is the rule gc's client contexts apply to plain http.
@@ -87,13 +102,29 @@ func (r *registryCopy) read(ctx context.Context) (cityKeys, error) {
 		return nil, &copyError{reason: "request failed"}
 	}
 	req.Header.Set("User-Agent", registryUserAgent)
+	signed := time.Now()
+	if r.key != nil {
+		path := req.URL.EscapedPath()
+		if path == "" {
+			path = "/" // as the request travels
+		}
+		grant, err := newRegistryClaims(path, signed).sign(r.key)
+		if err != nil {
+			return nil, &copyError{reason: "read could not be signed"}
+		}
+		req.Header.Set(registryGrantHeader, grant)
+	}
 	resp, err := r.client.Do(req)
 	if err != nil {
 		return nil, &copyError{reason: requestFailure(err)}
 	}
 	defer resp.Body.Close() //nolint:errcheck // Read-only response body.
 	if resp.StatusCode != http.StatusOK {
-		return nil, &copyError{reason: fmt.Sprintf("status %d", resp.StatusCode)}
+		reason := fmt.Sprintf("status %d", resp.StatusCode)
+		if resp.StatusCode == http.StatusUnauthorized && r.key != nil {
+			reason += clockFault(signed, resp.Header.Get("Date"))
+		}
+		return nil, &copyError{reason: reason}
 	}
 	if resp.ContentLength > registryBodyLimit {
 		return nil, &copyError{reason: "body over 1 MiB"}

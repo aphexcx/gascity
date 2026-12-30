@@ -1,0 +1,591 @@
+{
+  "test_only": "TEST ONLY. Every key in this file is a test key. A registry or a reader that trusts any of them is wrong.",
+  "aud": "city-key-registry.v1",
+  "how_to_sign": "A read is one GET with one header, X-City-Grant: the payload's UTF-8 bytes in base64url without padding, a dot, and the Ed25519 signature of those bytes in the same form. The payload is JSON with exactly six members, in any order and spacing: aud, the word above; city, the reader's name; iat, the second of signing, and exp, the second it ends, both Unix time written in plain digits with no point, exponent or quotes; jti, 16 random bytes in base64url (22 characters), new for each read; req, the lower-case hex SHA-256 of GET, a line feed, the path asked (no host, no query), a line feed, and the lower-case hex SHA-256 of no bytes. By the registry's clock iat may be at most 60 seconds ahead, and exp must still be ahead; exp is at most 300 after iat (120 is enough). A read that failed is asked again with a new grant.",
+  "how_to_read": "Each case is one read and the registry as it stood. request: the path, the header's values in order (none, one or two), and the signer and payload they were made from: that payload's text signed with that key gives the grant that is sent, byte for byte, in every case but refused-no-grant, which sends none, and refused-padded, refused-third-part, refused-changed-payload and refused-short-signature, which alter it after signing. A signer that writes the members in the order aud, city, iat, exp, jti, req with no spaces gives the bytes of every read case but read-other-order. registry: its clock and the ids it took before. It knows the keys of those named under readers, and no other. expect: read, or refused with status 401. The paths are made up; a reader signs the path of the address it is given.",
+  "readers": [
+    "mail-relay",
+    "other-reader"
+  ],
+  "keys": {
+    "mail-relay": {
+      "label": "TEST ONLY: a test key derived from the words below; never a production key",
+      "seed_hex": "423d5e9cc735a39aba1788cb0cedc4997984fe19ba07865cacbde482b82b8a71",
+      "seed_is_sha256_of": "city-key-registry.v1 TEST ONLY key mail-relay: never a production key",
+      "public_base64": "BIqB8UnH71pVoMxZnWvjHmMwozIzxKBlgeJ5aOvirl8="
+    },
+    "other-reader": {
+      "label": "TEST ONLY: a test key derived from the words below; never a production key",
+      "seed_hex": "b1e52c55d262f15364a9c2c2a948a2958fd050e3740858f9dc5882000de7f057",
+      "seed_is_sha256_of": "city-key-registry.v1 TEST ONLY key other-reader: never a production key",
+      "public_base64": "3pCzkYSYcjTTqISUkY6t573ixeNo81+MCOu/fVhtmVo="
+    },
+    "stranger": {
+      "label": "TEST ONLY: a test key derived from the words below; never a production key",
+      "seed_hex": "3d874ed2439980c8dcedb708312d9877a2e1a5f3640199380d03bb61dce6e406",
+      "seed_is_sha256_of": "city-key-registry.v1 TEST ONLY key stranger: never a production key",
+      "public_base64": "yD1jZ7g96DncXJw/5sK/sQLw/eMxC348w4oUhfIyQc0="
+    }
+  },
+  "cases": [
+    {
+      "name": "read-list",
+      "note": "the whole list, as the relay asks for it",
+      "request": {
+        "method": "GET",
+        "path": "/registry/keys",
+        "grants": [
+          "eyJhdWQiOiJjaXR5LWtleS1yZWdpc3RyeS52MSIsImNpdHkiOiJtYWlsLXJlbGF5IiwiaWF0IjoxNzk4NjQ2Mzk4LCJleHAiOjE3OTg2NDY1MTgsImp0aSI6IkhDa0xfcWFUaGs2anNnSm0zZUJ5S3ciLCJyZXEiOiI5MmE2ZDQ1YTRkYTMzNWMzMzlmMGMwNDc0NWNkMWFjYWZmNDU4ZWRiNTZkNTQwMGI5MmY1MDM2NmQ1Y2JlNDBkIn0.NDiT6l8sLxEm5ynWmE-9WJ7z5YNOhmK4uvfMhiYuLo5NLDs-6lmH-pddWBhyOzRlZ57uxukFgtlifCz2Yu0CDw"
+        ],
+        "signer": "mail-relay",
+        "payload": "{\"aud\":\"city-key-registry.v1\",\"city\":\"mail-relay\",\"iat\":1798646398,\"exp\":1798646518,\"jti\":\"HCkL_qaThk6jsgJm3eByKw\",\"req\":\"92a6d45a4da335c339f0c04745cd1acaff458edb56d5400b92f50366d5cbe40d\"}"
+      },
+      "registry": {
+        "now_ms": 1798646400000,
+        "spent_jtis": []
+      },
+      "expect": "read"
+    },
+    {
+      "name": "read-one",
+      "note": "one city's key",
+      "request": {
+        "method": "GET",
+        "path": "/registry/keys/test-city",
+        "grants": [
+          "eyJhdWQiOiJjaXR5LWtleS1yZWdpc3RyeS52MSIsImNpdHkiOiJtYWlsLXJlbGF5IiwiaWF0IjoxNzk4NjQ2Mzk4LCJleHAiOjE3OTg2NDY1MTgsImp0aSI6IlNDVEZnVGpINm4xcUJVREtRWEdFUGciLCJyZXEiOiJhNGVhOTk5NTY4Zjc1M2JlMzhiYzA3YWE2MTY4Y2ZkN2NmMjAxY2U0MTQ4YjgzYjBiMzc0Nzg3ZGUzNzk3MTUzIn0.m0ZAIHVn4xR7MGUNqmgyJHa540XZjb80ya9hrYZSq7DHwzIqq2d7HKg1b-BW6GR94YB2D91gadUBPh7qotu1CQ"
+        ],
+        "signer": "mail-relay",
+        "payload": "{\"aud\":\"city-key-registry.v1\",\"city\":\"mail-relay\",\"iat\":1798646398,\"exp\":1798646518,\"jti\":\"SCTFgTjH6n1qBUDKQXGEPg\",\"req\":\"a4ea999568f753be38bc07aa6168cfd7cf201ce4148b83b0b374787de3797153\"}"
+      },
+      "registry": {
+        "now_ms": 1798646400000,
+        "spent_jtis": []
+      },
+      "expect": "read"
+    },
+    {
+      "name": "read-other-reader",
+      "note": "another reader, by its own name and key",
+      "request": {
+        "method": "GET",
+        "path": "/registry/keys",
+        "grants": [
+          "eyJhdWQiOiJjaXR5LWtleS1yZWdpc3RyeS52MSIsImNpdHkiOiJvdGhlci1yZWFkZXIiLCJpYXQiOjE3OTg2NDYzOTgsImV4cCI6MTc5ODY0NjUxOCwianRpIjoiTmxmbHZTSzU4eTJTc2tOcHVLSGVUdyIsInJlcSI6IjkyYTZkNDVhNGRhMzM1YzMzOWYwYzA0NzQ1Y2QxYWNhZmY0NThlZGI1NmQ1NDAwYjkyZjUwMzY2ZDVjYmU0MGQifQ.h2UIiKYAwuArrdJVstki08qZ4pOOlMhN54bP0gv9LoXSPWKugCL0H7pb2_XjTIbzrHE2-ojyheDx7o_hNRz2Bg"
+        ],
+        "signer": "other-reader",
+        "payload": "{\"aud\":\"city-key-registry.v1\",\"city\":\"other-reader\",\"iat\":1798646398,\"exp\":1798646518,\"jti\":\"NlflvSK58y2SskNpuKHeTw\",\"req\":\"92a6d45a4da335c339f0c04745cd1acaff458edb56d5400b92f50366d5cbe40d\"}"
+      },
+      "registry": {
+        "now_ms": 1798646400000,
+        "spent_jtis": []
+      },
+      "expect": "read"
+    },
+    {
+      "name": "read-other-order",
+      "note": "the same six members in another order, with spaces and line ends",
+      "request": {
+        "method": "GET",
+        "path": "/registry/keys",
+        "grants": [
+          "ewogICJyZXEiOiAiOTJhNmQ0NWE0ZGEzMzVjMzM5ZjBjMDQ3NDVjZDFhY2FmZjQ1OGVkYjU2ZDU0MDBiOTJmNTAzNjZkNWNiZTQwZCIsCiAgImp0aSI6ICJtYW5ZUG9CVkVlX0FUU09RR2YtYzd3IiwKICAiZXhwIjogMTc5ODY0NjUxOCwKICAiaWF0IjogMTc5ODY0NjM5OCwKICAiY2l0eSI6ICJtYWlsLXJlbGF5IiwKICAiYXVkIjogImNpdHkta2V5LXJlZ2lzdHJ5LnYxIgp9.D3MNOKThDsxewxx4zEdkzAbgpp9SbSJM1BKsNWs4vnZ3ppqWHUvCwIB1yHuv3tsxh9Ve05WbCIS7pgh_KiU8Dg"
+        ],
+        "signer": "mail-relay",
+        "payload": "{\n  \"req\": \"92a6d45a4da335c339f0c04745cd1acaff458edb56d5400b92f50366d5cbe40d\",\n  \"jti\": \"manYPoBVEe_ATSOQGf-c7w\",\n  \"exp\": 1798646518,\n  \"iat\": 1798646398,\n  \"city\": \"mail-relay\",\n  \"aud\": \"city-key-registry.v1\"\n}"
+      },
+      "registry": {
+        "now_ms": 1798646400000,
+        "spent_jtis": []
+      },
+      "expect": "read"
+    },
+    {
+      "name": "read-60-seconds-ahead",
+      "note": "the reader's clock is 60 seconds ahead",
+      "request": {
+        "method": "GET",
+        "path": "/registry/keys",
+        "grants": [
+          "eyJhdWQiOiJjaXR5LWtleS1yZWdpc3RyeS52MSIsImNpdHkiOiJtYWlsLXJlbGF5IiwiaWF0IjoxNzk4NjQ2NDYwLCJleHAiOjE3OTg2NDY1ODAsImp0aSI6IkdydTR2VXItdVZHZmoycGgxOUZOaXciLCJyZXEiOiI5MmE2ZDQ1YTRkYTMzNWMzMzlmMGMwNDc0NWNkMWFjYWZmNDU4ZWRiNTZkNTQwMGI5MmY1MDM2NmQ1Y2JlNDBkIn0.iM04F_MqYDaFLxDDWxdbnAbITk4ykLlF1plguhfnQKbgLoK1KPne2s5uUBvB4kkPknyQDazQdS362PcxH924DQ"
+        ],
+        "signer": "mail-relay",
+        "payload": "{\"aud\":\"city-key-registry.v1\",\"city\":\"mail-relay\",\"iat\":1798646460,\"exp\":1798646580,\"jti\":\"Gru4vUr-uVGfj2ph19FNiw\",\"req\":\"92a6d45a4da335c339f0c04745cd1acaff458edb56d5400b92f50366d5cbe40d\"}"
+      },
+      "registry": {
+        "now_ms": 1798646400000,
+        "spent_jtis": []
+      },
+      "expect": "read"
+    },
+    {
+      "name": "read-last-second",
+      "note": "signed 299 seconds ago for the longest life, 300 seconds",
+      "request": {
+        "method": "GET",
+        "path": "/registry/keys",
+        "grants": [
+          "eyJhdWQiOiJjaXR5LWtleS1yZWdpc3RyeS52MSIsImNpdHkiOiJtYWlsLXJlbGF5IiwiaWF0IjoxNzk4NjQ2MTAxLCJleHAiOjE3OTg2NDY0MDEsImp0aSI6IlVvRmxxVUlnWnpXNW44WHIwOHRUdlEiLCJyZXEiOiI5MmE2ZDQ1YTRkYTMzNWMzMzlmMGMwNDc0NWNkMWFjYWZmNDU4ZWRiNTZkNTQwMGI5MmY1MDM2NmQ1Y2JlNDBkIn0.c4w2w4To-GC9cvzac4fG8zkgFa3yNI76z1E7vdQGIBCUAURgbqU3qfYHm8JP6uuGP0o9BdAtwD9toYSEFe1oDg"
+        ],
+        "signer": "mail-relay",
+        "payload": "{\"aud\":\"city-key-registry.v1\",\"city\":\"mail-relay\",\"iat\":1798646101,\"exp\":1798646401,\"jti\":\"UoFlqUIgZzW5n8Xr08tTvQ\",\"req\":\"92a6d45a4da335c339f0c04745cd1acaff458edb56d5400b92f50366d5cbe40d\"}"
+      },
+      "registry": {
+        "now_ms": 1798646400000,
+        "spent_jtis": []
+      },
+      "expect": "read"
+    },
+    {
+      "name": "refused-no-grant",
+      "note": "no header",
+      "request": {
+        "method": "GET",
+        "path": "/registry/keys",
+        "grants": [],
+        "signer": "mail-relay",
+        "payload": "{\"aud\":\"city-key-registry.v1\",\"city\":\"mail-relay\",\"iat\":1798646398,\"exp\":1798646518,\"jti\":\"Lnl6I_EFeo59FwtXwNNEhg\",\"req\":\"92a6d45a4da335c339f0c04745cd1acaff458edb56d5400b92f50366d5cbe40d\"}"
+      },
+      "registry": {
+        "now_ms": 1798646400000,
+        "spent_jtis": []
+      },
+      "expect": "refused"
+    },
+    {
+      "name": "refused-two-grants",
+      "note": "the header twice",
+      "request": {
+        "method": "GET",
+        "path": "/registry/keys",
+        "grants": [
+          "eyJhdWQiOiJjaXR5LWtleS1yZWdpc3RyeS52MSIsImNpdHkiOiJtYWlsLXJlbGF5IiwiaWF0IjoxNzk4NjQ2Mzk4LCJleHAiOjE3OTg2NDY1MTgsImp0aSI6Im1hY0xpd0lYRXY4ZWJBbTU3dW43bmciLCJyZXEiOiI5MmE2ZDQ1YTRkYTMzNWMzMzlmMGMwNDc0NWNkMWFjYWZmNDU4ZWRiNTZkNTQwMGI5MmY1MDM2NmQ1Y2JlNDBkIn0.jeED1XNFhYz8woDMWfz2YIRChdktmapAev3qWK0HPAUxHiDl29Hozv9kCG6TOHUQM6oyRm1D8LgsIHYqnMtIDg",
+          "eyJhdWQiOiJjaXR5LWtleS1yZWdpc3RyeS52MSIsImNpdHkiOiJtYWlsLXJlbGF5IiwiaWF0IjoxNzk4NjQ2Mzk4LCJleHAiOjE3OTg2NDY1MTgsImp0aSI6Im1hY0xpd0lYRXY4ZWJBbTU3dW43bmciLCJyZXEiOiI5MmE2ZDQ1YTRkYTMzNWMzMzlmMGMwNDc0NWNkMWFjYWZmNDU4ZWRiNTZkNTQwMGI5MmY1MDM2NmQ1Y2JlNDBkIn0.jeED1XNFhYz8woDMWfz2YIRChdktmapAev3qWK0HPAUxHiDl29Hozv9kCG6TOHUQM6oyRm1D8LgsIHYqnMtIDg"
+        ],
+        "signer": "mail-relay",
+        "payload": "{\"aud\":\"city-key-registry.v1\",\"city\":\"mail-relay\",\"iat\":1798646398,\"exp\":1798646518,\"jti\":\"macLiwIXEv8ebAm57un7ng\",\"req\":\"92a6d45a4da335c339f0c04745cd1acaff458edb56d5400b92f50366d5cbe40d\"}"
+      },
+      "registry": {
+        "now_ms": 1798646400000,
+        "spent_jtis": []
+      },
+      "expect": "refused"
+    },
+    {
+      "name": "refused-used-before",
+      "note": "a good grant, sent a second time",
+      "request": {
+        "method": "GET",
+        "path": "/registry/keys",
+        "grants": [
+          "eyJhdWQiOiJjaXR5LWtleS1yZWdpc3RyeS52MSIsImNpdHkiOiJtYWlsLXJlbGF5IiwiaWF0IjoxNzk4NjQ2Mzk4LCJleHAiOjE3OTg2NDY1MTgsImp0aSI6ImpNdTliSk14b3lmcU9tbDB6b1dEdXciLCJyZXEiOiI5MmE2ZDQ1YTRkYTMzNWMzMzlmMGMwNDc0NWNkMWFjYWZmNDU4ZWRiNTZkNTQwMGI5MmY1MDM2NmQ1Y2JlNDBkIn0.9HV5Kp7C4lxop-rIlXee0SxtyezOKL_q__094HdyZlKRmisz0mMxl-tsuOxLXPvheFb-eSgsUKvIBj_hqGP1Aw"
+        ],
+        "signer": "mail-relay",
+        "payload": "{\"aud\":\"city-key-registry.v1\",\"city\":\"mail-relay\",\"iat\":1798646398,\"exp\":1798646518,\"jti\":\"jMu9bJMxoyfqOml0zoWDuw\",\"req\":\"92a6d45a4da335c339f0c04745cd1acaff458edb56d5400b92f50366d5cbe40d\"}"
+      },
+      "registry": {
+        "now_ms": 1798646400000,
+        "spent_jtis": [
+          "jMu9bJMxoyfqOml0zoWDuw"
+        ]
+      },
+      "expect": "refused"
+    },
+    {
+      "name": "refused-other-key",
+      "note": "the relay's name, signed with another reader's key",
+      "request": {
+        "method": "GET",
+        "path": "/registry/keys",
+        "grants": [
+          "eyJhdWQiOiJjaXR5LWtleS1yZWdpc3RyeS52MSIsImNpdHkiOiJtYWlsLXJlbGF5IiwiaWF0IjoxNzk4NjQ2Mzk4LCJleHAiOjE3OTg2NDY1MTgsImp0aSI6ImpEY1RTTk1jZUxmXzFKeEgxaGd0X3ciLCJyZXEiOiI5MmE2ZDQ1YTRkYTMzNWMzMzlmMGMwNDc0NWNkMWFjYWZmNDU4ZWRiNTZkNTQwMGI5MmY1MDM2NmQ1Y2JlNDBkIn0.2v9Lvcm8jx_QgcjP3rz0bJn9vd4eurU59BuU33-O5fh4fPfAZeHYfPr4cgztP1MOU7mUEsmCcjSMXk5cWyO8Aw"
+        ],
+        "signer": "other-reader",
+        "payload": "{\"aud\":\"city-key-registry.v1\",\"city\":\"mail-relay\",\"iat\":1798646398,\"exp\":1798646518,\"jti\":\"jDcTSNMceLf_1JxH1hgt_w\",\"req\":\"92a6d45a4da335c339f0c04745cd1acaff458edb56d5400b92f50366d5cbe40d\"}"
+      },
+      "registry": {
+        "now_ms": 1798646400000,
+        "spent_jtis": []
+      },
+      "expect": "refused"
+    },
+    {
+      "name": "refused-strangers-key",
+      "note": "the relay's name, signed with a key the registry does not know",
+      "request": {
+        "method": "GET",
+        "path": "/registry/keys",
+        "grants": [
+          "eyJhdWQiOiJjaXR5LWtleS1yZWdpc3RyeS52MSIsImNpdHkiOiJtYWlsLXJlbGF5IiwiaWF0IjoxNzk4NjQ2Mzk4LCJleHAiOjE3OTg2NDY1MTgsImp0aSI6IlRkNnpSXzhnZ29icWtiT0QybC0yTkEiLCJyZXEiOiI5MmE2ZDQ1YTRkYTMzNWMzMzlmMGMwNDc0NWNkMWFjYWZmNDU4ZWRiNTZkNTQwMGI5MmY1MDM2NmQ1Y2JlNDBkIn0._S_MIL56KwSv51H6dclZpmVofoqtG2uTuj0QqcCv8seRSGD9V_Ol0NF_6xJeCFWl1-UobSRCAlO0LPmT1uhjDQ"
+        ],
+        "signer": "stranger",
+        "payload": "{\"aud\":\"city-key-registry.v1\",\"city\":\"mail-relay\",\"iat\":1798646398,\"exp\":1798646518,\"jti\":\"Td6zR_8ggobqkbOD2l-2NA\",\"req\":\"92a6d45a4da335c339f0c04745cd1acaff458edb56d5400b92f50366d5cbe40d\"}"
+      },
+      "registry": {
+        "now_ms": 1798646400000,
+        "spent_jtis": []
+      },
+      "expect": "refused"
+    },
+    {
+      "name": "refused-changed-payload",
+      "note": "the name in the payload was changed after signing",
+      "request": {
+        "method": "GET",
+        "path": "/registry/keys",
+        "grants": [
+          "eyJhdWQiOiJjaXR5LWtleS1yZWdpc3RyeS52MSIsImNpdHkiOiJvdGhlci1yZWFkZXIiLCJpYXQiOjE3OTg2NDYzOTgsImV4cCI6MTc5ODY0NjUxOCwianRpIjoiQnRXU3JBSGxlbmw1UUdYSFE5bmViZyIsInJlcSI6IjkyYTZkNDVhNGRhMzM1YzMzOWYwYzA0NzQ1Y2QxYWNhZmY0NThlZGI1NmQ1NDAwYjkyZjUwMzY2ZDVjYmU0MGQifQ.kxo9sJl_i34Xo0JAkgOZ0tTCzoE2wBIfHbMkQem8WZwe45sBJIAYBiJPQ2SShYFdKw7wFn-zxzpjq6zdJl22CA"
+        ],
+        "signer": "mail-relay",
+        "payload": "{\"aud\":\"city-key-registry.v1\",\"city\":\"mail-relay\",\"iat\":1798646398,\"exp\":1798646518,\"jti\":\"BtWSrAHlenl5QGXHQ9nebg\",\"req\":\"92a6d45a4da335c339f0c04745cd1acaff458edb56d5400b92f50366d5cbe40d\"}"
+      },
+      "registry": {
+        "now_ms": 1798646400000,
+        "spent_jtis": []
+      },
+      "expect": "refused"
+    },
+    {
+      "name": "refused-short-signature",
+      "note": "a signature of 63 bytes",
+      "request": {
+        "method": "GET",
+        "path": "/registry/keys",
+        "grants": [
+          "eyJhdWQiOiJjaXR5LWtleS1yZWdpc3RyeS52MSIsImNpdHkiOiJtYWlsLXJlbGF5IiwiaWF0IjoxNzk4NjQ2Mzk4LCJleHAiOjE3OTg2NDY1MTgsImp0aSI6IkxtV3B4WmUxMWM1djRoMHBYTlMtaVEiLCJyZXEiOiI5MmE2ZDQ1YTRkYTMzNWMzMzlmMGMwNDc0NWNkMWFjYWZmNDU4ZWRiNTZkNTQwMGI5MmY1MDM2NmQ1Y2JlNDBkIn0.fHFBDeVzHY4xkGcHqixVFwMTDFUc0g2V18gDoXtjeXLuxwI3Wq6XYdpG-G6bBlSyt811pmOVIsX3UTgRU_yu"
+        ],
+        "signer": "mail-relay",
+        "payload": "{\"aud\":\"city-key-registry.v1\",\"city\":\"mail-relay\",\"iat\":1798646398,\"exp\":1798646518,\"jti\":\"LmWpxZe11c5v4h0pXNS-iQ\",\"req\":\"92a6d45a4da335c339f0c04745cd1acaff458edb56d5400b92f50366d5cbe40d\"}"
+      },
+      "registry": {
+        "now_ms": 1798646400000,
+        "spent_jtis": []
+      },
+      "expect": "refused"
+    },
+    {
+      "name": "refused-third-part",
+      "note": "a third part after a second dot",
+      "request": {
+        "method": "GET",
+        "path": "/registry/keys",
+        "grants": [
+          "eyJhdWQiOiJjaXR5LWtleS1yZWdpc3RyeS52MSIsImNpdHkiOiJtYWlsLXJlbGF5IiwiaWF0IjoxNzk4NjQ2Mzk4LCJleHAiOjE3OTg2NDY1MTgsImp0aSI6ImxJXzA0emRwR2VvVFBxVlhJaXhZa1EiLCJyZXEiOiI5MmE2ZDQ1YTRkYTMzNWMzMzlmMGMwNDc0NWNkMWFjYWZmNDU4ZWRiNTZkNTQwMGI5MmY1MDM2NmQ1Y2JlNDBkIn0.NVpWnRkqzlKv6rZl8xA-A8fITgdOpWJ8v3wSkMjo8jhK2frU8kFRZk5YGWCqQvdHZBlFhEhh7NfvQnPAPl4iBw.AAAA"
+        ],
+        "signer": "mail-relay",
+        "payload": "{\"aud\":\"city-key-registry.v1\",\"city\":\"mail-relay\",\"iat\":1798646398,\"exp\":1798646518,\"jti\":\"lI_04zdpGeoTPqVXIixYkQ\",\"req\":\"92a6d45a4da335c339f0c04745cd1acaff458edb56d5400b92f50366d5cbe40d\"}"
+      },
+      "registry": {
+        "now_ms": 1798646400000,
+        "spent_jtis": []
+      },
+      "expect": "refused"
+    },
+    {
+      "name": "refused-no-exp",
+      "note": "no exp at all",
+      "request": {
+        "method": "GET",
+        "path": "/registry/keys",
+        "grants": [
+          "eyJhdWQiOiJjaXR5LWtleS1yZWdpc3RyeS52MSIsImNpdHkiOiJtYWlsLXJlbGF5IiwiaWF0IjoxNzk4NjQ2Mzk4LCJqdGkiOiJROFV4dHF4VThSTmtLOWNFWVF6aXBBIiwicmVxIjoiOTJhNmQ0NWE0ZGEzMzVjMzM5ZjBjMDQ3NDVjZDFhY2FmZjQ1OGVkYjU2ZDU0MDBiOTJmNTAzNjZkNWNiZTQwZCJ9.1MJ-iYCJLIZCa_qMhmW4jZsBX8n0zd_OOG1W_dNPaKC-qn8IBb_GkYrx214NiViswMWGFzy4J-_fTxwPBUMHBA"
+        ],
+        "signer": "mail-relay",
+        "payload": "{\"aud\":\"city-key-registry.v1\",\"city\":\"mail-relay\",\"iat\":1798646398,\"jti\":\"Q8UxtqxU8RNkK9cEYQzipA\",\"req\":\"92a6d45a4da335c339f0c04745cd1acaff458edb56d5400b92f50366d5cbe40d\"}"
+      },
+      "registry": {
+        "now_ms": 1798646400000,
+        "spent_jtis": []
+      },
+      "expect": "refused"
+    },
+    {
+      "name": "refused-exp-with-exponent",
+      "note": "a time with an exponent",
+      "request": {
+        "method": "GET",
+        "path": "/registry/keys",
+        "grants": [
+          "eyJhdWQiOiJjaXR5LWtleS1yZWdpc3RyeS52MSIsImNpdHkiOiJtYWlsLXJlbGF5IiwiaWF0IjoxNzk4NjQ2Mzk4LCJleHAiOjE3OTg2NDY1MThlMCwianRpIjoiNTNQT0gtbzlXNUh1TFJwV2ZpR1FFQSIsInJlcSI6IjkyYTZkNDVhNGRhMzM1YzMzOWYwYzA0NzQ1Y2QxYWNhZmY0NThlZGI1NmQ1NDAwYjkyZjUwMzY2ZDVjYmU0MGQifQ.FV2OmOZzUQflfsb9rX96Dk5V9l82ZHak5Y9TLWzAKz95Ns8EL4BSuClzXkNkXfrgINbZkibRSZVWJ2B2e6AqAA"
+        ],
+        "signer": "mail-relay",
+        "payload": "{\"aud\":\"city-key-registry.v1\",\"city\":\"mail-relay\",\"iat\":1798646398,\"exp\":1798646518e0,\"jti\":\"53POH-o9W5HuLRpWfiGQEA\",\"req\":\"92a6d45a4da335c339f0c04745cd1acaff458edb56d5400b92f50366d5cbe40d\"}"
+      },
+      "registry": {
+        "now_ms": 1798646400000,
+        "spent_jtis": []
+      },
+      "expect": "refused"
+    },
+    {
+      "name": "refused-long-jti",
+      "note": "an id of 23 characters",
+      "request": {
+        "method": "GET",
+        "path": "/registry/keys",
+        "grants": [
+          "eyJhdWQiOiJjaXR5LWtleS1yZWdpc3RyeS52MSIsImNpdHkiOiJtYWlsLXJlbGF5IiwiaWF0IjoxNzk4NjQ2Mzk4LCJleHAiOjE3OTg2NDY1MTgsImp0aSI6IkFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBIiwicmVxIjoiOTJhNmQ0NWE0ZGEzMzVjMzM5ZjBjMDQ3NDVjZDFhY2FmZjQ1OGVkYjU2ZDU0MDBiOTJmNTAzNjZkNWNiZTQwZCJ9.g7ph0QTMC_ZjmQqIp38WbQrHd83RSxdSnwJ1e2Je9sh9IX5ikP3tO-klNEsBiJ579cd3btLllX2rnMRFX22VAg"
+        ],
+        "signer": "mail-relay",
+        "payload": "{\"aud\":\"city-key-registry.v1\",\"city\":\"mail-relay\",\"iat\":1798646398,\"exp\":1798646518,\"jti\":\"AAAAAAAAAAAAAAAAAAAAAAA\",\"req\":\"92a6d45a4da335c339f0c04745cd1acaff458edb56d5400b92f50366d5cbe40d\"}"
+      },
+      "registry": {
+        "now_ms": 1798646400000,
+        "spent_jtis": []
+      },
+      "expect": "refused"
+    },
+    {
+      "name": "refused-query-in-path",
+      "note": "signed with a query after the path",
+      "request": {
+        "method": "GET",
+        "path": "/registry/keys",
+        "grants": [
+          "eyJhdWQiOiJjaXR5LWtleS1yZWdpc3RyeS52MSIsImNpdHkiOiJtYWlsLXJlbGF5IiwiaWF0IjoxNzk4NjQ2Mzk4LCJleHAiOjE3OTg2NDY1MTgsImp0aSI6ImtSSUFRNTBpUmRvRVplRDhuV3RrOWciLCJyZXEiOiJhMmJhMTg5MjM3MTgyNzEwYTZmYTAxZDc2Zjg2OWZmMTg0YmQyZmE1MzA1MzU0OGUwMGY1ZmE4MjZmN2RiYTEyIn0.vwIZMngpj_LoF6eT0HIcFAPcrjBdgAU4zRpZvaLV3qlVT8ZRhSq5BQCOpOYpZ_Au6Qx60YbakAHaov9iqni3Dw"
+        ],
+        "signer": "mail-relay",
+        "payload": "{\"aud\":\"city-key-registry.v1\",\"city\":\"mail-relay\",\"iat\":1798646398,\"exp\":1798646518,\"jti\":\"kRIAQ50iRdoEZeD8nWtk9g\",\"req\":\"a2ba189237182710a6fa01d76f869ff184bd2fa53053548e00f5fa826f7dba12\"}"
+      },
+      "registry": {
+        "now_ms": 1798646400000,
+        "spent_jtis": []
+      },
+      "expect": "refused"
+    },
+    {
+      "name": "refused-no-reader",
+      "note": "the relay's key under a name that is no reader's",
+      "request": {
+        "method": "GET",
+        "path": "/registry/keys",
+        "grants": [
+          "eyJhdWQiOiJjaXR5LWtleS1yZWdpc3RyeS52MSIsImNpdHkiOiJ0ZXN0LWNpdHkiLCJpYXQiOjE3OTg2NDYzOTgsImV4cCI6MTc5ODY0NjUxOCwianRpIjoiWmJpZmpjRm1wdmRrTC1jWE5waEZ3QSIsInJlcSI6IjkyYTZkNDVhNGRhMzM1YzMzOWYwYzA0NzQ1Y2QxYWNhZmY0NThlZGI1NmQ1NDAwYjkyZjUwMzY2ZDVjYmU0MGQifQ.KDRqSFjgJU9SYtBDrjSZdijoRyfF0Tfjws3U4D8oPgBKhJM2TpcoNckFb_AA0BiahlrJnWBhd-5x8ecZ--SKAA"
+        ],
+        "signer": "mail-relay",
+        "payload": "{\"aud\":\"city-key-registry.v1\",\"city\":\"test-city\",\"iat\":1798646398,\"exp\":1798646518,\"jti\":\"ZbifjcFmpvdkL-cXNphFwA\",\"req\":\"92a6d45a4da335c339f0c04745cd1acaff458edb56d5400b92f50366d5cbe40d\"}"
+      },
+      "registry": {
+        "now_ms": 1798646400000,
+        "spent_jtis": []
+      },
+      "expect": "refused"
+    },
+    {
+      "name": "refused-other-purpose",
+      "note": "another purpose word",
+      "request": {
+        "method": "GET",
+        "path": "/registry/keys",
+        "grants": [
+          "eyJhdWQiOiJjaXR5LWtleS1yZWdpc3RyeS52MiIsImNpdHkiOiJtYWlsLXJlbGF5IiwiaWF0IjoxNzk4NjQ2Mzk4LCJleHAiOjE3OTg2NDY1MTgsImp0aSI6Im1xenY5dlYtVDBVSlY3bnE3NnQwaFEiLCJyZXEiOiI5MmE2ZDQ1YTRkYTMzNWMzMzlmMGMwNDc0NWNkMWFjYWZmNDU4ZWRiNTZkNTQwMGI5MmY1MDM2NmQ1Y2JlNDBkIn0.H7mMPWOrnz_r_L3FKt-Xm016pg4IIjGXzHVQc1ZFVz8c8JXCp64Qudz731xqRyTc7cY9OE_OqJJGtMODjMefBA"
+        ],
+        "signer": "mail-relay",
+        "payload": "{\"aud\":\"city-key-registry.v2\",\"city\":\"mail-relay\",\"iat\":1798646398,\"exp\":1798646518,\"jti\":\"mqzv9vV-T0UJV7nq76t0hQ\",\"req\":\"92a6d45a4da335c339f0c04745cd1acaff458edb56d5400b92f50366d5cbe40d\"}"
+      },
+      "registry": {
+        "now_ms": 1798646400000,
+        "spent_jtis": []
+      },
+      "expect": "refused"
+    },
+    {
+      "name": "refused-61-seconds-ahead",
+      "note": "the reader's clock is 61 seconds ahead",
+      "request": {
+        "method": "GET",
+        "path": "/registry/keys",
+        "grants": [
+          "eyJhdWQiOiJjaXR5LWtleS1yZWdpc3RyeS52MSIsImNpdHkiOiJtYWlsLXJlbGF5IiwiaWF0IjoxNzk4NjQ2NDYxLCJleHAiOjE3OTg2NDY1ODEsImp0aSI6IkItMnVQN180eDlHdGZYT0pUUUFyMXciLCJyZXEiOiI5MmE2ZDQ1YTRkYTMzNWMzMzlmMGMwNDc0NWNkMWFjYWZmNDU4ZWRiNTZkNTQwMGI5MmY1MDM2NmQ1Y2JlNDBkIn0.XAnSddY_Aev11foooJaHywAaIm2S1qqTBjU9fCOJld5oYEGyhAUFtb-48H-vQH4q35TvQss6i3Fn8SOb4LJiDQ"
+        ],
+        "signer": "mail-relay",
+        "payload": "{\"aud\":\"city-key-registry.v1\",\"city\":\"mail-relay\",\"iat\":1798646461,\"exp\":1798646581,\"jti\":\"B-2uP7_4x9GtfXOJTQAr1w\",\"req\":\"92a6d45a4da335c339f0c04745cd1acaff458edb56d5400b92f50366d5cbe40d\"}"
+      },
+      "registry": {
+        "now_ms": 1798646400000,
+        "spent_jtis": []
+      },
+      "expect": "refused"
+    },
+    {
+      "name": "refused-over",
+      "note": "its life ends in the second of the registry's clock",
+      "request": {
+        "method": "GET",
+        "path": "/registry/keys",
+        "grants": [
+          "eyJhdWQiOiJjaXR5LWtleS1yZWdpc3RyeS52MSIsImNpdHkiOiJtYWlsLXJlbGF5IiwiaWF0IjoxNzk4NjQ2MjgwLCJleHAiOjE3OTg2NDY0MDAsImp0aSI6IjU1NzJvWjFKaDJkQUVRX2xaUHJNT3ciLCJyZXEiOiI5MmE2ZDQ1YTRkYTMzNWMzMzlmMGMwNDc0NWNkMWFjYWZmNDU4ZWRiNTZkNTQwMGI5MmY1MDM2NmQ1Y2JlNDBkIn0.6MWCr5hS4Ima2xC6ZdR2KCqPqBKMOCb93pD7sMF7fxO8PcF4iserf6lPqD_oGvrRiZoOK7RwINUxlCHBlcAsCw"
+        ],
+        "signer": "mail-relay",
+        "payload": "{\"aud\":\"city-key-registry.v1\",\"city\":\"mail-relay\",\"iat\":1798646280,\"exp\":1798646400,\"jti\":\"5572oZ1Jh2dAEQ_lZPrMOw\",\"req\":\"92a6d45a4da335c339f0c04745cd1acaff458edb56d5400b92f50366d5cbe40d\"}"
+      },
+      "registry": {
+        "now_ms": 1798646400000,
+        "spent_jtis": []
+      },
+      "expect": "refused"
+    },
+    {
+      "name": "refused-301-seconds-long",
+      "note": "a life of 301 seconds",
+      "request": {
+        "method": "GET",
+        "path": "/registry/keys",
+        "grants": [
+          "eyJhdWQiOiJjaXR5LWtleS1yZWdpc3RyeS52MSIsImNpdHkiOiJtYWlsLXJlbGF5IiwiaWF0IjoxNzk4NjQ2Mzk4LCJleHAiOjE3OTg2NDY2OTksImp0aSI6IjhoWkRoMUV6R3d1c1JUSGl2V3RtR3ciLCJyZXEiOiI5MmE2ZDQ1YTRkYTMzNWMzMzlmMGMwNDc0NWNkMWFjYWZmNDU4ZWRiNTZkNTQwMGI5MmY1MDM2NmQ1Y2JlNDBkIn0.Yl097SRlNrV_GrUabZmBmKBxuQ_CsJtVdkxZrA_lpvN7IqAxVaGrnb9zTsOhGw2n34IWD-Ae-4HBfevD9M5JBQ"
+        ],
+        "signer": "mail-relay",
+        "payload": "{\"aud\":\"city-key-registry.v1\",\"city\":\"mail-relay\",\"iat\":1798646398,\"exp\":1798646699,\"jti\":\"8hZDh1EzGwusRTHivWtmGw\",\"req\":\"92a6d45a4da335c339f0c04745cd1acaff458edb56d5400b92f50366d5cbe40d\"}"
+      },
+      "registry": {
+        "now_ms": 1798646400000,
+        "spent_jtis": []
+      },
+      "expect": "refused"
+    },
+    {
+      "name": "refused-other-path",
+      "note": "signed for one city's key, sent for the list",
+      "request": {
+        "method": "GET",
+        "path": "/registry/keys",
+        "grants": [
+          "eyJhdWQiOiJjaXR5LWtleS1yZWdpc3RyeS52MSIsImNpdHkiOiJtYWlsLXJlbGF5IiwiaWF0IjoxNzk4NjQ2Mzk4LCJleHAiOjE3OTg2NDY1MTgsImp0aSI6IkRRd0I5WTZ6bUVmWjM4X0h3M25qREEiLCJyZXEiOiJhNGVhOTk5NTY4Zjc1M2JlMzhiYzA3YWE2MTY4Y2ZkN2NmMjAxY2U0MTQ4YjgzYjBiMzc0Nzg3ZGUzNzk3MTUzIn0.I1OIVdh8sIH6Fs4scSO0bBv1QOPsevid818eRn2tBj3uCdGt04pFAhm2DVfqYKhW5UUfCdXGG1o4CVajBLYwCA"
+        ],
+        "signer": "mail-relay",
+        "payload": "{\"aud\":\"city-key-registry.v1\",\"city\":\"mail-relay\",\"iat\":1798646398,\"exp\":1798646518,\"jti\":\"DQwB9Y6zmEfZ38_Hw3njDA\",\"req\":\"a4ea999568f753be38bc07aa6168cfd7cf201ce4148b83b0b374787de3797153\"}"
+      },
+      "registry": {
+        "now_ms": 1798646400000,
+        "spent_jtis": []
+      },
+      "expect": "refused"
+    },
+    {
+      "name": "refused-other-method",
+      "note": "signed for a POST",
+      "request": {
+        "method": "GET",
+        "path": "/registry/keys",
+        "grants": [
+          "eyJhdWQiOiJjaXR5LWtleS1yZWdpc3RyeS52MSIsImNpdHkiOiJtYWlsLXJlbGF5IiwiaWF0IjoxNzk4NjQ2Mzk4LCJleHAiOjE3OTg2NDY1MTgsImp0aSI6Il9rQVJ2dEVzZ0dTMldNV3JqSVVxYXciLCJyZXEiOiJkM2YyMmVhMGNhM2E5ODEzZjg0NTVhN2M3NTU3ZjUxMWQwN2JhZmIwMTZlZDBkYTM3YmNiM2NiY2JkZDZkZmY4In0.YaqyivtG0SqYFiANhL5A0IYBKEa6XB7YJKjztFmHctd--HF--VRE9K70a7c2d2TReHbbJHexGGB-HVR8FOukBQ"
+        ],
+        "signer": "mail-relay",
+        "payload": "{\"aud\":\"city-key-registry.v1\",\"city\":\"mail-relay\",\"iat\":1798646398,\"exp\":1798646518,\"jti\":\"_kARvtEsgGS2WMWrjIUqaw\",\"req\":\"d3f22ea0ca3a9813f8455a7c7557f511d07bafb016ed0da37bcb3cbcbdd6dff8\"}"
+      },
+      "registry": {
+        "now_ms": 1798646400000,
+        "spent_jtis": []
+      },
+      "expect": "refused"
+    },
+    {
+      "name": "refused-whole-address",
+      "note": "signed over the whole address in place of its path",
+      "request": {
+        "method": "GET",
+        "path": "/registry/keys",
+        "grants": [
+          "eyJhdWQiOiJjaXR5LWtleS1yZWdpc3RyeS52MSIsImNpdHkiOiJtYWlsLXJlbGF5IiwiaWF0IjoxNzk4NjQ2Mzk4LCJleHAiOjE3OTg2NDY1MTgsImp0aSI6ImtqM3RuenQ2YUJndjdGak5xMWI4c3ciLCJyZXEiOiJmNGE5YmFjMTY2YzY0ZDk5Yzk0MjY1MDBlOTM2M2IzMjFiNTlhOTMyYWY4MjllMjdlNjI4MWRmNjlmNjZmYmE1In0.mRrV0cH0A0Uamq2yoVXK6pLaRPPEgCxh0WBLyEOF-2BrtmXYKWZK1Ei_DHd_jqMvkYtjvIhbuvzF5aIwEFISDQ"
+        ],
+        "signer": "mail-relay",
+        "payload": "{\"aud\":\"city-key-registry.v1\",\"city\":\"mail-relay\",\"iat\":1798646398,\"exp\":1798646518,\"jti\":\"kj3tnzt6aBgv7FjNq1b8sw\",\"req\":\"f4a9bac166c64d99c9426500e9363b321b59a932af829e27e6281df69f66fba5\"}"
+      },
+      "registry": {
+        "now_ms": 1798646400000,
+        "spent_jtis": []
+      },
+      "expect": "refused"
+    },
+    {
+      "name": "refused-seventh-claim",
+      "note": "a claim more than the six",
+      "request": {
+        "method": "GET",
+        "path": "/registry/keys",
+        "grants": [
+          "eyJhdWQiOiJjaXR5LWtleS1yZWdpc3RyeS52MSIsImNpdHkiOiJtYWlsLXJlbGF5IiwiaWF0IjoxNzk4NjQ2Mzk4LCJleHAiOjE3OTg2NDY1MTgsImp0aSI6IklYMHlnSE5fMjNVSFVNNk9uaUN0UEEiLCJyZXEiOiI5MmE2ZDQ1YTRkYTMzNWMzMzlmMGMwNDc0NWNkMWFjYWZmNDU4ZWRiNTZkNTQwMGI5MmY1MDM2NmQ1Y2JlNDBkIiwia2lkIjoibWFpbC1yZWxheSJ9.5ytF5MIJN2JneyFLub8y_xo01XE-OIiIeqG5v2bEqvzMseZrPHQozqMwfE6YQIMzjYFMTnpWEubrZIJFbdETBA"
+        ],
+        "signer": "mail-relay",
+        "payload": "{\"aud\":\"city-key-registry.v1\",\"city\":\"mail-relay\",\"iat\":1798646398,\"exp\":1798646518,\"jti\":\"IX0ygHN_23UHUM6OniCtPA\",\"req\":\"92a6d45a4da335c339f0c04745cd1acaff458edb56d5400b92f50366d5cbe40d\",\"kid\":\"mail-relay\"}"
+      },
+      "registry": {
+        "now_ms": 1798646400000,
+        "spent_jtis": []
+      },
+      "expect": "refused"
+    },
+    {
+      "name": "refused-iat-as-text",
+      "note": "a time as text",
+      "request": {
+        "method": "GET",
+        "path": "/registry/keys",
+        "grants": [
+          "eyJhdWQiOiJjaXR5LWtleS1yZWdpc3RyeS52MSIsImNpdHkiOiJtYWlsLXJlbGF5IiwiaWF0IjoiMTc5ODY0NjM5OCIsImV4cCI6MTc5ODY0NjUxOCwianRpIjoiQjZ5ZXNhWGs2NVE1cjg1UmN3ZXVYUSIsInJlcSI6IjkyYTZkNDVhNGRhMzM1YzMzOWYwYzA0NzQ1Y2QxYWNhZmY0NThlZGI1NmQ1NDAwYjkyZjUwMzY2ZDVjYmU0MGQifQ.ctIV-PgQP2Jkn0e2CXP_r03_Mc_T_S83VYebwebLc_fKD9787vOBDe8EoUfFPCDNAjZIyU1drVjDQsVXmcmxDA"
+        ],
+        "signer": "mail-relay",
+        "payload": "{\"aud\":\"city-key-registry.v1\",\"city\":\"mail-relay\",\"iat\":\"1798646398\",\"exp\":1798646518,\"jti\":\"B6yesaXk65Q5r85RcweuXQ\",\"req\":\"92a6d45a4da335c339f0c04745cd1acaff458edb56d5400b92f50366d5cbe40d\"}"
+      },
+      "registry": {
+        "now_ms": 1798646400000,
+        "spent_jtis": []
+      },
+      "expect": "refused"
+    },
+    {
+      "name": "refused-iat-with-a-point",
+      "note": "a time with a decimal point, the same number",
+      "request": {
+        "method": "GET",
+        "path": "/registry/keys",
+        "grants": [
+          "eyJhdWQiOiJjaXR5LWtleS1yZWdpc3RyeS52MSIsImNpdHkiOiJtYWlsLXJlbGF5IiwiaWF0IjoxNzk4NjQ2Mzk4LjAsImV4cCI6MTc5ODY0NjUxOCwianRpIjoiNHotZXR1a1ZETUpSRnN0ZlN3T3doZyIsInJlcSI6IjkyYTZkNDVhNGRhMzM1YzMzOWYwYzA0NzQ1Y2QxYWNhZmY0NThlZGI1NmQ1NDAwYjkyZjUwMzY2ZDVjYmU0MGQifQ.4zZWR8KInra3fRN3vSQUvZYgaGrOquJj9bwWnD7fy7s2bm-uMjismDO86oyMJLrVf8jGdjXm0YU_8ysqL1VZAQ"
+        ],
+        "signer": "mail-relay",
+        "payload": "{\"aud\":\"city-key-registry.v1\",\"city\":\"mail-relay\",\"iat\":1798646398.0,\"exp\":1798646518,\"jti\":\"4z-etukVDMJRFstfSwOwhg\",\"req\":\"92a6d45a4da335c339f0c04745cd1acaff458edb56d5400b92f50366d5cbe40d\"}"
+      },
+      "registry": {
+        "now_ms": 1798646400000,
+        "spent_jtis": []
+      },
+      "expect": "refused"
+    },
+    {
+      "name": "refused-short-jti",
+      "note": "an id of 21 characters",
+      "request": {
+        "method": "GET",
+        "path": "/registry/keys",
+        "grants": [
+          "eyJhdWQiOiJjaXR5LWtleS1yZWdpc3RyeS52MSIsImNpdHkiOiJtYWlsLXJlbGF5IiwiaWF0IjoxNzk4NjQ2Mzk4LCJleHAiOjE3OTg2NDY1MTgsImp0aSI6IkFBQUFBQUFBQUFBQUFBQUFBQUFBQSIsInJlcSI6IjkyYTZkNDVhNGRhMzM1YzMzOWYwYzA0NzQ1Y2QxYWNhZmY0NThlZGI1NmQ1NDAwYjkyZjUwMzY2ZDVjYmU0MGQifQ.o7bB8US9oFr1GumBKAm_FWWozKb7K1c6h7uIGDuCMhqlb4ZWRyrPMtcflACRYLULaw-9ztpfkOx2qKEI1BUMAw"
+        ],
+        "signer": "mail-relay",
+        "payload": "{\"aud\":\"city-key-registry.v1\",\"city\":\"mail-relay\",\"iat\":1798646398,\"exp\":1798646518,\"jti\":\"AAAAAAAAAAAAAAAAAAAAA\",\"req\":\"92a6d45a4da335c339f0c04745cd1acaff458edb56d5400b92f50366d5cbe40d\"}"
+      },
+      "registry": {
+        "now_ms": 1798646400000,
+        "spent_jtis": []
+      },
+      "expect": "refused"
+    },
+    {
+      "name": "refused-padded",
+      "note": "the signature in padded base64",
+      "request": {
+        "method": "GET",
+        "path": "/registry/keys",
+        "grants": [
+          "eyJhdWQiOiJjaXR5LWtleS1yZWdpc3RyeS52MSIsImNpdHkiOiJtYWlsLXJlbGF5IiwiaWF0IjoxNzk4NjQ2Mzk4LCJleHAiOjE3OTg2NDY1MTgsImp0aSI6InZwZGZYNDUtSlIwRnkxYW5DRG5iQkEiLCJyZXEiOiI5MmE2ZDQ1YTRkYTMzNWMzMzlmMGMwNDc0NWNkMWFjYWZmNDU4ZWRiNTZkNTQwMGI5MmY1MDM2NmQ1Y2JlNDBkIn0.yFWlcTVt1ohPwaGwllQaVuZdjXLnR2JXeW8yVNLpKUX2WNGFxKtUhg82LO0GkyRM_pySHUomxJl-z0Rf6h6EBg=="
+        ],
+        "signer": "mail-relay",
+        "payload": "{\"aud\":\"city-key-registry.v1\",\"city\":\"mail-relay\",\"iat\":1798646398,\"exp\":1798646518,\"jti\":\"vpdfX45-JR0Fy1anCDnbBA\",\"req\":\"92a6d45a4da335c339f0c04745cd1acaff458edb56d5400b92f50366d5cbe40d\"}"
+      },
+      "registry": {
+        "now_ms": 1798646400000,
+        "spent_jtis": []
+      },
+      "expect": "refused"
+    }
+  ]
+}

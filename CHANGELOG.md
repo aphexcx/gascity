@@ -35,6 +35,13 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   compact reminder headers and message/thread labels. Omitted, empty, and
   `"long"` keep the existing output; unknown formats are rejected.
 
+- **`gc-mail-relay serve` can sign its reads of the key registry.** Set
+  `GC_MAIL_RELAY_REGISTRY_KEY` to the standard base64 of an Ed25519 key's
+  32-byte seed, and each read carries one short-lived `X-City-Grant` header.
+  With a registry address set, one line at the start says whether the reads are
+  signed, and with which public key. Without the key the relay reads as before.
+  A value that is not such a key stops the start.
+
 - **proxy_process services can report advisory degradation without losing
   traffic.** A 2xx `health_path` response may now carry
   `X-GC-Health: degraded` (+ `X-GC-Health-Reason`); the supervisor then
