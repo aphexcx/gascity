@@ -197,7 +197,7 @@ func loadDispatchCLIOptions(cmdLabel string, exitEarlyIfOff bool, stderr io.Writ
 		SessionIdleProbe: buildDispatchIdleProbe(cfg, cityPath),
 		SessionRunning:   buildDispatchRuntimeProbe(cfg, cityPath),
 		MailTurnFunc: func(recipient, sender, messageID string) error {
-			return askMailTurnInCity(cityPath, cfg, sender, messageID, func(sessions beads.Store, sp runtime.Provider) (nudgeTarget, error) {
+			return askMailTurnInCity(cityPath, cfg, sender, messageID, nil, func(sessions beads.Store, sp runtime.Provider) (nudgeTarget, error) {
 				return resolveNudgeTargetInCity(cityPath, cfg, sessions, recipient, sp)
 			})
 		},

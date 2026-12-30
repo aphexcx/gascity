@@ -404,15 +404,17 @@ func (n commentNotices) sendTo(holder sessionpkg.Info, c bdComment, senderSessio
 var commentNoticeWake = wakeCommentHolder
 
 func wakeCommentHolder(cityPath string, cfg *config.City, holder sessionpkg.Info, sender, messageID string) error {
-	return askMailTurnInCity(cityPath, cfg, sender, messageID, func(beads.Store, runtime.Provider) (nudgeTarget, error) {
+	once := &nudgeLockPatience{} // no later dispatch check asks for a notice's turn again
+	return askMailTurnInCity(cityPath, cfg, sender, messageID, once, func(beads.Store, runtime.Provider) (nudgeTarget, error) {
 		return resolveNudgeTargetFromSessionInfo(cityPath, cfg, holder), nil
 	})
 }
 
 // askMailTurnInCity asks for the turn the stored mail messageID wants, in the
 // city the caller names and not the one its shell is in. recipient answers from
-// that city's session records and runtime.
-func askMailTurnInCity(cityPath string, cfg *config.City, sender, messageID string, recipient func(beads.Store, runtime.Provider) (nudgeTarget, error)) error {
+// that city's session records and runtime. A caller that asks again by itself
+// passes no patience.
+func askMailTurnInCity(cityPath string, cfg *config.City, sender, messageID string, patience *nudgeLockPatience, recipient func(beads.Store, runtime.Provider) (nudgeTarget, error)) error {
 	store, opened, err := openNudgeBeadStoreOwned(cityPath)
 	if err != nil {
 		return err
@@ -429,7 +431,7 @@ func askMailTurnInCity(cityPath string, cfg *config.City, sender, messageID stri
 	if err != nil {
 		return err
 	}
-	return sendMailNotifyWithWorker(target, store.Store, sp, sender, messageID)
+	return sendMailNotifyWithWorkerPatiently(target, store.Store, sp, sender, messageID, patience)
 }
 
 // pendingCommentNotice is the value of one gc.comment_notice_pending.* key: a

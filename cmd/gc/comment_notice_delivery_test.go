@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -272,6 +273,46 @@ func TestCommentNoticeThatCouldNotBeSentIsKept(t *testing.T) {
 			t.Errorf("kept notices = %d, want 0", got)
 		}
 	})
+}
+
+// TestCommentNoticeKeepsItsTurnWhileTheNudgeQueueIsBusy has another process hold
+// the queue's lock for as long as the command that comments runs. The holder is a
+// Codex session: the dispatch check pastes no reminder into one, so a request for
+// its turn that is dropped here is made by nobody else.
+func TestCommentNoticeKeepsItsTurnWhileTheNudgeQueueIsBusy(t *testing.T) {
+	initial := heldTicketState("t-busy")
+	initial.Beads["sess-worker"].Metadata["provider"] = "codex"
+	env := setupCommentNoticeCity(t, true, initial)
+	useRealCommentNoticeWake(t)
+	wait := nudgeQueueLockWait
+	nudgeQueueLockWait = 10 * time.Millisecond
+	t.Cleanup(func() { nudgeQueueLockWait = wait })
+
+	release := holdNudgeQueueLock(t, env.cityDir)
+	if code, stderr := env.bdAs(t, "sess-reviewer", "reviewer", "comments", "add", "t-busy", "read this before you close"); code != 0 || stderr != "" {
+		t.Errorf("comment exit = %d; stderr=%q, want 0 and no word of a lost turn", code, stderr)
+	}
+	release()
+
+	var stdout, stderr bytes.Buffer
+	if code := cmdDispatchTick(&stdout, &stderr); code != 0 || stderr.Len() != 0 {
+		t.Fatalf("tick exit = %d; stderr=%q", code, stderr.String())
+	}
+	msgs := env.messageBeads(t)
+	if len(msgs) != 1 {
+		t.Fatalf("notices = %v, want 1", noticeTitles(msgs))
+	}
+	target, err := resolveNudgeTarget("worker", io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := claimHookNudgesForTarget(env.cityDir, target, time.Now())
+	if err != nil || len(claimed) != 1 || claimed[0].SessionID != "sess-worker" || claimed[0].Reference == nil || claimed[0].Reference.ID != msgs[0].ID {
+		t.Fatalf("the holder's turn after the next dispatch check = %+v, %v; want one for mail %s", claimed, err, msgs[0].ID)
+	}
+	if left := queuedNudgeSessions(t, env.cityDir); len(left) != 0 {
+		t.Errorf("still pending for %v, want the turn asked for once", left)
+	}
 }
 
 // TestCommentNoticeAnswersToTheSessionThatCommented holds the reply address and
