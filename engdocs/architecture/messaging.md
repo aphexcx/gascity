@@ -161,7 +161,10 @@ provider = "beadmail"   # default; or "exec" for script-based
 ```
 
 The exec provider runs a user-supplied script for each mail operation,
-allowing integration with external messaging systems.
+allowing integration with external messaging systems. For a session,
+`gc mail read` calls the script's `get` first and `read` only when the
+message's `to` is one of the caller's own addresses. A script without
+`get` (exit 2) gets the `read` whoever asks.
 
 ## Testing
 
