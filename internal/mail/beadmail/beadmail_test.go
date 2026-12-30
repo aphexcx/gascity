@@ -3072,6 +3072,76 @@ func TestAFormerNameOfTwoLiveSessionsReadsNeitherOnesMailThroughACache(t *testin
 	}
 }
 
+// nameTakenBack returns a provider that has looked nobody up yet. The live
+// session s-first and the takers all once had the name "former". Two unread
+// messages went to the id of s-first and one to that of each taker. The takers
+// then got the name back, as their alias or as their session name, behind a cache
+// that was filled before.
+func nameTakenBack(t *testing.T, as string, takers ...string) *Provider {
+	t.Helper()
+	message := func(id, to string) beads.Bead {
+		return beads.Bead{ID: id, Type: "message", Status: "open", Title: "to " + to, From: "human", Assignee: to}
+	}
+	rows := []beads.Bead{message("m-1", "s-first"), message("m-2", "s-first")}
+	for _, id := range append([]string{"s-first"}, takers...) {
+		rows = append(rows, beads.Bead{ID: id, Type: session.BeadType, Status: "open", Labels: []string{session.LabelSession}, Metadata: map[string]string{
+			"alias": id + "-now", "alias_history": "former", "session_name": id + "-runtime",
+		}})
+	}
+	for _, id := range takers {
+		rows = append(rows, message("m-"+id, id))
+	}
+	backing := beads.NewMemStoreFrom(len(rows), rows, nil)
+	cache := beads.NewCachingStoreForTest(backing, nil)
+	if err := cache.Prime(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range takers {
+		b, err := backing.Get(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		change := map[string]string{"session_name": "former"}
+		if as == "alias" {
+			change = session.UpdatedAliasMetadata(b.Metadata, "former")
+		}
+		if err := backing.SetMetadataBatch(id, change); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return NewCached(cache)
+}
+
+// A name that a live session took back reads that session's mail, and not the mail
+// of another one that once had it, also while the controller's cache is older than
+// the change. The first look-up renews that cache, so Inbox and Count are each
+// asked of a store of their own.
+func TestInboxOfANameTakenBackIsItsNewOwners(t *testing.T) {
+	for _, as := range []string{"alias", "session name"} {
+		msgs, err := nameTakenBack(t, as, "s-second").Inbox("former")
+		if err != nil || len(msgs) != 1 || msgs[0].ID != "m-s-second" {
+			t.Errorf("Inbox(former), taken back as %s = %+v, %v; want only the message to s-second", as, msgs, err)
+		}
+		msgs, err = nameTakenBack(t, as, "s-second", "s-third").Inbox("former")
+		if err != nil || len(msgs) != 0 {
+			t.Errorf("Inbox(former), taken back as %s by two = %+v, %v; want none", as, msgs, err)
+		}
+	}
+}
+
+func TestCountOfANameTakenBackIsItsNewOwners(t *testing.T) {
+	for _, as := range []string{"alias", "session name"} {
+		total, unread, err := nameTakenBack(t, as, "s-second").Count("former")
+		if err != nil || total != 1 || unread != 1 {
+			t.Errorf("Count(former), taken back as %s = %d, %d, %v; want the one message to s-second", as, total, unread, err)
+		}
+		total, unread, err = nameTakenBack(t, as, "s-second", "s-third").Count("former")
+		if err != nil || total != 0 || unread != 0 {
+			t.Errorf("Count(former), taken back as %s by two = %d, %d, %v; want 0", as, total, unread, err)
+		}
+	}
+}
+
 // Fixture 2: the same contention as a SENDER. Sender resolution is targeting,
 // and canonical session_name owns the identifier.
 func TestSenderResolvesToTheSessionNameOwnerWhenAnAliasContendsForIt(t *testing.T) {

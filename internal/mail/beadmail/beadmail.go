@@ -1497,14 +1497,14 @@ func (p *Provider) recipientRoutes(recipient string) []string {
 	if err != nil {
 		log.Printf("beadmail: listing live sessions for historical recipient route %q: %v", recipient, err)
 	}
-	owners := historicalAliasOwners(live, recipient)
+	owners := listedAddressOwners(live, recipient)
 	if len(owners) == 0 {
 		all, err := p.cachedSessionBeads(true)
 		if err != nil {
 			log.Printf("beadmail: listing sessions for historical recipient route %q: %v", recipient, err)
 			return routes
 		}
-		owners = historicalAliasOwners(all, recipient)
+		owners = listedAddressOwners(all, recipient)
 	}
 	switch len(owners) {
 	case 0:
@@ -1523,12 +1523,19 @@ func appendSessionRecipientRoutes(routes []string, info session.Info) []string {
 	return routes
 }
 
-// historicalAliasOwners returns the live sessions that once had the recipient as
-// their alias or, when there are none, the closed ones.
-func historicalAliasOwners(sessions []session.Info, recipient string) []session.Info {
+// listedAddressOwners returns the live sessions that have the recipient as an
+// address now: the listing can be newer than the look-ups that found nobody with
+// it. When there are none, it returns the live sessions that once had it as their
+// alias or, when there are none of those either, the closed ones.
+func listedAddressOwners(sessions []session.Info, recipient string) []session.Info {
+	var currentMatches []session.Info
 	var liveMatches []session.Info
 	var closedMatches []session.Info
 	for _, info := range sessions {
+		if !info.Closed && hasCurrentAddress(info, recipient) {
+			currentMatches = append(currentMatches, info)
+			continue
+		}
 		if !containsRecipientRoute(info.AliasHistory, recipient) {
 			continue
 		}
@@ -1538,10 +1545,21 @@ func historicalAliasOwners(sessions []session.Info, recipient string) []session.
 		}
 		liveMatches = append(liveMatches, info)
 	}
+	if len(currentMatches) > 0 {
+		return currentMatches
+	}
 	if len(liveMatches) == 0 {
 		return closedMatches
 	}
 	return liveMatches
+}
+
+// hasCurrentAddress reports whether the session has the recipient as its id, its
+// alias or its session name, the addresses that ResolveMailboxAddress looks for.
+func hasCurrentAddress(info session.Info, recipient string) bool {
+	return info.ID == recipient ||
+		strings.TrimSpace(info.Alias) == recipient ||
+		strings.TrimSpace(info.SessionNameMetadata) == recipient
 }
 
 func (p *Provider) recipientRoutesForAll(recipients []string) []string {
