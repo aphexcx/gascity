@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/clock"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 )
@@ -29,15 +30,23 @@ const (
 func sessionStuck(sp runtime.Provider, info sessionpkg.Info, quietLimit time.Duration, clk clock.Clock) (reason sessionStuckReason, detail string) {
 	name := strings.TrimSpace(info.SessionNameMetadata)
 	// A session with a full window answers each message at once, so it never goes
-	// quiet, and no pin or hold makes it able to work.
-	if screen, err := sp.Peek(name, sessionStuckPeekLines); err == nil && runtime.ContainsContextLimitScreen(screen) {
-		return sessionStuckFullWindow, ""
+	// quiet, and no pin or hold makes it able to work. The screen is Claude Code's, so
+	// with any other built-in provider those rows are something that it shows.
+	if family := sessionProviderFamily(info); family == "claude" || !isBuiltinProvider(family) {
+		if screen, err := sp.Peek(name, sessionStuckPeekLines); err == nil && runtime.ContainsContextLimitScreen(screen) {
+			return sessionStuckFullWindow, ""
+		}
 	}
 	last, err := sp.GetLastActivity(name)
 	if err != nil || last.IsZero() || clk.Now().Sub(last) <= quietLimit || sessionQuietOnPurpose(sp, info, name, clk) {
 		return "", ""
 	}
 	return sessionStuckQuiet, fmt.Sprintf(" since %s (limit %s)", last.UTC().Format(time.RFC3339), quietLimit)
+}
+
+func isBuiltinProvider(name string) bool {
+	_, ok := config.BuiltinProviders()[name]
+	return ok
 }
 
 // sessionQuietOnPurpose reports a session that somebody has said may be quiet: it

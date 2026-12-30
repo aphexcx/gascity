@@ -355,6 +355,12 @@ func TestClaimLeaseRoundStopsAtAFullContextWindow(t *testing.T) {
 	narrow := strings.ReplaceAll(box, rule, rule[:len("─")*40])
 	f.sp.SetPeekOutput(f.name, "❯ continue\n  ⎿  Context limit reached · /compact or\n     /clear to continue\n"+narrow)
 	f.wantRound("full window in a narrow pane")
+
+	// The screen is Claude Code's. In a session of another provider it is a picture.
+	f.setMeta("provider", "codex")
+	f.wantRound("another provider shows such a screen", id+" by "+f.name)
+	f.setMeta("provider", "wrapped-claude")
+	f.wantRound("a provider that gc does not know")
 }
 
 // In a store two cities share, a holder's name says nothing about whose session

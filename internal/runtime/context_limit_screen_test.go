@@ -33,6 +33,19 @@ func TestContainsContextLimitScreen(t *testing.T) {
 		"an ordinary idle pane":                   {claudePane("⏺ Done.", "", idleFoot), false},
 		"no prompt box, as after a crash to a sh": {"⏺ Done.\n$ ", false},
 		"empty": {"", false},
+
+		// As Claude Code 2.1.358 draws them.
+		"after the result of a tool of the same turn": {claudePane("⏺ Bash(echo one)\n  ⎿  one\n"+contextLimitRow, "", idleFoot), true},
+		"after tools that are summed up in a row":     {claudePane("❯ go on\n\n  Ran 1 shell command\n"+contextLimitRow, "", idleFoot), true},
+		"with a status line above the foot":           {claudePane(contextLimitRow, "", "  13:09:48\n"+idleFoot), true},
+		"with a background agent under the foot":      {claudePane(contextLimitRow, "", idleFoot+" · ↓ to manage\n  ⏺ main\n  ◯ general-purpose  Long audit"), true},
+		"a tool's whole output is the line":           {claudePane("⏺ Bash(cat line.txt)\n"+contextLimitRow, "", idleFoot), false},
+		"the same, with a long command":               {claudePane("⏺ Bash(cat a/very/long/name/of/a/file\n      line.txt)\n"+contextLimitRow, "", idleFoot), false},
+		"a person's command printed the line":         {claudePane("!  cat line.txt\n"+contextLimitRow, "", idleFoot), false},
+		"an old box, with other output under it":      {claudePane(contextLimitRow, "", idleFoot+"\n$ make test\nok"), false},
+		"an old box, with a prompt right under it":    {claudePane(contextLimitRow, "", "$ "), false},
+		"two rules with something else between them":  {strings.Replace(claudePane(contextLimitRow, "", idleFoot), "❯", "|", 1), false},
+		"two rules with nothing between them":         {contextLimitRow + "\n\n" + strings.Repeat(strings.Repeat("─", 78)+"\n", 2) + idleFoot, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if got := ContainsContextLimitScreen(tc.pane); got != tc.want {
