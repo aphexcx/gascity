@@ -59,7 +59,7 @@ readonly BUSY="zcode-repl turn in flight (C-c to interrupt)"
 readonly GUARD_TOKEN="zcode-repl "
 readonly MAX_CONSECUTIVE_FAILURES=5
 readonly DRAIN_TIMEOUT=1
-# Every read below passes -n, which is what keeps bash on its unbuffered,
+# Every read of the pane passes -n, which is what keeps bash on its unbuffered,
 # byte-at-a-time reader for a tty and a pipe alike. Without it bash reads a line
 # through a 128-byte static buffer (zreadc) and pushes the remainder back with
 # lseek, which fails on a tty and a pipe — so the leftover bytes live only in
@@ -72,6 +72,22 @@ readonly DRAIN_TIMEOUT=1
 # drain rejoins the remainder as if it were the next line, inserting a newline
 # the sender never sent.
 readonly MAX_LINE_BYTES=1048576
+
+# read_bytes <max> [read options] leaves what one read took, at most <max> of one
+# line, in REPLY, with read's own status. Every read of the pane goes through it.
+#
+# It names no variable on purpose: bash never splits or trims REPLY. "IFS= read
+# -r line" is not the same thing on bash 3.2 (stock macOS /bin/bash). When a trap
+# runs while that read waits, the line is split on stray bytes instead of the
+# empty IFS, other ones each time, as if that value had been freed. After a C-c
+# at the idle prompt, the next prompt could lose bytes, mostly its last.
+#
+# REPLY is cleared first: bash 3.2 returns from a signal-interrupted read without
+# touching it, so a stale value would be taken for new input.
+read_bytes() {
+    REPLY=
+    read -r -n "$@"
+}
 
 die_config() {
     printf '%s: %s\n' "$PROG" "$1" >&2
@@ -754,11 +770,9 @@ printf '%s\n' "$MARKER"
 
 while :; do
     interrupted=0
-    # Cleared before every read: bash 3.2 returns from a signal-interrupted
-    # read without touching the variable, so a stale value would be re-run.
-    line=
-    IFS= read -r -n "$MAX_LINE_BYTES" line
+    read_bytes "$MAX_LINE_BYTES"
     read_rc=$?
+    line="$REPLY"
     if (( read_rc != 0 )); then
         # An INT is an interrupt, not end of input. A trapped INT reaches a
         # failed read in more than one shape: it can abort the read outright
@@ -800,9 +814,9 @@ while :; do
     # rest of its line comes from a blocking read that cannot end early. A
     # prompt is therefore only ever run on whole lines.
     while :; do
-        peek=
-        IFS= read -r -n 1 -t "$DRAIN_TIMEOUT" peek
+        read_bytes 1 -t "$DRAIN_TIMEOUT"
         peek_rc=$?
+        peek="$REPLY"
         # Non-zero is the idle window closing or end of input; either way the
         # burst is over, and no byte was taken off the fd to lose.
         if (( peek_rc != 0 )); then break; fi
@@ -812,9 +826,8 @@ while :; do
             line+=$'\n'
             continue
         fi
-        rest=
-        IFS= read -r -n "$MAX_LINE_BYTES" rest
-        line+=$'\n'"$peek$rest"
+        read_bytes "$MAX_LINE_BYTES"
+        line+=$'\n'"$peek$REPLY"
     done
 
     # Prompts over tmux's send-keys literal limit arrive as a bracketed paste
