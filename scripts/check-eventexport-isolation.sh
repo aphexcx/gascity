@@ -51,9 +51,13 @@ for sym in 'allowedTypes = map' 'func ActorHash' 'func CityHash' 'func safeRef';
   [ "$n" = "1" ] || fail "expected exactly one definition of '$sym' in the surface, found $n"
 done
 
-# 3. Module boundary: the published package must not import internal/.
-if go list -deps ./pkg/eventexport 2>/dev/null | grep -q 'gastownhall/gascity/internal'; then
-  go list -deps ./pkg/eventexport | grep 'gastownhall/gascity/internal' >&2
+# 3. Module boundary: the published package must not import internal/. The
+# question is asked without a pipe into grep -q: that ends at the first match,
+# and under pipefail a writer that is still at work then turns "found" into
+# "clean".
+deps=$(go list -deps ./pkg/eventexport) || fail "go list cannot name the imports of pkg/eventexport (see above)"
+if [[ "$deps" == *gastownhall/gascity/internal* ]]; then
+  printf '%s\n' "$deps" | grep 'gastownhall/gascity/internal' >&2
   fail "pkg/eventexport must import nothing from internal/ (see above)"
 fi
 
