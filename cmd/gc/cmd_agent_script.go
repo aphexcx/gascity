@@ -48,6 +48,8 @@ instead of startup death.`,
 				return exitForCode(1)
 			}
 			if city != "" {
+				// The script can run programs out of the pack cache.
+				_ = EnsureBuiltinRuntimeAssets(city, io.Discard)
 				if _, err := loadCityConfigWithoutBuiltinPackRefresh(city, stderr); err != nil {
 					fmt.Fprintf(stderr, "gc agent-script: %v\n", err) //nolint:errcheck
 					return exitForCode(1)

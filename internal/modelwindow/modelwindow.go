@@ -28,11 +28,13 @@ var millionMarkers = []string{
 // longest-match-first order so a longer keyword wins over a shorter one it
 // contains (e.g. "gpt-4o" before "gpt-4"). Claude families resolve to Default
 // here; their 1M variants are caught earlier by millionMarkers.
+// The gpt-6, gpt-5 and codex rows hold the effective window a session reports (95% of nominal).
 var familyWindows = []struct {
 	keyword string
 	window  int
 }{
 	{"gpt-4o", 128_000},
+	{"gpt-6", 258_400},
 	{"gpt-5", 258_000},
 	{"gpt-4", 128_000},
 	{"opus", Default},

@@ -120,15 +120,20 @@ func (h *SessionHandle) historyWithRequest(req HistoryRequest) (*HistorySnapshot
 	}
 	h.maybePersistDerivedSessionKey(id, info, snapshot)
 	// After any session-key persist, so the keyed transcript path can resolve.
-	h.writeTranscriptSessionMeta()
+	metaPending := !h.writeTranscriptSessionMeta()
 	// Cursor and tail requests are bounded views, not authoritative continuity
 	// snapshots. Returning them through the generation cache can replace a
 	// successful page with a previously cached full (or different) view when
 	// the underlying transcript generation has not changed.
 	if req.TailCompactions > 0 || strings.TrimSpace(req.BeforeEntryID) != "" || strings.TrimSpace(req.AfterEntryID) != "" {
-		return cloneHistorySnapshot(snapshot), nil
+		snapshot = cloneHistorySnapshot(snapshot)
+	} else {
+		snapshot = h.mergeLoadedHistorySnapshot(snapshot)
 	}
-	return h.mergeLoadedHistorySnapshot(snapshot), nil
+	if snapshot != nil {
+		snapshot.TranscriptMetaPending = metaPending
+	}
+	return snapshot, nil
 }
 
 func (h *SessionHandle) maybePersistDerivedSessionKey(id string, info sessionpkg.Info, snapshot *HistorySnapshot) {

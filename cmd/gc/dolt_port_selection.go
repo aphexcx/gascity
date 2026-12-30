@@ -94,7 +94,7 @@ func repairedManagedDoltRuntimeState(_ string, layout managedDoltRuntimeLayout, 
 	if stateDir == "" {
 		stateDir = layout.DataDir
 	}
-	if !managedDoltProcessOwnedWithStateDir(holderPID, layout, stateDir) {
+	if owned, _ := managedDoltProcessOwnedWithStateDir(holderPID, layout, stateDir); !owned {
 		return doltRuntimeState{}, false
 	}
 	if processHasDeletedDataInodes(holderPID, layout.DataDir) {

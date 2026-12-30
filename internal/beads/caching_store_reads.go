@@ -16,6 +16,9 @@ import (
 // reports corrupt entries and returning partial-result errors when backing
 // history cannot be fully read.
 func (c *CachingStore) List(query ListQuery) ([]Bead, error) {
+	if query.BDBothPlanes {
+		return c.backing.List(query) // Rows with nothing but an ID are not beads to cache.
+	}
 	if !query.HasFilter() && !query.AllowScan {
 		return nil, fmt.Errorf("listing beads: %w", ErrQueryRequiresScan)
 	}
@@ -304,13 +307,17 @@ func (c *CachingStore) cacheServableForListQueryLocked(query ListQuery) bool {
 	return slices.Contains(partialPrimeStatuses, query.Status)
 }
 
+// refreshCachedBeads merges a live list's rows into the cache and returns the
+// rows to serve. Cached tickets the list should have held and did not are read
+// first (readEach), to learn whether they changed or are gone. Once the cache's
+// owner is told to stop no further one is read; a ticket left unread keeps its
+// cached row, as one whose read failed does.
 func (c *CachingStore) refreshCachedBeads(query ListQuery, startSeq uint64, items []Bead) []Bead {
 	refreshedParents := make(map[string]Bead)
 	removedParents := make(map[string]struct{})
 	refreshedLiveMissing := make(map[string]Bead)
 	removedLiveMissing := make(map[string]struct{})
-	for _, id := range c.staleParentCacheIDs(query.ParentID, items) {
-		fresh, err := c.backing.Get(id)
+	c.readEach(c.staleParentCacheIDs(query.ParentID, items), func(id string, fresh Bead, err error) {
 		switch {
 		case err == nil:
 			refreshedParents[id] = cloneBead(fresh)
@@ -319,9 +326,8 @@ func (c *CachingStore) refreshCachedBeads(query ListQuery, startSeq uint64, item
 		default:
 			c.recordProblem("refresh parent cache during list", fmt.Errorf("%s: %w", id, err))
 		}
-	}
-	for _, id := range c.staleLiveCacheIDs(query, items) {
-		fresh, err := c.backing.Get(id)
+	})
+	c.readEach(c.staleLiveCacheIDs(query, items), func(id string, fresh Bead, err error) {
 		switch {
 		case err == nil:
 			refreshedLiveMissing[id] = cloneBead(fresh)
@@ -330,7 +336,7 @@ func (c *CachingStore) refreshCachedBeads(query ListQuery, startSeq uint64, item
 		default:
 			c.recordProblem("refresh live cache during list", fmt.Errorf("%s: %w", id, err))
 		}
-	}
+	})
 	if len(items) == 0 && len(refreshedParents) == 0 && len(removedParents) == 0 &&
 		len(refreshedLiveMissing) == 0 && len(removedLiveMissing) == 0 {
 		return items
@@ -375,11 +381,13 @@ func (c *CachingStore) refreshCachedBeads(query ListQuery, startSeq uint64, item
 			}
 			continue
 		}
-		c.absorbFreshLocked(item.ID, item, now, absorbOpts{
-			depsMode:   depsFromFieldsIfCarried,
-			seqMode:    seqClearGuarded,
-			clearDirty: true,
-		})
+		c.absorbLiveReadLocked(item.ID, item, now)
+		if _, known := c.deps[item.ID]; !known {
+			if c.listedEdgeless == nil {
+				c.listedEdgeless = make(map[string]uint64)
+			}
+			c.listedEdgeless[item.ID] = c.mutationSeq
+		}
 		if query.Matches(item) {
 			refreshed = append(refreshed, cloneBead(item))
 		}
@@ -394,11 +402,7 @@ func (c *CachingStore) refreshCachedBeads(query ListQuery, startSeq uint64, item
 		if _, keep := c.recentLocalBeadConflictLocked(id, bead, now, false); keep {
 			continue
 		}
-		c.absorbFreshLocked(id, bead, now, absorbOpts{
-			depsMode:   depsFromFieldsIfCarried,
-			seqMode:    seqClearGuarded,
-			clearDirty: true,
-		})
+		c.absorbLiveReadLocked(id, bead, now)
 	}
 	for id := range removedParents {
 		if c.deletedSeq[id] > startSeq || c.beadSeq[id] > startSeq {
@@ -419,11 +423,7 @@ func (c *CachingStore) refreshCachedBeads(query ListQuery, startSeq uint64, item
 		if _, keep := c.recentLocalBeadConflictLocked(id, bead, now, false); keep {
 			continue
 		}
-		c.absorbFreshLocked(id, bead, now, absorbOpts{
-			depsMode:   depsFromFieldsIfCarried,
-			seqMode:    seqClearGuarded,
-			clearDirty: true,
-		})
+		c.absorbLiveReadLocked(id, bead, now)
 	}
 	for id := range removedLiveMissing {
 		if c.deletedSeq[id] > startSeq || c.beadSeq[id] > startSeq {
@@ -437,6 +437,18 @@ func (c *CachingStore) refreshCachedBeads(query ListQuery, startSeq uint64, item
 	c.markFreshLocked(time.Now())
 	c.updateStatsLocked()
 	return refreshed
+}
+
+// absorbLiveReadLocked installs a row a live read brought back. Caller must hold
+// c.mu in write mode.
+func (c *CachingStore) absorbLiveReadLocked(id string, bead Bead, now time.Time) {
+	previous, cached := c.beads[id]
+	c.absorbFreshLocked(id, bead, now, absorbOpts{
+		depsMode:   depsFromFieldsIfCarried,
+		seqMode:    seqClearGuarded,
+		clearDirty: true,
+	})
+	c.fenceReadRowLocked(previous, cached)
 }
 
 func (c *CachingStore) staleParentCacheIDs(parentID string, fresh []Bead) []string {
@@ -468,6 +480,11 @@ func (c *CachingStore) staleParentCacheIDs(parentID string, fresh []Bead) []stri
 	return stale
 }
 
+// staleLiveCacheIDs returns the cached beads that query matches and the live
+// answer does not have. On a bd store most of them are not stale at all: a
+// blocked or deferred ticket is open to the cache (mapBdStatus), and bd leaves
+// it out of its open list. They stay out of the answer, which callers rely on
+// to mean "open to bd"; only the cached rows are read again.
 func (c *CachingStore) staleLiveCacheIDs(query ListQuery, fresh []Bead) []string {
 	if !query.Live || query.Limit > 0 || query.IncludesClosed() {
 		return nil
@@ -688,7 +705,11 @@ func (c *CachingStore) CachedReady() ([]Bead, bool) {
 			if c.readyProjectionUnknownLocked(b.ID) {
 				return nil, false
 			}
-			openBeads = append(openBeads, cloneBead(b))
+			row, ok := c.cachedCandidateLocked(b, now)
+			if !ok {
+				return nil, false
+			}
+			openBeads = append(openBeads, row)
 		}
 	}
 
@@ -849,7 +870,7 @@ func (c *CachingStore) DepList(id, direction string) ([]Dep, error) {
 		if direction == "down" || direction == "" {
 			if !c.depsComplete {
 				c.mu.RUnlock()
-				return c.backing.DepList(id, direction)
+				return c.depListFromBacking(id, direction)
 			}
 			if deps, ok := c.deps[id]; ok {
 				c.mu.RUnlock()
@@ -862,6 +883,7 @@ func (c *CachingStore) DepList(id, direction string) ([]Dep, error) {
 				return nil, err
 			}
 			c.mu.Lock()
+			c.noteBlockingEdgesLocked(deps)
 			c.deps[id] = cloneDeps(deps)
 			c.mu.Unlock()
 			return deps, nil
@@ -869,10 +891,22 @@ func (c *CachingStore) DepList(id, direction string) ([]Dep, error) {
 		// Reverse lookups are only partially cached; defer to the backing
 		// store so callers do not observe incomplete results.
 		c.mu.RUnlock()
-		return c.backing.DepList(id, direction)
+		return c.depListFromBacking(id, direction)
 	}
 	c.mu.RUnlock()
-	return c.backing.DepList(id, direction)
+	return c.depListFromBacking(id, direction)
+}
+
+// depListFromBacking reads the edges past the cache, which keeps none of them but
+// notes a blocker it saw. Caller must not hold c.mu.
+func (c *CachingStore) depListFromBacking(id, direction string) ([]Dep, error) {
+	deps, err := c.backing.DepList(id, direction)
+	if hasReadyBlockingEdge(deps) {
+		c.mu.Lock()
+		c.noteBlockingEdgesLocked(deps)
+		c.mu.Unlock()
+	}
+	return deps, err
 }
 
 // DepMetadata reads the edge payload straight from the backing store. The

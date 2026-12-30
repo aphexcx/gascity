@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -200,6 +201,64 @@ func TestSubmitDefaultResumesSuspendedClaudeSessionAndWaitsForIdleNudge(t *testi
 	}
 	if !found {
 		t.Fatalf("calls = %#v, want Nudge(hello)", sp.Calls)
+	}
+}
+
+type toolHookRuntime struct {
+	*runtime.Fake
+	take  bool
+	taken []string
+}
+
+func (r *toolHookRuntime) OfferAtToolBoundary(_, text string, _ runtime.ToolBoundary) (bool, error) {
+	if !r.take {
+		return false, errors.New("no hook")
+	}
+	r.taken = append(r.taken, text)
+	return true, nil
+}
+
+// TestDeliveryBetweenToolCalls: a message that a tool hook takes is not typed as
+// well, and one that it does not take is delivered as if nobody had asked.
+func TestDeliveryBetweenToolCalls(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		ask, take  bool
+		wantQueued bool
+	}{
+		{"asked and taken", true, true, true},
+		{"asked and not taken", true, false, false},
+		{"not asked", false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sp := &toolHookRuntime{Fake: runtime.NewFake(), take: tc.take}
+			mgr := NewManagerWithOptions(beads.NewMemStore(), sp)
+			info, err := mgr.CreateSession(t.Context(), CreateOptions{Template: "helper", Command: "claude", WorkDir: t.TempDir(), Provider: "claude", ExtraMeta: map[string]string{"session_origin": "manual"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sp.WaitForIdleErrors[info.SessionName] = nil
+			ctx := t.Context()
+			if tc.ask {
+				ctx = runtime.WithToolBoundary(ctx, runtime.ToolBoundary{})
+			}
+			outcome, err := mgr.Submit(ctx, info.ID, "a line", BuildResumeCommand(info), runtime.Config{WorkDir: info.WorkDir}, SubmitIntentDefault)
+			if err != nil || outcome.Queued != tc.wantQueued {
+				t.Fatalf("submit: %+v, %v", outcome, err)
+			}
+			nudge, err := mgr.TryWaitIdleNudgeLiveOnly(ctx, info.ID, "mail", "a reminder")
+			if err != nil || nudge.Queued != tc.wantQueued || nudge.AtToolCall != tc.wantQueued || nudge.Landed() == tc.wantQueued {
+				t.Fatalf("reminder: %+v, %v", nudge, err)
+			}
+			typed := sp.CountCalls("Nudge", info.SessionName) + sp.CountCalls("NudgeNow", info.SessionName)
+			if tc.wantQueued {
+				if typed != 0 || len(sp.taken) != 2 || sp.taken[0] != "a line" || sp.taken[1] != "[mail] a reminder" {
+					t.Fatalf("typed %d, hook got %q", typed, sp.taken)
+				}
+			} else if typed != 2 || len(sp.taken) != 0 {
+				t.Fatalf("typed %d, hook got %q", typed, sp.taken)
+			}
+		})
 	}
 }
 
@@ -501,6 +560,38 @@ func TestEnsureSessionSubmitPollerRejectsGoTestExecutable(t *testing.T) {
 	}
 	if _, statErr := os.Stat(sessionSubmitPollerLogPath(cityPath, "s-test", "agent")); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("poller log file stat error = %v, want not exist", statErr)
+	}
+}
+
+// Bazel names the running test binary <target>_test and starts it by a path
+// that os.Executable does not report back: os.Args[0] is the sandbox's symlink,
+// os.Executable the file behind it. Taking the two for different programs
+// starts the whole suite again, in a process of its own group that nothing
+// waits for.
+func TestEnsureSessionSubmitPollerRejectsRunningTestBinaryUnderBazel(t *testing.T) {
+	cityPath := t.TempDir()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	exe := filepath.Join(t.TempDir(), "session_test")
+	if err := os.Symlink(self, exe); err != nil {
+		t.Fatalf("Symlink(test binary): %v", err)
+	}
+	t.Setenv("TEST_SRCDIR", t.TempDir())
+
+	origExecutable := sessionSubmitPollerExecutable
+	sessionSubmitPollerExecutable = func() (string, error) { return exe, nil }
+	t.Cleanup(func() { sessionSubmitPollerExecutable = origExecutable })
+
+	err = ensureSessionSubmitPoller(cityPath, "agent", "s-test")
+	if err == nil {
+		// The copy leads a process group of its own: end it before it gets far.
+		pid := readSessionSubmitPollerPIDForTest(t, sessionSubmitPollerPIDPath(cityPath, "s-test", "agent"))
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+	}
+	if err == nil || !strings.Contains(err.Error(), "Go test binary") {
+		t.Fatalf("ensureSessionSubmitPoller error = %v, want Go test binary refusal", err)
 	}
 }
 
@@ -2192,4 +2283,55 @@ func TestEnsureSessionSubmitPollerLeavesRunningPollerRunning(t *testing.T) {
 	processgrouptest.RequireRunning(t, pid)
 	release()
 	processgrouptest.RequireReaped(t, pid, sessionSubmitPollerReapLimit)
+}
+
+func TestEnsureSessionSubmitPollerUsesSharedAndPerKeyLocks(t *testing.T) {
+	ready, releasePoller := useSessionSubmitPollerStubForTest(t)
+	cityPath := t.TempDir()
+	pidPath := sessionSubmitPollerPIDPath(cityPath, "s-test", "agent")
+	pollersDir := filepath.Dir(pidPath)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	dirLockDone := make(chan error, 1)
+	go func() {
+		dirLockDone <- nudgepoller.WithDirLock(pollersDir, func() error {
+			close(entered)
+			<-release
+			return nil
+		})
+	}()
+	<-entered
+
+	spawnDone := make(chan error, 1)
+	go func() {
+		spawnDone <- ensureSessionSubmitPoller(cityPath, "agent", "s-test")
+	}()
+
+	select {
+	case err := <-spawnDone:
+		close(release)
+		<-dirLockDone
+		t.Fatalf("ensureSessionSubmitPoller returned while shared dir lock was held (err=%v)", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	close(release)
+	if err := <-dirLockDone; err != nil {
+		t.Fatalf("WithDirLock: %v", err)
+	}
+	if err := <-spawnDone; err != nil {
+		t.Fatalf("ensureSessionSubmitPoller: %v", err)
+	}
+	pid := readSessionSubmitPollerPIDForTest(t, pidPath)
+	processgrouptest.WaitForFile(t, ready, sessionSubmitPollerReapLimit)
+	releasePoller()
+	processgrouptest.RequireReaped(t, pid, sessionSubmitPollerReapLimit)
+
+	if _, err := os.Stat(nudgepoller.LockPath(pollersDir)); err != nil {
+		t.Fatalf("shared pollers.lock missing: %v", err)
+	}
+	if _, err := os.Stat(pidPath + ".lock"); err != nil {
+		t.Fatalf("per-key .pid.lock missing after ensureSessionSubmitPoller: %v", err)
+	}
 }

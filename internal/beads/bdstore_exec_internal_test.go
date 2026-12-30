@@ -143,11 +143,22 @@ func TestExecCommandRunnerWithEnvContextTimeoutReportsCallerDeadline(t *testing.
 }
 
 func TestBDCommandTimeoutForReadCommands(t *testing.T) {
+	// The production defaults currently match. Distinguish reads from writes.
+	old := bdReadCommandTimeout
+	bdReadCommandTimeout = time.Second
+	t.Cleanup(func() { bdReadCommandTimeout = old })
+
 	if got := bdCommandTimeoutFor("bd", []string{"list", "--json"}); got != bdReadCommandTimeout {
 		t.Fatalf("bd list timeout = %s, want %s", got, bdReadCommandTimeout)
 	}
 	if got := bdCommandTimeoutFor("bd", []string{"ready", "--json"}); got != bdReadCommandTimeout {
 		t.Fatalf("bd ready timeout = %s, want %s", got, bdReadCommandTimeout)
+	}
+	if got := bdCommandTimeoutFor("bd", []string{"--readonly", "--sandbox", "ready", "--json"}); got != bdReadCommandTimeout {
+		t.Fatalf("bd ready with global flags timeout = %s, want %s", got, bdReadCommandTimeout)
+	}
+	if got := bdCommandTimeoutFor("bd", []string{"--actor", "ready", "update", "item"}); got != bdCommandTimeout {
+		t.Fatalf("bd update with actor ready timeout = %s, want %s", got, bdCommandTimeout)
 	}
 	if got := bdCommandTimeoutFor("bd", []string{"sql", "select 1", "--json"}); got != bdReadCommandTimeout {
 		t.Fatalf("bd sql timeout = %s, want %s", got, bdReadCommandTimeout)
@@ -214,6 +225,32 @@ printf '[]\n'
 	}
 	if got := attrs["agent_id"].AsString(); got != "test-agent-1" {
 		t.Fatalf("bd.slow agent_id = %q, want test-agent-1", got)
+	}
+}
+
+func TestBDCallTelemetryCountsUnderTheVerb(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"show", "--json", "hq-1"}, "show"},
+		{[]string{"--readonly", "show", "--json", "hq-1"}, "show"},
+		{[]string{"--readonly", "query", "--json", "ephemeral=true"}, "query"},
+		{[]string{"--dolt-auto-commit", "off", "create", "--graph", "plan.json"}, "create"},
+		{nil, ""},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			exp := installBeadsRecordingLogExporter(t)
+			recordBDExecTelemetry("bd", t.TempDir(), tc.args, time.Now(), nil, "", nil)
+
+			attrs := beadsRecordAttrs(*exp.waitForBody(t, "bd.call", time.Second))
+			if got := attrs["subcommand"].AsString(); got != tc.want {
+				t.Errorf("bd.call subcommand = %q, want %q", got, tc.want)
+			}
+			if got, want := attrs["args"].AsString(), strings.Join(tc.args, " "); got != want {
+				t.Errorf("bd.call args = %q, want the whole command %q", got, want)
+			}
+		})
 	}
 }
 

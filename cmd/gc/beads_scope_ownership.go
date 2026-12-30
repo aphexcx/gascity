@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1364,6 +1365,14 @@ func writeProviderScopeOwnershipJournal(cityPath string, journal providerScopeOw
 	}
 	data = append(data, '\n')
 	path := providerScopeOwnershipPath(cityPath)
+	if infoBefore, err := os.Lstat(path); err == nil && infoBefore.Mode().IsRegular() && fsys.ComparableMode(infoBefore.Mode()) == 0o600 {
+		if existing, readErr := os.ReadFile(path); readErr == nil && bytes.Equal(existing, data) {
+			if infoAfter, err := os.Lstat(path); err == nil && infoAfter.Mode().IsRegular() &&
+				fsys.ComparableMode(infoAfter.Mode()) == 0o600 && os.SameFile(infoBefore, infoAfter) {
+				return nil
+			}
+		}
+	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create scope ownership directory: %w", err)

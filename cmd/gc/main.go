@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -214,6 +213,17 @@ func runWithRootCommandOptionsAndLifecycle(args []string, stdout, stderr io.Writ
 	if options.discoverPackCommands {
 		materializePackCommandTreeForArgs(root, args, execStdout, stderr)
 	}
+	if commandFound := os.Getenv(optionalPackHookEnv); os.Getenv("GC_HOOK_CALLBACK_LANE") == "1" && commandFound != "" {
+		// Scope the opt-in to this invocation. A pack may itself call gc.
+		if err := os.Unsetenv(optionalPackHookEnv); err != nil {
+			fmt.Fprintf(stderr, "gc hook run: clearing optional pack marker: %v\n", err) //nolint:errcheck
+			return 1
+		}
+		if optionalPackHookMissing(root, args) {
+			return 0
+		}
+		_, _ = io.WriteString(stdout, commandFound) //nolint:errcheck // gc hook run takes it out again
+	}
 	lifecycleBinding := bindProductMetricsInvocationLifecycle(root, args, lifecycle)
 	classification := lifecycleBinding.classification
 	lifecycle.prepareNotice(classification, stderr)
@@ -399,6 +409,7 @@ func newRootCmdWithOptions(stdout, stderr io.Writer, options rootCommandOptions)
 	)
 	// gen-doc needs the root command to walk the tree; add after construction.
 	root.AddCommand(newGenDocCmd(stdout, stderr, root))
+	shareOneConfig(root)
 
 	// Cobra materializes its public help and completion commands lazily. Force
 	// them while pack discovery is still disabled so the finite built-in
@@ -553,6 +564,9 @@ type contextResolutionMode struct {
 // contextResolutionMode{} so the choice reads as deliberate at the call site.
 var authoritativeResolution contextResolutionMode
 
+// cityOnlyResolution is the mode for a caller that discards RigName.
+var cityOnlyResolution = contextResolutionMode{cityOnly: true}
+
 // resolvedContext holds the result of city+rig resolution.
 type resolvedContext struct {
 	CityPath string        // absolute path to city root (empty when Remote is set)
@@ -588,7 +602,13 @@ func resolveCommandContext(args []string) (resolvedContext, error) {
 	return resolveContextFromPath(args[0])
 }
 
+// resolveCommandCity is resolveCommandContext for a caller that wants only the
+// city. Without a path it skips the config load that would name the rig.
 func resolveCommandCity(args []string) (string, error) {
+	if len(args) == 0 {
+		ctx, err := resolveContextMode(cityOnlyResolution)
+		return ctx.CityPath, err
+	}
 	ctx, err := resolveCommandContext(args)
 	if err != nil {
 		return "", err
@@ -1613,6 +1633,10 @@ func openStoreResultAtForCityWithAuthority(storePath, cityPath string, modeOverr
 	return openStoreResultAtForCityWithConfig(storePath, cityPath, nil, modeOverride, haveMode, authoritative, longLived)
 }
 
+// openScopeStore picks and opens the backend of a scope. A test replaces it to
+// give a gc process a store whose writes stall.
+var openScopeStore = beads.OpenStoreAtForCity
+
 // openStoreResultAtForCityWithConfig is openStoreResultAtForCityWithAuthority
 // with the city config supplied by a caller that already loaded it. A nil
 // config is loaded here, which is what every caller outside the bd scope
@@ -1651,12 +1675,13 @@ func openStoreResultAtForCityWithConfig(storePath, cityPath string, cfg *config.
 	if haveMode {
 		mode = modeOverride
 	}
-	result, err := beads.OpenStoreAtForCity(context.Background(), beads.StoreOpenOptions{
+	checker, logger := storePreflight(runtimeCityPath, provider)
+	result, err := openScopeStore(context.Background(), beads.StoreOpenOptions{
 		ScopeRoot:         scopeRoot,
 		CityPath:          runtimeCityPath,
 		Provider:          provider,
-		PreflightChecker:  newBeadsPreflightChecker(runtimeCityPath, provider),
-		Logger:            slog.Default(),
+		PreflightChecker:  checker,
+		Logger:            logger,
 		ConditionalWrites: mode,
 		OnConditionalWritesDegraded: func() func(beads.ConditionalWritesDegrade) {
 			flags, resolved := resolvedConditionalWritesFlags(cfg)
@@ -1711,9 +1736,9 @@ func openStoreResultAtForCityWithConfig(storePath, cityPath string, cfg *config.
 				if rerr != nil {
 					return nil, fmt.Errorf("re-resolve native store env %s: %w", scopeRoot, rerr)
 				}
-				return beads.OpenNativeStorage(ctx, scopeRoot, freshEnv)
+				return openNativeStorageAtLibrarySchema(ctx, runtimeCityPath, scopeRoot, freshEnv)
 			}
-			return beads.OpenNativeDoltStoreAt(context.Background(), scopeRoot, env, beads.WithNativeReopen(reopen))
+			return openNativeDoltStoreAtLibrarySchema(context.Background(), runtimeCityPath, scopeRoot, env, beads.WithNativeReopen(reopen))
 		},
 	})
 	if err != nil {

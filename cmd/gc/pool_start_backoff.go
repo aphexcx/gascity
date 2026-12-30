@@ -12,6 +12,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -193,6 +195,78 @@ func filterDeferredAligned[T any](d workStartDeferrals, rows []beads.Bead, refs 
 		}
 	}
 	return keptRows, keptAligned
+}
+
+// refusedWorkerAwaitsRetryInfo reports whether i is a pool worker whose last
+// start launched nothing (unlaunchedStartReason) and whose own ticket d holds
+// back until a retry time. Nothing asks for such a worker before that time, and
+// the first pass after it does, so its row and its ticket stay together. d
+// decides whether the time has come, and not the clock: a wait that ends while a
+// pass runs still kept this pass's demand from asking. A parked ticket has no
+// retry time.
+func (d workStartDeferrals) refusedWorkerAwaitsRetryInfo(i sessionpkg.Info, cfg *config.City, assigned []beads.Bead, refs []string) bool {
+	switch sessionpkg.State(strings.TrimSpace(i.MetadataState)) {
+	case sessionpkg.StateCreating, sessionpkg.StateAsleep: // the heal takes an old creating row to asleep
+	default:
+		return false
+	}
+	if len(d) == 0 || i.StateReason != unlaunchedStartReason(i.Generation) || !isPoolManagedSessionInfo(i) {
+		return false
+	}
+	template := normalizedSessionTemplateInfo(i, cfg)
+	if template == "" {
+		template = i.Template
+	}
+	if agent := findAgentByTemplate(cfg, template); agent == nil || agent.Suspended {
+		return false
+	}
+	identities := sessionBeadAssigneeIdentitiesInfo(i)
+	for n, b := range assigned {
+		ref := ""
+		if n < len(refs) {
+			ref = refs[n]
+		}
+		if slices.Contains(identities, strings.TrimSpace(b.Assignee)) &&
+			strings.TrimSpace(b.Metadata[beadmeta.ParkedAtMetadataKey]) == "" &&
+			d.contains(b.ID, poolStartStoreRef(ref, true)) {
+			return true
+		}
+	}
+	return false
+}
+
+// poolPlaces counts places by pool: those that the demand build found no room
+// for though a ticket waits and the pool's caps allow a worker.
+type poolPlaces map[string]int
+
+// stillWanted is p less the places that come free without a waiting worker: rows
+// of before that are not open now, and rows in the draining state.
+func (p poolPlaces) stillWanted(cfg *config.City, before, now []sessionpkg.Info) poolPlaces {
+	if len(p) == 0 {
+		return nil
+	}
+	still := maps.Clone(p)
+	for _, i := range before {
+		if !isPoolManagedSessionInfo(i) || isFailedCreateSessionInfo(i) { // these hold no place
+			continue
+		}
+		open := slices.ContainsFunc(now, func(o sessionpkg.Info) bool { return o.ID == i.ID })
+		if !open || strings.TrimSpace(i.MetadataState) == string(sessionpkg.StateDraining) {
+			still.take(cfg, i)
+		}
+	}
+	return still
+}
+
+// take reports whether a ticket still wants a place in the pool of i, and counts
+// one place as given.
+func (p poolPlaces) take(cfg *config.City, i sessionpkg.Info) bool {
+	agent := sessionAgentConfigInfo(cfg, i)
+	if agent == nil || p[agent.QualifiedName()] <= 0 {
+		return false
+	}
+	p[agent.QualifiedName()]--
+	return true
 }
 
 // earliestRecheck folds two recheck deadlines: the earlier non-zero one.
@@ -433,6 +507,8 @@ func recordWorkStartFailure(result startResult, clk clock.Clock, stderr io.Write
 		failures int
 		parked   bool
 		written  bool
+
+		parkReason string
 	)
 	// One re-read on a revision conflict (an operator's --reassign reset landed
 	// in between); a second conflict drops this charge rather than overwrite.
@@ -463,8 +539,9 @@ func recordWorkStartFailure(result startResult, clk clock.Clock, stderr io.Write
 				beadmeta.StartBackoffUntilMetadataKey: ceilSecond(now.Add(startFailureBackoff(failures))).Format(time.RFC3339),
 			}
 			if parked {
+				parkReason = workParkReason(line, b.Metadata[beadmeta.StartFailureMetadataKey])
 				patch[beadmeta.ParkedAtMetadataKey] = stamp
-				patch[beadmeta.ParkReasonMetadataKey] = line
+				patch[beadmeta.ParkReasonMetadataKey] = parkReason
 				patch[beadmeta.ParkFailuresMetadataKey] = strconv.Itoa(failures)
 				patch[beadmeta.StartFailuresMetadataKey] = ""
 				patch[beadmeta.StartBackoffUntilMetadataKey] = ""
@@ -492,7 +569,7 @@ func recordWorkStartFailure(result startResult, clk clock.Clock, stderr io.Write
 		return workStartNotApplicable
 	}
 	if parked {
-		fmt.Fprintf(stderr, "session reconciler: PARKED work bead %s after %d start failures (agent %s): %s\n", beadID, failures, template, line) //nolint:errcheck // best-effort stderr
+		fmt.Fprintf(stderr, "session reconciler: PARKED work bead %s after %d start failures (agent %s): %s\n", beadID, failures, template, parkReason) //nolint:errcheck // best-effort stderr
 		if trace != nil {
 			trace.RecordDecision(TraceSitePoolWorkStartFailure, TraceReasonParked, TraceOutcomeHeld, template, info.SessionNameMetadata, traceRecordPayload{
 				"work_bead": beadID,
@@ -501,7 +578,7 @@ func recordWorkStartFailure(result startResult, clk clock.Clock, stderr io.Write
 			})
 		}
 		// Sent after the lock is released: a slow provider holds no other bead.
-		p.sendParkMail(store, beadID, template, failures, line, stamp, stderr)
+		p.sendParkMail(store, beadID, template, failures, parkReason, stamp, stderr)
 		return workStartCharged
 	}
 	backoff := startFailureBackoff(failures)
@@ -517,6 +594,14 @@ func recordWorkStartFailure(result startResult, clk clock.Clock, stderr io.Write
 	return workStartCharged
 }
 
+// parkReleaseCommands returns the two hand acts that release a parked work bead: a
+// new dispatch to template, and the release that leaves its assignee and route.
+func parkReleaseCommands(template, beadID string) (redispatch, inPlace string) {
+	return fmt.Sprintf("gc sling --reassign %s %s", template, beadID),
+		fmt.Sprintf("gc bd update %s --unset-metadata %s --unset-metadata %s --unset-metadata %s --unset-metadata %s",
+			beadID, beadmeta.ParkedAtMetadataKey, beadmeta.ParkReasonMetadataKey, beadmeta.ParkFailuresMetadataKey, beadmeta.ParkMailFailedMetadataKey)
+}
+
 // sendParkMail sends the one park mail. The park is already written: a missing
 // target or a failed send stamps gc.park_mail_failed and logs one loud line.
 func (p *workStartFailurePolicy) sendParkMail(store beads.Store, beadID, template string, failures int, line, stamp string, stderr io.Writer) {
@@ -527,10 +612,9 @@ func (p *workStartFailurePolicy) sendParkMail(store beads.Store, beadID, templat
 		err = fmt.Errorf("[session] park_alert_to unset or no mail provider")
 	default:
 		subject := fmt.Sprintf("PARKED %s after %d start failures", beadID, failures)
-		body := fmt.Sprintf("Work bead %s is PARKED: the pool stopped starting sessions for it.\n\nAgent:    %s\nFailures: %d consecutive failed starts\nLast:     %s\nParked:   %s\n\nThe bead keeps its status, assignee and gc.routed_to; nothing unparks it automatically.\nTo re-dispatch: gc sling --reassign %s %s\nTo release it in place: gc bd update %s --unset-metadata %s --unset-metadata %s --unset-metadata %s --unset-metadata %s\n",
-			beadID, template, failures, line, stamp,
-			template, beadID,
-			beadID, beadmeta.ParkedAtMetadataKey, beadmeta.ParkReasonMetadataKey, beadmeta.ParkFailuresMetadataKey, beadmeta.ParkMailFailedMetadataKey)
+		redispatch, inPlace := parkReleaseCommands(template, beadID)
+		body := fmt.Sprintf("Work bead %s is PARKED: the pool stopped starting sessions for it.\n\nAgent:    %s\nFailures: %d consecutive failed starts\nLast:     %s\nParked:   %s\n\nThe bead keeps its status, assignee and gc.routed_to; nothing unparks it automatically.\nTo re-dispatch: %s\nTo release it in place: %s\n",
+			beadID, template, failures, line, stamp, redispatch, inPlace)
 		_, err = p.mail.Send(workStartMailSender, to, subject, body)
 	}
 	if err == nil {
@@ -595,6 +679,17 @@ func recordWorkStartSuccessFor(p *workStartFailurePolicy, id, ref string, stderr
 		}
 		return
 	}
+}
+
+// workParkReason is the line a park records: the failure that parked the bead and,
+// when the failure before it said something else, that one too. A start that only
+// yielded to another preparation says nothing about why the earlier ones failed.
+func workParkReason(line, previous string) string {
+	previous = strings.TrimSpace(previous)
+	if previous == "" || previous == line {
+		return line
+	}
+	return fmt.Sprintf("%s (the start before it: %s)", line, previous)
 }
 
 // metadataInt reads a non-negative integer metadata value; blank reads as zero.

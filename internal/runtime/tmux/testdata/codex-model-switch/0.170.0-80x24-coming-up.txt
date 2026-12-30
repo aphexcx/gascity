@@ -1,0 +1,24 @@
+  >_ OpenAI Codex (v0.170.0)
+     /private/tmp/demo-c80
+
+
+› first message
+
+
+⚠ Heads up, you have less than 5% of your 5h limit left. Run /status for a
+  breakdown.
+
+• Reply 1.
+
+
+  Approaching rate limits
+  Switch to gpt-6-luna for lower credit usage?
+
+
+› 1. Switch to gpt-6-luna                   Fast and affordable model for easier
+                                             ⚠ 5h limit: only 5% left · /status
+
+› Ask Codex to do anything
+
+
+  ← for agents · ? for shortcuts                      ⚠ 2 warnings · f2 to view

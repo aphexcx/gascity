@@ -16,6 +16,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/cacheexec"
+	"github.com/gastownhall/gascity/internal/processgroup"
 )
 
 // Store implements [beads.Store] by delegating each operation to a
@@ -132,7 +133,7 @@ func (s *Store) run(stdinData []byte, args ...string) (string, error) {
 	} else {
 		cacheexec.GuardConfiguredExecCommandForCity(ctx, cmd, s.cityPath)
 	}
-	err := cmd.Run()
+	err := processgroup.RunCommand(ctx, cmd)
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {

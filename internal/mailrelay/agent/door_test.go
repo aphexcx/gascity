@@ -175,6 +175,63 @@ func gcLetter(from, subject string) api.MailSendRequest {
 	return api.MailSendRequest{From: from, To: "reader", Subject: subject, Body: bodySentinel}
 }
 
+func TestDoorNotifyDefaultsToPlainRetry(t *testing.T) {
+	w := newDoorWorld(t, nil)
+	w.requirePlainRetry(t)
+}
+
+func TestDoorNotifyOffBeforeReceiverRollback(t *testing.T) {
+	w := newDoorWorld(t, nil)
+	restart := func(value string) {
+		t.Helper()
+		w.door.run.stop(t)
+		if err := w.hub.settings.set("door-notify", value); err != nil {
+			t.Fatal(err)
+		}
+		w.hub.log = &syncBuffer{}
+		w.door = w.hub.openDoor(t, w.hub.deps(w.rel.transport, w.hubAPI.transport()))
+	}
+	restart("on")
+	m := gcLetter("writer", "Both upgraded")
+	m.Notify = true
+	if _, err := w.door.gc(t, "alpha").SendMail(m); err != nil {
+		t.Fatal(err)
+	}
+	w.filed(t, 1, m.Subject)
+	w.rel.recorder.await(t, "flagged mail to ask for a turn", func() bool { return len(w.alpha.gc.commands()) == 1 })
+	restart("off")
+	w.requirePlainRetry(t)
+	w.rel.recorder.await(t, "the receiver to advance past the retry", func() bool {
+		return slices.Contains(w.rel.recorder.reads(), 2)
+	})
+	if cmds := w.alpha.gc.commands(); len(cmds) != 1 {
+		t.Fatalf("only the mail before rollback should request a turn, got %q", cmds)
+	}
+}
+
+func (w *doorWorld) requirePlainRetry(t *testing.T) {
+	t.Helper()
+	before := doorTraffic(w.rel.recorder)
+	filed := len(w.alphaAPI.inbox("reader"))
+	client := w.door.gc(t, "alpha")
+	m := gcLetter("writer", "For an older peer")
+	m.Notify = true
+	if _, err := client.SendMail(m); !errors.Is(err, api.ErrMailNotifyUnsupported) {
+		t.Fatalf("expected gc's plain retry signal, got %v", err)
+	}
+	if n := doorTraffic(w.rel.recorder) - before; n != 0 {
+		t.Fatalf("refusal made %d relay requests", n)
+	}
+	m.Notify = false
+	if _, err := client.SendMail(m); err != nil {
+		t.Fatal(err)
+	}
+	w.filed(t, filed+1, m.Subject)
+	if n := doorTraffic(w.rel.recorder) - before; n != 2 {
+		t.Fatalf("want one key lookup and one plain post, got %d requests", n)
+	}
+}
+
 const doorMail = `{"from":"hub-town/writer","to":"reader","subject":"Question","body":"Any news?"}`
 
 // A2: a request without the door token, or with any other, is refused and
@@ -516,22 +573,15 @@ func TestDoorListensOnLoopbackOnly(t *testing.T) {
 	}
 }
 
-// What gc's client writes besides the four fields is refused, and so is a
-// body that does not parse or a mail a city's store could not take. A notify
-// field is refused the way gc reads a city that does not take one, so gc mail
-// send --notify sends again without it.
+// Refuse malformed requests and fields the relay cannot deliver.
 func TestDoorRefusesWhatGCMailSendDoesNotWrite(t *testing.T) {
 	w := newDoorWorld(t, nil)
-	notify := gcLetter("writer", "Question")
-	notify.Notify = true
-	if _, err := w.door.gc(t, "alpha").SendMail(notify); !errors.Is(err, api.ErrMailNotifyUnsupported) {
-		t.Fatalf("send --notify: %v", err)
-	}
 	for _, tc := range []struct {
 		name, body string
 		status     int
 		detail     string
 	}{
+		{"mistyped notify", `{"to":"reader","subject":"Question","notify":"true"}`, http.StatusUnprocessableEntity, "notify"},
 		{"rig", `{"from":"writer","to":"reader","subject":"Question","rig":"lab"}`, http.StatusUnprocessableEntity, "rig"},
 		{"another field", `{"from":"writer","to":"reader","subject":"Question","cc":["x"]}`, http.StatusUnprocessableEntity, "gc mail send"},
 		{"not JSON", `from=writer`, http.StatusBadRequest, "JSON"},
@@ -600,6 +650,15 @@ func TestDoorWhenTheRelayIsDown(t *testing.T) {
 			return next.RoundTrip(r)
 		})
 		d.Sleep = briefSleep
+	})
+	// The hub's receive loop saves its place, with the relay's generation,
+	// once its first read of its queue answers, and asks again only after
+	// that save. Wait for the save, so the state folder is listed with every
+	// file the hub writes of its own and only what the door kept is new later.
+	place := filepath.Join(w.hub.settings.StateDir, placeFile)
+	w.rel.recorder.await(t, "the hub's first save of its place", func() bool {
+		_, err := os.Stat(place)
+		return err == nil
 	})
 	before := stateFiles(t, w.hub.settings.StateDir)
 	gc := w.door.gc(t, "alpha")
@@ -931,13 +990,13 @@ func TestDoorTellsABrokenReadFromAnUnknownField(t *testing.T) {
 		{"a body cut short", io.ErrUnexpectedEOF, http.StatusBadRequest},
 	} {
 		body := io.MultiReader(strings.NewReader(doorMail[:len(doorMail)/2]), failingReader{tc.err})
-		_, refusal := readMailSend(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v0/city/alpha/mail", body))
+		_, refusal := readMailSend(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v0/city/alpha/mail", body), false)
 		if refusal == nil || refusal.reason != "broken-read" || refusal.status != tc.status || strings.Contains(refusal.detail, "field") {
 			t.Errorf("%s: refusal %+v", tc.name, refusal)
 		}
 	}
 	_, refusal := readMailSend(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v0/city/alpha/mail",
-		strings.NewReader(`{"from":"writer","to":"reader","subject":"Question","cc":["x"]}`)))
+		strings.NewReader(`{"from":"writer","to":"reader","subject":"Question","cc":["x"]}`)), false)
 	if refusal == nil || refusal.reason != "unknown-field" {
 		t.Errorf("a field gc mail send does not write: refusal %+v", refusal)
 	}

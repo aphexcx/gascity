@@ -16,13 +16,20 @@
 package acceptance_test
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	doltembed "github.com/dolthub/driver/v2"
+	"github.com/gastownhall/gascity/internal/beads"
 	helpers "github.com/gastownhall/gascity/test/acceptance/helpers"
 )
 
@@ -92,6 +99,30 @@ func extractBeadID(t *testing.T, jsonOut string) string {
 		t.Fatalf("parsing bd create JSON: %v\nraw: %s", err, jsonOut)
 	}
 	return issue.ID
+}
+
+// overlapWispID seeds the one state bd create refuses to make. The contract
+// fixture uses embedded Dolt, where bd sql is unavailable.
+func overlapWispID(t *testing.T, dir, shared string) {
+	t.Helper()
+	connector, err := doltembed.NewConnector(doltembed.Config{
+		Directory:   filepath.Join(dir, ".beads", "embeddeddolt"),
+		Database:    "ct",
+		CommitName:  "contract",
+		CommitEmail: "contract@example.com",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := sql.OpenDB(connector)
+	_, err = db.ExecContext(t.Context(), "UPDATE wisps SET id = ? WHERE title = 'winning wisp'", shared)
+	// Closing the embedded engine cancels its own background context.
+	if closeErr := db.Close(); closeErr != nil && !errors.Is(closeErr, context.Canceled) {
+		t.Errorf("closing fixture: %v", closeErr)
+	}
+	if err != nil {
+		t.Fatalf("seeding overlapping ID: %v", err)
+	}
 }
 
 // --- Contract tests ---
@@ -399,6 +430,42 @@ func TestBdBasicCRUD(t *testing.T) {
 		}
 	})
 
+	t.Run("ListByIDAcrossTiers", func(t *testing.T) {
+		// Keep the deliberately overlapping IDs out of the shared CRUD fixture.
+		dir := initBeadsDir(t)
+		durable := createBead(t, dir, "durable only")
+		createBead(t, dir, "outside the ID filter")
+		shared := createBead(t, dir, "shadowed durable")
+		wisp := extractBeadID(t, requireBD(t, dir, "create", "--json", "--ephemeral", "wisp only"))
+		requireBD(t, dir, "create", "--json", "--ephemeral", "winning wisp")
+		overlapWispID(t, dir, shared)
+
+		out := requireBD(t, dir, "list", "--json", "--all", "--include-infra", "--include-gates",
+			"--include-templates", "--limit", "0", "--id", strings.Join([]string{durable, wisp, shared}, ","))
+		var rows []struct {
+			ID        string `json:"id"`
+			Title     string `json:"title"`
+			Ephemeral bool   `json:"ephemeral"`
+		}
+		idx := strings.Index(out, "[")
+		if idx < 0 {
+			t.Fatalf("bd list --id returned no JSON array:\n%s", out)
+		}
+		if err := json.Unmarshal([]byte(out[idx:]), &rows); err != nil {
+			t.Fatalf("decoding bd list --id: %v\n%s", err, out)
+		}
+		want := map[string]string{durable: "durable only", wisp: "wisp only", shared: "winning wisp"}
+		for _, row := range rows {
+			if title, ok := want[row.ID]; !ok || title != row.Title || row.Ephemeral != (row.ID != durable) {
+				t.Errorf("unexpected row from bd list --id: %+v", row)
+			}
+			delete(want, row.ID)
+		}
+		if len(want) != 0 {
+			t.Errorf("bd list --id omitted %v", want)
+		}
+	})
+
 	t.Run("ListByLabel", func(t *testing.T) {
 		// Create a bead with a specific label.
 		requireBD(t, dir, "create", "--json", "labeled for query",
@@ -674,6 +741,10 @@ func TestBdBasicCRUD(t *testing.T) {
 		}
 	})
 
+	// --- Retention reads ---
+
+	t.Run("RetentionReads", func(t *testing.T) { requireRetentionReads(t, dir) })
+
 	// --- Config ---
 
 	t.Run("ConfigSet", func(t *testing.T) {
@@ -874,5 +945,99 @@ func TestBdWorkflow(t *testing.T) {
 		if !strings.Contains(showOut, `"closed"`) {
 			t.Errorf("bead %s not closed after workflow:\n%s", id, showOut)
 		}
+	}
+}
+
+// requireRetentionReads asks bd the questions gc's order retention asks before
+// it deletes: closed rows last updated before a date, and closed rows without
+// certain labels, cut at a limit. bd must send every row gc's own filter keeps,
+// from both planes, and must cut the rest itself.
+func requireRetentionReads(t *testing.T, dir string) {
+	t.Helper()
+	closeArgs := []string{"close", "--json"}
+	for _, flags := range [][]string{
+		{"persistent", "--labels", "retention-probe"},
+		{"no history", "--labels", "retention-probe", "--no-history"},
+		{"ephemeral", "--labels", "retention-probe", "--ephemeral"},
+		{"job a", "--labels", "retention-probe,job:a"},
+		{"job b", "--labels", "retention-probe,job:b/c d", "--ephemeral"},
+	} {
+		closeArgs = append(closeArgs, extractBeadID(t, requireBD(t, dir, append([]string{"create", "--json", "-t", "task"}, flags...)...)))
+	}
+	requireBD(t, dir, closeArgs...)
+
+	sent := 0
+	store := beads.NewBdStore(dir, func(_, _ string, args ...string) ([]byte, error) {
+		out, err := runBD(t, dir, args...)
+		var rows []json.RawMessage
+		if at := strings.Index(out, "["); at >= 0 && json.Unmarshal([]byte(out[at:]), &rows) == nil {
+			sent += len(rows)
+		}
+		return []byte(out), err
+	})
+	ids := func(rows []beads.Bead) []string {
+		out := make([]string, len(rows))
+		for i, row := range rows {
+			out[i] = row.ID
+		}
+		return out
+	}
+	list := func(q beads.ListQuery) (got []beads.Bead, rowsSent int) {
+		t.Helper()
+		sent = 0
+		got, err := store.List(q)
+		if err != nil {
+			t.Fatalf("List(%+v): %v", q, err)
+		}
+		return got, sent
+	}
+
+	base := beads.ListQuery{Status: "closed", Label: "retention-probe", TierMode: beads.TierBoth, Sort: beads.SortCreatedDescIDAsc}
+	all, _ := list(base)
+	if len(all) != 5 {
+		t.Fatalf("read %d closed probe rows, want 5", len(all))
+	}
+	oldest, newest := all[0].UpdatedAt, all[0].UpdatedAt
+	for _, row := range all {
+		if row.UpdatedAt.IsZero() {
+			t.Fatalf("bd sent row %s without an update time", row.ID)
+		}
+		if row.UpdatedAt.Before(oldest) {
+			oldest = row.UpdatedAt
+		}
+		if row.UpdatedAt.After(newest) {
+			newest = row.UpdatedAt
+		}
+	}
+
+	west := time.FixedZone("west", -7*60*60)
+	for _, bound := range []time.Time{oldest, oldest.Add(time.Nanosecond), newest.Add(500 * time.Millisecond).In(west)} {
+		q := base
+		q.UpdatedBefore = bound
+		got, rowsSent := list(q)
+		if want := beads.ApplyListQuery(slices.Clone(all), q); !slices.Equal(ids(got), ids(want)) {
+			t.Errorf("updated before %s: got %v, want %v", bound.Format(time.RFC3339Nano), ids(got), ids(want))
+		}
+		if bound.Equal(oldest) && rowsSent != 0 {
+			t.Errorf("updated before the oldest row: bd sent %d rows, want 0", rowsSent)
+		}
+	}
+
+	floor := beads.ListQuery{
+		Status: "closed", Label: "retention-probe", ExcludeLabels: []string{"job:a", "job:b/c d"}, Limit: 4,
+		TierMode: beads.TierBoth, BDListOnly: true, Sort: beads.SortCreatedDesc, AllowBackingCreatedLimit: true,
+	}
+	got, rowsSent := list(floor)
+	titles := make([]string, len(got))
+	for i, row := range got {
+		titles[i] = row.Title
+	}
+	slices.Sort(titles)
+	if want := []string{"ephemeral", "no history", "persistent"}; !slices.Equal(titles, want) || rowsSent != len(want) {
+		t.Errorf("rows without a job label: got %v from %d rows sent, want %v and no other row", titles, rowsSent, want)
+	}
+	floor.Limit = 2
+	if got, rowsSent := list(floor); len(got) != 2 || rowsSent != 2 {
+		t.Errorf("limit 2: got %d rows from %d rows sent, want bd to cut at 2", len(got), rowsSent)
 	}
 }

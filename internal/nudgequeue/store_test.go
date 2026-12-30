@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -102,6 +103,67 @@ func TestSaveIdempotentNoSecondCreate(t *testing.T) {
 	}
 	if n := len(rec.CallsForOp("Create")); n != 1 {
 		t.Errorf("Create calls = %d, want 1 (no duplicate)", n)
+	}
+}
+
+// Nudges with one outcome are written and closed in one batch. One whose bead is
+// missing does not keep the others from being settled, and one that was queued
+// without a bead costs no store call at all.
+func TestTerminalizeAllSettlesEveryItemInOneBatch(t *testing.T) {
+	now := time.Date(2026, 6, 2, 9, 30, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name    string
+		change  func(items []Item)
+		batches int
+	}{
+		{"alike", func([]Item) {}, 1},
+		{"one retried before", func(items []Item) { items[1].LastError = "write failed" }, 2},
+		{"one bead missing", func(items []Item) { items[1].BeadID = "gc-gone" }, 1},
+		{"one queued without a bead", func(items []Item) { items[1].BeadID = "" }, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, rec := newRecordingNudgeStore(t)
+			items := make([]Item, 3)
+			saved := make([]string, len(items))
+			for i := range items {
+				items[i] = sampleNudgeItem()
+				items[i].ID += strconv.Itoa(i)
+				id, _, err := st.Save(items[i])
+				if err != nil {
+					t.Fatal(err)
+				}
+				items[i].BeadID, saved[i] = id, id
+			}
+			tc.change(items)
+			rec.Reset()
+			if err := st.TerminalizeAll(items, "accepted_for_injection", "", "hook-transport-accepted", now); err != nil {
+				t.Fatal(err)
+			}
+			if got := len(rec.CallsForOp("CloseAll")); got != tc.batches {
+				t.Errorf("CloseAll ran %d times, want %d", got, tc.batches)
+			}
+			if calls := len(rec.CallsForOp("List")) + len(rec.CallsForOp("SetMetadataBatch")); tc.name != "one bead missing" && calls != 0 {
+				t.Errorf("%d more store calls beside the batch", calls)
+			}
+			for i, id := range saved {
+				if items[i].BeadID == "" {
+					continue
+				}
+				b, err := rec.Get(id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := map[string]string{"state": "accepted_for_injection", "commit_boundary": "hook-transport-accepted", "terminal_at": "2026-06-02T09:30:00Z", "last_error": items[i].LastError}
+				for key, value := range want {
+					if b.Metadata[key] != value {
+						t.Errorf("nudge %d: %s = %q, want %q", i, key, b.Metadata[key], value)
+					}
+				}
+				if b.Status != "closed" {
+					t.Errorf("nudge %d is %s, want closed", i, b.Status)
+				}
+			}
+		})
 	}
 }
 

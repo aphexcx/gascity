@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -2905,6 +2907,7 @@ func TestWorktreeCheckFix(t *testing.T) {
 // and returns its path. Runtime state is written for the pinned database.
 func setupManagedDoltCity(t *testing.T) string {
 	t.Helper()
+	t.Setenv("GC_BEADS_BACKEND", "")
 	t.Setenv("GC_DOLT_DATA_DIR", "")
 	t.Setenv("GC_DOLT_CONFIG_FILE", "")
 	t.Setenv("GC_DOLT_LOG_FILE", "")
@@ -2928,15 +2931,17 @@ func setupManagedDoltCity(t *testing.T) string {
 	return dir
 }
 
-func startDoctorTCPListenerProcess(t *testing.T, dataDir string) (*exec.Cmd, int) {
+// startDoctorTCPListenerProcess starts a loopback listener in workDir (the
+// test's own directory when empty) whose command line carries serverArgs, and
+// returns it with its port.
+func startDoctorTCPListenerProcess(t *testing.T, workDir string, serverArgs ...string) (*exec.Cmd, int) {
 	t.Helper()
 	readyPath := filepath.Join(t.TempDir(), "ready")
-	proc := exec.Command("python3", "-c", `
+	args := append([]string{"-c", `
 import socket
 import sys
 import time
-data_dir = sys.argv[1]
-ready_path = sys.argv[2]
+ready_path = sys.argv[1]
 sock = socket.socket()
 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 sock.bind(("127.0.0.1", 0))
@@ -2945,7 +2950,9 @@ with open(ready_path, "w") as f:
     f.write(str(sock.getsockname()[1]) + "\n")
 while True:
     time.sleep(1)
-`, dataDir, readyPath)
+`, readyPath}, serverArgs...)
+	proc := exec.Command("python3", args...)
+	proc.Dir = workDir
 	if err := proc.Start(); err != nil {
 		t.Fatalf("start doctor TCP listener: %v", err)
 	}
@@ -2973,7 +2980,7 @@ while True:
 			}
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("doctor TCP listener for %s did not become ready", dataDir)
+			t.Fatalf("doctor TCP listener with arguments %q did not become ready", serverArgs)
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
@@ -3430,7 +3437,7 @@ func TestDoltNomsSizeCheck_UsesPublishedRuntimeDataDir(t *testing.T) {
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	proc, port := startDoctorTCPListenerProcess(t, dataDir)
+	proc, port := startDoctorTCPListenerProcess(t, "", dataDir)
 	statePath := filepath.Join(dir, ".gc", "runtime", "packs", "dolt", "dolt-state.json")
 	state := fmt.Sprintf(`{"running":true,"pid":%d,"port":%d,"data_dir":%q}`, proc.Process.Pid, port, dataDir)
 	if err := os.WriteFile(statePath, []byte(state), 0o644); err != nil {
@@ -3448,6 +3455,106 @@ func TestDoltNomsSizeCheck_UsesPublishedRuntimeDataDir(t *testing.T) {
 	if r.Status != StatusWarning {
 		t.Fatalf("status = %d, want Warning for published relocated data dir; msg = %s", r.Status, r.Message)
 	}
+}
+
+// On macOS lsof can outlast the check's limit on a loaded machine, and a sandbox
+// refuses to start the setuid ps. The published process must still be judged by
+// its own command line then.
+func TestDoltNomsSizeCheck_JudgesPublishedRuntimeOwnerWithoutProcessTools(t *testing.T) {
+	const relocatedBytes = 3 * 1024 * 1024 * 1024
+	listenerPID := func(listener *exec.Cmd) int { return listener.Process.Pid }
+	for _, tc := range []struct {
+		name         string
+		serverArgs   func(dataDir, configPath string) []string
+		publishedPID func(listener *exec.Cmd) int
+		want         CheckStatus
+	}{
+		{
+			name:         "owner",
+			serverArgs:   func(dataDir, _ string) []string { return []string{"--data-dir", dataDir} },
+			publishedPID: listenerPID,
+			want:         StatusWarning,
+		},
+		{
+			// The usual start: gc gives the server its configuration file and nothing else.
+			name:         "owner started with only its configuration file",
+			serverArgs:   func(_, configPath string) []string { return []string{"--config", configPath} },
+			publishedPID: listenerPID,
+			want:         StatusWarning,
+		},
+		{
+			name:         "stranger",
+			serverArgs:   func(dataDir, _ string) []string { return []string{"--data-dir", dataDir} },
+			publishedPID: func(*exec.Cmd) int { return os.Getpid() },
+			want:         StatusOK,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := setupManagedDoltCity(t)
+			dataDir := filepath.Join(t.TempDir(), "relocated-dolt-data")
+			if err := os.MkdirAll(dataDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			listener, port := startDoctorTCPListenerProcess(t, "", tc.serverArgs(dataDir, resolveManagedDoltConfigPath(dir))...)
+			statePath := filepath.Join(dir, ".gc", "runtime", "packs", "dolt", "dolt-state.json")
+			state := fmt.Sprintf(`{"running":true,"pid":%d,"port":%d,"data_dir":%q}`, tc.publishedPID(listener), port, dataDir)
+			if err := os.WriteFile(statePath, []byte(state), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", t.TempDir())
+
+			c := NewDoltNomsSizeCheck(dir, false)
+			c.measureDir = func(path string) (int64, bool, error) {
+				return relocatedBytes, strings.HasPrefix(path, dataDir), nil
+			}
+			if r := c.Run(&CheckContext{}); r.Status != tc.want {
+				t.Fatalf("status = %d, want %d; msg = %s", r.Status, tc.want, r.Message)
+			}
+		})
+	}
+}
+
+// On Linux /proc usually names the port's holder, so the check seldom asks the
+// ownership rule there. This asks it directly, whatever the sockets say.
+func TestManagedDoltDoctorProcessOwnsRuntime(t *testing.T) {
+	root := t.TempDir()
+	dataDir := filepath.Join(root, "relocated-dolt-data")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(root, "dolt-config.yaml")
+
+	for _, tc := range []struct {
+		name       string
+		workDir    string
+		serverArgs []string
+		want       bool
+	}{
+		{name: "only the configuration file", serverArgs: []string{"--config", configPath}, want: true},
+		{name: "only the data directory", serverArgs: []string{"--data-dir", dataDir}, want: true},
+		{name: "another configuration file", serverArgs: []string{"--config", filepath.Join(root, "other.yaml")}},
+		{name: "no arguments"},
+		{
+			// The rule reads a process's working directory from /proc alone.
+			name:    "no arguments, working in the data directory",
+			workDir: dataDir,
+			want:    goruntime.GOOS == "linux",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, _ := startDoctorTCPListenerProcess(t, tc.workDir, tc.serverArgs...)
+			if got := managedDoltDoctorProcessOwnsRuntime(server.Process.Pid, dataDir, configPath); got != tc.want {
+				t.Fatalf("owns runtime = %t, want %t", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("unreadable command line", func(t *testing.T) {
+		const noSuchPID = math.MaxInt32 // above every system's limit, so nothing about it can be read
+		if managedDoltDoctorProcessOwnsRuntime(noSuchPID, dataDir, configPath) {
+			t.Fatal("owns runtime = true for a process whose command line cannot be read")
+		}
+	})
 }
 
 func TestDoltNomsSizeCheck_IgnoresPublishedRuntimeDataDirWithUnreachablePort(t *testing.T) {
@@ -4380,5 +4487,40 @@ func TestDoltVersionCheck_CanFixFalse(t *testing.T) {
 	c := NewDoltVersionCheck()
 	if c.CanFix() {
 		t.Error("CanFix() = true, want false")
+	}
+}
+
+// The dolt client warns on standard error about each folder it may not read
+// below its working directory. A folder's name can look like a version.
+func TestDoltVersionCheckReadsStandardOutputAlone(t *testing.T) {
+	const warning = `time="2026-01-02T03:04:05Z" level=warning msg="failed to load database configuration at /home/alice/tool-1.2.3"`
+	for _, tc := range []struct {
+		name, exit string
+		wantStatus CheckStatus
+		want       []string
+	}{
+		{"answer", "exit 0", StatusOK, []string{"2.7.7"}},
+		{"failure", "exit 1", StatusWarning, []string{"exit status 1", "dolt version 2.7.7", "tool-1.2.3"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			binDir := t.TempDir()
+			script := "#!/bin/sh\necho '" + warning + "' >&2\necho 'dolt version 2.7.7'\n" + tc.exit + "\n"
+			if err := os.WriteFile(filepath.Join(binDir, "dolt"), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+			r := NewDoltVersionCheck().Run(&CheckContext{})
+			if r.Status != tc.wantStatus {
+				t.Errorf("status = %v, want %v; msg = %s", r.Status, tc.wantStatus, r.Message)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(r.Message, want) {
+					t.Errorf("message = %q, want %q in it", r.Message, want)
+				}
+			}
+			if strings.Contains(r.Message, "\n") {
+				t.Errorf("message = %q, want one line", r.Message)
+			}
+		})
 	}
 }

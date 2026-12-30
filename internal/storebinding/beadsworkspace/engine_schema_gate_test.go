@@ -16,6 +16,7 @@ import (
 	beadsschema "github.com/steveyegge/beads/schema"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/storebinding"
 )
 
@@ -37,33 +38,92 @@ func init() {
 func bdNotFound() error { return &exec.Error{Name: "bd", Err: exec.ErrNotFound} }
 
 // stubWorkspaceGate replaces the bd version reader and the library open for
-// one test, recording whether the open was reached.
+// one test, recording whether the open was reached. The gates it exercises run
+// only for a workspace this build admits at all, a hosted gateway binding
+// (engine_backend_gate.go), so it stubs that binding's credential-bridge open
+// and the running executable the bridge names.
 func stubWorkspaceGate(t *testing.T, bdVersion func() (string, error), open func() error) *bool {
 	t.Helper()
 	opened := false
-	origVersion, origOpen := workspaceBDVersion, workspaceOpenNativeStore
+	origVersion, origHosted, origExecutable := workspaceBDVersion, workspaceOpenHostedStore, workspaceExecutable
 	workspaceBDVersion = bdVersion
-	workspaceOpenNativeStore = func(context.Context, string, ...beads.NativeDoltStoreOption) (*beads.NativeDoltStore, error) {
+	workspaceOpenHostedStore = func(context.Context, string, string, ...beads.NativeDoltStoreOption) (*beads.NativeDoltStore, error) {
 		opened = true
 		return nil, open()
 	}
-	t.Cleanup(func() { workspaceBDVersion, workspaceOpenNativeStore = origVersion, origOpen })
+	workspaceExecutable = func() (string, error) { return "/opt/gc/bin/gc", nil }
+	t.Cleanup(func() {
+		workspaceBDVersion, workspaceOpenHostedStore, workspaceExecutable = origVersion, origHosted, origExecutable
+	})
 	return &opened
+}
+
+// hostedGatewayMetadata is a hosted workspace's configuration: server mode and
+// no fixed server user, so the library opens it as a gateway.
+const hostedGatewayMetadata = `{"backend":"dolt","dolt_mode":"server","dolt_server_host":"beads.example","dolt_database":"infra"}`
+
+// hostedCityWithProvider is cityWithProvider for a hosted binding: a URL and
+// the credential provider, the one shape whose open carries a gateway
+// credential.
+func hostedCityWithProvider(t *testing.T) (string, storebinding.Provider, storebinding.BindingSpec) {
+	t.Helper()
+	city := t.TempDir()
+	spec := storebinding.BindingSpec{
+		Name: "infra", Provider: ProviderID, ConfigRef: testConfigRef, CityRoot: city,
+		URL: "https://beads.example/workspaces/infra", Auth: storebinding.AuthCredentialProvider,
+	}
+	provider, err := ProviderFactory{}.New(spec)
+	if err != nil {
+		t.Fatalf("constructing the provider for config_ref %q: %v", testConfigRef, err)
+	}
+	return city, provider, spec
 }
 
 func provisionedWorkspace(t *testing.T) (storebinding.EngineOpener, storebinding.BindingSpec, storebinding.ClassSet) {
 	t.Helper()
-	city, provider, spec := cityWithProvider(t)
+	city, provider, spec := hostedCityWithProvider(t)
 	root, err := WorkspaceRoot(city, testConfigRef)
 	if err != nil {
 		t.Fatalf("resolving the workspace root: %v", err)
 	}
 	provisionWorkspaceConfig(t, root)
+	if err := os.WriteFile(workspaceConfigPath(root), []byte(hostedGatewayMetadata), 0o644); err != nil {
+		t.Fatalf("writing the hosted workspace configuration: %v", err)
+	}
 	classes, err := workspaceClasses()
 	if err != nil {
 		t.Fatalf("building the served class set: %v", err)
 	}
 	return engineOpener(t, provider), spec, classes
+}
+
+// provisionHostedWorkspace provisions the workspace of a hosted binding in
+// city with the gateway configuration and returns its root.
+func provisionHostedWorkspace(t *testing.T, city string) string {
+	t.Helper()
+	root, err := WorkspaceRoot(city, testConfigRef)
+	if err != nil {
+		t.Fatalf("resolving the workspace root: %v", err)
+	}
+	provisionWorkspaceConfig(t, root)
+	if err := os.WriteFile(workspaceConfigPath(root), []byte(hostedGatewayMetadata), 0o644); err != nil {
+		t.Fatalf("writing the hosted workspace configuration: %v", err)
+	}
+	return root
+}
+
+// stubHostedOpen serves a hosted binding's credential-bridge open from build,
+// with a bd of the library's own series on PATH, and returns where the opened
+// store is recorded.
+func stubHostedOpen(t *testing.T, build func(scope string, opts ...beads.NativeDoltStoreOption) *beads.NativeDoltStore) **beads.NativeDoltStore {
+	t.Helper()
+	var opened *beads.NativeDoltStore
+	stubWorkspaceGate(t, func() (string, error) { return "bd version " + beadstest.LinkedSeriesBDVersion(), nil }, func() error { return nil })
+	workspaceOpenHostedStore = func(_ context.Context, scope, _ string, opts ...beads.NativeDoltStoreOption) (*beads.NativeDoltStore, error) {
+		opened = build(scope, opts...)
+		return opened, nil
+	}
+	return &opened
 }
 
 func assertWorkspaceSchemaRefusal(t *testing.T, err error, wantInMsg ...string) {
@@ -75,16 +135,17 @@ func assertWorkspaceSchemaRefusal(t *testing.T, err error, wantInMsg ...string) 
 	// which is the pinned main-lane cursor and not a number to repeat here.
 	libraryMain, _ := beads.PinnedSchemaCursors()
 	library := fmt.Sprintf(`storage binding "infra" uses the linked beads library (schema v%d)`, libraryMain)
-	for _, want := range append([]string{library, "Move the binding to the bd provider or use gc >= 1.6"}, wantInMsg...) {
+	for _, want := range append([]string{library, workspaceRecoveryAdvice}, wantInMsg...) {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("refusal %q does not contain %q", err.Error(), want)
 		}
 	}
+	assertNoUnavailableProviderAdvice(t, err)
 }
 
 func TestOpenEngineRefusesWhenBDIgnoreSchemaSkewIsSet(t *testing.T) {
 	t.Setenv(beads.BDIgnoreSchemaSkewEnv, "1")
-	opened := stubWorkspaceGate(t, func() (string, error) { return "bd version 1.3.4", nil }, func() error { return nil })
+	opened := stubWorkspaceGate(t, func() (string, error) { return "bd version " + beadstest.LinkedSeriesBDVersion(), nil }, func() error { return nil })
 	opener, spec, classes := provisionedWorkspace(t)
 	store, closer, err := opener.OpenEngine(spec, classes)
 	if store != nil || closer != nil {
@@ -98,12 +159,13 @@ func TestOpenEngineRefusesWhenBDIgnoreSchemaSkewIsSet(t *testing.T) {
 
 func TestOpenEngineRefusesWhenBdIsANewerSeries(t *testing.T) {
 	t.Setenv(beads.BDIgnoreSchemaSkewEnv, "")
-	opened := stubWorkspaceGate(t, func() (string, error) { return "bd version 1.4.0 (Homebrew)", nil }, func() error { return nil })
+	newer := beadstest.NewerSeriesBDVersion()
+	opened := stubWorkspaceGate(t, func() (string, error) { return "bd version " + newer + " (Homebrew)", nil }, func() error { return nil })
 	opener, spec, classes := provisionedWorkspace(t)
 	_, _, err := opener.OpenEngine(spec, classes)
-	assertWorkspaceSchemaRefusal(t, err, "bd 1.4.x")
+	assertWorkspaceSchemaRefusal(t, err, "bd "+beadstest.NewerSeriesBDSeries()+".x")
 	if *opened {
-		t.Fatal("the library open ran with bd 1.4 on PATH")
+		t.Fatalf("the library open ran with bd %s on PATH", newer)
 	}
 }
 
@@ -133,7 +195,7 @@ func TestOpenEngineRefusesWhenBdVersionIsUnrecognized(t *testing.T) {
 
 func TestOpenEngineRefusesASchemaSkewedWorkspaceClearly(t *testing.T) {
 	t.Setenv(beads.BDIgnoreSchemaSkewEnv, "")
-	stubWorkspaceGate(t, func() (string, error) { return "bd version 1.3.4", nil }, func() error {
+	stubWorkspaceGate(t, func() (string, error) { return "bd version " + beadstest.LinkedSeriesBDVersion(), nil }, func() error {
 		return fmt.Errorf("open: %w", &beadsschema.SchemaSkewError{DBVersion: 74, BinaryVersion: 66})
 	})
 	opener, spec, classes := provisionedWorkspace(t)
@@ -184,7 +246,7 @@ func TestOpenEngineRefusesWhenBdVersionCannotBeRead(t *testing.T) {
 			if store != nil || closer != nil {
 				t.Fatal("a refused open returned a store or a closer")
 			}
-			assertWorkspaceSchemaRefusal(t, err, tc.err.Error(), "fix that bd or remove it from PATH")
+			assertWorkspaceSchemaRefusal(t, err, tc.err.Error(), "bd on PATH could not report its version", "fix that bd or remove it")
 			if *opened {
 				t.Fatalf("the library open ran with a bd on PATH that could not report its version (%v)", tc.err)
 			}
@@ -205,24 +267,15 @@ func (unreachableWorkspaceStorage) Close() error { return nil }
 // way out, and nothing reaches the native handle.
 func TestOpenedEngineRefusesWithTheSchemaRefusalOnceItsScopeStandsDown(t *testing.T) {
 	t.Setenv(beads.BDIgnoreSchemaSkewEnv, "")
-	city, provider, spec := cityWithProvider(t)
-	root, err := WorkspaceRoot(city, testConfigRef)
-	if err != nil {
-		t.Fatalf("resolving the workspace root: %v", err)
-	}
-	provisionWorkspaceConfig(t, root)
+	city, provider, spec := hostedCityWithProvider(t)
+	root := provisionHostedWorkspace(t, city)
 	classes, err := workspaceClasses()
 	if err != nil {
 		t.Fatalf("building the served class set: %v", err)
 	}
-	origVersion, origOpen := workspaceBDVersion, workspaceOpenNativeStore
-	t.Cleanup(func() { workspaceBDVersion, workspaceOpenNativeStore = origVersion, origOpen })
-	workspaceBDVersion = func() (string, error) { return "bd version 1.3.4", nil }
-	var opened *beads.NativeDoltStore
-	workspaceOpenNativeStore = func(_ context.Context, scope string, opts ...beads.NativeDoltStoreOption) (*beads.NativeDoltStore, error) {
-		opened = beads.NewNativeDoltStoreForScopeForTest(scope, unreachableWorkspaceStorage{}, opts...)
-		return opened, nil
-	}
+	stubHostedOpen(t, func(scope string, opts ...beads.NativeDoltStoreOption) *beads.NativeDoltStore {
+		return beads.NewNativeDoltStoreForScopeForTest(scope, unreachableWorkspaceStorage{}, opts...)
+	})
 	p, ok := provider.(*workspaceProvider)
 	if !ok {
 		t.Fatalf("provider is %T, want *workspaceProvider", provider)
@@ -322,12 +375,8 @@ func (r *workspaceCursorRows) Next(dest []driver.Value) error {
 // closed. A store at the library's schema is admitted.
 func TestOpenWorkspaceRefusesAStoreAheadOnEitherLaneAndClosesTheEngine(t *testing.T) {
 	t.Setenv(beads.BDIgnoreSchemaSkewEnv, "")
-	city, provider, spec := cityWithProvider(t)
-	root, err := WorkspaceRoot(city, testConfigRef)
-	if err != nil {
-		t.Fatalf("resolving the workspace root: %v", err)
-	}
-	provisionWorkspaceConfig(t, root)
+	city, provider, spec := hostedCityWithProvider(t)
+	provisionHostedWorkspace(t, city)
 	classes, err := workspaceClasses()
 	if err != nil {
 		t.Fatalf("building the served class set: %v", err)
@@ -336,25 +385,22 @@ func TestOpenWorkspaceRefusesAStoreAheadOnEitherLaneAndClosesTheEngine(t *testin
 	if !ok {
 		t.Fatalf("provider is %T, want *workspaceProvider", provider)
 	}
-	origVersion, origOpen := workspaceBDVersion, workspaceOpenNativeStore
-	t.Cleanup(func() { workspaceBDVersion, workspaceOpenNativeStore = origVersion, origOpen })
-	workspaceBDVersion = func() (string, error) { return "bd version 1.3.4", nil }
 
+	libraryMain, libraryIgnored := beads.PinnedSchemaCursors()
+	aheadMain, aheadIgnored := beadstest.AheadSchemaCursors()
 	for _, tc := range []struct {
 		name          string
 		main, ignored int64
 		refused       bool
 	}{
-		{name: "ignored lane ahead", main: 66, ignored: 31, refused: true},
-		{name: "main lane ahead", main: 74, ignored: 26, refused: true},
-		{name: "at the library's schema", main: 66, ignored: 26},
+		{name: "ignored lane ahead", main: int64(libraryMain), ignored: int64(aheadIgnored), refused: true},
+		{name: "main lane ahead", main: int64(aheadMain), ignored: int64(libraryIgnored), refused: true},
+		{name: "at the library's schema", main: int64(libraryMain), ignored: int64(libraryIgnored)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var opened *beads.NativeDoltStore
-			workspaceOpenNativeStore = func(_ context.Context, scope string, opts ...beads.NativeDoltStoreOption) (*beads.NativeDoltStore, error) {
-				opened = beads.NewNativeDoltStoreForScopeForTest(scope, newWorkspaceCursorStorage(t, tc.main, tc.ignored), opts...)
-				return opened, nil
-			}
+			opened := stubHostedOpen(t, func(scope string, opts ...beads.NativeDoltStoreOption) *beads.NativeDoltStore {
+				return beads.NewNativeDoltStoreForScopeForTest(scope, newWorkspaceCursorStorage(t, tc.main, tc.ignored), opts...)
+			})
 			engine, err := p.openWorkspace(spec, classes)
 			if !tc.refused {
 				if err != nil {
@@ -367,7 +413,7 @@ func TestOpenWorkspaceRefusesAStoreAheadOnEitherLaneAndClosesTheEngine(t *testin
 				t.Fatal("a refused open returned an engine")
 			}
 			assertWorkspaceSchemaRefusal(t, err, fmt.Sprintf("its schema cursors read main v%d, ignored v%d", tc.main, tc.ignored))
-			if _, err := opened.Get("gc-1"); !errors.Is(err, beads.ErrStoreClosed) {
+			if _, err := (*opened).Get("gc-1"); !errors.Is(err, beads.ErrStoreClosed) {
 				t.Fatalf("Get on the refused engine = %v, want it closed", err)
 			}
 		})

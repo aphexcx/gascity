@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/coordclass"
@@ -47,6 +48,9 @@ type fakeStandDownChecker struct {
 	schemaSeen    []string
 	inFlight      int
 	maxInFlight   int
+	// schemaResults, when it holds a scope, is that scope's schema_compat
+	// result as given (a real checker's FAIL, with its diagnostics).
+	schemaResults map[string]contract.PreflightCheckResult
 }
 
 func (f *fakeStandDownChecker) CheckBDSeries() contract.PreflightCheckResult {
@@ -86,6 +90,9 @@ func (f *fakeStandDownChecker) CheckSchemaCompat(scope string) contract.Prefligh
 	f.schemaSeen = append(f.schemaSeen, filepath.Clean(scope))
 	if f.deferred[filepath.Clean(scope)] {
 		return contract.PreflightCheckResult{ID: contract.PreflightCheckSchemaCompat, State: contract.PreflightCheckPass, Summary: "database schema deferred to native-open verification (external endpoint)"}
+	}
+	if result, ok := f.schemaResults[filepath.Clean(scope)]; ok {
+		return result
 	}
 	state := f.schema[filepath.Clean(scope)]
 	if state == "" {
@@ -795,11 +802,13 @@ func TestControllerStandDownCheckerReadsNativeScopesOverTheirOwnHandles(t *testi
 		t.Cleanup(func() { _ = store.CloseStore() })
 		return store
 	}
-	heldAhead, heldCurrent, heldIgnoredAhead := open("rig-ahead", 74, 26), open("rig-current", 66, 26), open("rig-ignored", 66, 31)
-	bindingAhead, bindingCurrent, bindingIgnoredAhead := open("ahead", 74, 31), open("current", 66, 26), open("ignored", 66, 31)
+	aheadMain, aheadIgnored := aheadSchemaCursors()
+	libMain, libIgnored := librarySchemaCursors()
+	heldAhead, heldCurrent, heldIgnoredAhead := open("rig-ahead", aheadMain, libIgnored), open("rig-current", libMain, libIgnored), open("rig-ignored", libMain, aheadIgnored)
+	bindingAhead, bindingCurrent, bindingIgnoredAhead := open("ahead", aheadMain, aheadIgnored), open("current", libMain, libIgnored), open("ignored", libMain, aheadIgnored)
 	probes := 0
 	preflight := contract.PreflightChecker{
-		DatabaseSchemaCursors: func(string) (int, int, bool, error) { probes++; return 66, 26, true, nil },
+		DatabaseSchemaCursors: func(string) (int, int, bool, error) { probes++; return int(libMain), int(libIgnored), true, nil },
 		SchemaCeilingMain:     beads.SchemaCursorMain,
 		SchemaCeilingIgnored:  beads.SchemaCursorIgnored,
 	}
@@ -882,7 +891,7 @@ func TestControllerStateNativeStandDownReadsAHeldStoreOverItsOwnHandle(t *testin
 	if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte("[workspace]\nname = \"demo\"\n\n[beads]\nprovider = \"file\"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cursors := &liveCursors{main: 66, ignored: 26}
+	cursors := liveCursorsAtLibrary()
 	nativeCity := beads.NewNativeDoltStoreForScopeForTest(cityDir, newLiveCursorStorage(t, cursors))
 	t.Cleanup(func() { _ = nativeCity.CloseStore() })
 
@@ -921,10 +930,10 @@ func TestControllerStateNativeStandDownReadsAHeldStoreOverItsOwnHandle(t *testin
 		t.Fatal("a store at the library's schema stood down")
 	}
 
-	cursors.set(74, 31) // bd migrate schema, run against the hosted endpoint
+	cursors.set(aheadSchemaCursors()) // bd migrate schema, run against the hosted endpoint
 	monitor.tick()
 	if !beads.NativeDoltStoreStoodDown(nativeCity) {
-		t.Fatal("the held store kept serving natively over a store at v74")
+		t.Fatal("the held store kept serving natively over a store ahead of the library")
 	}
 	if rec, ok := beads.NativeStandDownFor(cityDir); !ok || rec.Gate != string(contract.PreflightCheckSchemaCompat) {
 		t.Fatalf("latch = %+v %v, want schema_compat", rec, ok)
@@ -946,7 +955,8 @@ func TestControllerStateNativeStandDownReadsAHeldStoreOverItsOwnHandle(t *testin
 func TestControllerStateNativeStandDownFencesABindingOnlyCityEngine(t *testing.T) {
 	cityDir := t.TempDir()
 	bindingRoot := filepath.Join(t.TempDir(), "infra")
-	engine := beads.NewNativeDoltStoreForScopeForTest(bindingRoot, newCursorStorage(t, 74, 31), testBindingRefusal)
+	aheadMain, aheadIgnored := aheadSchemaCursors()
+	engine := beads.NewNativeDoltStoreForScopeForTest(bindingRoot, newCursorStorage(t, aheadMain, aheadIgnored), testBindingRefusal)
 	t.Cleanup(func() { _ = engine.CloseStore() })
 	routes := &storageRoutes{stores: map[coordclass.Class]beads.Store{}, binding: "infra"}
 	for _, class := range coordclass.Classes() {
@@ -979,7 +989,7 @@ func TestControllerStateNativeStandDownFencesABindingOnlyCityEngine(t *testing.T
 	monitor.tick()
 
 	if !beads.NativeDoltStoreStoodDown(engine) {
-		t.Fatal("the binding engine kept serving natively over a store at v74")
+		t.Fatal("the binding engine kept serving natively over a store ahead of the library")
 	}
 	if rec, ok := beads.NativeStandDownFor(bindingRoot); !ok || rec.Gate != string(contract.PreflightCheckSchemaCompat) {
 		t.Fatalf("latch = %+v %v, want schema_compat", rec, ok)
@@ -1143,13 +1153,30 @@ func TestBdFingerprinterLooksUpAnUnpinnedBdOnEveryTickWithoutLoadingConfig(t *te
 // A configured workspace.env PATH selects bd by being searched, and every bd
 // subprocess's environment searches it afresh (applyWorkspacePinnedBdBinary).
 // The monitor searches it on every tick too, rather than keeping the
-// executable the search found when the selection was decided: a newer bd
-// installed in an earlier directory of that PATH, with the older one left in
-// place and the config untouched, changes the fingerprint on the next tick,
-// and the bd_series check that follows, reading the bd a subprocess now runs,
-// stands the store down. The store's schema has not moved, so only bd_series
-// can see this.
+// executable the search found when the selection was decided: a bd of another
+// release series installed in an earlier directory of that PATH, with the
+// first one left in place and the config untouched, changes the fingerprint on
+// the next tick, and the bd_series check that follows, reading the bd a
+// subprocess now runs, stands the store down. The store's schema has not
+// moved, so only bd_series can see this.
 func TestNativeStandDownMonitorSeesANewerBdEarlierOnTheWorkspacePath(t *testing.T) {
+	assertStandDownOnABdInstalledEarlierOnTheWorkspacePath(t, beadstest.NewerSeriesBDVersion())
+}
+
+// Gate finding 5 on PR 210: the store is at the library's schema and served
+// natively beside a bd of the library's series, then the workspace PATH moves
+// to an older bd (1.3.x for the fork's 1.4 library). That bd refuses the
+// store's schema, so the native store must stand down rather than keep
+// writing a store the agents' bd cannot read.
+func TestNativeStandDownMonitorSeesAnOlderBdEarlierOnTheWorkspacePath(t *testing.T) {
+	assertStandDownOnABdInstalledEarlierOnTheWorkspacePath(t, beadstest.OlderSeriesBDVersion())
+}
+
+func assertStandDownOnABdInstalledEarlierOnTheWorkspacePath(t *testing.T, laterVersion string) {
+	t.Helper()
+	if laterVersion == "" {
+		t.Fatalf("no bd version of another series than the linked library %s", beads.PinnedLibraryVersion)
+	}
 	root := t.TempDir()
 	city := filepath.Join(root, "city")
 	newerDir, olderDir := filepath.Join(root, "opt-new-bin"), filepath.Join(root, "opt-old-bin")
@@ -1162,11 +1189,14 @@ func TestNativeStandDownMonitorSeesANewerBdEarlierOnTheWorkspacePath(t *testing.
 	t.Setenv("PATH", t.TempDir()) // only the workspace PATH may answer
 	at := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 	olderBd, newerBd := filepath.Join(olderDir, "bd"), filepath.Join(newerDir, "bd")
-	writeTestBd(t, olderBd, "#!/bin/sh\necho bd version 1.3.4\n", at)
+	// The bd first installed is the library's own series: the one pairing the
+	// native store serves beside.
+	firstVersion := "bd version " + beadstest.LinkedSeriesBDVersion()
+	writeTestBd(t, olderBd, "#!/bin/sh\necho "+firstVersion+"\n", at)
 
 	// bd_series reads `bd version` from the bd a bd subprocess runs: the pin
 	// its environment carries.
-	versions := map[string]string{olderBd: "bd version 1.3.4", newerBd: "bd version 1.4.0"}
+	versions := map[string]string{olderBd: firstVersion, newerBd: "bd version " + laterVersion}
 	var versionReadFrom []string
 	ceilingMain, ceilingIgnored := beads.PinnedSchemaCursors()
 	checker := contract.PreflightChecker{
@@ -1206,20 +1236,20 @@ func TestNativeStandDownMonitorSeesANewerBdEarlierOnTheWorkspacePath(t *testing.
 
 	h.monitor.tick()
 	if beads.NativeDoltStoreStoodDown(store) || !slices.Equal(versionReadFrom, []string{olderBd}) {
-		t.Fatalf("baseline tick: fenced=%v, bd version read from %q; want the older bd read and the store kept native", beads.NativeDoltStoreStoodDown(store), versionReadFrom)
+		t.Fatalf("baseline tick: fenced=%v, bd version read from %q; want the first bd read and the store kept native", beads.NativeDoltStoreStoodDown(store), versionReadFrom)
 	}
 
-	writeTestBd(t, newerBd, "#!/bin/sh\necho bd version 1.4.0\n", at) // installed earlier on the workspace PATH
+	writeTestBd(t, newerBd, "#!/bin/sh\necho bd version "+laterVersion+"\n", at) // installed earlier on the workspace PATH
 	newerResolved, err := filepath.EvalSymlinks(newerBd)
 	if err != nil {
 		t.Fatal(err)
 	}
 	h.monitor.tick()
 	if len(fingerprints) != 2 || fingerprints[1] == fingerprints[0] || !strings.HasPrefix(fingerprints[1], newerResolved+"|") {
-		t.Fatalf("fingerprints = %q, want the second to name the newer bd %s", fingerprints, newerResolved)
+		t.Fatalf("fingerprints = %q, want the second to name the later bd %s", fingerprints, newerResolved)
 	}
 	if !slices.Equal(versionReadFrom, []string{olderBd, newerBd}) {
-		t.Fatalf("bd version read from %q, want the older bd, then the newer one a subprocess now runs", versionReadFrom)
+		t.Fatalf("bd version read from %q, want the first bd, then the later one a subprocess now runs", versionReadFrom)
 	}
 	if rec, ok := beads.NativeStandDownFor(beads.NativeDoltStoreScope(store)); !ok || rec.Gate != string(contract.PreflightCheckBDSeries) || !beads.NativeDoltStoreStoodDown(store) {
 		t.Fatalf("latch = %+v %v, fenced=%v; want the store stood down on bd_series", rec, ok, beads.NativeDoltStoreStoodDown(store))
@@ -1394,7 +1424,7 @@ type serveBindingFixture struct {
 
 func newServeBindingFixture(t *testing.T, cityPath string, busy func(list int) bool) *serveBindingFixture {
 	t.Helper()
-	f := &serveBindingFixture{cursors: &liveCursors{main: 66, ignored: 26}}
+	f := &serveBindingFixture{cursors: liveCursorsAtLibrary()}
 	f.engine = beads.NewNativeDoltStoreForScopeForTest(filepath.Join(t.TempDir(), "infra"), newLiveCursorStorage(t, f.cursors), testBindingRefusal)
 	t.Cleanup(func() { _ = f.engine.CloseStore() })
 	seedCLIStorageRoutes(t, cityPath, messagingSplitRoutes(f.engine).withCLIEmission(cityPath))
@@ -1438,9 +1468,9 @@ func newServeBindingFixture(t *testing.T, cityPath string, busy func(list int) b
 	return f
 }
 
-// migrateBinding moves the store behind the binding's engine to bd 1.4's
-// schema (v74/v31), as `bd migrate schema` does.
-func (f *serveBindingFixture) migrateBinding() { f.cursors.set(74, 31) }
+// migrateBinding moves the store behind the binding's engine ahead of the
+// linked library on both lanes, as `bd migrate schema` by a newer bd does.
+func (f *serveBindingFixture) migrateBinding() { f.cursors.set(aheadSchemaCursors()) }
 
 // assertStoodDownByTheGuard checks that the serve guard latched the engine on
 // schema_compat and logged the binding's stand-down, and that it wrote no
@@ -1596,7 +1626,8 @@ func TestServeStandDownGuardOpensNoBindingOfItsOwn(t *testing.T) {
 		t.Fatalf("the guard created %d memo slot(s); it must only inspect routes the process resolved", entries)
 	}
 
-	engine := beads.NewNativeDoltStoreForScopeForTest(filepath.Join(t.TempDir(), "infra"), newCursorStorage(t, 66, 26), testBindingRefusal)
+	libMain, libIgnored := librarySchemaCursors()
+	engine := beads.NewNativeDoltStoreForScopeForTest(filepath.Join(t.TempDir(), "infra"), newCursorStorage(t, libMain, libIgnored), testBindingRefusal)
 	t.Cleanup(func() { _ = engine.CloseStore() })
 	entry := cliStorageRoutesEntryFor(filepath.Clean(cityPath))
 	if got := heldCLIStorageRoutes(cityPath); got != nil {
@@ -1664,7 +1695,7 @@ func newNudgePollFixture(t *testing.T, due bool) *nudgePollFixture {
 	resetCLIStorageRoutes(t)
 	t.Setenv("GC_BEADS", "file")
 	t.Setenv("GC_SESSION", "fake")
-	f := &nudgePollFixture{cityDir: t.TempDir(), cursors: &liveCursors{main: 66, ignored: 26}}
+	f := &nudgePollFixture{cityDir: t.TempDir(), cursors: liveCursorsAtLibrary()}
 	writeNamedSessionCityTOML(t, f.cityDir)
 	t.Setenv("GC_CITY", f.cityDir)
 	store, err := openCityStoreAt(f.cityDir)
@@ -1794,7 +1825,9 @@ func TestCmdNudgePollStandsDownAWorkStoreMigratedMidRun(t *testing.T) {
 	f.running = func(int) bool { return !drained }
 	f.deliver = func(attempt int) bool {
 		if attempt == 1 {
-			f.cursors.set(74, 26) // bd migrate schema moves the main lane; the nudge stays due
+			aheadMain, _ := aheadSchemaCursors()
+			_, libIgnored := librarySchemaCursors()
+			f.cursors.set(aheadMain, libIgnored) // bd migrate schema moves the main lane; the nudge stays due
 			return false
 		}
 		f.drainQueue(t)
@@ -1898,7 +1931,7 @@ func TestCmdNudgePollChecksNothingOnIdleTicks(t *testing.T) {
 // would hand back the same memoized engine.
 func TestPollStandDownGuardFencesARelocatedBindingWithoutReopening(t *testing.T) {
 	cityPath := t.TempDir()
-	cursors := &liveCursors{main: 66, ignored: 26}
+	cursors := liveCursorsAtLibrary()
 	engine := beads.NewNativeDoltStoreForScopeForTest(filepath.Join(t.TempDir(), "infra"), newLiveCursorStorage(t, cursors), testBindingRefusal)
 	t.Cleanup(func() { _ = engine.CloseStore() })
 	seedCLIStorageRoutes(t, cityPath, messagingSplitRoutes(engine).withCLIEmission(cityPath))
@@ -1925,10 +1958,12 @@ func TestPollStandDownGuardFencesARelocatedBindingWithoutReopening(t *testing.T)
 	if beads.NativeDoltStoreStoodDown(engine) {
 		t.Fatal("an engine at the library's schema stood down")
 	}
-	cursors.set(66, 31) // a bd 1.4 peer migrated the binding's ignored lane
+	_, aheadIgnored := aheadSchemaCursors()
+	libMain, _ := librarySchemaCursors()
+	cursors.set(libMain, aheadIgnored) // a newer bd peer migrated the binding's ignored lane
 	guard.tick()
 	if !beads.NativeDoltStoreStoodDown(engine) {
-		t.Fatal("the binding engine kept serving natively over a store whose ignored lane is at v31")
+		t.Fatal("the binding engine kept serving natively over a store whose ignored lane is ahead of the library")
 	}
 	if _, err := stores.nudges.Create(beads.Bead{Title: "x", Type: nudgeBeadType}); !errors.Is(err, errTestBindingRefusal) {
 		t.Fatalf("a nudge write through the fenced engine = %v, want the binding's refusal", err)

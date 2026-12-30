@@ -2,6 +2,7 @@ package sessionlog
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -114,41 +115,7 @@ var displayTypes = map[string]bool{
 // entries. Returns the most recent tailCompactions worth of messages
 // (0 = all messages).
 func ReadFile(path string, tailCompactions int) (*Session, error) {
-	entries, diagnostics, err := parseFileDetailed(path)
-	if err != nil {
-		return nil, err
-	}
-
-	dag := BuildDag(entries)
-
-	// Filter to display types.
-	var messages []*Entry
-	for _, e := range dag.ActiveBranch {
-		if displayTypes[e.Type] {
-			messages = append(messages, e)
-		}
-	}
-
-	// Extract session ID from filename.
-	base := filepath.Base(path)
-	sessionID := strings.TrimSuffix(base, filepath.Ext(base))
-
-	sess := &Session{
-		ID:                 sessionID,
-		Messages:           messages,
-		OrphanedToolUseIDs: dag.OrphanedToolUseIDs,
-		HasBranches:        dag.HasBranches,
-		Diagnostics:        diagnostics,
-	}
-
-	// Apply compact-boundary pagination.
-	if tailCompactions > 0 {
-		paginated, info := sliceAtCompactBoundaries(messages, tailCompactions, "", "")
-		sess.Messages = paginated
-		sess.Pagination = info
-	}
-
-	return sess, nil
+	return defaultTranscriptCache.readSession(path, false, tailCompactions, "", "")
 }
 
 // ReadProviderFile reads a provider-specific transcript file.
@@ -202,32 +169,7 @@ func ReadProviderFile(provider, path string, tailCompactions int) (*Session, err
 // All DAG-resolved entries are returned, preserving tool_use, progress,
 // and other non-display types. Used by the raw transcript API.
 func ReadFileRaw(path string, tailCompactions int) (*Session, error) {
-	entries, diagnostics, err := parseFileDetailed(path)
-	if err != nil {
-		return nil, err
-	}
-
-	dag := BuildDag(entries)
-	messages := dag.ActiveBranch
-
-	base := filepath.Base(path)
-	sessionID := strings.TrimSuffix(base, filepath.Ext(base))
-
-	sess := &Session{
-		ID:                 sessionID,
-		Messages:           messages,
-		OrphanedToolUseIDs: dag.OrphanedToolUseIDs,
-		HasBranches:        dag.HasBranches,
-		Diagnostics:        diagnostics,
-	}
-
-	if tailCompactions > 0 {
-		paginated, info := sliceAtCompactBoundaries(messages, tailCompactions, "", "")
-		sess.Messages = paginated
-		sess.Pagination = info
-	}
-
-	return sess, nil
+	return defaultTranscriptCache.readSession(path, true, tailCompactions, "", "")
 }
 
 // ReadProviderFileRaw reads a provider-specific transcript file without
@@ -235,6 +177,64 @@ func ReadFileRaw(path string, tailCompactions int) (*Session, error) {
 // on each returned entry, so the Codex reader is sufficient for both raw and
 // conversation views.
 func ReadProviderFileRaw(provider, path string, tailCompactions int) (*Session, error) {
+	return readProviderFileRaw(provider, path, tailCompactions, ReadFileRaw)
+}
+
+// HistoryContext holds transcript-wide facts and candidate messages needed
+// to resolve tool calls and interactions outside a history page.
+type HistoryContext struct {
+	Count, Compactions int
+	LastUUID           string
+	Interactions       []*Entry
+	toolUses           []*Entry
+}
+
+// ToolUses returns independent candidate calls only when a page needs them.
+func (h HistoryContext) ToolUses() []*Entry { return cloneEntries(h.toolUses) }
+
+// ReadProviderHistoryPage returns an owned page and its context from the
+// same file observation, without copying unrelated cached message bodies.
+func ReadProviderHistoryPage(provider, path string, tail int, before, after string) (*Session, HistoryContext, error) {
+	var context HistoryContext
+	shared := false
+	full, err := readProviderFileRaw(provider, path, 0, func(path string, tail int) (*Session, error) {
+		shared = true
+		return defaultTranscriptCache.readView(path, true, tail, "", "")
+	})
+	if err != nil {
+		return nil, context, err
+	}
+	page := full
+	paged := tail > 0 || before != "" || after != ""
+	if paged {
+		page, err = PageSession(full, tail, before, after)
+		if err != nil {
+			return nil, context, err
+		}
+	}
+	if shared {
+		page.Messages = cloneEntries(page.Messages)
+	}
+	context.Count = len(full.Messages)
+	for _, entry := range full.Messages {
+		context.LastUUID = entry.UUID
+		if entry.IsCompactBoundary() {
+			context.Compactions++
+		}
+		if paged && (bytes.Contains(entry.Message, []byte(`"tool_use"`)) || bytes.Contains(entry.Message, []byte(`\u`))) {
+			context.toolUses = append(context.toolUses, entry)
+		}
+		if bytes.Contains(entry.Message, []byte(`"interaction"`)) {
+			context.Interactions = append(context.Interactions, entry)
+		}
+	}
+	if shared && paged {
+		context.Interactions = cloneEntries(context.Interactions)
+	}
+	return page, context, nil
+}
+
+func readProviderFileRaw(provider, path string, tailCompactions int, readDefault func(string, int) (*Session, error)) (*Session, error) {
 	var (
 		sess *Session
 		err  error
@@ -269,7 +269,7 @@ func ReadProviderFileRaw(provider, path string, tailCompactions int) (*Session, 
 	case "antigravity":
 		sess, err = ReadAntigravityFileRaw(path, tailCompactions)
 	default:
-		sess, err = ReadFileRaw(path, tailCompactions)
+		sess, err = readDefault(path, tailCompactions)
 	}
 	if err != nil {
 		return nil, err
@@ -283,52 +283,20 @@ func ReadProviderFileRaw(provider, path string, tailCompactions int) (*Session, 
 // ReadFileOlder loads older messages before a cursor, returning the
 // previous tailCompactions segment.
 func ReadFileOlder(path string, tailCompactions int, beforeMessageID string) (*Session, error) {
-	entries, diagnostics, err := parseFileDetailed(path)
+	sess, err := defaultTranscriptCache.readSession(path, false, 0, beforeMessageID, "")
 	if err != nil {
 		return nil, err
 	}
-
-	dag := BuildDag(entries)
-
-	var messages []*Entry
-	for _, e := range dag.ActiveBranch {
-		if displayTypes[e.Type] {
-			messages = append(messages, e)
-		}
-	}
-
-	base := filepath.Base(path)
-	sessionID := strings.TrimSuffix(base, filepath.Ext(base))
-
-	return paginateSession(&Session{
-		ID:                 sessionID,
-		Messages:           messages,
-		OrphanedToolUseIDs: dag.OrphanedToolUseIDs,
-		HasBranches:        dag.HasBranches,
-		Diagnostics:        diagnostics,
-	}, tailCompactions, beforeMessageID, "")
+	return paginateSession(sess, tailCompactions, beforeMessageID, "")
 }
 
 // ReadFileRawOlder loads older raw (unfiltered) messages before a cursor.
 func ReadFileRawOlder(path string, tailCompactions int, beforeMessageID string) (*Session, error) {
-	entries, diagnostics, err := parseFileDetailed(path)
+	sess, err := defaultTranscriptCache.readSession(path, true, 0, beforeMessageID, "")
 	if err != nil {
 		return nil, err
 	}
-
-	dag := BuildDag(entries)
-	messages := dag.ActiveBranch
-
-	base := filepath.Base(path)
-	sessionID := strings.TrimSuffix(base, filepath.Ext(base))
-
-	return paginateSession(&Session{
-		ID:                 sessionID,
-		Messages:           messages,
-		OrphanedToolUseIDs: dag.OrphanedToolUseIDs,
-		HasBranches:        dag.HasBranches,
-		Diagnostics:        diagnostics,
-	}, tailCompactions, beforeMessageID, "")
+	return paginateSession(sess, tailCompactions, beforeMessageID, "")
 }
 
 // ReadProviderFileOlder reads an older page of a provider-specific transcript.
@@ -344,52 +312,20 @@ func ReadProviderFileRawOlder(provider, path string, tailCompactions int, before
 
 // ReadFileNewer loads newer messages after a cursor.
 func ReadFileNewer(path string, tailCompactions int, afterMessageID string) (*Session, error) {
-	entries, diagnostics, err := parseFileDetailed(path)
+	sess, err := defaultTranscriptCache.readSession(path, false, 0, "", afterMessageID)
 	if err != nil {
 		return nil, err
 	}
-
-	dag := BuildDag(entries)
-
-	var messages []*Entry
-	for _, e := range dag.ActiveBranch {
-		if displayTypes[e.Type] {
-			messages = append(messages, e)
-		}
-	}
-
-	base := filepath.Base(path)
-	sessionID := strings.TrimSuffix(base, filepath.Ext(base))
-
-	return paginateSession(&Session{
-		ID:                 sessionID,
-		Messages:           messages,
-		OrphanedToolUseIDs: dag.OrphanedToolUseIDs,
-		HasBranches:        dag.HasBranches,
-		Diagnostics:        diagnostics,
-	}, tailCompactions, "", afterMessageID)
+	return paginateSession(sess, tailCompactions, "", afterMessageID)
 }
 
 // ReadFileRawNewer loads newer raw (unfiltered) messages after a cursor.
 func ReadFileRawNewer(path string, tailCompactions int, afterMessageID string) (*Session, error) {
-	entries, diagnostics, err := parseFileDetailed(path)
+	sess, err := defaultTranscriptCache.readSession(path, true, 0, "", afterMessageID)
 	if err != nil {
 		return nil, err
 	}
-
-	dag := BuildDag(entries)
-	messages := dag.ActiveBranch
-
-	base := filepath.Base(path)
-	sessionID := strings.TrimSuffix(base, filepath.Ext(base))
-
-	return paginateSession(&Session{
-		ID:                 sessionID,
-		Messages:           messages,
-		OrphanedToolUseIDs: dag.OrphanedToolUseIDs,
-		HasBranches:        dag.HasBranches,
-		Diagnostics:        diagnostics,
-	}, tailCompactions, "", afterMessageID)
+	return paginateSession(sess, tailCompactions, "", afterMessageID)
 }
 
 // ReadProviderFileNewer reads a newer page of a provider-specific transcript.
@@ -419,47 +355,10 @@ func ReadFileRecords(path string) ([]*Entry, error) {
 }
 
 // parseFileDetailed reads all JSONL lines from a file into entries and
-// returns load diagnostics for malformed lines and torn tails.
+// returns load diagnostics for malformed lines and torn tails, reusing cached
+// parsed entries when the underlying file is unchanged or appended to.
 func parseFileDetailed(path string) ([]*Entry, SessionDiagnostics, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, SessionDiagnostics{}, fmt.Errorf("opening session file: %w", err)
-	}
-	defer f.Close() //nolint:errcheck // read-only file
-
-	var entries []*Entry
-	var diagnostics SessionDiagnostics
-	var lastNonEmptyLineMalformed bool
-	scanner := bufio.NewScanner(f)
-	// Default scanner buffer is 64KB; Claude entries can be large
-	// (tool results with full file contents, base64 images, etc.).
-	// Use 50MB max to handle very large entries without aborting the whole file.
-	scanner.Buffer(make([]byte, 0, 256*1024), 50*1024*1024)
-
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
-			continue
-		}
-		var e Entry
-		if err := json.Unmarshal(line, &e); err != nil {
-			diagnostics.MalformedLineCount++
-			lastNonEmptyLineMalformed = true
-			continue // skip malformed lines
-		}
-		lastNonEmptyLineMalformed = false
-		// Preserve the raw JSON for API pass-through.
-		raw := make([]byte, len(line))
-		copy(raw, line)
-		e.Raw = raw
-		entries = append(entries, &e)
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, SessionDiagnostics{}, fmt.Errorf("scanning session file: %w", err)
-	}
-
-	diagnostics.MalformedTail = lastNonEmptyLineMalformed
-	return entries, diagnostics, nil
+	return defaultTranscriptCache.readEntries(path)
 }
 
 // sliceAtCompactBoundaries returns the tail portion of messages starting

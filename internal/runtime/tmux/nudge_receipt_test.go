@@ -36,11 +36,13 @@ func collectReceipts(tm *Tmux) func() []runtime.NudgeReceipt {
 	}
 }
 
+var busyComposerHints = []string{
+	"\x1b[38;5;246m❯\u00a0\x1b[7m\x1b[39mP\x1b[0;2mress up to edit queued messages\x1b[0m",
+	"❯ \x1b[7mT\x1b[0;2mry a different task\x1b[0m",
+}
+
 func TestNudgeDeliveryBusyComposerHint(t *testing.T) {
-	for _, hint := range []string{
-		"\x1b[38;5;246m❯\u00a0\x1b[7m\x1b[39mP\x1b[0;2mress up to edit queued messages\x1b[0m",
-		"❯ \x1b[7mT\x1b[0;2mry a different task\x1b[0m",
-	} {
+	for _, hint := range busyComposerHints {
 		t.Run(runtime.NudgePayloadDigest(hint)[:8], func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				tm, pane := newRecoveryPane(t)
@@ -302,6 +304,8 @@ func TestNudgeDeliveryPreservesUncertainDraft(t *testing.T) {
 						return "%0", nil
 					case slices.Contains(args, "show-hooks"):
 						return args[len(args)-1] + `[0] set-option -p -t "%0" @gc-nudge-draft-payload ''`, nil
+					case slices.Contains(args, "display-message") && strings.Contains(args[len(args)-1], "#{pane_title}"):
+						return strings.ReplaceAll(args[len(args)-1], "#{pane_title}", ""), nil
 					case slices.Contains(args, "display-message") && slices.Contains(args, "#{pane_width}"):
 						return "80", nil
 					case slices.Contains(args, "display-message") && slices.Contains(args, "#{session_attached}"):
@@ -315,7 +319,7 @@ func TestNudgeDeliveryPreservesUncertainDraft(t *testing.T) {
 						if lost {
 							return "draft-ownership-changed", nil
 						}
-						if strings.HasSuffix(args[len(args)-2], " Enter") {
+						if sentKey(args[len(args)-2], "Enter") {
 							submits++
 						}
 					}
@@ -476,11 +480,13 @@ func TestNudgeDeliveryRetriesPreservedDraftWithoutRepaste(t *testing.T) {
 						if busy {
 							pane = "esc to interrupt\n" + pane
 						}
-						return pane, nil
+						return captureAtPrompt(args, pane), nil
 					case slices.Contains(args, "display-message") && slices.Contains(args, "#{pane_id}"):
 						return "%0", nil
 					case slices.Contains(args, "display-message") && slices.Contains(args, "#{session_attached}"):
 						return "0", nil
+					case slices.Contains(args, "display-message") && strings.Contains(args[len(args)-1], "#{pane_title}"):
+						return strings.ReplaceAll(args[len(args)-1], "#{pane_title}", ""), nil
 					case slices.Contains(args, "show-hooks"):
 						return args[len(args)-1] + `[0] set-option -p -t "%0" @gc-nudge-draft-payload ''`, nil
 					case slices.Contains(args, "show-options") && slices.Contains(args, nudgeDraftPayloadOption):
@@ -489,7 +495,7 @@ func TestNudgeDeliveryRetriesPreservedDraftWithoutRepaste(t *testing.T) {
 						stored = args[len(args)-1]
 					case slices.Contains(args, "if-shell") && strings.Contains(args[len(args)-1], "set-option "):
 						stored = runtime.NudgePayloadDigest(message)
-					case (slices.Contains(args, "send-keys") && slices.Contains(args, "Enter")) || (slices.Contains(args, "if-shell") && strings.HasPrefix(args[len(args)-2], "send-keys ") && strings.HasSuffix(args[len(args)-2], " Enter")):
+					case (slices.Contains(args, "send-keys") && slices.Contains(args, "Enter")) || (slices.Contains(args, "if-shell") && sentKey(args[len(args)-2], "Enter")):
 						if accept {
 							history = append(history, draft)
 							draft, busy = "", true
@@ -547,7 +553,7 @@ func TestStartupNudgeRetriesComposerRead(t *testing.T) {
 				if p.busy {
 					pane = "• Working (0s • esc to interrupt)\n" + pane
 				}
-				return pane, nil
+				return captureAtPrompt(args, pane), nil
 			}
 			return out, err
 		}}
@@ -597,7 +603,7 @@ func TestStartupNudgeRetriesComposerRead(t *testing.T) {
 // truncated: under the retired 4096-byte fast path it would have been typed as
 // raw keys.
 func TestNudgeSessionEmitsReceiptForTheWholePayload(t *testing.T) {
-	const message = "<system-reminder>\nNew message in shared conversation slack/C0ASAPRETDK:\n\n- Afik (human): ship it\n</system-reminder>"
+	const message = "<system-reminder>\nNew message in shared conversation slack/C0EXAMPLE01:\n\n- Alice (human): ship it\n</system-reminder>"
 
 	fe := &fakeExecutor{}
 	tm := NewTmux()
@@ -865,7 +871,7 @@ func claudeNeverBusyExecutor(message string) *fakeExecutor {
 // it as a failure is what drove a consumer's clean-retry path six times over
 // for one message that had landed every time.
 func TestNudgeDeliveredVouchesForAPasteWhoseSubmitWasNeverConfirmed(t *testing.T) {
-	const message = "<system-reminder>\nNew message in shared conversation slack/C0BEZ3CQK5X:\n\n- Taylor (human): are we still on for 3?\n</system-reminder>"
+	const message = "<system-reminder>\nNew message in shared conversation slack/C0EXAMPLE03:\n\n- Bob (human): are we still on for 3?\n</system-reminder>"
 
 	p := NewProviderWithConfig(DefaultConfig())
 	p.tm.exec = claudeNeverBusyExecutor(message)
@@ -933,7 +939,7 @@ func TestNudgeKeepsUnconfirmedSubmitErrorForRetryingCallers(t *testing.T) {
 func claudeEnterRefusedExecutor(message string) *fakeExecutor {
 	pane := claudeNeverBusyExecutor(message)
 	return &fakeExecutor{fn: func(args []string) (string, error) {
-		if slices.Contains(args, "if-shell") && strings.HasPrefix(args[len(args)-2], "send-keys ") && strings.HasSuffix(args[len(args)-2], " Enter") {
+		if slices.Contains(args, "if-shell") && sentKey(args[len(args)-2], "Enter") {
 			return "", errors.New("no current client")
 		}
 		return pane.fn(args)

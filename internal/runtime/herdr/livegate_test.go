@@ -17,6 +17,7 @@ import (
 func requireLiveHerdr(t *testing.T) {
 	t.Helper()
 	herdrtest.RequireLive(t)
+	shortHome(t)
 }
 
 // herdrRegistryIsDetectionBased reports whether the installed herdr derives its

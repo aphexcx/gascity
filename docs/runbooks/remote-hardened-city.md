@@ -367,15 +367,19 @@ naming rule below: the listener answers 400 to a delivered sender whose name
 after the key id has a `.` or `..` segment, an empty segment, a backslash or a
 control character, and no rig of this city is named as a key id.
 Broadcasts with `--all` are local only. On B, a bare `gc mail reply <id>`
-answers A through B's context whose `city` is `a`. With no such context, or
-with two, it exits 1 and names the `gc --context <city> mail send` form. For a
-mail delivered through a directory key the From begins with the delivering
-key's id, so a bare reply goes to the city that key file is named for; name
-each key file as its city names itself, or the bare reply exits 1 and names
-the explicit form. For a mail sent with an inline key the From is as the sender
-wrote it, and it alone picks the city.
+answers A through B's context whose `city` is `a`. With two such contexts it
+exits 1 and names the `gc --context <city> mail send` form. With none it does
+the same, except for a mail that the built-in mail provider stored through a
+directory key: its From begins with the delivering key's id, and the bare reply
+goes through the context that has that id as its `name`, dropping one leading
+`<that context's city>/` from the recipient. With key file `hub.pub` and a
+context `name = "hub"`, `city = "city"`, a mail from `hub/city/desk` is
+answered in `city`, to `desk`. Name a context after a key file only when both
+belong to the same city. For a mail sent with an inline key the From is as the
+sender wrote it, and it alone picks the city.
 
-To request a recipient turn, run `gc mail send --context b worker "Update" --notify --json`.
+To request a recipient turn through the direct API, run
+`gc mail send --context b worker "Update" --notify --json`.
 The receiving city stores the mail, then decides the request by the recipient's
 `mail_wake_from` list. A local send differs: there an explicit `--notify` wins
 over the list.
@@ -412,16 +416,6 @@ The response reports `notified: true` when the peer accepts the request and
 inbox. If an older peer rejects the `notify` field, the sender retries once
 without it and reports `notified: false`.
 
-Mail that arrives through the mail relay meets the same list. The relay agent
-files each mail it opened under a peer's pinned key, then runs
-`gc mail notify --peer <id> <message-id>`, where `<id>` is that peer's city id
-on the relay: the name of its `<id>.pub` file in the agent's peers folder. A
-recipient with a list is woken only when the list names `city:<id>`, within
-the same budget; one with no list gets the explicit request. A declined wake
-leaves the mail in the inbox. Give a peer's key file the same name in
-`trusted_keys_dir` and in the relay agent's peers folder, so one `city:` entry
-names one city whichever way its mail comes.
-
 A send without `--notify` makes exactly one request:
 `POST /v0/city/{peer}/mail`. It performs no city lookup, version request, session
 resolution, or follow-up read, so the existing `grant_command` works against a
@@ -440,6 +434,96 @@ delivered sender can still *look* like one of that rig's agents
 local agent. Do not name a rig after a city that mails you. A mail sent with an
 inline key is stored as the sender wrote it, and a name that is a local
 session's is bound to that session.
+
+#### Request a turn through the mail relay
+
+The receiving relay agent files plain mail quietly. For a sealed turn request,
+it files the mail first, then runs
+`gc mail notify --json --require-listed --peer=<id> -- <message-id>`.
+The peer ID comes from the pinned signing key, `<id>.pub`. Use the same name
+in the peers folder and `trusted_keys_dir` so both routes identify the same
+city. A missing or empty `mail_wake_from` list declines the relay request.
+The usual wake budget and session rules still apply. The sender's receipt
+confirms submission to the relay. Only the receiving city knows the outcome.
+
+On a busy host that command can be slow. One try may take 120 seconds, or the
+`tell-limit` in the relay agent's TOML. The agent files later mail meanwhile.
+
+| The agent's log says | Meaning |
+|---|---|
+| `told ... via=wake-policy` | The turn was requested. |
+| `told ... via=read` | The mail has been read, so no further try is made. |
+| `declined` | The recipient's wake rules gave no turn. |
+| `tell-failed ... next=5m0s` | One try failed. The next follows after that pause. |
+| `tell-dropped ... reason=removed` | The mail was archived or deleted after a failed try. No further try is made. |
+| `tell-gave-up` | No further try is made. The mail is filed, and no try to tell its recipient is known to have worked. |
+
+Waiting tries survive a restart of the agent.
+
+Older receiving agents discard mail carrying a turn request. Upgrade in this
+order, including both directions of a two-way connection.
+
+1. Set each recipient's wake list first. At a hub receiving from two boxes,
+   add `mail_wake_from = ["city:box-a", "city:box-b"]` to the recipient's
+   agent configuration. On each box, add `mail_wake_from = ["city:citadel"]`
+   if the hub's relay ID is `citadel`. Keep existing entries and add each
+   authorized sender once. Leave `mail_wake_start` unchanged unless the
+   recipient should also start when stopped.
+2. Upgrade `gc` and `gc-mail-relay` at every receiver. Keep each sending
+   door at its default `door-notify = "off"` in the relay agent's TOML.
+   The door rejects the `notify` field with HTTP 422 so `gc mail send`
+   retries once as plain mail. Check inboxes during this quiet interval.
+3. Once every destination of a door can read flagged mail, set
+   `door-notify = "on"` and restart that agent. Only sends with `--notify`
+   request a turn. The standalone `gc-mail-relay send` bypasses the door.
+   Use its `--notify` flag only with upgraded receivers.
+
+Before rolling a receiver back, disable turn requests on every door sending
+to it and restart those agents. Stop standalone flagged sends too. Let the
+upgraded receiver finish filing queued and set-aside mail, and its waiting
+tries, before downgrading. An older agent does not make them.
+Remove the `door-notify` and `tell-limit` settings from the downgraded agent's
+configuration. Older agents reject unknown settings.
+
+#### See which mail layouts a peer reads
+
+An agent cannot read a mail in a layout it does not know, and the sender never
+hears of it. So each city's relay agent publishes a **layout record**: the names
+of the mail layouts it reads and the largest envelope it takes, signed with the
+city's signing key. The relay hands the record to the city's peers under the
+same pair rule as the key statement. A sender may use a newer layout only for a
+peer whose live record names it. Today the only name is `mail-v1`, the layout
+every agent reads, so no mail changes yet.
+
+A record lives for one hour, and the agent renews it every 15 minutes. A sender
+takes any doubt as a no: no record, one that has run out, a signature that is
+not the pinned key's, one older than the last seen, or no answer from the relay.
+
+| The agent's log says | Meaning |
+|---|---|
+| `layouts-published` | The relay holds this city's record. Renewals are not logged. |
+| `layouts-unpublished reason=no-route` | The relay is older than layout records. The agent tries again every 15 minutes, and mail runs as before. |
+| `layouts-unpublished` with another reason or status | The relay did not take the record. The agent tries again, and mail runs as before. |
+
+The health answer on the agent's `socket` lists every pinned peer under
+`peer_layouts`, as of the agent's last look, at most 15 minutes ago:
+
+```bash
+curl --silent --unix-socket /path/to/agent.sock http://agent/healthz | jq .peer_layouts
+```
+
+Upgrade the relay first, then the agents in any order. An agent upgraded before
+its relay publishes its record within 15 minutes of the relay's upgrade.
+
+- **Rolling an agent back** needs no step for the record. Every agent publishes
+  its key statement when it starts, and that ends the city's record at once.
+- **Rolling the relay back** leaves every peer without a record, so senders keep
+  to the layout every agent reads. The older relay opens the same store.
+
+One gap stays: a mail already sent in a newer layout when its receiver is rolled
+back. The older agent cannot read it. Before rolling a receiver back, stop
+sending it mail in the newer layout and let the upgraded agent finish filing
+what is queued.
 
 ## 6. Failure and resume recipes
 

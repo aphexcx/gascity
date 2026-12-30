@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -24,6 +25,8 @@ import (
 	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/pidutil"
+	"github.com/gastownhall/gascity/internal/runtime/proctable"
 	"gopkg.in/yaml.v3"
 )
 
@@ -5064,12 +5067,171 @@ func TestStartBeadsLifecycleDoesNotMutateProcessDoltEnv(t *testing.T) {
 	}
 }
 
-func TestGcBeadsBdStartUsesRootBeadsDataDir(t *testing.T) {
+func requireRealDoltProvider(t *testing.T) string {
+	t.Helper()
 	skipSlowCmdGCTest(t, "starts the real gc-beads-bd lifecycle script; run make test-cmd-gc-process for full coverage")
 	doltPath, err := exec.LookPath("dolt")
 	if err != nil {
 		t.Skip("dolt not installed")
 	}
+	return doltPath
+}
+
+func TestDoltShellStartManagedFailure(t *testing.T) {
+	source, err := bdpack.PackFS.ReadFile("assets/scripts/gc-beads-bd.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Exercise the report parser and both lock checks. Record the helper on
+	// fd 3 because its stdout is the report and its stderr is captured.
+	harness := extractShellFunction(t, string(source), "load_start_managed_from_gc") + "\n" +
+		extractShellFunction(t, string(source), "lock_and_check_dolt_start") + "\n" +
+		extractShellFunction(t, string(source), "op_start") + `
+exec 3>&1
+is_remote() { return 1; }
+resolve_gc_helper_bin() { echo fake_gc; }
+ensure_dolt_identity() { :; }
+connect_host() { echo localhost; }
+dolt() { exit 2; }
+flock() { [ "$*" = "-n 9" ] || exit 2; echo lock; }
+load_existing_managed_from_gc() { echo check; GC_EXISTING_MANAGED_PID=; GC_EXISTING_REUSABLE=false; }
+load_probe_managed_from_gc() { GC_PROBE_PORT_HOLDER_PID=; GC_PROBE_RUNNING=false; }
+fake_gc() {
+    [ "$1 $2" = "dolt-state start-managed" ] || return 2
+    echo helper >&3
+    printf '%s\n' "$REPORT"
+    echo "$REASON" >&2
+    return 1
+}
+wait_for_concurrent_start_ready() { echo wait; }
+log_tail_has_journal_corruption() { return 0; }
+# Stop at the first destructive operation, which must have fd 9 open again.
+attempt_journal_corruption_recovery() { echo repair >&9 || exit 2; echo repair; exit 0; }
+run_preflight_cleanup() { echo launch >&9 || exit 2; echo launch; exit 0; }
+die() { echo "$*" >&2; exit 1; }
+op_start
+`
+	for _, tc := range []struct {
+		name, report, reason, wantTrace, wantError string
+	}{
+		{"busy", "busy\ttrue", "", "lock check helper wait", ""},
+		{"publication", "ready\ttrue", "publish failed", "lock check helper", "dolt server ready but gc helper failed: publish failed"},
+		{"repair", "ready\tfalse", "", "lock check helper lock check repair", ""},
+		{"legacy", "", "", "lock check helper lock check launch", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			env := []string{
+				"PATH=/usr/bin:/bin", "TMPDIR=" + dir, "DATA_DIR=" + dir, "GC_CITY_PATH=" + dir,
+				"LOCK_FILE=" + filepath.Join(dir, "dolt.lock"), "DOLT_PORT=3307",
+				"REPORT=" + tc.report, "REASON=" + tc.reason,
+			}
+			out, stderr, err := runGCBeadsBdCommand(t, env, "sh", "-c", harness)
+			if (err != nil) != (tc.wantError != "") || strings.TrimSpace(stderr) != tc.wantError ||
+				strings.Join(strings.Fields(out), " ") != tc.wantTrace {
+				t.Fatalf("op_start: trace %q, stderr %q, err %v; want trace %q, stderr %q", out, stderr, err, tc.wantTrace, tc.wantError)
+			}
+		})
+	}
+}
+
+func TestGcBeadsBdStartManagedDolt(t *testing.T) {
+	requireRealDoltProvider(t)
+	city := normalizePathForCompare(t.TempDir())
+	if err := os.WriteFile(filepath.Join(city, "city.toml"), []byte("[workspace]\nname = \"demo\"\n[beads]\nprovider = \"bd\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	materializeBuiltinPacksForTest(t, city)
+	script := gcBeadsBdScriptPath(city)
+	home := doltIdentityHomeDir(t)
+	if err := writeTestDoltIdentity(home); err != nil {
+		t.Fatal(err)
+	}
+	// Keep the production scope watchdog enabled in the re-executed CLI.
+	// The provider normally consumes helper stderr, so retain a copy on failure.
+	helper := writeNamedTestScript(t, "record-start", `#!/bin/sh
+if [ "$1 $2" = "dolt-state start-managed" ]; then
+    "$REAL_GC" "$@" 2>"$HOME/start.err"
+    status=$?
+    cat "$HOME/start.err" >&2
+    exit "$status"
+fi
+exec "$REAL_GC" "$@"
+`)
+	env := []string{
+		"PATH=" + os.Getenv("PATH"), "HOME=" + home, "DOLT_ROOT_PATH=" + home,
+		"GC_CITY_PATH=" + city, "GC_BEADS=bd", "GC_BIN=" + helper,
+		"REAL_GC=" + reexecGCTestBinaryForTests(t),
+	}
+	t.Cleanup(func() {
+		stopManagedDoltProcessesUnderTestCity(t, city)
+		if t.Failed() {
+			if data, err := os.ReadFile(filepath.Join(home, "start.err")); err == nil {
+				t.Logf("start-managed stderr: %s", data)
+			}
+		}
+	})
+
+	start := func(t *testing.T) doltRuntimeState {
+		t.Helper()
+		if err := runProviderOpWithEnv(script, env, "start"); err != nil {
+			t.Fatal(err)
+		}
+		servers, err := snapshotDoltProcessesForConfigRoot(discoverDoltProcesses, city)
+		if err != nil || len(servers) != 1 {
+			t.Fatalf("want one Dolt server for %s, got %v (err %v)", city, servers, err)
+		}
+		state, err := readDoltRuntimeStateFile(providerManagedDoltStatePath(city))
+		server, found := servers[state.PID]
+		if err != nil || !state.Running || !found || !samePath(state.DataDir, filepath.Join(city, ".beads", "dolt")) {
+			t.Fatalf("provider state %+v (err %v) does not match server %v", state, err, servers)
+		}
+		if got := findPortHolderPID(strconv.Itoa(state.Port)); got != state.PID {
+			t.Fatalf("port %d held by PID %d, want %d", state.Port, got, state.PID)
+		}
+		published, err := readDoltRuntimeStateFile(managedDoltStatePath(city))
+		if err != nil || !published.Running || published.PID != state.PID || published.Port != state.Port {
+			t.Errorf("published state %+v (err %v), want running PID %d on port %d", published, err, state.PID, state.Port)
+		}
+		processes, err := proctable.SnapshotProcesses()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parent int
+		for _, proc := range processes {
+			if proc.PID == state.PID {
+				parent = proc.PPID
+				break
+			}
+		}
+		if parent <= 1 {
+			t.Fatalf("Dolt PID %d has parent %d, want gc scope watchdog", state.PID, parent)
+		}
+		argv, err := pidutil.Cmdline(parent)
+		if err != nil || !pidutil.ArgvContainsSequence(argv, managedDoltScopeWatchdogArg, extractConfigPath(server.Argv)) {
+			t.Fatalf("parent %d is not the gc scope watchdog for this config (err %v)", parent, err)
+		}
+		t.Logf("one server, PID %d, watchdog %d, published port %d", state.PID, parent, state.Port)
+		return state
+	}
+	first := start(t)
+	t.Run("winner finished during lock handoff", func(t *testing.T) {
+		// Model a second caller that already passed its adoption check.
+		var stdout, stderr bytes.Buffer
+		args := []string{"dolt-state", "start-managed", "--city", city, "--port", strconv.Itoa(first.Port)}
+		if code := run(args, &stdout, &stderr); code == 0 || stdout.String() != "busy\ttrue\n" {
+			t.Fatalf("late start exited %d, want busy report, got %q (%s)", code, stdout.String(), stderr.String())
+		}
+	})
+	t.Run("adopt running server", func(t *testing.T) {
+		if got := start(t); got.PID != first.PID || got.Port != first.Port {
+			t.Fatalf("second start replaced %+v with %+v", first, got)
+		}
+	})
+}
+
+func TestGcBeadsBdStartUsesRootBeadsDataDir(t *testing.T) {
+	doltPath := requireRealDoltProvider(t)
 
 	cityPath := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(cityPath, ".gc"), 0o755); err != nil {
@@ -5642,7 +5804,8 @@ if [ -f %q ]; then
 fi
 count=$((count + 1))
 printf '%%s\n' "$count" > %q
-if [ "$1" = "list" ]; then
+# A server-mode scope's ping is bd's strict read, which bd takes ahead of the verb.
+if [ "$1" = "--readonly" ] && [ "$2" = "list" ]; then
   if [ "$count" -eq 1 ]; then
     echo '{"error":"failed to open database: dolt circuit breaker is open: server appears down, failing fast (cooldown 5s)"}' >&2
     exit 1
@@ -5671,7 +5834,7 @@ exit 2
 	if err != nil {
 		t.Fatalf("read bd calls: %v", err)
 	}
-	if got := strings.Count(string(calls), "list --json --limit 0"); got < 2 {
+	if got := strings.Count(string(calls), "--readonly list --json --limit 0"); got < 2 {
 		t.Fatalf("bd ping call count = %d, want at least 2; calls:\n%s", got, string(calls))
 	}
 	ops, err := os.ReadFile(opsFile)
@@ -12513,9 +12676,6 @@ func TestHealthBeadsProviderSkipsRecoverWhenBreakerOpen(t *testing.T) {
 	opsFile := writeBreakerAwarePreflightFakes(t, cityPath,
 		"failed to open database: dolt circuit breaker is open: server appears down, failing fast (cooldown 5s)")
 
-	cityKey := normalizePathForCompare(cityPath)
-	t.Cleanup(func() { lastBeadsProviderRecover.Delete(cityKey) })
-
 	err := healthBeadsProvider(cityPath)
 	if err == nil {
 		t.Fatalf("healthBeadsProvider() error = nil, want breaker-open health err")
@@ -12532,8 +12692,291 @@ func TestHealthBeadsProviderSkipsRecoverWhenBreakerOpen(t *testing.T) {
 	if len(opLines) != 1 || opLines[0] != "health" {
 		t.Fatalf("provider ops = %q, want only health (recover must be skipped when breaker open)", string(ops))
 	}
-	if _, loaded := lastBeadsProviderRecover.Load(cityKey); loaded {
-		t.Fatalf("breaker-skip should NOT update lastBeadsProviderRecover for %q", cityPath)
+	if _, err := os.Stat(filepath.Join(filepath.Dir(providerManagedDoltStatePath(cityPath)), "last-recover")); !os.IsNotExist(err) {
+		t.Fatalf("breaker skip should leave cooldown absent, got %v", err)
+	}
+}
+
+func TestHealthBeadsProviderCooldownDuringLifecycle(t *testing.T) {
+	city := t.TempDir()
+	writeMinimalCityToml(t, city)
+	log := writeBreakerAwarePreflightFakes(t, city, "unhealthy")
+	lock, _, err := openManagedDoltLifecycleLock(city)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseManagedDoltLifecycleLock(lock)
+	if locked, err := tryManagedDoltLifecycleLock(lock); err != nil || !locked {
+		t.Fatalf("take lifecycle lock: locked=%t, err=%v", locked, err)
+	}
+	_ = healthBeadsProviderContext(context.Background(), city, false)
+	data, err := os.ReadFile(log)
+	if err != nil || strings.TrimSpace(string(data)) != "health" {
+		t.Fatalf("provider calls with lifecycle in progress = %q, %v, want health only", data, err)
+	}
+}
+
+// gcProcess is what one gc process remembers of its own recovers. Processes
+// share the city on disk and nothing else.
+type gcProcess struct{ recovers *sync.Map }
+
+func newGCProcess() gcProcess { return gcProcess{recovers: &sync.Map{}} }
+
+// do runs f in the process.
+func (p gcProcess) do(f func()) {
+	others := ownProviderRecovers
+	ownProviderRecovers = p.recovers
+	defer func() { ownProviderRecovers = others }()
+	f()
+}
+
+// recordCityServer records pid as the city's managed Dolt server. The test
+// process is one to the real ownership check while it works in the city's data
+// directory.
+func recordCityServer(t *testing.T, city string, pid int) {
+	t.Helper()
+	dataDir := filepath.Join(city, ".beads", "dolt")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeRecoveryRuntimeState(t, city, pid, reserveRandomTCPPort(t))
+	t.Chdir(dataDir)
+}
+
+// The pause on disk protects the server that the last repair brought, so each
+// row has one that lives, and each check is a process of its own.
+func TestHealthBeadsProviderDiskCooldown(t *testing.T) {
+	for _, tc := range []struct {
+		state string
+		want  string
+	}{
+		{"fresh process", "health recover health health recover"},
+		{"missing", "health recover health recover health recover"},
+		{"corrupt", "health recover health recover health recover"},
+		{"future", "health recover health health recover"},
+	} {
+		t.Run(tc.state, func(t *testing.T) {
+			city := t.TempDir()
+			writeMinimalCityToml(t, city)
+			log := writeBreakerAwarePreflightFakes(t, city, "unhealthy")
+			recordCityServer(t, city, os.Getpid())
+			check := func() {
+				// Only the provider calls matter here. Publication can fail on the fake.
+				newGCProcess().do(func() { _ = healthBeadsProviderContext(context.Background(), city, false) })
+			}
+			path := filepath.Join(filepath.Dir(providerManagedDoltStatePath(city)), "last-recover")
+			now := time.Unix(1_700_000_000, 0).UTC()
+			oldNow, oldCooldown := providerRecoverNow, providerRecoverCooldown
+			providerRecoverNow = func() time.Time { return now }
+			providerRecoverCooldown = func() time.Duration { return 30 * time.Second }
+			t.Cleanup(func() {
+				providerRecoverNow, providerRecoverCooldown = oldNow, oldCooldown
+			})
+			check()
+			// The file is the only handoff between the checks.
+			stamp, err := os.ReadFile(path)
+			if err != nil || strings.TrimSpace(string(stamp)) != now.Format(time.RFC3339Nano) {
+				t.Fatalf("first attempt timestamp = %q, %v, want %v", stamp, err, now)
+			}
+			now = now.Add(5 * time.Second)
+			switch tc.state {
+			case "missing":
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			case "corrupt", "future":
+				data := "bad timestamp"
+				if tc.state == "future" {
+					data = now.Add(time.Hour).Format(time.RFC3339Nano)
+				}
+				if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check()
+			if tc.state == "future" {
+				stamp, err := os.ReadFile(path)
+				if err != nil || strings.TrimSpace(string(stamp)) != now.Format(time.RFC3339Nano) {
+					t.Errorf("future cooldown = %q, %v, want clamped to %v", stamp, err, now)
+				}
+			}
+			now = now.Add(30 * time.Second)
+			check()
+			data, err := os.ReadFile(log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Join(strings.Fields(string(data)), " "); got != tc.want {
+				t.Errorf("provider calls = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// Another process may repair at once when no server lives that the last repair
+// brought. The one that made that repair waits out the cooldown.
+func TestHealthBeadsProviderPauseProtectsOnlyALivingServer(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// brought prepares what the first repair leaves behind.
+		brought     func(t *testing.T, city string)
+		wantOther   bool // another process repairs within the cooldown
+		serverDies  bool // then the server ends, still within the cooldown
+		futureStamp bool // the clock was set back after the first repair
+	}{
+		{name: "the repair failed", wantOther: true},
+		{name: "the repair failed, clock set back", wantOther: true, futureStamp: true},
+		{name: "its server lives", brought: func(t *testing.T, city string) {
+			recordCityServer(t, city, os.Getpid())
+		}},
+		{name: "its server dies", serverDies: true, brought: func(t *testing.T, city string) {
+			recordCityServer(t, city, os.Getpid())
+		}},
+		{name: "another program has the server's pid", wantOther: true, brought: func(t *testing.T, city string) {
+			recordCityServer(t, city, os.Getpid())
+			t.Chdir(city)
+		}},
+		{name: "the recorded pid cannot be judged", brought: func(t *testing.T, city string) {
+			recordCityServer(t, city, os.Getpid())
+			fakePS(t, 100, "")
+			t.Chdir(city)
+		}},
+		{name: "the record cannot be read", brought: func(t *testing.T, city string) {
+			// Reading a directory fails for every user, root included.
+			if err := os.MkdirAll(providerManagedDoltStatePath(city), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			city := t.TempDir()
+			writeMinimalCityToml(t, city)
+			log := writeBreakerAwarePreflightFakes(t, city, "unhealthy")
+			now := time.Unix(1_700_000_000, 0).UTC()
+			oldNow := providerRecoverNow
+			providerRecoverNow = func() time.Time { return now }
+			t.Cleanup(func() { providerRecoverNow = oldNow })
+			recovers := 0
+			// repairs reports whether a health check in p repairs, seconds after the first repair.
+			repairs := func(p gcProcess, seconds time.Duration) bool {
+				t.Helper()
+				now = time.Unix(1_700_000_000, 0).UTC().Add(seconds * time.Second)
+				// Only the provider calls matter here. Publication can fail on the fake.
+				p.do(func() { _ = healthBeadsProviderContext(context.Background(), city, false) })
+				data, err := os.ReadFile(log)
+				if err != nil {
+					t.Fatal(err)
+				}
+				before := recovers
+				_, recovers = countOps(strings.Fields(string(data)), "health", "recover")
+				return recovers > before
+			}
+
+			first, other := newGCProcess(), newGCProcess()
+			if !repairs(first, 0) {
+				t.Fatal("the first repair of a new city was refused")
+			}
+			if tc.brought != nil {
+				tc.brought(t, city)
+			}
+			if tc.futureStamp {
+				stamp := filepath.Join(filepath.Dir(providerManagedDoltStatePath(city)), "last-recover")
+				if err := os.WriteFile(stamp, []byte(now.Add(time.Hour).Format(time.RFC3339Nano)), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := repairs(other, 5); got != tc.wantOther {
+				t.Errorf("another process repaired after 5 s: %t, want %t", got, tc.wantOther)
+			}
+			if tc.serverDies {
+				recordCityServer(t, city, deadPID(t))
+				if !repairs(other, 10) {
+					t.Error("another process was refused although the server is gone again")
+				}
+			}
+			if repairs(first, 29) {
+				t.Error("the first process repaired twice within the cooldown")
+			}
+			if !tc.serverDies && !tc.wantOther && repairs(other, 29) {
+				t.Error("another process repaired beside a living server within the cooldown")
+			}
+			if !repairs(first, 60) {
+				t.Error("the first process was refused after the cooldown")
+			}
+		})
+	}
+}
+
+// A process whose reservation could not be written has only its own memory.
+func TestReserveProviderRecoverRemembersWhatItCannotWrite(t *testing.T) {
+	city := t.TempDir()
+	now := time.Unix(1_700_000_000, 0).UTC()
+	oldNow := providerRecoverNow
+	providerRecoverNow = func() time.Time { return now }
+	t.Cleanup(func() { providerRecoverNow = oldNow })
+	// A folder that is not empty takes the file's place for every user, root included.
+	stamp := filepath.Join(filepath.Dir(providerManagedDoltStatePath(city)), "last-recover")
+	if err := os.MkdirAll(filepath.Join(stamp, "full"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	newGCProcess().do(func() {
+		if !reserveProviderRecover(city) {
+			t.Fatal("no reservation in a new city")
+		}
+		if err := os.RemoveAll(stamp); err != nil { // As after a write to a full disk.
+			t.Fatal(err)
+		}
+		now = now.Add(29 * time.Second)
+		if reserveProviderRecover(city) {
+			t.Error("the process repairs again within the cooldown")
+		}
+		now = now.Add(time.Second)
+		if !reserveProviderRecover(city) {
+			t.Error("the process is refused after the cooldown")
+		}
+	})
+}
+
+// A process of one city can check another. The provider's own recover runs on
+// the checked city's paths, so its cooldown and busy streak live there too.
+func TestHealthBeadsProviderRecoverStateFollowsTheCheckedCity(t *testing.T) {
+	city, caller := t.TempDir(), t.TempDir()
+	writeMinimalCityToml(t, city)
+	log := writeBreakerAwarePreflightFakes(t, city, "unhealthy")
+	cityState := filepath.Dir(providerManagedDoltStatePath(city))
+	callerState := filepath.Dir(providerManagedDoltStatePath(caller))
+	for _, dir := range []string{cityState, callerState} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "busy-since"), []byte("2023-11-14T22:13:20Z\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("GC_CITY_RUNTIME_DIR", filepath.Join(caller, ".gc", "runtime"))
+	t.Setenv("GC_PACK_STATE_DIR", callerState)
+	t.Setenv("GC_DOLT_LOCK_FILE", filepath.Join(callerState, "dolt.lock"))
+
+	for range 2 {
+		_ = healthBeadsProviderContext(context.Background(), city, false)
+	}
+	data, err := os.ReadFile(log)
+	if err != nil || strings.Join(strings.Fields(string(data)), " ") != "health recover health" {
+		t.Errorf("provider calls = %q, %v, want the second recover held by the city's cooldown", data, err)
+	}
+	deps := healthyManagedRuntimePublicationDeps{currentPort: func(string) string { return "3307" }}
+	if err := reconcileHealthyManagedRuntimePublication(t.Context(), city, false, deps); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]bool{
+		filepath.Join(cityState, "last-recover"):   true,
+		filepath.Join(callerState, "last-recover"): false,
+		filepath.Join(cityState, "busy-since"):     false,
+		filepath.Join(callerState, "busy-since"):   true,
+	} {
+		if _, err := os.Stat(path); (err == nil) != want {
+			t.Errorf("%s: exists=%t, want %t (stat error %v)", path, err == nil, want, err)
+		}
 	}
 }
 
@@ -12541,9 +12984,6 @@ func TestHealthBeadsProviderBacksOffSecondRecoverWithinCooldown(t *testing.T) {
 	cityPath := t.TempDir()
 	writeMinimalCityToml(t, cityPath)
 	opsFile := writeBreakerAwarePreflightFakes(t, cityPath, "unhealthy")
-
-	cityKey := normalizePathForCompare(cityPath)
-	t.Cleanup(func() { lastBeadsProviderRecover.Delete(cityKey) })
 
 	t0 := time.Unix(1_700_000_000, 0).UTC()
 	clock := []time.Time{t0, t0.Add(5 * time.Second)}
@@ -12581,9 +13021,6 @@ func TestHealthBeadsProviderAllowsRecoverAfterCooldown(t *testing.T) {
 	cityPath := t.TempDir()
 	writeMinimalCityToml(t, cityPath)
 	opsFile := writeBreakerAwarePreflightFakes(t, cityPath, "unhealthy")
-
-	cityKey := normalizePathForCompare(cityPath)
-	t.Cleanup(func() { lastBeadsProviderRecover.Delete(cityKey) })
 
 	t0 := time.Unix(1_700_000_000, 0).UTC()
 	clock := []time.Time{t0, t0.Add(60 * time.Second)}

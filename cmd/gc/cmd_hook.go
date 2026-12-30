@@ -3,12 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"time"
 
@@ -16,6 +18,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/cacheexec"
+	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/session"
@@ -90,6 +93,7 @@ verbatim.`,
 	}
 	cmd.Flags().DurationVar(&opts.Timeout, "timeout", defaultHookRunTimeout, "hard timeout for the managed hook command")
 	cmd.Flags().IntVar(&opts.TimeoutExitCode, "timeout-exit-code", 124, "exit code to return when the managed hook command times out")
+	cmd.Flags().BoolVar(&opts.OptionalPack, "optional-pack", false, "run only a discovered pack command, silently succeeding if absent")
 	return cmd
 }
 
@@ -98,6 +102,21 @@ const defaultHookRunTimeout = 15 * time.Second
 type hookRunOptions struct {
 	Timeout         time.Duration
 	TimeoutExitCode int
+	OptionalPack    bool
+}
+
+// optionalPackHookEnv tells the child of gc hook run --optional-pack that its
+// command may be absent. The value is a one-time text that the child prints as
+// soon as it has found the command. Until then a child that ran out of time says
+// nothing about the command, which the city may not have.
+const optionalPackHookEnv = "GC_HOOK_OPTIONAL_PACK"
+
+// optionalPackHookMissing runs in the timed child, after both eager and lazy
+// discovery. Only pack leaves accept arbitrary arguments. A namespace alone
+// would print help into the provider's context.
+func optionalPackHookMissing(root *cobra.Command, args []string) bool {
+	cmd, _, err := root.Find(args)
+	return err != nil || !cmd.DisableFlagParsing || cmd.Annotations[productMetricsClassAnnotation] != packCommandClassificationValue
 }
 
 var (
@@ -131,7 +150,12 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 	// parked the instant it is won; the claim path refuses on this marker (F-A,
 	// hookClaimNonTurnMarker). Every other hook use of a callback lane —
 	// --inject, nudge drain, mail check — is read-only and unaffected.
-	cmd.Env = append(os.Environ(), "GC_HOOK_CALLBACK_LANE=1")
+	outputEnd := "\n" + rand.Text() + "\n"
+	cmd.Env = append(os.Environ(), "GC_HOOK_CALLBACK_LANE=1", hookOutputEndEnv+"="+outputEnd)
+	commandFound := "\n" + rand.Text() + "\n"
+	if opts.OptionalPack {
+		cmd.Env = append(cmd.Env, optionalPackHookEnv+"="+commandFound)
+	}
 	// Read the provider's hook stdin FULLY into a buffer before running the
 	// wrapped command, then hand it that buffer. Forwarding the live stdin
 	// (cmd.Stdin = stdin) let the wrapped command exit — on its fast path or on
@@ -156,34 +180,60 @@ func cmdHookRun(args []string, opts hookRunOptions, stdin io.Reader, stdout, std
 	// with ctx already expired, so cmd.Run() sees the canceled context and never
 	// spawns the child: gc hook run fails open to the timeout exit code in the
 	// timeout branch below instead of hanging before it spawns.
-	cmd.Stdin = bytes.NewReader(drainHookStdin(ctx, stdin))
+	payload := drainHookStdin(ctx, stdin)
+	if hookEventName(payload) == "SessionStart" {
+		forgetListedMail(stderr)
+	}
+	cmd.Stdin = bytes.NewReader(payload)
 	// Buffer child stdout instead of streaming it straight to the provider so
 	// a wedged command cannot leak partial injectable output before the
-	// fail-open timeout path runs. The buffer is flushed only on a clean or
-	// self-determined exit, and discarded on timeout.
+	// fail-open timeout path runs. The buffer is flushed on a clean or
+	// self-determined exit. On timeout it is flushed if the child had marked its
+	// output complete (endHookOutput) and discarded otherwise.
 	var childOut bytes.Buffer
 	cmd.Stdout = &childOut
 	cmd.Stderr = stderr
 	cmd.WaitDelay = 2 * time.Second
-	prepareProviderOpCommand(cmd)
+	ended := prepareHookRunCommand(cmd)
 	disableProductMetricsForChild(cmd)
+	mailAckPlan := prepareHookRunMailAck(args, cmd)
+	defer mailAckPlan.Cleanup()
 
 	err = cmd.Run()
+	ended()
+	output, found := cutHookOutput(childOut.Bytes(), commandFound)
+	output, complete := cutHookOutput(output, outputEnd)
+	// handOver gives the client the output, which counts as shown when the client
+	// gets it from a hook that ends with status 0.
+	handOver := func(exit int) {
+		_, err := stdout.Write(output)
+		settleListedMail(outputEnd, err == nil && exit == 0, stderr)
+	}
 	// A clean exit wins even if the deadline fired in the same instant: the
 	// child finished and produced complete output, so report success and flush.
 	if err == nil {
-		_, _ = stdout.Write(childOut.Bytes()) //nolint:errcheck
+		handOver(0)
+		mailAckPlan.Commit()
 		return 0
 	}
 	if ctx.Err() == context.DeadlineExceeded {
-		// Timed out: the child was killed mid-flight, so any buffered output is
-		// partial. Discard it and return the configured fail-open code.
+		// Timed out: the child was stopped mid-flight, whatever its status says.
+		// Output it had not marked complete may be half a message and is
+		// discarded, and the reader is told so. Complete output is shown, because
+		// the child may already have recorded it as delivered. An optional command
+		// that was not found in time may not exist, so the reader is not told of it.
+		switch {
+		case complete:
+			handOver(opts.TimeoutExitCode)
+		case found || !opts.OptionalPack:
+			_ = writeHookTimeoutNotice(stdout, args, timeout, payload)
+		}
 		fmt.Fprintf(stderr, "gc hook run: command timed out after %s\n", timeout) //nolint:errcheck
 		return opts.TimeoutExitCode
 	}
 	// The child exited on its own with a non-zero status: its output is
 	// complete, so preserve it and propagate the exit code.
-	_, _ = stdout.Write(childOut.Bytes()) //nolint:errcheck
+	handOver(1)
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
 		return exitErr.ExitCode()
@@ -250,6 +300,21 @@ func cmdHookWithFormat(args []string, inject bool, hookFormat string, stdout, st
 	return cmdHookWithOptions(args, hookCommandOptions{Inject: inject, HookFormat: hookFormat}, stdout, stderr)
 }
 
+// markHookClaim advertises store pressure to local maintenance without
+// touching the store or making a claim wait for an export. A killed worker's
+// marker is harmless because the order checks the PID before waiting.
+func markHookClaim(cityPath string, stderr io.Writer) func() {
+	dir := citylayout.RuntimePath(cityPath, "runtime", "hook-claims")
+	if err := os.MkdirAll(dir, 0o755); err == nil {
+		if marker, err := os.CreateTemp(dir, fmt.Sprintf("%d.", os.Getpid())); err == nil {
+			_ = marker.Close()
+			return func() { _ = os.Remove(marker.Name()) }
+		}
+	}
+	fmt.Fprintln(stderr, "gc hook: cannot signal active claim to archive maintenance") //nolint:errcheck
+	return func() {}
+}
+
 func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr io.Writer) int {
 	if opts.Inject {
 		return 0
@@ -288,6 +353,9 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 	if err != nil {
 		fmt.Fprintf(stderr, "gc hook: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
+	}
+	if opts.Claim {
+		defer markHookClaim(cityPath, stderr)()
 	}
 	cfg, err := loadCityConfig(cityPath, stderr)
 	if err != nil {
@@ -431,7 +499,7 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 	// fan-out (the city-wide reader already covers them).
 	// The unscoped fan-out (legs) still reaches the claim as ops.WorkLegs, so
 	// the cross-city adoption re-check can resolve a bead whichever leg holds it.
-	stores := scopeFederatedHookStores(legs, workQuery, singleStoreHookWorkQuery(cityPath, cityName, cfg, &a, topo, stderr))
+	stores := distinctHookStores(scopeFederatedHookStores(legs, workQuery, singleStoreHookWorkQuery(cityPath, cityName, cfg, &a, topo, stderr)))
 
 	// emitQueryFailure surfaces a killed/timed-out work query on the event bus
 	// so the reconciler can escalate instead of silently treating the strand as
@@ -444,8 +512,9 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 		emitCityWorkQueryFailure(cityPath, stderr,
 			os.Getenv("GC_SESSION_ID"), failureTemplate, command, err)
 	}
+	search := newHookStoreSearch(workQuery, stores, workQueryRunnerForCity(cityPath))
 	runner := func(command, _ string) (string, error) {
-		out, _, err := bestStoreWithWork(command, stores, stores[0], workQueryRunnerForCity(cityPath))
+		out, _, err := bestStoreWithWork(command, stores, stores[0], search.ask)
 		emitQueryFailure(command, err)
 		return out, err
 	}
@@ -491,7 +560,7 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 			// the fence is off (federation.MayClaim).
 			FederationIdentity: strings.TrimSpace(cfg.Federation.Identity),
 		}
-		return claimHookWork(cityPath, workQuery, workDir, queryEnv, stores, legs, claimOpts, emitQueryFailure, stdout, stderr)
+		return claimHookWork(cityPath, workQuery, workDir, queryEnv, stores, legs, claimOpts, search, emitQueryFailure, stdout, stderr)
 	}
 	// The discovery door is fenced too: a draining seat must not be handed its
 	// preassigned continuation sibling by the packs' post-close `gc hook`.
@@ -653,7 +722,7 @@ func hookClaimSessionEligibility(info session.Info, instanceToken string) (hookC
 }
 
 // claimHookWork claims routed work for gc hook --claim from the federated store
-// set, binding the production shell work-query runner and real claim ops. See
+// set, binding the real claim ops and the invocation's search. See
 // claimHookWorkWithRunner for the federation and lost-claim-race semantics.
 //
 // The claim ops carry the CLASS axis (claim_class_route.go): every store in the
@@ -661,7 +730,7 @@ func hookClaimSessionEligibility(info session.Info, instanceToken string) (hookC
 // one, so the binding is reached through the ops rather than through a leg. On a
 // city that relocates nothing the route is nil and the ops value is the one this
 // function has always passed.
-func claimHookWork(cityPath, workQuery, workDir string, queryEnv []string, stores, legs []hookStore, claimOpts hookClaimOptions, emitFailure func(command string, err error), stdout, stderr io.Writer) int {
+func claimHookWork(cityPath, workQuery, workDir string, queryEnv []string, stores, legs []hookStore, claimOpts hookClaimOptions, search *hookStoreSearch, emitFailure func(command string, err error), stdout, stderr io.Writer) int {
 	// The city relocates a class and its front door could not be projected.
 	// Claiming through the work store anyway would write ownership into a
 	// ledger that does not hold the bead, which is the wrong-answer lane this
@@ -678,23 +747,28 @@ func claimHookWork(cityPath, workQuery, workDir string, queryEnv []string, store
 	// read to the primary: the query runs on stores, but the cross-city adoption
 	// re-check must be able to reach every leg that can hold a bead.
 	ops.WorkLegs = legs
-	return claimHookWorkWithRunner(workQuery, workDir, queryEnv, stores, claimOpts, ops, workQueryRunnerForCity(cityPath), emitFailure, stdout, stderr)
+	ops.Search = search
+	return claimHookWorkWithRunner(workQuery, workDir, queryEnv, stores, claimOpts, ops, search.ask, emitFailure, stdout, stderr)
 }
 
 // claimHookWorkWithRunner is claimHookWork with the work-query runner and claim
 // ops injected for tests. It selects the best-ranked store reporting ready work
-// (see bestStoreWithWork), re-validates it for claim-time freshness and falls
-// back to a later store if it emptied since discovery (claimStoreWithFallback),
-// then attempts the claim against that store's captured rows, against that
-// store's dir/env.
+// (see bestStoreWithWork) and attempts the claim against that store's captured
+// rows, against that store's dir/env. The store is not searched a second time for
+// that. The one ticket is looked at right before the write instead
+// (installCrossCityWriteFence), because the row can be as old as the other
+// stores' queries.
 //
-// When a selected store still reports ready work but every claimable row is lost
-// to another claimant before the mutation, the single-store claim drains without
-// work. That would strand routed work waiting in a LATER federated store behind
-// the lost race, so this loop drops the exhausted store and reselects across the
-// remaining stores. It writes the shared drain exactly once, after every store
+// When every claimable row of a selected store is lost to another claimant
+// before the mutation, the single-store claim drains without work. That would
+// strand the store's next ticket, which the answer need not have held, and routed
+// work waiting in a LATER federated store. So this loop first has that one store
+// asked once more, then drops it and reselects across the remaining stores. In
+// production run is ops.Search, which answers the reselection from the first
+// search. It writes the shared drain exactly once, after every store
 // has been exhausted; the drain reason is claims_errored when any exhausted
 // store's eligible claims errored rather than merely lost the race, else no_work.
+// A claim the store failed (claimUnresolved) ends in exit 1 and no drain instead.
 // emitFailure surfaces a work-query timeout on the event bus when eligible.
 //
 // The store set is also what the claim-time class escalation is measured
@@ -729,12 +803,22 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 	// work but every eligible claim mutation errored, so the shared drain below can
 	// report claims_errored instead of laundering a write failure into no_work.
 	claimsErrored := false
+	claimUnresolved := false
 	workspaceBound := false
 	rootErrored := false
 	for len(remaining) > 0 {
 		discovered, selected, err := selectStoreWithWorkRetrying(workQuery, remaining, primary, run)
 		if err != nil {
 			emitFailure(workQuery, err)
+			var unread *unreadTiersError
+			if errors.As(err, &unread) {
+				// The own store had its second try (hookStoreSearch.askOwn). It may
+				// fail for this tier every time, and a worker that never drains
+				// would hold its seat for good, so the search ends as it does over
+				// empty stores. The event above carries the cause.
+				fmt.Fprintf(stderr, "gc hook --claim: warning: %s\n", unread.line()) //nolint:errcheck // best-effort stderr
+				break
+			}
 			fmt.Fprintf(stderr, "gc hook --claim: %v\n", err) //nolint:errcheck // best-effort stderr
 			// Deliberately NO drain result and NO drain-ack. A failed read is not
 			// an idle store: the controller counted demand for this seat, so
@@ -747,26 +831,17 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 		if isZeroHookStore(selected) {
 			break // no remaining store has ready work
 		}
-		claimOutput, claimStore, err := claimStoreWithFallback(workQuery, remaining, selected, primary, discovered, run)
-		if err != nil {
-			emitFailure(workQuery, err)
-			fmt.Fprintf(stderr, "gc hook --claim: %v\n", err) //nolint:errcheck // best-effort stderr
-			return 1
-		}
-		if isZeroHookStore(claimStore) {
-			break // selected store emptied and no later store has ready work
-		}
 		storeOpts := claimOpts
 		storeOpts.Env = queryEnv
-		if len(claimStore.env) > 0 {
-			storeOpts.Env = claimStore.env
+		if len(selected.env) > 0 {
+			storeOpts.Env = selected.env
 		}
 		storeDir := workDir
-		if dir := strings.TrimSpace(claimStore.dir); dir != "" {
+		if dir := strings.TrimSpace(selected.dir); dir != "" {
 			storeDir = dir
 		}
 		storeOps := ops
-		storeOps.Runner = func(string, string) (string, error) { return claimOutput, nil }
+		storeOps.Runner = func(string, string) (string, error) { return discovered, nil }
 		res := tryHookClaim(workQuery, storeDir, &storeOpts, &storeOps, stdout, stderr)
 		if res.terminal {
 			return res.code
@@ -774,18 +849,25 @@ func claimHookWorkWithRunner(workQuery, workDir string, queryEnv []string, store
 		if res.claimsErrored {
 			claimsErrored = true
 		}
+		claimUnresolved = claimUnresolved || res.claimUnresolved
 		workspaceBound = workspaceBound || res.workspaceBound
 		rootErrored = rootErrored || res.rootErrored
+		if res.claimLost && ops.Search.askAgain(selected) {
+			continue
+		}
 		// This store reported ready work but the claim acquired nothing — every
 		// claimable row was lost to another claimant, none matched this session, or
 		// every claimable row's claim mutation errored and was skipped. Drop it and
 		// reselect from the remaining stores so routed work in a later federated
 		// store is not stranded behind it; claimsErrored carries any write-failure
 		// signal to the shared drain.
-		remaining = removeHookStore(remaining, claimStore)
+		remaining = removeHookStore(remaining, selected)
 	}
 	if rootErrored {
 		return 1
+	}
+	if claimUnresolved {
+		return refuseUnresolvedHookClaimDrain(stderr)
 	}
 	return writeHookClaimNoWork(claimOpts, ops, claimsErrored, workspaceBound, workDir, stdout, stderr)
 }
@@ -805,10 +887,13 @@ var (
 
 // selectStoreWithWorkRetrying is bestStoreWithWork with a bounded retry around
 // the ERROR case only. It returns the first successful selection, or the last
-// error once the budget is spent.
+// error once the budget is spent. Unread tiers are not tried again here: each
+// round asks every store, and four rounds over slow stores outlast the tool call
+// that waits for the claim.
 func selectStoreWithWorkRetrying(workQuery string, stores []hookStore, primary hookStore, run hookStoreRunner) (string, hookStore, error) {
 	out, selected, err := bestStoreWithWork(workQuery, stores, primary, run)
-	for attempt := 0; err != nil && attempt < hookClaimQueryRetryAttempts; attempt++ {
+	var unread *unreadTiersError
+	for attempt := 0; err != nil && !errors.As(err, &unread) && attempt < hookClaimQueryRetryAttempts; attempt++ {
 		time.Sleep(hookClaimQueryRetryInterval)
 		out, selected, err = bestStoreWithWork(workQuery, stores, primary, run)
 	}
@@ -973,9 +1058,13 @@ func shellWorkQueryWithEnv(command, dir string, env []string) (string, error) {
 
 func workQueryRunnerForCity(city string) func(string, string, []string) (string, error) {
 	return func(command, dir string, env []string) (string, error) {
-		return shellWorkQueryForCity(city, command, dir, env)
+		return hookStoreQuery(city, command, dir, env)
 	}
 }
+
+// hookStoreQuery is the one door through which gc hook asks a store. A package
+// var so a test can charge the query for the programs it starts.
+var hookStoreQuery = shellWorkQueryForCity
 
 func shellWorkQueryForCity(city, command, dir string, env []string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), hookWorkQueryTimeout)
@@ -1012,7 +1101,7 @@ func shellWorkQueryForCity(city, command, dir string, env []string) (string, err
 	if err != nil {
 		msg := strings.TrimSpace(stderr.String())
 		if msg != "" {
-			return "", fmt.Errorf("running work query %q: %w: %s", command, err, msg)
+			return "", asUnreadTiersError(fmt.Errorf("running work query %q: %w: %s", command, err, msg), err, msg)
 		}
 		return "", fmt.Errorf("running work query %q: %w", command, err)
 	}
@@ -1102,6 +1191,13 @@ func doHook(workQuery, dir string, inject bool, runner WorkQueryRunner, stdout, 
 		if normalized := normalizeWorkQueryOutput(strings.TrimSpace(output)); normalized != "" {
 			fmt.Fprint(stdout, normalized) //nolint:errcheck // best-effort stdout
 		}
+		var unread *unreadTiersError
+		if errors.As(err, &unread) {
+			// A warning: nothing on stdout and exit 1 is discovery's no-work
+			// answer, on which a worker of such a store must be able to drain.
+			fmt.Fprintf(stderr, "gc hook: warning: %s\n", unread.line()) //nolint:errcheck // best-effort stderr
+			return 1
+		}
 		fmt.Fprintf(stderr, "gc hook: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
@@ -1123,13 +1219,13 @@ func doHook(workQuery, dir string, inject bool, runner WorkQueryRunner, stdout, 
 	return 0
 }
 
+// bdNoReadyWorkLine matches the human-readable line that newer bd versions print
+// to stdout instead of staying silent: bd's sign, colored or not, and the words.
+// In a ticket's text the words stand behind its ID or a JSON quote.
+var bdNoReadyWorkLine = regexp.MustCompile(`(?m)^(?:\x1b\[[0-9;]*m|[^\pL\pN"\n])*No ready work found`)
+
 func workQueryHasReadyWork(output string) bool {
 	if output == "" {
-		return false
-	}
-	// Newer bd versions print a human-readable no-work line to stdout instead
-	// of staying silent. Treat that as "no work" for hooks and WakeWork.
-	if strings.Contains(output, "No ready work found") {
 		return false
 	}
 	var decoded any
@@ -1142,8 +1238,9 @@ func workQueryHasReadyWork(output string) bool {
 		case nil:
 			return false
 		}
+		return true
 	}
-	return true
+	return !bdNoReadyWorkLine.MatchString(output)
 }
 
 // filterUnreadyHookCandidates strips beads from work_query output that fail

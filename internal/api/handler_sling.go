@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -141,6 +142,7 @@ func (s *Server) execSling(ctx context.Context, body slingBody, _ string) (*slin
 		Store:      store,
 		GraphStore: s.relocatedGraphStore(),
 		Events:     s.state.EventProvider(),
+		Actor:      "api",
 		StoreRef:   storeRef,
 		SessionLookup: func(identifier string) (session.Info, error) {
 			return session.NewStore(s.state.SessionsBeadStore()).ResolveAddress(identifier, false)
@@ -223,7 +225,17 @@ func (s *Server) execSling(ctx context.Context, body slingBody, _ string) (*slin
 	// the caller gets the batch result (as gc sling prints it) rather than a
 	// bare error; a source-workflow conflict keeps its dedicated 409.
 	partial := false
+	var released []string
+	for _, id := range result.Released {
+		released = append(released, sling.ReleasedLine(id))
+	}
+	for _, id := range result.ReleasedKept {
+		released = append(released, sling.ReleasedKeptLine(id, result.Target))
+	}
 	if err != nil {
+		if len(released) > 0 {
+			err = fmt.Errorf("%w; %s", err, strings.Join(released, "; "))
+		}
 		var conflictErr *sourceworkflow.ConflictError
 		if errors.As(err, &conflictErr) {
 			return nil, http.StatusConflict, "conflict", err.Error(), conflictErr
@@ -251,13 +263,13 @@ func (s *Server) execSling(ctx context.Context, body slingBody, _ string) (*slin
 		return nil, http.StatusBadRequest, "invalid", err.Error(), nil
 	}
 
-	// Surface both the domain's non-fatal metadata errors and the tolerated
-	// source-workflow scan warnings to the caller. The scan messages reach only
-	// the server log otherwise, leaving a remote caller blind to degraded
-	// cross-store conflict coverage.
+	// Surface the domain's non-fatal metadata errors, the tolerated
+	// source-workflow scan warnings and the released children to the caller.
+	// The scan messages reach only the server log otherwise, leaving a remote
+	// caller blind to degraded cross-store conflict coverage.
 	warnings := result.MetadataErrors
-	if len(sourceWorkflowScanMessages) > 0 {
-		warnings = append(append([]string(nil), result.MetadataErrors...), sourceWorkflowScanMessages...)
+	if len(sourceWorkflowScanMessages) > 0 || len(released) > 0 {
+		warnings = slices.Concat(result.MetadataErrors, sourceWorkflowScanMessages, released)
 	}
 	resp := &slingResponse{
 		Status:     SlingStatusSlung,
@@ -298,12 +310,13 @@ func (s *Server) execSling(ctx context.Context, body slingBody, _ string) (*slin
 	return resp, http.StatusOK, "", "", nil
 }
 
-// isPartialBatchResult reports whether a failed dispatch still routed part of
-// a container: its children were attempted one by one and at least one was
-// routed, so the failure is not the whole outcome. A container where every
-// attempted child failed committed nothing and stays an error.
+// isPartialBatchResult reports whether a failed dispatch still did its work on
+// part of a container: its children were attempted one by one and at least one
+// was routed, or released by a reassign with its route kept, so the failure is
+// not the whole outcome. A container where every attempted child failed stays an
+// error, which names the children it released.
 func isPartialBatchResult(result sling.SlingResult) bool {
-	return result.ContainerType != "" && result.Routed > 0
+	return result.ContainerType != "" && (result.Routed > 0 || len(result.ReleasedKept) > 0)
 }
 
 // slingBatchSummary projects a container sling's per-child outcome onto the

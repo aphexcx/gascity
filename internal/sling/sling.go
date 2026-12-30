@@ -59,7 +59,9 @@ type SlingOpts struct {
 	Force         bool
 	DryRun        bool
 	// Reassign releases held work before routing: it clears the assignee,
-	// reopens deferred or blocked beads, and clears prior work outcomes.
+	// reopens deferred or blocked beads, and clears a park and the ended run's
+	// record (RunRecordMetadataKeys). It keeps the old assignee and the record's
+	// old values in beadmeta.ReassignLogMetadataKey.
 	// An in_progress claim must be released by its owner first.
 	Reassign bool
 	// InlineText is set only by the CLI path for ad-hoc task text. API
@@ -141,6 +143,9 @@ type SlingDeps struct {
 	// Events records best-effort current execution facts after graph workflow
 	// materialization. Nil leaves sling event-silent.
 	Events events.Recorder
+	// Actor names who asked for this sling, for the line a --reassign leaves on
+	// the ticket: the calling session, or the surface when no session is known.
+	Actor string
 	// ExecutionWorkStore, when set, is the work-store leg execution-fact
 	// projection reads through instead of Store. On a split-store city the
 	// launch beads a convoy tracks may be resident in a per-rig store, so the
@@ -172,6 +177,16 @@ type SlingDeps struct {
 	// name without materializing a session. Ambiguity and read errors must be
 	// returned. Nil resolves sessions from Store for colocated deployments.
 	SessionLookup func(string) (session.Info, error)
+	// StartRecords reads what the city's store says about its sessions' starts, so
+	// a caller can say that the target cannot start. Nil skips that check.
+	StartRecords func() (StartRecords, error)
+}
+
+// StartRecords is the recorded evidence of session starts: the startup-health
+// episodes of failed creates, and the open session records.
+type StartRecords struct {
+	Episodes []session.StartupHealthEpisode
+	Sessions []session.Info
 }
 
 // graphStore returns the store that owns the graph (workflow/v2) beads this
@@ -221,6 +236,8 @@ type SlingResult struct {
 	AutoBurned     []string // IDs of auto-burned stale molecules
 	MetadataErrors []string // non-fatal metadata write failures
 	BeadWarnings   []string // pre-flight bead state warnings
+	Released       []string // tickets a --reassign released although their sling then failed
+	ReleasedKept   []string // tickets a --reassign released whose route and molecule stay (also in BeadWarnings)
 	Deprecations   []string // deprecated formula constructs (graph.v2 issue alias)
 
 	// Batch fields (populated by DoSlingBatch).
@@ -296,7 +313,7 @@ type FormulaOpts struct {
 	// formula paths honor the wire no_convoy/owned fields.
 	NoConvoy bool
 	Owned    bool
-	// Reassign clears any existing human assignee before routing. Meaningful
+	// Reassign releases held work before routing, as SlingOpts.Reassign. Meaningful
 	// on AttachFormula (an existing bead may be claimed, and the attach route
 	// is !IsFormula); a guaranteed no-op on a fresh LaunchFormula, whose
 	// IsFormula route is skipped by shouldReopenForReassign so the formula name

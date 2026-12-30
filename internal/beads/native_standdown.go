@@ -65,8 +65,17 @@ type NativeStandDown struct {
 	At     time.Time `json:"at"`
 }
 
+// BeadsGateSchemaBehind is the gate recorded when a native store stands down
+// because its schema is now BEHIND the linked library on a lane (it does not
+// match ErrNativeSchemaSkew): the library would migrate it at its next open,
+// so gc serves it through the bd CLI. A schema_compat FAIL for a store behind
+// the library (contract.SchemaCheckBehind) records this gate instead of
+// schema_compat, which names a store ahead of it.
+const BeadsGateSchemaBehind = "schema_behind"
+
 // SchemaAhead reports whether the stand-down was caused by the store's schema
-// moving ahead of the linked library (rather than by bd's release series).
+// moving ahead of the linked library (rather than by bd's release series, or
+// by a store behind the library: BeadsGateSchemaBehind).
 func (d NativeStandDown) SchemaAhead() bool {
 	switch d.Gate {
 	case BeadsGateSchemaSkew, string(contract.PreflightCheckSchemaCompat):
@@ -323,6 +332,28 @@ func ReadNativeDoltStoreSchemaCursors(ctx context.Context, s *NativeDoltStore) (
 		cursors, readErr = proxyendpoint.ReadCursorsDirect(ctx, conn)
 		return readErr
 	})
+	if err != nil {
+		return 0, 0, err
+	}
+	return cursors.Main, cursors.Ignored, nil
+}
+
+// ReadNativeStorageSchemaCursors reads both schema cursors over native
+// storage's own SQL connection: storage a caller has opened and not yet handed
+// to a store (the read-path reconnect's reopen), so that what it verifies is
+// the connection that will serve. Storage with no SQL handle answers
+// ErrNativeStoreNoSQLHandle.
+func ReadNativeStorageSchemaCursors(ctx context.Context, storage NativeStorage) (main, ignored int, err error) {
+	accessor, ok := storage.(interface{ DB() *sql.DB })
+	if !ok || accessor.DB() == nil {
+		return 0, 0, ErrNativeStoreNoSQLHandle
+	}
+	conn, err := accessor.DB().Conn(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer conn.Close() //nolint:errcheck // returns the connection to the storage's own pool
+	cursors, err := proxyendpoint.ReadCursorsDirect(ctx, conn)
 	if err != nil {
 		return 0, 0, err
 	}

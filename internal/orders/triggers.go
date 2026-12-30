@@ -15,6 +15,7 @@ import (
 	"github.com/gastownhall/gascity/internal/cacheexec"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/execenv"
+	"github.com/gastownhall/gascity/internal/processgroup"
 )
 
 // TriggerResult holds the outcome of a trigger check.
@@ -332,7 +333,7 @@ func checkCondition(a Order, opts TriggerOptions) TriggerResult {
 	}
 	cmd.Env = mergeConditionEnv(os.Environ(), opts.ConditionEnv)
 	cacheexec.GuardConfiguredExecCommand(ctx, cmd)
-	if err := cmd.Run(); err != nil {
+	if err := processgroup.RunCommand(ctx, cmd); err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
 			reason := fmt.Sprintf("check command %s after %s", ConditionCheckTimedOutMarker, timeout)
 			if cleanupErr := cleanupCommand(); cleanupErr != nil {

@@ -27,7 +27,10 @@
 # nudges them when they are a real session — and deliberately skips the
 # tmux-nudge for the "human" recipient (humans have no session to poke;
 # cmd_mail.go guards `to != "human"`). That is the one wrinkle a naive
-# "nudge the assignee" would trip on.
+# "nudge the assignee" would trip on. The mail goes out under the gate's dedup
+# key, which renudge-stale-human-gates shares: its reminders are held back while
+# this mail stands, and it retires this mail once the gate is closed
+# (human_gate_reminder.sh).
 #
 # Loud-fail (gastownhall/gascity#4543): an undeliverable send is NOT recorded
 # as done, and the script exits NON-ZERO when any send failed. The exit code is
@@ -52,6 +55,8 @@ set -euo pipefail
 __SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091
 . "$__SCRIPT_DIR/_bd_trace.sh" "notify-on-human-gate-creation"
+# shellcheck disable=SC1091
+. "$__SCRIPT_DIR/order_outcome.sh"
 
 # jq is a hard dependency: it decodes the event stream and the gate bead
 # record. Without it every notification would be silently skipped. Fail loud.
@@ -74,6 +79,8 @@ ESCALATION_RECIPIENT="${GC_ESCALATION_RECIPIENT:-human}"
 PACK_STATE_DIR="${GC_PACK_STATE_DIR:-${GC_CITY_RUNTIME_DIR:-$CITY/.gc/runtime}/packs/core}"
 STATE_FILE="$PACK_STATE_DIR/notify-on-human-gate-creation-state.json"
 mkdir -p "$PACK_STATE_DIR"
+# shellcheck disable=SC1091
+. "$__SCRIPT_DIR/human_gate_reminder.sh"
 
 # Convert a simple Go-style duration (Ns/Nm/Nh) to whole seconds.
 duration_to_seconds() {
@@ -134,6 +141,14 @@ GATE_IDS="$(printf '%s\n' "$EVENTS" \
 STATE="$(cat "$STATE_FILE" 2>/dev/null || true)"
 echo "$STATE" | jq -e 'type == "object"' >/dev/null 2>&1 || STATE='{}'
 
+# Atomic write: temp file in the same dir, then rename. Called after every
+# successful send, so a run that is cut off loses at most the gate in flight.
+write_state() {
+    __write_state_tmp="$(mktemp "$PACK_STATE_DIR/.notify-on-human-gate-creation-state.XXXXXX")"
+    printf '%s\n' "$STATE" > "$__write_state_tmp"
+    mv -f "$__write_state_tmp" "$STATE_FILE"
+}
+
 NOW="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 NOTIFIED=0
 FAILED=0
@@ -188,9 +203,21 @@ Resolve with: gc bd gate resolve $gate_id"
     # a real session; it skips the nudge for the "human" recipient natively.
     # Loud-fail: on an undeliverable send, surface it and do NOT record the
     # gate as notified, so the next sweep retries.
-    if gc mail send "$ADDRESSEE" -s "$SUBJECT" -m "$BODY" --notify >/dev/null 2>&1; then
+    # Exit 4 is a delivered mail whose addressee got no turn. Another send would
+    # put a second copy in the inbox, so it is recorded like any delivered one,
+    # and the lost turn is declared: the controller drops the output of an order
+    # that exits 0.
+    gate_reminder_record "$gate_id" "$RIG_ARG2"
+    send_rc=0
+    if gc mail send "$ADDRESSEE" -s "$SUBJECT" -m "$BODY" --notify --dedup "$(gate_reminder_key "$gate_id")" >/dev/null 2>&1; then :; else send_rc=$?; fi
+    if [ "$send_rc" -eq 0 ] || [ "$send_rc" -eq 4 ]; then
         STATE="$(echo "$STATE" | jq --arg k "$gate_id" --arg now "$NOW" '.[$k] = $now')"
+        write_state
         NOTIFIED=$((NOTIFIED + 1))
+        if [ "$send_rc" -eq 4 ]; then
+            echo "notify-on-human-gate-creation: mailed addressee '$ADDRESSEE' about human gate $gate_id, but gc could not request a turn" >&2
+            order_outcome_scope_skipped "$gate_id" "mailed $ADDRESSEE, but gc could not request a turn"
+        fi
     else
         echo "notify-on-human-gate-creation: FAILED to notify addressee '$ADDRESSEE' of human gate $gate_id (will retry next sweep)" >&2
         FAILED=$((FAILED + 1))
@@ -204,14 +231,14 @@ RETENTION_S="$(duration_to_seconds "$RETENTION")"
 STATE="$(echo "$STATE" | jq --argjson keep "$RETENTION_S" \
     'with_entries(select((now - (.value | fromdateiso8601)) <= $keep))')" || true
 
-# Atomic write: temp file in the same dir, then rename.
-TMP="$(mktemp "$PACK_STATE_DIR/.notify-on-human-gate-creation-state.XXXXXX")"
-printf '%s\n' "$STATE" > "$TMP"
-mv -f "$TMP" "$STATE_FILE"
+write_state
 
 if [ "$NOTIFIED" -gt 0 ]; then
     echo "notify-on-human-gate-creation: notified $NOTIFIED human gate addressee(s)"
 fi
+
+# Declare the turns that were lost (order_outcome.sh). A no-op when none was.
+order_outcome_write
 
 # Loud-fail: state has been written (successes are deduped), so a non-zero exit
 # now surfaces the per-gate failure lines above to the controller log without

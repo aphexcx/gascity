@@ -259,6 +259,7 @@ type Info struct {
 	// internal-only mirror; see WakeAttemptsMetadata for the precedent.
 	PendingCreateClaimMetadata string
 	PendingCreateStartedAt     string   // pending_create_started_at (raw RFC3339; stale-create sweep parses it)
+	StartQueuedAt              string   // start_queued_at (raw RFC3339; set while a pending create waits for its turn, see StartQueuedAtKey)
 	WakeAttempts               int      // wake_attempts parsed as int (0 on missing/invalid)
 	QuarantinedUntil           string   // quarantined_until (raw RFC3339; quarantine check parses it)
 	AliasHistory               []string // prior aliases (alias_history, normalized via session.AliasHistory)
@@ -284,6 +285,9 @@ type Info struct {
 	// clearing last_woke_at, so a same-tick sleep/drain-ack falls back to this
 	// instead of collapsing straight to CreatedAt (#2574).
 	SleptAt string // slept_at (raw)
+	// SuspendedAt is the RAW suspended_at metadata (RFC3339 or empty), stamped by
+	// Manager.Suspend in place of slept_at. ExplicitWakeUnserved reads it.
+	SuspendedAt string // suspended_at (raw)
 	// AwakeStartedAt is the RAW awake_started_at metadata (RFC3339 or empty):
 	// the immutable start-of-awake-interval epoch that survives sleep/drain
 	// teardowns (unlike last_woke_at / pending_create_started_at, which are
@@ -363,6 +367,14 @@ type Info struct {
 	// reads it BOTH via strconv.Atoi (numeric threshold) AND as == "" / == "0"
 	// (clear/first-increment gates), so the mirror keeps the raw string.
 	ChurnCount string // churn_count (raw)
+	// FailedResumes is the RAW failed_resumes metadata: a session_key, a colon and
+	// how many starts in a row brought the provider up on that conversation and saw
+	// it end at once. The key makes the count void with the conversation.
+	FailedResumes string // failed_resumes (raw)
+	// GivenUpConversations is the RAW given_up_conversations metadata: one line for
+	// each conversation gc gave up after failed starts, with the time, the
+	// session_key and the started_config_hash that were cleared.
+	GivenUpConversations string // given_up_conversations (raw)
 	// WakeMode is the RAW wake_mode metadata. The wake and drain-finalize paths
 	// branch on an exact == "fresh" compare.
 	WakeMode string // wake_mode (raw)
@@ -446,6 +458,10 @@ type Info struct {
 	// explicit-wake cause. Mirror keeps the raw value so a typed LifecycleInput can
 	// be populated from Info without touching the bead.
 	WakeRequest string // wake_request (raw)
+	// WakeRequestedAt is the RAW wake_requested_at metadata (RFC3339 or empty),
+	// stamped with wake_request. ExplicitWakeUnserved compares it with the start
+	// of the session's latest sleep.
+	WakeRequestedAt string // wake_requested_at (raw)
 	// RestartRequested is the RAW restart_requested metadata, the §5.2 intra-tick
 	// restart marker compute_awake_bridge reads (trimmed == "true") to surface a
 	// pending restart on the awake scan. Under raw-refresh coexistence the mirror
@@ -589,6 +605,7 @@ type Manager struct {
 	resumeConfigResolver    func(Info, map[string]string) (string, ProviderResume, runtime.Config, error)
 	clk                     clock.Clock
 	staleKeyDetectionWaiter StaleKeyDetectionWaiter
+	transcriptSearchPaths   []string
 	controllerRunning       func() bool
 	pokeController          func() error
 	withdrawWaitNudges      func([]string) error
@@ -853,6 +870,15 @@ func WithStaleKeyDetectionWaiter(waiter StaleKeyDetectionWaiter) ManagerOption {
 		if waiter != nil {
 			m.staleKeyDetectionWaiter = waiter
 		}
+	}
+}
+
+// WithTranscriptSearchPaths names the folders in which the Manager looks for a
+// conversation's file after a start that died on it. Each provider's own default
+// folder is searched in any case.
+func WithTranscriptSearchPaths(paths []string) ManagerOption {
+	return func(m *Manager) {
+		m.transcriptSearchPaths = append([]string(nil), paths...)
 	}
 }
 
@@ -1198,7 +1224,9 @@ func (m *Manager) createBeadOnly(spec CreateOptions) (Info, error) {
 			meta["session_key"] = sessionKey
 		}
 		meta["pending_create_claim"] = "true"
-		meta["pending_create_started_at"] = pendingCreateStartedAt(m.now().UTC())
+		queuedAt := pendingCreateStartedAt(m.now().UTC())
+		meta["pending_create_started_at"] = queuedAt
+		meta[StartQueuedAtKey] = queuedAt
 		if explicitName != "" {
 			meta["session_name"] = explicitName
 			meta["session_name_explicit"] = "true"
@@ -1436,12 +1464,19 @@ func (m *Manager) suspend(id string, intent suspendIntent) error {
 
 		// Update state and suspension timestamp together so stores with a
 		// write-through cache preserve one coherent lifecycle transition.
-		if err := m.store.Update(id, beads.UpdateOpts{Metadata: map[string]string{
+		patch := map[string]string{
 			"state":        string(StateSuspended),
 			"suspended_at": time.Now().UTC().Format(time.RFC3339),
 			"slept_at":     "",
 			"sleep_reason": "",
-		}}); err != nil {
+		}
+		if intent == suspendIntentOperator {
+			// The newer decision counts: a wake asked for before this suspend must
+			// not start the session again. A city stop is no decision about this
+			// session, so a wake that is still open has to outlive it.
+			patch["wake_request"], patch["wake_requested_at"] = "", ""
+		}
+		if err := m.store.Update(id, beads.UpdateOpts{Metadata: patch}); err != nil {
 			return fmt.Errorf("updating suspension state: %w", err)
 		}
 

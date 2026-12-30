@@ -15,7 +15,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -57,6 +56,12 @@ const (
 	orderTrackingWatchdogMetadataInitiator = "controller-watchdog"
 	orderTrackingCloseVerifyAttempts       = 3
 	orderTrackingCloseVerifyRetryDelay     = 25 * time.Millisecond
+
+	// orderRunCleanupAllowance is what a run gets after its timeout before the
+	// watchdog takes its tracking bead for abandoned. Ending the command takes up to
+	// 6s (TERM, KILL and the wait for its pipes); the rest is for the writes of the
+	// outcome and the close to a slow store.
+	orderRunCleanupAllowance = 30 * time.Second
 
 	// orphanedOrderTrackingCloseReason is the canonical close_reason
 	// stamped on orphan-sweep closes. It satisfies bd's
@@ -178,13 +183,13 @@ func shellExecRunner(ctx context.Context, command, dir string, env []string) ([]
 	var cleanupMu sync.Mutex
 	var cleanupErr error
 	var cleanupOnce sync.Once
-	startedPGID := 0
 	canceled := false
 	cleanupProcess := func() error {
 		cleanupOnce.Do(func() {
-			cleanupMu.Lock()
-			pgid := startedPGID
-			cleanupMu.Unlock()
+			pgid := 0
+			if cmd.Process != nil {
+				pgid = cmd.Process.Pid
+			}
 			err := cancelShellExecProcessGroup(cmd, pgid)
 			cleanupMu.Lock()
 			cleanupErr = err
@@ -203,17 +208,7 @@ func shellExecRunner(ctx context.Context, command, dir string, env []string) ([]
 	}
 	cmd.WaitDelay = shellExecPostCancelWaitDelay
 
-	if err := cmd.Start(); err != nil {
-		return output.Bytes(), err
-	}
-	cleanupMu.Lock()
-	startedPGID = cmd.Process.Pid
-	if pgid, err := syscall.Getpgid(cmd.Process.Pid); err == nil {
-		startedPGID = pgid
-	}
-	cleanupMu.Unlock()
-
-	err := cmd.Wait()
+	err := processgroup.RunCommand(ctx, cmd)
 	cleanupMu.Lock()
 	wasCanceled := canceled
 	cleanupMu.Unlock()
@@ -3081,18 +3076,19 @@ func sweepStaleOrderTrackingLimit(store beads.Store, now time.Time, staleAfter t
 }
 
 func sweepStaleOrderTrackingAcrossStores(stores []beads.Store, wispStore beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, includeWispSubtrees bool) (orderTrackingSweepResult, error) {
-	return sweepStaleOrderTrackingAcrossStoresLimit(stores, wispStore, now, staleAfter, onlyOrders, orderTrackingSweepMetadataInitiator, includeWispSubtrees, 0)
+	return sweepStaleOrderTrackingAcrossStoresLimit(stores, wispStore, now, staleAfter, onlyOrders, nil, orderTrackingSweepMetadataInitiator, includeWispSubtrees, 0)
 }
 
 // sweepStaleOrderTrackingAcrossStoresLimit applies limit only to
 // order-tracking bead closes. Wisp subtree recovery is operator-scoped by
-// order name and closes complete stale subtrees when explicitly requested.
-func sweepStaleOrderTrackingAcrossStoresLimit(stores []beads.Store, wispStore beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, initiator string, includeWispSubtrees bool, limit int) (orderTrackingSweepResult, error) {
-	return sweepStaleOrderTrackingAcrossStoresLimitMode(stores, wispStore, now, staleAfter, onlyOrders, initiator, includeWispSubtrees, limit, false)
+// order name and closes complete stale subtrees when explicitly requested. A run
+// that inFlight, when given, reports keeps its bead.
+func sweepStaleOrderTrackingAcrossStoresLimit(stores []beads.Store, wispStore beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, inFlight func(orders.OrderRun) bool, initiator string, includeWispSubtrees bool, limit int) (orderTrackingSweepResult, error) {
+	return sweepStaleOrderTrackingAcrossStoresLimitMode(stores, wispStore, now, staleAfter, onlyOrders, inFlight, initiator, includeWispSubtrees, limit, false)
 }
 
 func sweepStaleOrderTrackingAcrossStoresDryRun(stores []beads.Store, wispStore beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, includeWispSubtrees bool) (orderTrackingSweepResult, error) {
-	return sweepStaleOrderTrackingAcrossStoresLimitMode(stores, wispStore, now, staleAfter, onlyOrders, orderTrackingSweepMetadataInitiator, includeWispSubtrees, 0, true)
+	return sweepStaleOrderTrackingAcrossStoresLimitMode(stores, wispStore, now, staleAfter, onlyOrders, nil, orderTrackingSweepMetadataInitiator, includeWispSubtrees, 0, true)
 }
 
 // sweepStaleOrderTrackingAcrossStoresLimitMode sweeps two coordination classes,
@@ -3124,7 +3120,7 @@ func sweepStaleOrderTrackingAcrossStoresDryRun(stores []beads.Store, wispStore b
 // and multiply the reported count. When it is itself one of the swept stores the
 // loop has already covered it, and the hoisted pass is skipped for the same
 // count-once reason.
-func sweepStaleOrderTrackingAcrossStoresLimitMode(stores []beads.Store, wispStore beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, initiator string, includeWispSubtrees bool, limit int, dryRun bool) (orderTrackingSweepResult, error) {
+func sweepStaleOrderTrackingAcrossStoresLimitMode(stores []beads.Store, wispStore beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, inFlight func(orders.OrderRun) bool, initiator string, includeWispSubtrees bool, limit int, dryRun bool) (orderTrackingSweepResult, error) {
 	if staleAfter <= 0 {
 		return orderTrackingSweepResult{}, fmt.Errorf("stale-after must be positive")
 	}
@@ -3145,7 +3141,7 @@ func sweepStaleOrderTrackingAcrossStoresLimitMode(stores []beads.Store, wispStor
 				break
 			}
 		}
-		partial, err := sweepStaleOrderTrackingWithOptionsLimitMode(store, now, staleAfter, onlyOrders, initiator, perStoreWisps, remainingLimit, dryRun)
+		partial, err := sweepStaleOrderTrackingWithOptionsLimitMode(store, now, staleAfter, onlyOrders, inFlight, initiator, perStoreWisps, remainingLimit, dryRun)
 		result.trackingClosed += partial.trackingClosed
 		result.wispClosed += partial.wispClosed
 		if err != nil {
@@ -3196,14 +3192,14 @@ func orderTrackingSweepStoreLabel(store beads.Store, index int) string {
 // order-tracking bead closes. Wisp subtree recovery is order-scoped and closes
 // complete stale subtrees when includeWispSubtrees is set.
 func sweepStaleOrderTrackingWithOptionsLimit(store beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, initiator string, includeWispSubtrees bool, limit int) (orderTrackingSweepResult, error) {
-	return sweepStaleOrderTrackingWithOptionsLimitMode(store, now, staleAfter, onlyOrders, initiator, includeWispSubtrees, limit, false)
+	return sweepStaleOrderTrackingWithOptionsLimitMode(store, now, staleAfter, onlyOrders, nil, initiator, includeWispSubtrees, limit, false)
 }
 
 func sweepStaleOrderTrackingWithOptionsLimitDryRun(store beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, initiator string, includeWispSubtrees bool, limit int) (orderTrackingSweepResult, error) {
-	return sweepStaleOrderTrackingWithOptionsLimitMode(store, now, staleAfter, onlyOrders, initiator, includeWispSubtrees, limit, true)
+	return sweepStaleOrderTrackingWithOptionsLimitMode(store, now, staleAfter, onlyOrders, nil, initiator, includeWispSubtrees, limit, true)
 }
 
-func sweepStaleOrderTrackingWithOptionsLimitMode(store beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, initiator string, includeWispSubtrees bool, limit int, dryRun bool) (orderTrackingSweepResult, error) {
+func sweepStaleOrderTrackingWithOptionsLimitMode(store beads.Store, now time.Time, staleAfter time.Duration, onlyOrders map[string]struct{}, inFlight func(orders.OrderRun) bool, initiator string, includeWispSubtrees bool, limit int, dryRun bool) (orderTrackingSweepResult, error) {
 	if staleAfter <= 0 {
 		return orderTrackingSweepResult{}, fmt.Errorf("stale-after must be positive")
 	}
@@ -3231,6 +3227,9 @@ func sweepStaleOrderTrackingWithOptionsLimitMode(store beads.Store, now time.Tim
 			if _, ok := onlyOrders[run.Scoped]; !ok {
 				continue
 			}
+		}
+		if inFlight != nil && inFlight(run) {
+			continue
 		}
 		ids = append(ids, run.ID)
 		if limit > 0 && len(ids) >= limit {
@@ -3466,15 +3465,23 @@ func closedOrderTrackingCandidates(store beads.Store, now time.Time, policy orde
 	if policy.retainLast < minClosedOrderTrackingRetained {
 		policy.retainLast = minClosedOrderTrackingRetained
 	}
-	runs, err := orders.NewStore(beads.OrdersStore{Store: store}).ClosedRunsForRetention()
+	cutoff := now.Add(-policy.deleteAfterClose)
+	runs, err := orders.NewStore(beads.OrdersStore{Store: store}).ClosedRunsForRetentionDueContext(
+		context.Background(),
+		orders.RetentionReadOptions{
+			Cutoff:     cutoff,
+			RetainLast: policy.retainLast,
+			OnlyOrders: onlyOrders,
+		},
+	)
 	if !warnings.accept(err) {
 		return selection, fmt.Errorf("listing closed order-tracking beads: %w", err)
 	}
 
 	byOrder := bucketClosedRetentionRuns(runs, onlyOrders)
 
-	cutoff := now.Add(-policy.deleteAfterClose)
-	for _, runs := range byOrder {
+	for _, bucket := range sortedRetentionBucketKeys(byOrder) {
+		runs := byOrder[bucket]
 		sort.Slice(runs, func(i, j int) bool {
 			left := orderTrackingClosedReferenceTime(runs[i])
 			right := orderTrackingClosedReferenceTime(runs[j])
@@ -3583,8 +3590,16 @@ func sweepClosedOrderTrackingRetentionStoreUntil(ctx context.Context, store bead
 		sweep.cut = true
 		return sweep, nil
 	}
+	cutoff := now.Add(-policy.deleteAfterClose)
 	listStart := time.Now()
-	runs, err := orders.NewStore(beads.OrdersStore{Store: store}).ClosedRunsForRetentionContext(ctx)
+	runs, err := orders.NewStore(beads.OrdersStore{Store: store}).ClosedRunsForRetentionDueContext(
+		ctx,
+		orders.RetentionReadOptions{
+			Cutoff:     cutoff,
+			RetainLast: policy.retainLast,
+			OnlyOrders: onlyOrders,
+		},
+	)
 	sweep.list = time.Since(listStart)
 	if ctx.Err() != nil {
 		// A paged list stopped between pages, or a list that answered after the
@@ -3602,11 +3617,11 @@ func sweepClosedOrderTrackingRetentionStoreUntil(ctx context.Context, store bead
 
 	byOrder := bucketClosedRetentionRuns(runs, onlyOrders)
 
-	cutoff := now.Add(-policy.deleteAfterClose)
 	var retained []string
 	var deleteErr error
 buckets:
-	for _, runs := range byOrder {
+	for _, bucket := range sortedRetentionBucketKeys(byOrder) {
+		runs := byOrder[bucket]
 		if sweep.deleted >= limit {
 			break
 		}
@@ -3687,6 +3702,15 @@ func bucketClosedRetentionRuns(runs []orders.OrderRun, onlyOrders map[string]str
 		byOrder[scopedName] = append(byOrder[scopedName], run)
 	}
 	return byOrder
+}
+
+func sortedRetentionBucketKeys(byOrder map[string][]orders.OrderRun) []string {
+	keys := make([]string, 0, len(byOrder))
+	for k := range byOrder {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func sweepStaleOrderWispSubtrees(store beads.Store, cutoff time.Time, onlyOrders map[string]struct{}) (int, error) {
@@ -4114,6 +4138,20 @@ func effectiveTimeout(a orders.Order, maxTimeout time.Duration) time.Duration {
 		return maxTimeout
 	}
 	return t
+}
+
+// orderRunsInFlight returns the question whether a tracking run can still be under
+// way at now: it has no outcome yet, and it is inside the effective timeout of its
+// order in aa, plus orderRunCleanupAllowance. A run of an order that aa does not
+// hold is not.
+func orderRunsInFlight(aa []orders.Order, maxTimeout time.Duration, now time.Time) func(orders.OrderRun) bool {
+	limits := make(map[string]time.Duration, len(aa))
+	for _, a := range aa {
+		limits[a.ScopedName()] = effectiveTimeout(a, maxTimeout) + orderRunCleanupAllowance
+	}
+	return func(run orders.OrderRun) bool {
+		return run.Outcome == orders.RunOutcomeNone && now.Sub(run.CreatedAt) < limits[run.Scoped]
+	}
 }
 
 // orderTimeoutError is the cause an order run's deadline carries. It names the

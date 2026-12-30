@@ -121,6 +121,20 @@ shutdown_timeout = "100ms"
 		}
 		prev = at
 	}
+
+	// This is a whole supervisor-hosted city, so it also pins that stopping one
+	// is recorded as a stop order for the recovery paths (newCityContext).
+	if beadsProviderStopOrdered(cityPath) {
+		t.Error("the city reads as ordered to stop while it runs")
+	}
+	done := cr.CancelCity(canonicalTestPath(cityPath))
+	if done == nil {
+		t.Fatal("the running city is not in the registry")
+	}
+	awaitClose(t, done, "the city's exit after its stop")
+	if !beadsProviderStopOrdered(cityPath) {
+		t.Error("the city was stopped, and the recovery paths were not told of the order")
+	}
 }
 
 // TestReconcileCitiesRescuesACityWhoseStartPanicked drives the REAL startOneCity

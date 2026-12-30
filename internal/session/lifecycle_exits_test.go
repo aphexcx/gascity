@@ -39,6 +39,16 @@ func TestDecideSessionExitAliveIsNone(t *testing.T) {
 	}
 }
 
+func TestDecideSessionExitWakeBeforeControllerStart(t *testing.T) {
+	f := exitFacts()
+	f.WokeBeforeControllerStart = true
+	for _, age := range []time.Duration{10 * time.Second, 90 * time.Second, 5 * time.Minute} {
+		if got := DecideSessionExit(withWokeAge(f, age)); got != ExitNone {
+			t.Errorf("wake %s ago predates controller, got %v, want ExitNone", age, got)
+		}
+	}
+}
+
 func TestDecideSessionExitRapidCrashLane(t *testing.T) {
 	cases := []struct {
 		name string

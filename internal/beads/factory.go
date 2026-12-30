@@ -64,10 +64,12 @@ type BeadsDiagnostic struct {
 	PreflightGate       string `json:"preflight_gate,omitempty"`
 	PreflightReason     string `json:"preflight_reason,omitempty"`
 	// ExpectedFallback marks a bd-CLI selection that is the intended outcome
-	// rather than a degradation: on this release, a bd from a newer release
-	// series (bd_series FAIL), a store ahead of the linked library
-	// (schema_compat FAIL), or a native open refused for schema skew
-	// (schema_skew). Diagnostics consumers (doctor) show it as healthy.
+	// rather than a degradation: on this release, a bd of another release
+	// series (bd_series FAIL), a store not at the linked library's schema
+	// (schema_compat FAIL), an external endpoint gc cannot read and does not
+	// open as a gateway (contract.SchemaCheckDeferredToBdCLI), or a native
+	// open refused for schema skew (schema_skew). Diagnostics consumers
+	// (doctor) show it as healthy.
 	ExpectedFallback bool `json:"-"`
 }
 
@@ -214,6 +216,22 @@ func OpenStoreAtForCity(ctx context.Context, opts StoreOpenOptions) (StoreOpenRe
 		return opts.openBdFallback(provider, diag)
 	}
 
+	// BD_ALLOW_MIGRATE or BD_ALLOW_REMOTE_MIGRATE in gc's own environment
+	// would let the linked beads 1.4 library migrate a store behind it,
+	// one-way, at the native open (migrate_consent_env.go). Refuse native
+	// before preflight runs. The variable is not scrubbed: it is the
+	// operator's consent to the bd CLI.
+	if reason, set := MigrateConsentEnvSet(); set {
+		diag := BeadsDiagnostic{
+			Store:               storeNameBdStore,
+			NativeStoreEligible: false,
+			PreflightGate:       BeadsGateMigrateConsentEnv,
+			PreflightReason:     reason + "; the linked beads library would migrate a store behind it one-way on a native open, so the native store is not used (unset it to restore native eligibility)",
+		}
+		logNativeUnavailable(opts.Logger, opts.ScopeRoot, diag.PreflightGate, diag.PreflightReason)
+		return opts.openBdFallback(provider, diag)
+	}
+
 	result, err := opts.PreflightChecker.Check(opts.ScopeRoot)
 	if err != nil {
 		diag := BeadsDiagnostic{
@@ -287,6 +305,21 @@ func OpenStoreAtForCity(ctx context.Context, opts StoreOpenOptions) (StoreOpenRe
 		logExpectedBdFallback(opts.Logger, opts.ScopeRoot, diag.PreflightGate, diag.PreflightReason)
 		return opts.openBdFallback(provider, diag)
 	}
+	if err != nil && nativeSchemaRefusal(err) {
+		// The store is not at the linked library's schema: gc's own cursor
+		// read refused it before the library saw it, or the library refused to
+		// migrate it without bd's consent. Either way nothing was written, and
+		// the bd CLI is the store this release serves it with.
+		diag := BeadsDiagnostic{
+			Store:               storeNameBdStore,
+			NativeStoreEligible: false,
+			PreflightGate:       string(contract.PreflightCheckSchemaCompat),
+			PreflightReason:     err.Error(),
+			ExpectedFallback:    true,
+		}
+		logExpectedBdFallback(opts.Logger, opts.ScopeRoot, diag.PreflightGate, diag.PreflightReason)
+		return opts.openBdFallback(provider, diag)
+	}
 	if err != nil {
 		diag := BeadsDiagnostic{
 			Store:               storeNameBdStore,
@@ -314,6 +347,13 @@ func (opts StoreOpenOptions) openBdFallback(provider string, diag BeadsDiagnosti
 	}
 	diag.Store = storeNameBdStore
 	store, err := callStoreOpen("bd store", opts.OpenBdStore)
+	if err != nil {
+		// The bd CLI is the store this open fell back to, so a bd that cannot
+		// be opened leaves the scope with none: say which store, why the
+		// library does not serve it, and what bd reported.
+		err = fmt.Errorf("beads store at %s: gc does not serve it with the linked beads library (%s: %s), and the bd CLI that serves it instead could not be opened: %w",
+			opts.ScopeRoot, diag.PreflightGate, diag.PreflightReason, err)
+	}
 	return opts.stampedResult(StoreOpenResult{Store: store, Diagnostic: diag}, err)
 }
 
@@ -440,6 +480,18 @@ func diagnosticFromPreflight(result contract.PreflightResult) BeadsDiagnostic {
 				diag.PreflightReason = check.Summary
 			}
 			diag.ExpectedFallback = expectedBdFallbackCheck(check.ID)
+			return diag
+		}
+	}
+	// An external endpoint gc cannot read and does not open as a gateway is
+	// kept on the bd CLI by design (no promotion overrides that WARN), so it
+	// is named as the deciding gate and as the expected fallback it is, not as
+	// a fault an operator should repair, whatever bd-context WARN precedes it.
+	for _, check := range result.Checks {
+		if contract.SchemaCheckDeferredToBdCLI(check) {
+			diag.PreflightGate = string(check.ID)
+			diag.PreflightReason = check.Summary
+			diag.ExpectedFallback = true
 			return diag
 		}
 	}

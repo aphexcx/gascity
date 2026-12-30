@@ -284,7 +284,7 @@ func TestRouteRecoveryBackstopHealsABindingResidentLossOnAConvergedCity(t *testi
 		t.Fatalf("GB-lost gc.routed_to = %q after delta ticks, want empty (the delta path is scanning)", got)
 	}
 
-	first := lane.backstopPass(plan, backstopReasonCadence)
+	first := lane.backstopPass(context.Background(), plan, backstopReasonCadence)
 	if first.restored != 1 {
 		t.Fatalf("the convergence pass restored %d, want 1 — a binding-resident loss has no other repair path", first.restored)
 	}
@@ -294,7 +294,7 @@ func TestRouteRecoveryBackstopHealsABindingResidentLossOnAConvergedCity(t *testi
 
 	// Idempotency: converging twice writes once.
 	writesAfterHeal := binding.writes
-	if second := lane.backstopPass(plan, backstopReasonCadence); second.restored != 0 {
+	if second := lane.backstopPass(context.Background(), plan, backstopReasonCadence); second.restored != 0 {
 		t.Fatalf("the second convergence pass restored %d, want 0", second.restored)
 	}
 	if binding.writes != writesAfterHeal {
@@ -633,7 +633,7 @@ func TestRouteRecoveryRuntimePlaneReadsTheBindingAndNeverTheLedger(t *testing.T)
 
 	t.Run("runtime plane", func(t *testing.T) {
 		plan, work, rig, binding := newPlan(t)
-		report := newRouteRecoveryLane().backstopPassOnPlane(plan, backstopReasonCadence, runtimePlane)
+		report := newRouteRecoveryLane().backstopPassOnPlane(context.Background(), plan, backstopReasonCadence, runtimePlane)
 		if got := work.reads() + rig.reads(); got != 0 {
 			t.Fatalf("the runtime plane issued %d work-ledger/rig round trip(s), want 0 — a ledger leg on the tick is a misrouting bug", got)
 		}
@@ -652,7 +652,7 @@ func TestRouteRecoveryRuntimePlaneReadsTheBindingAndNeverTheLedger(t *testing.T)
 
 	t.Run("reconcile plane converges every leg, binding included", func(t *testing.T) {
 		plan, work, rig, binding := newPlan(t)
-		report := newRouteRecoveryLane().backstopPassOnPlane(plan, backstopReasonCadence, reconcilePlane)
+		report := newRouteRecoveryLane().backstopPassOnPlane(context.Background(), plan, backstopReasonCadence, reconcilePlane)
 		if work.reads() == 0 || rig.reads() == 0 {
 			t.Fatalf("work reads=%d rig reads=%d, want both non-zero", work.reads(), rig.reads())
 		}

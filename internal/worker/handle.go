@@ -191,8 +191,11 @@ type NudgeRequest struct {
 // NudgeResult reports whether the requested live delivery actually happened.
 type NudgeResult struct {
 	// Queued means durable delivery is owned by the session queue.
-	Queued    bool `json:"queued,omitempty"`
-	Delivered bool `json:"delivered"`
+	Queued bool `json:"queued,omitempty"`
+	// AtToolCall says of a queued message that the session's next tool hook
+	// hands it over ([runtime.NudgeDelivery]).
+	AtToolCall bool `json:"at_tool_call,omitempty"`
+	Delivered  bool `json:"delivered"`
 	// Undelivered names WHY a live delivery did not happen, for the callers
 	// that downgrade to the queue and have to tell a human what they did.
 	// Empty when Delivered is true, and empty for a downgrade this type does
@@ -206,6 +209,9 @@ type NudgeResult struct {
 	// delivery receipt — and are hints for everyone else.
 	Bytes  int                 `json:"bytes,omitempty"`
 	Submit runtime.NudgeSubmit `json:"submit,omitempty"`
+	// AwaitsTurnEnd says that the payload waits in the input line for the running
+	// turn to end ([runtime.NudgeDelivery]).
+	AwaitsTurnEnd bool `json:"awaits_turn_end,omitempty"`
 	// Held preserves the runtime's composer hold, including its first-seen age.
 	Held *runtime.NudgeHeld `json:"held,omitempty"`
 }
@@ -213,7 +219,7 @@ type NudgeResult struct {
 // nudgeResultFromDelivery projects a runtime's delivery evidence onto the
 // handle's result without reinterpreting any of it.
 func nudgeResultFromDelivery(d runtime.NudgeDelivery) NudgeResult {
-	return NudgeResult{Queued: d.Queued, Delivered: d.Delivered, Bytes: d.Bytes, Submit: d.Submit, Held: d.Held}
+	return NudgeResult{Queued: d.Queued, AtToolCall: d.AtToolCall, Delivered: d.Delivered, Bytes: d.Bytes, Submit: d.Submit, AwaitsTurnEnd: d.AwaitsTurnEnd, Held: d.Held}
 }
 
 // UnconfirmedSubmitError is the retry signal a caller without an evidence
@@ -239,7 +245,7 @@ func (r NudgeResult) Landed() bool {
 }
 
 func (r NudgeResult) delivery() runtime.NudgeDelivery {
-	return runtime.NudgeDelivery{Queued: r.Queued, Delivered: r.Delivered, Bytes: r.Bytes, Submit: r.Submit, Held: r.Held}
+	return runtime.NudgeDelivery{Queued: r.Queued, AtToolCall: r.AtToolCall, Delivered: r.Delivered, Bytes: r.Bytes, Submit: r.Submit, AwaitsTurnEnd: r.AwaitsTurnEnd, Held: r.Held}
 }
 
 // NudgeUndeliveredReason is the closed set of reasons a live nudge did not
@@ -354,10 +360,11 @@ type SessionHandle struct {
 	historyRaw     historyGeneration
 	pricing        *pricing.Registry
 	invTelemetryMu sync.Mutex
-	// sidecarDoneID is the session id whose transcript-session sidecar has been
-	// confirmed written, guarded by sidecarMu. The keyed transcript path is stable
-	// once the session key exists, so a matching id lets repeated turn/poll calls
-	// skip both the keyed-path resolve and the write once the sidecar is current.
+	// storedUsageCursor is the factory's cursor read past any cache of the
+	// store. It is nil on a handle whose factory, if any, holds no store.
+	storedUsageCursor func(id string, meta map[string]string) (cursor string, current bool, err error)
+	// sidecarDoneID identifies the session whose sidecar is current or whose
+	// provider only supports workdir discovery. Guarded by sidecarMu.
 	sidecarMu     sync.Mutex
 	sidecarDoneID string
 	// sidecarRetrySchedule is nil in production, where the sidecar retry uses

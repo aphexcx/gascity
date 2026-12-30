@@ -42,7 +42,9 @@ type queuedListStore struct {
 func (s queuedListStore) List(q ListQuery) ([]Bead, error) {
 	return ListWithQueueContext(s.ctx, s.Store, q)
 }
+
 func (s queuedListStore) BoundsListPages(q ListQuery) bool { return ReaderBoundsListPages(s.Store, q) }
+
 func (s queuedListStore) Handles() StoreHandles {
 	handles := HandlesFor(s.Store)
 	handles.Live = queuedLiveReader{LiveReader: handles.Live, ctx: s.ctx}

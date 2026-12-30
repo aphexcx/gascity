@@ -1,6 +1,11 @@
 package doctor
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/contract"
+)
 
 // BDVersionRangeReport is the caller's verdict on the bd binary the city runs
 // (its workspace pin, else bd on PATH). The version policy (the supported
@@ -60,14 +65,36 @@ func (c *BDVersionRangeCheck) Run(_ *CheckContext) *CheckResult {
 		r.Status = StatusError
 		r.Message = rep.Message
 		r.FixHint = rep.FixHint
-	case rep.Series == "1.4":
-		r.Status = StatusOK
-		r.Message = fmt.Sprintf("bd %s (supported; uses the bd CLI for all stores)", rep.Version)
 	default:
 		r.Status = StatusOK
 		r.Message = fmt.Sprintf("bd %s (supported)", rep.Version)
+		if note := bdSeriesBackendNote(rep.Version); note != "" {
+			r.Message = fmt.Sprintf("bd %s (supported; %s)", rep.Version, note)
+		}
 	}
 	return r
+}
+
+// bdSeriesBackendNote states which stores this bd's release series decides,
+// from the same decision the native store's bd_series gate makes. Only scopes
+// subject to native bd admission are: a city or rig store on the bd provider,
+// which a bd of another release series than the linked beads library keeps on
+// the bd CLI, and a beads-workspace binding, which it refuses. A store on
+// another provider (classes moved to a sqlite-beads binding, a file store)
+// never runs bd, and the note does not speak for it. It is empty for the
+// library's own series, where the beads-store row reports the selection per
+// scope.
+func bdSeriesBackendNote(version string) string {
+	verdict := contract.ClassifyBDSeries(version, beads.PinnedLibraryVersion)
+	switch {
+	case !verdict.Known:
+		return ""
+	case verdict.Older:
+		return fmt.Sprintf("an older release series than this gc's linked beads library v%s, so gc serves its bd-provider city and rig stores through the bd CLI and refuses a beads-workspace binding", verdict.LibraryVersion)
+	case verdict.Newer:
+		return fmt.Sprintf("a newer release series than this gc's linked beads library v%s, so gc serves its bd-provider city and rig stores through the bd CLI and refuses a beads-workspace binding", verdict.LibraryVersion)
+	}
+	return ""
 }
 
 // CanFix returns false: gc never installs or changes bd.

@@ -40,6 +40,18 @@ type ExtMsgInboundReceiptInput struct {
 	ReceiptID string `path:"receipt_id" doc:"Receipt id from an inbound response's delivery block (delivery.receipt_id)."`
 }
 
+// ExtMsgMessageReceiptInput identifies an inbound by its full provider identity.
+type ExtMsgMessageReceiptInput struct {
+	CityScope
+	Provider             string                  `query:"provider" required:"true" minLength:"1"`
+	AccountID            string                  `query:"account_id" required:"true" minLength:"1"`
+	ScopeID              string                  `query:"scope_id" required:"true" minLength:"1"`
+	ConversationID       string                  `query:"conversation_id" required:"true" minLength:"1"`
+	ParentConversationID string                  `query:"parent_conversation_id"`
+	Kind                 extmsg.ConversationKind `query:"kind" required:"true" enum:"dm,room,thread"`
+	ProviderMessageID    string                  `query:"provider_message_id" required:"true" minLength:"1"`
+}
+
 // ExtMsgInboundReceiptOutput is the Huma output for
 // GET /v0/city/{cityName}/extmsg/inbound/receipts/{receipt_id}. Always 200:
 // an id gc does not know is reported as state "unknown" in the body, never
@@ -63,6 +75,24 @@ type ExtMsgOutboundInput struct {
 // ExtMsgOutboundOutput is the Huma output for POST /v0/extmsg/outbound.
 type ExtMsgOutboundOutput struct {
 	Body extmsg.OutboundResult
+}
+
+// ExtMsgOutboundReceiptInput identifies a send by its original session and key.
+type ExtMsgOutboundReceiptInput struct {
+	CityScope
+	SessionID      string `query:"session_id" required:"true" minLength:"1" doc:"Session ID used on the outbound request."`
+	IdempotencyKey string `query:"idempotency_key" required:"true" minLength:"1" doc:"Original outbound idempotency key."`
+}
+
+// ExtMsgOutboundReceiptOutput reports null delivery for absent or unsettled sends.
+type ExtMsgOutboundReceiptOutput struct {
+	CacheControl string `header:"Cache-Control"`
+	Body         struct {
+		IdempotencyKey string
+		Delivered      *bool `nullable:"true" doc:"True for acceptance, false for refusal, null for an unknown outcome. Never repost on null."`
+		MessageID      string
+		FailureKind    extmsg.PublishFailureKind
+	}
 }
 
 // ExtMsgBindingListInput is the Huma input for GET /v0/city/{cityName}/extmsg/bindings.

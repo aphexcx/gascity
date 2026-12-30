@@ -10,14 +10,53 @@ fi
 shard="$1"
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
+source "$repo_root/scripts/lib/common.sh"
+
+# Every shard there is, and the function below that runs it. One that does not
+# exist is refused here, and not after the wait.
+name="$shard" numbered=no shard_index="" shard_total=""
+if [[ "$shard" =~ ^(.+)-([0-9]+)-of-([0-9]+)$ ]]; then
+  name="${BASH_REMATCH[1]}" numbered=yes
+  shard_index="${BASH_REMATCH[2]}" shard_total="${BASH_REMATCH[3]}"
+fi
+case "$numbered:$name" in
+  no:packages) run=run_packages_shard ;;
+  yes:packages-core) run=run_packages_core_shard ;;
+  yes:packages-cmd-gc) run=run_packages_cmd_gc_shard ;;
+  no:packages-cmd-gc-integration) run=run_cmd_gc_integration_shard ;;
+  yes:packages-runtime-tmux) run=run_packages_runtime_tmux_shard ;;
+  no:review-formulas) run=run_review_formulas_all ;;
+  *:review-formulas-basic) run=run_review_formulas_basic_shard ;;
+  *:review-formulas-retries) run=run_review_formulas_retries_shard ;;
+  no:review-formulas-recovery) run=run_review_formulas_recovery_shard ;;
+  no:bdstore) run=run_bdstore_shard ;;
+  *:rest-smoke) run=run_rest_smoke_shard ;;
+  *:rest-full) run=run_rest_full_shard ;;
+  no:rest) run=run_rest_shard ;;
+  no:all) run=run_all_shards ;;
+  *)
+    echo "unknown shard: ${shard}" >&2
+    exit 1
+    ;;
+esac
+if [[ "$numbered" == yes ]]; then
+  read_shard_number "$shard_index" "$shard_total"
+fi
+
+# One of this Mac's heavy slots, when a lane starts this directly. It covers
+# every shard and runner below.
+# shellcheck source=lib/heavy-slot.sh
+source "$repo_root/scripts/lib/heavy-slot.sh"
+gc_heavy_slot_enter 120 "$repo_root/scripts/test-integration-shard" "$@"
 
 source "$repo_root/scripts/lib/go-toolchain.sh"
 gc_go_toolchain "$repo_root"
+# The env -i block below passes this PATH on to the tests (scripts/test-path).
+PATH="$("$repo_root/scripts/test-path")"
 
 # One shared seeded gitconfig for every nested test env; resolved once so the
 # env -i block below cannot drift from the Makefile (scripts/test-gitconfig-path).
 gc_test_gitconfig="$("$repo_root/scripts/test-gitconfig-path")"
-source "$repo_root/scripts/lib/common.sh"
 # shellcheck source=lib/test-slice.sh
 source "$repo_root/scripts/lib/test-slice.sh"
 gc_test_slice_reexec "$repo_root/scripts/test-integration-shard" "$@"
@@ -73,6 +112,7 @@ run_go() {
     GC_BEADS="${GC_BEADS-}" \
     GC_FAST_UNIT=0 \
     GC_TEST_BD="${GC_TEST_BD-}" \
+    GC_HEAVY_SLOT="${GC_HEAVY_SLOT:-none}" \
     CGO_CPPFLAGS="${cgo_cppflags}" \
     CGO_LDFLAGS="${cgo_ldflags}" \
     go "$@"
@@ -146,9 +186,10 @@ cmd_gc_integration_tests=(
   TestManagedBeadsNativeCLICompatibility
   TestManualStopRealTmuxSessionVanishes
   TestNudgeDeadLetterReplayTmux
+  TestOwnPastesRowQueueTmux
   TestPhase2WorkerCoreRealTransportProof
   TestRigAddIncludeResolvesScopedRegistryPackName
-  TestStorageGateServesACityFromItsBeadsWorkspace
+  TestStorageGateRefusesACityServedFromARealEmbeddedWorkspace
 )
 
 join_regex() {
@@ -177,15 +218,16 @@ run_pkg_tests() {
   run_go_test "${go_test_args[@]}" "$test_pkg" -run "$regex"
 }
 
-run_pkg_tests_modulo() {
-  local test_pkg="$1"
-  local shard_index="$2"
-  local shard_total="$3"
-  shift 3
+# The share of these tests that this shard's number names, or all of them when it
+# has none.
+run_integration_tests() {
   local -a tests=("$@") selected=()
   local i
 
-  validate_modulo_shard "$shard_index" "$shard_total"
+  if [[ "$numbered" == no ]]; then
+    run_pkg_tests "$pkg" "${tests[@]}"
+    return
+  fi
   for i in "${!tests[@]}"; do
     if (( i % shard_total == shard_index - 1 )); then
       selected+=("${tests[$i]}")
@@ -195,20 +237,7 @@ run_pkg_tests_modulo() {
     echo "no tests selected for shard ${shard} (${shard_index} of ${shard_total})" >&2
     exit 1
   fi
-  run_pkg_tests "$test_pkg" "${selected[@]}"
-}
-
-validate_modulo_shard() {
-  local shard_index="$1"
-  local shard_total="$2"
-  if ! [[ "$shard_index" =~ ^[0-9]+$ && "$shard_total" =~ ^[0-9]+$ ]]; then
-    echo "shard index and total must be positive integers" >&2
-    exit 1
-  fi
-  if (( shard_index < 1 || shard_total < 1 || shard_index > shard_total )); then
-    echo "invalid shard ${shard_index} of ${shard_total}" >&2
-    exit 1
-  fi
+  run_pkg_tests "$pkg" "${selected[@]}"
 }
 
 list_integration_tests() {
@@ -267,12 +296,9 @@ run_packages_shard() {
 }
 
 run_packages_core_shard() {
-  local shard_index="$1"
-  local shard_total="$2"
   local -a packages=() selected=() go_test_args=()
   local line i
 
-  validate_modulo_shard "$shard_index" "$shard_total"
   while IFS= read -r line; do
     packages+=("$line")
   done < <(
@@ -303,9 +329,6 @@ run_packages_core_shard() {
 }
 
 run_packages_cmd_gc_shard() {
-  local shard_index="$1"
-  local shard_total="$2"
-  validate_modulo_shard "$shard_index" "$shard_total"
   # The package integration bucket should stay a fast package sweep. The
   # slow process-backed cmd/gc scenarios run through make test-cmd-gc-process
   # locally and the dedicated CI cmd/gc process job on Linux.
@@ -313,11 +336,8 @@ run_packages_cmd_gc_shard() {
 }
 
 run_packages_runtime_tmux_shard() {
-  local shard_index="$1"
-  local shard_total="$2"
   local goos_val
   local goarch_val
-  validate_modulo_shard "$shard_index" "$shard_total"
   goos_val="$(run_go env GOOS)"
   goarch_val="$(run_go env GOARCH)"
   if [[ "$goos_val" == "linux" && "$goarch_val" == "amd64" ]]; then
@@ -330,25 +350,35 @@ run_packages_runtime_tmux_shard() {
   fi
 }
 
-run_rest_smoke_shard() {
-  validate_selected_tests "${rest_smoke_tests[@]}"
-  run_pkg_tests "$pkg" "${rest_smoke_tests[@]}"
+run_cmd_gc_integration_shard() {
+  run_pkg_tests ./cmd/gc "${cmd_gc_integration_tests[@]}"
 }
 
-run_rest_smoke_shard_modulo() {
-  local shard_index="$1"
-  local shard_total="$2"
+run_review_formulas_basic_shard() {
+  validate_selected_tests "${review_formulas_basic_tests[@]}"
+  run_integration_tests "${review_formulas_basic_tests[@]}"
+}
+
+run_review_formulas_retries_shard() {
+  validate_selected_tests "${review_formulas_retry_tests[@]}"
+  run_integration_tests "${review_formulas_retry_tests[@]}"
+}
+
+run_review_formulas_recovery_shard() {
+  validate_selected_tests "${review_formulas_recovery_tests[@]}"
+  run_integration_tests "${review_formulas_recovery_tests[@]}"
+}
+
+run_bdstore_shard() {
+  run_integration_tests TestBdStoreConformance TestBdStoreMailWispInsert
+}
+
+run_rest_smoke_shard() {
   validate_selected_tests "${rest_smoke_tests[@]}"
-  run_pkg_tests_modulo "$pkg" "$shard_index" "$shard_total" "${rest_smoke_tests[@]}"
+  run_integration_tests "${rest_smoke_tests[@]}"
 }
 
 run_rest_full_shard() {
-  run_rest_full_shard_modulo 1 1
-}
-
-run_rest_full_shard_modulo() {
-  local shard_index="$1"
-  local shard_total="$2"
   # bash 3.2 has no associative arrays; encode the excluded set as a
   # newline-delimited string and use grep -Fx to test membership.
   local -a all_tests=() rest_tests=()
@@ -375,7 +405,12 @@ run_rest_full_shard_modulo() {
     fi
   done
 
-  run_pkg_tests_modulo "$pkg" "$shard_index" "$shard_total" "${rest_tests[@]}"
+  run_integration_tests "${rest_tests[@]}"
+}
+
+run_rest_shard() {
+  run_rest_smoke_shard
+  run_rest_full_shard
 }
 
 run_review_formulas_all() {
@@ -386,83 +421,15 @@ run_review_formulas_all() {
   exit "$status"
 }
 
-if [[ "$shard" =~ ^packages-core-([0-9]+)-of-([0-9]+)$ ]]; then
-  run_packages_core_shard "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
-  exit 0
-fi
-if [[ "$shard" =~ ^packages-cmd-gc-([0-9]+)-of-([0-9]+)$ ]]; then
-  run_packages_cmd_gc_shard "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
-  exit 0
-fi
-if [[ "$shard" =~ ^packages-runtime-tmux-([0-9]+)-of-([0-9]+)$ ]]; then
-  run_packages_runtime_tmux_shard "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
-  exit 0
-fi
-if [[ "$shard" =~ ^review-formulas-basic-([0-9]+)-of-([0-9]+)$ ]]; then
-  validate_selected_tests "${review_formulas_basic_tests[@]}"
-  run_pkg_tests_modulo "$pkg" "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${review_formulas_basic_tests[@]}"
-  exit 0
-fi
-if [[ "$shard" =~ ^review-formulas-retries-([0-9]+)-of-([0-9]+)$ ]]; then
-  validate_selected_tests "${review_formulas_retry_tests[@]}"
-  run_pkg_tests_modulo "$pkg" "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${review_formulas_retry_tests[@]}"
-  exit 0
-fi
-if [[ "$shard" =~ ^rest-smoke-([0-9]+)-of-([0-9]+)$ ]]; then
-  run_rest_smoke_shard_modulo "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
-  exit 0
-fi
-if [[ "$shard" =~ ^rest-full-([0-9]+)-of-([0-9]+)$ ]]; then
-  run_rest_full_shard_modulo "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
-  exit 0
-fi
+run_all_shards() {
+  "$0" packages
+  "$0" review-formulas-basic
+  "$0" review-formulas-retries
+  "$0" review-formulas-recovery
+  "$0" bdstore
+  "$0" rest-smoke
+  "$0" rest-full
+}
 
-case "$shard" in
-  packages)
-    run_packages_shard
-    ;;
-  packages-cmd-gc-integration)
-    run_pkg_tests ./cmd/gc "${cmd_gc_integration_tests[@]}"
-    ;;
-  review-formulas)
-    run_review_formulas_all
-    ;;
-  review-formulas-basic)
-    validate_selected_tests "${review_formulas_basic_tests[@]}"
-    run_pkg_tests "$pkg" "${review_formulas_basic_tests[@]}"
-    ;;
-  review-formulas-retries)
-    validate_selected_tests "${review_formulas_retry_tests[@]}"
-    run_pkg_tests "$pkg" "${review_formulas_retry_tests[@]}"
-    ;;
-  review-formulas-recovery)
-    validate_selected_tests "${review_formulas_recovery_tests[@]}"
-    run_pkg_tests "$pkg" "${review_formulas_recovery_tests[@]}"
-    ;;
-  bdstore)
-    run_pkg_tests "$pkg" TestBdStoreConformance TestBdStoreMailWispInsert
-    ;;
-  rest-smoke)
-    run_rest_smoke_shard
-    ;;
-  rest-full)
-    run_rest_full_shard
-    ;;
-  rest)
-    run_rest_smoke_shard
-    run_rest_full_shard
-    ;;
-  all)
-    "$0" packages
-    "$0" review-formulas-basic
-    "$0" review-formulas-retries
-    "$0" review-formulas-recovery
-    "$0" bdstore
-    "$0" rest-smoke
-    "$0" rest-full
-    ;;
-  *)
-    echo "unknown shard: ${shard}" >&2
-    exit 1
-    ;;
-esac
+"$run"
+

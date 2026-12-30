@@ -38,6 +38,23 @@ func TestSessionLogAdapterTailMetaForProviderUsesCodexSchema(t *testing.T) {
 	}
 }
 
+func TestOffPageToolCallsMatchDecodedIDs(t *testing.T) {
+	page := []HistoryEntry{{Blocks: []HistoryBlock{
+		{Kind: BlockKindToolResult, ToolUseID: "tool-1"},
+		{Kind: BlockKindToolResult, ToolUseID: "tool-2"},
+	}}}
+	entries := []*sessionlog.Entry{
+		{Message: []byte(`{"content":"a mention of tool-1"}`)},
+		{Message: []byte(`{"content":[{"type":"tool_use","id":"tool-10"}]}`)},
+		{Message: []byte(`{"content":[{"type":"tool_use","id":"tool\u002d1"}]}`)},
+		{Message: []byte(`{"content":[{"type":"tool_use","id":"tool-2"}]}`)},
+	}
+	got := filterEntriesReferencingToolIDs(entries, unresolvedOnPageToolResultIDs(page))
+	if len(got) != 2 || got[0] != entries[2] || got[1] != entries[3] {
+		t.Fatalf("expected both matching calls in order, got %d entries", len(got))
+	}
+}
+
 func TestSessionLogAdapterLoadHistoryClaude(t *testing.T) {
 	t.Parallel()
 

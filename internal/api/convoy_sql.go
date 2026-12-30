@@ -33,6 +33,10 @@ type workflowSQLTableSet struct {
 	beads  string
 	labels string
 	deps   string
+	// hasLabels and hasDeps record whether the store had the set's labels and
+	// dependency tables when workflowSQLAvailableTableSets read its tables.
+	hasLabels bool
+	hasDeps   bool
 }
 
 var (
@@ -184,11 +188,7 @@ func workflowSQLQueryWorkflowDeps(db *sql.DB, tableSets []workflowSQLTableSet, r
 	subquery := workflowSQLWorkflowIDsSubquery(tableSets)
 	subqueryArgs := workflowSQLWorkflowIDsSubqueryArgs(tableSets, rootID)
 	for _, tables := range tableSets {
-		exists, err := workflowSQLTableExists(db, tables.deps)
-		if err != nil {
-			return nil, fmt.Errorf("check dep table %s: %w", tables.deps, err)
-		}
-		if !exists {
+		if !tables.hasDeps {
 			continue
 		}
 		dependsOnExpr, err := workflowSQLDependsOnExpr(db, tables.deps, "d")
@@ -238,11 +238,7 @@ func workflowSQLHydrateWorkflowLabels(db *sql.DB, tableSets []workflowSQLTableSe
 	subquery := workflowSQLWorkflowIDsSubquery(tableSets)
 	subqueryArgs := workflowSQLWorkflowIDsSubqueryArgs(tableSets, rootID)
 	for _, tables := range tableSets {
-		exists, err := workflowSQLTableExists(db, tables.labels)
-		if err != nil {
-			return fmt.Errorf("check label table %s: %w", tables.labels, err)
-		}
-		if !exists {
+		if !tables.hasLabels {
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), workflowSQLQueryTimeout)
@@ -282,21 +278,30 @@ func workflowSQLHydrateWorkflowLabels(db *sql.DB, tableSets []workflowSQLTableSe
 	return nil
 }
 
+// workflowSQLAvailableTableSets reads the store's table list once and returns
+// the bead table sets it has, each marked with whether its labels and
+// dependency tables exist, so the rest of the snapshot asks the server nothing
+// more about its schema.
+//
+// It reads SHOW TABLES rather than information_schema.tables: Dolt answers
+// information_schema by materializing the catalog of every database on the
+// server, and this runs on every dashboard refresh of a workflow, while SHOW
+// TABLES reads the one database the handle is bound to. SHOW TABLES also
+// succeeds on any database, so it cannot leave a pooled Dolt session pinned to
+// a failed statement's catalog snapshot.
 func workflowSQLAvailableTableSets(db *sql.DB) ([]workflowSQLTableSet, error) {
-	issueExists, err := workflowSQLTableExists(db, workflowSQLIssueTables.beads)
+	existing, err := workflowSQLExistingTables(db)
 	if err != nil {
-		return nil, fmt.Errorf("check table %s: %w", workflowSQLIssueTables.beads, err)
-	}
-	wispExists, err := workflowSQLTableExists(db, workflowSQLWispTables.beads)
-	if err != nil {
-		return nil, fmt.Errorf("check table %s: %w", workflowSQLWispTables.beads, err)
+		return nil, fmt.Errorf("read tables: %w", err)
 	}
 	tableSets := make([]workflowSQLTableSet, 0, 2)
-	if issueExists {
-		tableSets = append(tableSets, workflowSQLIssueTables)
-	}
-	if wispExists {
-		tableSets = append(tableSets, workflowSQLWispTables)
+	for _, tables := range []workflowSQLTableSet{workflowSQLIssueTables, workflowSQLWispTables} {
+		if !existing[tables.beads] {
+			continue
+		}
+		tables.hasLabels = existing[tables.labels]
+		tables.hasDeps = existing[tables.deps]
+		tableSets = append(tableSets, tables)
 	}
 	if len(tableSets) == 0 {
 		return nil, fmt.Errorf("no workflow bead SQL tables")
@@ -304,57 +309,87 @@ func workflowSQLAvailableTableSets(db *sql.DB) ([]workflowSQLTableSet, error) {
 	return tableSets, nil
 }
 
-func workflowSQLTableExists(db *sql.DB, table string) (bool, error) {
+// workflowSQLExistingTables returns the lower-cased names SHOW TABLES lists for
+// the handle's database.
+func workflowSQLExistingTables(db *sql.DB) (map[string]bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), workflowSQLQueryTimeout)
 	defer cancel()
-	var count int
-	err := db.QueryRowContext(ctx, `
-		SELECT COUNT(*)
-		FROM information_schema.tables
-		WHERE table_schema = DATABASE()
-		  AND table_name = ?
-	`, table).Scan(&count)
+	rows, err := db.QueryContext(ctx, "SHOW TABLES")
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	return count > 0, nil
+	names, err := workflowSQLFirstColumnValues(rows)
+	if err != nil {
+		return nil, err
+	}
+	existing := make(map[string]bool, len(names))
+	for _, name := range names {
+		existing[strings.ToLower(name)] = true
+	}
+	return existing, nil
 }
 
+// workflowSQLExistingColumns returns which of candidates the table has. It
+// reads SHOW COLUMNS for that one table rather than information_schema.columns,
+// for the reason workflowSQLAvailableTableSets gives. The caller asks only
+// about a table SHOW TABLES has just listed.
 func workflowSQLExistingColumns(db *sql.DB, table string, candidates []string) (map[string]bool, error) {
 	if len(candidates) == 0 {
 		return map[string]bool{}, nil
 	}
-	placeholders := strings.TrimRight(strings.Repeat("?,", len(candidates)), ",")
-	args := make([]any, 0, len(candidates)+1)
-	args = append(args, table)
-	for _, column := range candidates {
-		args = append(args, column)
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), workflowSQLQueryTimeout)
 	defer cancel()
-	rows, err := db.QueryContext(ctx, `
-		SELECT column_name
-		FROM information_schema.columns
-		WHERE table_schema = DATABASE()
-		  AND table_name = ?
-		  AND column_name IN (`+placeholders+`)
-	`, args...)
+	//nolint:gosec // G202: table is one of the fixed workflowSQLTableSet names, never input.
+	rows, err := db.QueryContext(ctx, "SHOW COLUMNS FROM `"+table+"`")
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close() //nolint:errcheck // best-effort cleanup
+	names, err := workflowSQLFirstColumnValues(rows)
+	if err != nil {
+		return nil, err
+	}
+	present := make(map[string]bool, len(names))
+	for _, name := range names {
+		present[strings.ToLower(name)] = true
+	}
 	columns := make(map[string]bool, len(candidates))
+	for _, column := range candidates {
+		if present[strings.ToLower(column)] {
+			columns[column] = true
+		}
+	}
+	return columns, nil
+}
+
+// workflowSQLFirstColumnValues reads the first column of every row and closes
+// rows. SHOW TABLES and SHOW COLUMNS both lead with the name the caller wants,
+// and SHOW COLUMNS follows it with columns whose count differs by server, so
+// every column is scanned and only the first is kept.
+func workflowSQLFirstColumnValues(rows *sql.Rows) ([]string, error) {
+	defer rows.Close() //nolint:errcheck // best-effort cleanup
+	columns, err := rows.Columns()
+	if err != nil {
+		return nil, err
+	}
+	if len(columns) == 0 {
+		return nil, fmt.Errorf("schema read returned no columns")
+	}
+	cells := make([]sql.RawBytes, len(columns))
+	dest := make([]any, len(columns))
+	for i := range cells {
+		dest[i] = &cells[i]
+	}
+	var values []string
 	for rows.Next() {
-		var column string
-		if err := rows.Scan(&column); err != nil {
+		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
-		columns[column] = true
+		values = append(values, string(cells[0]))
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	return columns, nil
+	return values, nil
 }
 
 func workflowSQLDependsOnExpr(db *sql.DB, table, alias string) (string, error) {

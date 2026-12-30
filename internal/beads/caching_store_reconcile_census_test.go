@@ -103,7 +103,7 @@ func TestMergeOracleFieldCoverage(t *testing.T) {
 		"lastReconcileLogAt": true, "primeMu": true, "primeRunning": true,
 		"primeCycle": true, "lastFullPrimeStartedAt": true, "primeRetryDelay": true,
 		"lifecycleMu": true, "lifecycleWG": true, "cancelFn": true, "stopCh": true,
-		"stopped": true, "latencyWindow": true, "latencyDriverActive": true,
+		"stopped": true, "stopCtx": true, "latencyWindow": true, "latencyDriverActive": true,
 		"applyEventBeforeCommitForTest": true,
 		// readyProjectionDegraded is a one-way capability latch about the
 		// BACKING STORE, set by applyReadyProjection before the seam runs and
@@ -119,6 +119,14 @@ func TestMergeOracleFieldCoverage(t *testing.T) {
 		// cached one, which the IncludeClosed=false scan does not do. Its
 		// exactly-once behavior is pinned by caching_store_close_event_test.go.
 		"unannouncedCloses": true, "hasUnannouncedCloses": true,
+		// These two are settled by settleBlockingEdgesLocked after the seam
+		// returns; inside the seam the notes only grow. Pinned by
+		// TestEdgeFreeReadyDeclinesAfterABlockerTheCacheNoLongerHolds and
+		// TestScanKeepsABlockerOfARowItMayNotReplace.
+		"blockingEdgeNotes": true, "blockingEdgesSettled": true,
+		// listedEdgeless is written by live lists and trimmed by the same step
+		// after the seam. Pinned by TestEdgeFreeReadyServesRowsALiveListInstalled.
+		"listedEdgeless": true,
 	}
 	assertFieldsClassified(t, reflect.TypeOf(CachingStore{}), comparedStore, excludedStore)
 

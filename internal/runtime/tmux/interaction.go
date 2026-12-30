@@ -679,10 +679,19 @@ func (t *Tmux) checkNoApprovalPrompt(name string) error {
 // checkNoApprovalPromptIn is checkNoApprovalPrompt for session name's agent
 // pane target (a pane id in a multi-pane session).
 func (t *Tmux) checkNoApprovalPromptIn(name, target string) error {
-	paneText, err := t.CapturePane(target, 40)
+	paneText, err := t.CapturePane(target, promptLookLines)
 	if err != nil {
 		return err
 	}
+	return approvalPromptRefusal(name, paneText)
+}
+
+// promptLookLines is how far back a look for a prompt captures the pane.
+const promptLookLines = 40
+
+// approvalPromptRefusal is checkNoApprovalPrompt's verdict on one capture of
+// session name's pane.
+func approvalPromptRefusal(name, paneText string) error {
 	approval := parseApprovalPrompt(paneText)
 	if approval == nil {
 		return nil

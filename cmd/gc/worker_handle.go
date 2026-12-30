@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -177,6 +178,9 @@ func applyWorkerOverlayHints(hints *runtime.Config, cfg *config.City, cityPath, 
 		return
 	}
 	hints.InstallAgentHooks = config.ResolveInstallHooks(agentCfg, &cfg.Workspace)
+	if hints.SetupTimeout <= 0 {
+		hints.SetupTimeout = agentCfg.SetupTimeoutDuration()
+	}
 	rigName := sessionSetupContextForAgent(cityPath, cfg.EffectiveCityName(), firstNonEmptyGCString(agentCfg.QualifiedName(), template), agentCfg, cfg.Rigs).Rig
 	hints.PackOverlayDirs = effectiveOverlayDirs(cfg.PackOverlayDirs, cfg.RigOverlayDirs, rigName)
 }
@@ -410,7 +414,9 @@ func resolvedWorkerSessionConfigWithConfig(
 // create and resume paths. Workspace environment belongs between the ambient
 // provider process context and provider-authored values, matching the
 // canonical resolveTemplate layering. Identity and controller-only overlays
-// remain authoritative at the end.
+// remain authoritative at the end. As in resolveTemplate, GC_BIN then names the
+// running gc and its folder goes first on PATH, so that no configured value and
+// no other gc on PATH answers the session's hooks.
 func resolvedWorkerSessionEnvWithConfig(cityPath string, cfg *config.City, resolved *config.ResolvedProvider) map[string]string {
 	if resolved == nil {
 		return nil
@@ -427,6 +433,10 @@ func resolvedWorkerSessionEnvWithConfig(cityPath string, cfg *config.City, resol
 	)
 	if strings.TrimSpace(cityPath) != "" {
 		sessionEnv = mergeEnv(sessionEnv, cityIdentityAnchorsForCity(cityPath))
+	}
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		sessionEnv = mergeEnv(sessionEnv, map[string]string{"GC_BIN": exe})
+		processenv.PrependGCBinDirToPATH(sessionEnv, exe)
 	}
 	return sessionEnv
 }

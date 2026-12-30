@@ -7,6 +7,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/mail"
 	"github.com/gastownhall/gascity/internal/nudgequeue"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/worker"
@@ -26,7 +27,9 @@ the reason, start time and pending count. Repeating --reason keeps the queue.
 --release waits for an idle session and an answered summary turn, then sends
 one message at a time in arrival order, waiting for idle between turns.
 The 50-turn limit includes the summary. It lists older (over 48h), superseded
-and excess items by source and count. Their payloads stay in the queue record.
+and excess items by source and count, and drops a nudge when the mail it is
+about (gc session nudge --mail) has left its mailbox by its turn. Their
+payloads stay in the queue record.
 On failure the remaining messages stay held. Arrivals during replay wait for
 the next --release. Releasing an unheld session has no effect.`,
 		Args:              cobra.ExactArgs(1),
@@ -114,9 +117,23 @@ func releaseSessionHold(ctx context.Context, target nudgeTarget) error {
 	if err != nil {
 		return err
 	}
+	mails := newMailProviderWithSessionStore(cliMailStore(store.Store, target.cfg, target.cityPath).Store, sessions)
 	return nudgequeue.ReleaseSessionHold(target.cityPath, target.sessionID, time.Now(), func(turn nudgequeue.ReplayTurn) error {
-		return sendHoldTurn(ctx, target.sessionName, waiter, handle, turn)
+		return replayHeldDelivery(ctx, target.sessionName, waiter, handle, mails, turn)
 	})
+}
+
+// replayHeldDelivery sends one turn of a release, unless it is about a mail that
+// is gone: the check a queued nudge passes (blockedQueuedMailNudgeReason).
+func replayHeldDelivery(ctx context.Context, name string, waiter runtime.IdleWaitProvider, handle worker.Handle, mails mail.Provider, turn nudgequeue.ReplayTurn) error {
+	reason, gone, err := blockedQueuedMailNudgeReason(mails, queuedNudge{Source: turn.Source, Reference: turn.Reference})
+	if err != nil {
+		return fmt.Errorf("checking the mail a held nudge is about: %w", err)
+	}
+	if gone {
+		return fmt.Errorf("%w: %s", nudgequeue.ErrReplayWithdrawn, reason)
+	}
+	return sendHoldTurn(ctx, name, waiter, handle, turn)
 }
 
 func sendHoldTurn(ctx context.Context, name string, waiter runtime.IdleWaitProvider, handle worker.Handle, turn nudgequeue.ReplayTurn) error {

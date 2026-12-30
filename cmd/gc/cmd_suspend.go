@@ -233,6 +233,16 @@ func isAgentEffectivelySuspended(cfg *config.City, a *config.Agent) bool {
 	return isAgentEffectivelySuspendedWith(cfg, cityPath, a, loadSuspensionStateBestEffort(cityPath))
 }
 
+// templateSuspended is isAgentEffectivelySuspendedWith for the agent of a session
+// template. A template without an agent is not suspended.
+func templateSuspended(cfg *config.City, cityPath, template string) bool {
+	if cfg == nil {
+		return false
+	}
+	agent := findAgentByTemplate(cfg, normalizeAgentTemplateIdentity(cfg, template))
+	return agent != nil && isAgentEffectivelySuspendedWith(cfg, cityPath, agent, loadSuspensionStateBestEffort(cityPath))
+}
+
 // isAgentEffectivelySuspendedWith is like isAgentEffectivelySuspended
 // but takes a pre-loaded runtime state so callers in hot paths don't
 // re-read the file.

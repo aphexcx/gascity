@@ -109,7 +109,16 @@ var (
 
 // ProviderFactory constructs the resource-free provider facade for one beads
 // workspace binding.
-type ProviderFactory struct{}
+type ProviderFactory struct {
+	// BDVersion reads the first line of `bd version` for the bd the city at
+	// cityRoot runs: its pinned BD_BIN or its workspace PATH, the same reader
+	// the city's native schema gate and its stand-down monitor use. The
+	// binding's series check judges that bd, so admission and the monitor
+	// cannot disagree about which bd serves beside the library. A bd that does
+	// not exist must be reported as an error matching
+	// contract.IsBDAbsentError. Nil reads bd from the process PATH.
+	BDVersion func(cityRoot string) (string, error)
+}
 
 // ID returns the exact provider identifier this factory registers.
 func (ProviderFactory) ID() storebinding.ProviderID { return ProviderID }
@@ -117,12 +126,17 @@ func (ProviderFactory) ID() storebinding.ProviderID { return ProviderID }
 // New binds one validated specification. It opens nothing and creates nothing:
 // resolving where the workspace lives is a string operation, and the workspace
 // itself is only ever touched by the call that needs it.
-func (ProviderFactory) New(spec storebinding.BindingSpec) (storebinding.Provider, error) {
+func (f ProviderFactory) New(spec storebinding.BindingSpec) (storebinding.Provider, error) {
 	root, err := boundWorkspaceRoot(spec)
 	if err != nil {
 		return nil, err
 	}
-	return &workspaceProvider{spec: spec, root: root}, nil
+	provider := &workspaceProvider{spec: spec, root: root}
+	if f.BDVersion != nil {
+		read, cityRoot := f.BDVersion, spec.CityRoot
+		provider.bdVersion = func() (string, error) { return read(cityRoot) }
+	}
+	return provider, nil
 }
 
 // workspaceProvider is one immutable provider facade bound to one binding.
@@ -131,6 +145,8 @@ type workspaceProvider struct {
 	// root is the resolved workspace directory: the parent of the workspace's
 	// own metadata directory, and what the linked beads library is handed.
 	root string
+	// bdVersion reads `bd version` for the binding's city; nil reads PATH.
+	bdVersion func() (string, error)
 }
 
 // Inspect reports where the workspace is and whether it is there, and nothing

@@ -27,6 +27,10 @@ func newBeadsPreflightChecker(cityPath, provider string) contract.PreflightCheck
 		BDContext:                 preflightBDContextReader(cityPath),
 		DatabaseProjectID:         preflightDatabaseProjectIDReader(cityPath),
 		DeferIdentityToNativeOpen: preflightIdentityDeferredReader(cityPath),
+		// An external endpoint gc cannot read is opened natively only through
+		// a gateway, which never migrates; its opener verifies the cursors
+		// over the gateway connection (openNativeDoltStoreAtLibrarySchema).
+		NativeOpenIsGateway: preflightNativeOpenIsGatewayReader(cityPath),
 		// The bridge native schema gate (bd_series, schema_compat): never open
 		// a store with the linked library when bd is a newer release series or
 		// the store is ahead of the library.
@@ -41,16 +45,40 @@ func newBeadsPreflightChecker(cityPath, provider string) contract.PreflightCheck
 // preflightBDVersionReader reads `bd version` through the same city runner,
 // environment and PATH the scope's BdStore uses, so the series gate judges
 // the bd that would actually serve the scope. bd version opens no store.
+//
+// Every store open builds a fresh checker, so the answer is kept process-wide
+// in preflightBDVersions, keyed on the binary's identity: a process that opens
+// stores again and again runs bd version once per bd binary.
 func preflightBDVersionReader(cityPath string) func() (string, error) {
-	read := preflightBDVersionReaderWith(bdCommandRunnerForCity(cityPath), cityPath)
+	return preflightBDVersionReaderCached(
+		bdCommandRunnerForCity(cityPath),
+		cityPath,
+		func() (string, error) { return resolveBdBinaryForScope(cityPath, cityPath) },
+		preflightBDVersions,
+	)
+}
+
+// preflightBDVersionReaderCached is preflightBDVersionReader with the runner,
+// the bd resolver and the cache injected. The cache keeps an answer only
+// when it can identify the executable selected by the runner.
+func preflightBDVersionReaderCached(run beads.CommandRunner, cityPath string, binary func() (string, error), cache *bdProbeCache) func() (string, error) {
+	read := preflightBDVersionReaderWith(run, cityPath)
 	return func() (string, error) {
 		// A bd that does not exist for the city is told apart from one that
 		// failed to answer: only the first may take the G1 exception.
-		if _, err := resolveBdBinaryForScope(cityPath, cityPath); errors.Is(err, errBdNotOnPath) {
+		path, err := binary()
+		if errors.Is(err, errBdNotOnPath) {
 			return "", fmt.Errorf("%w: %w", contract.ErrBDNotFound, err)
 		}
-		return read()
+		return cache.read(cityPath, bdProbeBinaryKey(path, err), read)
 	}
+}
+
+// workspaceBindingBDVersion is preflightBDVersionReader for a beads-workspace
+// binding's city: the bd its series check judges is the bd the city's native
+// schema gate and stand-down monitor judge.
+func workspaceBindingBDVersion(cityRoot string) (string, error) {
+	return preflightBDVersionReader(cityRoot)()
 }
 
 func preflightBDVersionReaderWith(run beads.CommandRunner, dir string) func() (string, error) {
@@ -71,6 +99,16 @@ func preflightBDVersionReaderWith(run beads.CommandRunner, dir string) func() (s
 // reader. It never dials a proxied scope (bd owns that data port) and reports
 // ok=false for a scope whose config is not gc's to resolve.
 func preflightDatabaseSchemaCursorsReader(cityPath string) func(scope string) (int, int, bool, error) {
+	read := preflightDatabaseSchemaCursorsContextReader(cityPath)
+	return func(scope string) (int, int, bool, error) {
+		return read(context.Background(), scope)
+	}
+}
+
+// preflightDatabaseSchemaCursorsContextReader is
+// preflightDatabaseSchemaCursorsReader under a caller's context: each read is
+// bounded by schemaCursorReadTimeout and by ctx, whichever ends first.
+func preflightDatabaseSchemaCursorsContextReader(cityPath string) func(ctx context.Context, scope string) (int, int, bool, error) {
 	return preflightDatabaseSchemaCursorsReaderWith(
 		func(scope string) (contract.DoltConnectionTarget, bool, error) {
 			return canonicalScopeDoltTarget(cityPath, scope)
@@ -82,8 +120,8 @@ func preflightDatabaseSchemaCursorsReader(cityPath string) func(scope string) (i
 func preflightDatabaseSchemaCursorsReaderWith(
 	resolve func(scope string) (contract.DoltConnectionTarget, bool, error),
 	open func(contract.DoltConnectionTarget) (*sql.DB, error),
-) func(scope string) (int, int, bool, error) {
-	return func(scope string) (int, int, bool, error) {
+) func(ctx context.Context, scope string) (int, int, bool, error) {
+	return func(parent context.Context, scope string) (int, int, bool, error) {
 		target, ok, err := resolve(scope)
 		if err != nil || !ok {
 			return 0, 0, false, err
@@ -97,7 +135,7 @@ func preflightDatabaseSchemaCursorsReaderWith(
 		if err != nil {
 			return 0, 0, false, err
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), schemaCursorReadTimeout)
+		ctx, cancel := context.WithTimeout(parent, schemaCursorReadTimeout)
 		defer cancel()
 		conn, err := db.Conn(ctx)
 		if err != nil {
@@ -121,28 +159,41 @@ func preflightOpenDoltTarget(target contract.DoltConnectionTarget) (*sql.DB, err
 	return managedDoltOpenDatabase(target.Host, target.Port, target.User, target.Database)
 }
 
+// preflightBDContextReader reads `bd context --json` for a scope through the
+// city runner, on every call.
+//
+// Unlike bd version, its answer is not kept between opens. It depends on
+// everything the city runner projects into bd's environment for the scope:
+// the bd the runner execs, the city's config and ownership journal, and the
+// city's and the scope's .beads files. A key that left one of them out would
+// serve a stale answer in a long-lived process, and the projection grows with
+// the runner.
 func preflightBDContextReader(cityPath string) func(scope string) (contract.PreflightBDContext, error) {
 	return func(scope string) (contract.PreflightBDContext, error) {
 		out, err := bdCommandRunnerForCity(cityPath)(scope, "bd", "context", "--json")
 		if err != nil {
 			return contract.PreflightBDContext{}, err
 		}
-		var raw struct {
-			Backend       string `json:"backend"`
-			DoltMode      string `json:"dolt_mode"`
-			BDVersion     string `json:"bd_version"`
-			SchemaVersion int    `json:"schema_version"`
-		}
-		if err := json.Unmarshal(out, &raw); err != nil {
-			return contract.PreflightBDContext{}, fmt.Errorf("parse bd context --json: %w", err)
-		}
-		return contract.PreflightBDContext{
-			Backend:       raw.Backend,
-			DoltMode:      raw.DoltMode,
-			BDVersion:     raw.BDVersion,
-			SchemaVersion: raw.SchemaVersion,
-		}, nil
+		return parsePreflightBDContext(out)
 	}
+}
+
+func parsePreflightBDContext(out []byte) (contract.PreflightBDContext, error) {
+	var raw struct {
+		Backend       string `json:"backend"`
+		DoltMode      string `json:"dolt_mode"`
+		BDVersion     string `json:"bd_version"`
+		SchemaVersion int    `json:"schema_version"`
+	}
+	if err := json.Unmarshal(out, &raw); err != nil {
+		return contract.PreflightBDContext{}, fmt.Errorf("parse bd context --json: %w", err)
+	}
+	return contract.PreflightBDContext{
+		Backend:       raw.Backend,
+		DoltMode:      raw.DoltMode,
+		BDVersion:     raw.BDVersion,
+		SchemaVersion: raw.SchemaVersion,
+	}, nil
 }
 
 // preflightIdentityDeferredReader reports whether a scope resolves to an

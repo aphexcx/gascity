@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"slices"
@@ -75,7 +76,7 @@ func TestPreflightDatabaseSchemaCursorsReaderNeverDialsProxiedOrUnresolvedScopes
 					return nil, nil
 				},
 			)
-			_, _, ok, err := read("/city")
+			_, _, ok, err := read(context.Background(), "/city")
 			if ok || err != nil {
 				t.Fatalf("read = ok %v err %v, want ok=false err=nil", ok, err)
 			}
@@ -94,7 +95,7 @@ func TestPreflightDatabaseSchemaCursorsReaderReadsBothLanes(t *testing.T) {
 		},
 		func(contract.DoltConnectionTarget) (*sql.DB, error) { return db, nil },
 	)
-	main, ignored, ok, err := read("/city")
+	main, ignored, ok, err := read(context.Background(), "/city")
 	if err != nil || !ok || main != 74 || ignored != 31 {
 		t.Fatalf("read = main %d ignored %d ok %v err %v, want 74/31 read", main, ignored, ok, err)
 	}
@@ -108,7 +109,7 @@ func TestPreflightDatabaseSchemaCursorsReaderSurfacesOpenErrors(t *testing.T) {
 		},
 		func(contract.DoltConnectionTarget) (*sql.DB, error) { return nil, wantErr },
 	)
-	if _, _, ok, err := read("/city"); ok || !errors.Is(err, wantErr) {
+	if _, _, ok, err := read(context.Background(), "/city"); ok || !errors.Is(err, wantErr) {
 		t.Fatalf("read = ok %v err %v, want ok=false and the open error", ok, err)
 	}
 }

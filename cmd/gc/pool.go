@@ -99,7 +99,7 @@ func runShellCommandForCity(city, command, dir string, timeout time.Duration, en
 	} else {
 		cacheexec.GuardConfiguredExecCommandForCity(ctx, cmd, city)
 	}
-	out, err := cmd.Output()
+	out, err := processgroup.OutputCommand(ctx, cmd)
 	if err != nil {
 		return "", fmt.Errorf("running command %q: %w", command, err)
 	}
@@ -343,6 +343,7 @@ func deepCopyAgent(src *config.Agent, name, dir string) config.Agent {
 		WorkQuery:          src.WorkQuery,
 		SlingQuery:         src.SlingQuery,
 		SessionSetupScript: src.SessionSetupScript,
+		SetupTimeout:       src.SetupTimeout,
 		OverlayDir:         src.OverlayDir,
 		SourceDir:          src.SourceDir,
 		// InheritedDefaultSlingFormula: deep-copied below with other pointer fields.

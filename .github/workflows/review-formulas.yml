@@ -84,6 +84,7 @@ jobs:
               - '.github/workflows/nightly.yml'
               - '.github/workflows/review-formulas.yml'
               - 'Makefile'
+              - 'GNUmakefile'
               - 'go.mod'
               - 'go.sum'
               - 'cmd/gc/**'

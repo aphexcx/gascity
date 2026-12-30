@@ -61,7 +61,7 @@ function isLiveSession(state: string): boolean {
 // The gc metadata markers a worker (or the mayor) stamps on a bead that is
 // parked on a human checkpoint. `gc.waiting_on` names the human directly; the
 // hold/gate text often carries the name in a parenthetical ("founder design
-// review (Taylor+Afik)").
+// review (Bob+Alice)").
 const WAITING_META_KEYS = ['gc.checkpoint_hold', 'gc.founder_gate'] as const;
 const WAITING_CHECKPOINT_VALUE = 'awaiting-human';
 const WAITING_WHO_META_KEY = 'gc.waiting_on';
@@ -351,7 +351,7 @@ function waitingHoldText(bead: Bead): string | null {
 // WHO the bead waits on — the whole point of the chip (mayor design check,
 // gp-6xd): `gc.waiting_on` when stamped, else one of the two canonical hold
 // labels, else the parenthetical in the hold text ("founder design review
-// (Taylor+Afik)" → "Taylor+Afik"), else "human". The canonical labels carry no
+// (Bob+Alice)" → "Bob+Alice"), else "human". The canonical labels carry no
 // parenthetical, so they must be mapped explicitly or the most common real
 // input renders as the actorless "waiting on human".
 function waitingOn(bead: Bead, holdText: string): string {

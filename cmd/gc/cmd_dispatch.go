@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"os"
@@ -18,7 +19,7 @@ import (
 )
 
 // newDispatchCmd creates the "gc dispatch" command group for inspecting
-// dispatch confirmation health and running the read-only health tick.
+// dispatch confirmation health and running the dispatch check.
 func newDispatchCmd(stdout, stderr io.Writer) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "dispatch",
@@ -28,8 +29,9 @@ func newDispatchCmd(stdout, stderr io.Writer) *cobra.Command {
 Use "gc dispatch status" to read the health file freshness and explain every
 open routed ticket that is not currently claimed by a live session.
 
-Use "gc dispatch tick" to refresh .gc/dispatch/never-silent-health.json when
-[dispatch] confirm = "on" is enabled in city.toml.`,
+Use "gc dispatch tick" to follow up notified mail and refresh
+.gc/dispatch/never-silent-health.json when [dispatch] confirm = "on" is enabled
+in city.toml.`,
 		Args: cobra.ArbitraryArgs,
 		RunE: func(_ *cobra.Command, args []string) error {
 			if len(args) == 0 {
@@ -67,10 +69,23 @@ in-progress tickets whose holding session is no longer live). Read-only.`,
 func newDispatchTickCmd(stdout, stderr io.Writer) *cobra.Command {
 	return &cobra.Command{
 		Use:   "tick",
-		Short: "Write the dispatch confirmation health file",
-		Long: `Run one read-only dispatch confirmation check and atomically write
-.gc/dispatch/never-silent-health.json. When [dispatch] confirm is not "on",
-tick exits 0 without writing any file.`,
+		Short: "Follow up notified mail and write the dispatch health file",
+		Long: `Run one dispatch confirmation check. It writes to the city's mail and sessions:
+
+- Notified mail whose reader has ended before acknowledging it: forwards it to
+  the live session that holds the reader's ticket now, or else returns it to its
+  sender ([session] park_alert_to when the sender has ended too), archives the
+  original, and asks for a turn of whoever gets it.
+- Notified mail a live Claude session has not acknowledged after two minutes:
+  pastes one reminder into the session's prompt while it is idle.
+- Ticket comments whose notice could not be sent before: mails the notice to the
+  session that holds the ticket.
+
+It also atomically writes .gc/dispatch/never-silent-health.json, which lists the
+routed tickets and notified mail that are queued or overdue.
+
+When [dispatch] confirm is not "on", tick exits 0, sends nothing and writes no
+file. Use "gc dispatch status" for a check that only reads.`,
 		Args: cobra.NoArgs,
 		RunE: func(_ *cobra.Command, _ []string) error {
 			if cmdDispatchTick(stdout, stderr) != 0 {
@@ -82,7 +97,12 @@ tick exits 0 without writing any file.`,
 }
 
 func cmdDispatchStatus(stdout, stderr io.Writer) int {
-	opts, cleanup, code := loadDispatchCLIOptions("gc dispatch status", false, stderr)
+	var failure bytes.Buffer
+	opts, cleanup, code := loadDispatchCLIOptions("gc dispatch status", false, &failure)
+	if code != 0 && opts.CityPath != "" {
+		printDispatchStatusFirstLine(opts, nil, stdout)
+	}
+	_, _ = failure.WriteTo(stderr) // best-effort stderr
 	if code != 0 {
 		return code
 	}
@@ -132,16 +152,20 @@ func loadDispatchCLIOptions(cmdLabel string, exitEarlyIfOff bool, stderr io.Writ
 	cityStore, err := openCityStoreAt(cityPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "%s: opening bead store: %v\n", cmdLabel, err) //nolint:errcheck // best-effort stderr
-		return dispatchScanOptions{}, noop, 1
+		return dispatchScanOptions{CityPath: cityPath, Cfg: cfg}, noop, 1
 	}
 	closers = append(closers, cityStore)
 
 	rigStores := make(map[string]beads.Store)
-	var skippedScopes []string
+	var skippedScopes, unopenedScopes []string
 	openStore := openStoreForCity(cityPath)
 	suspState, _ := loadSuspensionState(fsys.OSFS{}, cityPath)
 	for _, rig := range cfg.Rigs {
-		if suspensionstate.EffectiveRigSuspended(suspState, rig.Name, rig.EffectiveSuspendedOnStart()) || strings.TrimSpace(rig.Path) == "" {
+		if strings.TrimSpace(rig.Path) == "" {
+			continue
+		}
+		if suspensionstate.EffectiveRigSuspended(suspState, rig.Name, rig.EffectiveSuspendedOnStart()) {
+			unopenedScopes = append(unopenedScopes, "rig "+rig.Name)
 			continue
 		}
 		rs, err := openStore(rig.Path)
@@ -166,11 +190,25 @@ func loadDispatchCLIOptions(cmdLabel string, exitEarlyIfOff bool, stderr io.Writ
 		CityStore:        cityStore,
 		RigStores:        rigStores,
 		SkippedScopes:    skippedScopes,
+		UnopenedScopes:   unopenedScopes,
 		SessionStore:     sessStore,
 		MailStore:        mailStore,
+		Events:           cliFactoryEventsRecorder(cityPath, cfg),
 		SessionIdleProbe: buildDispatchIdleProbe(cfg, cityPath),
+		SessionRunning:   buildDispatchRuntimeProbe(cfg, cityPath),
+		MailTurnFunc: func(recipient, sender, messageID string) error {
+			return askMailTurnInCity(cityPath, cfg, sender, messageID, nil, func(sessions beads.Store, sp runtime.Provider) (nudgeTarget, error) {
+				return resolveNudgeTargetInCity(cityPath, cfg, sessions, recipient, sp)
+			})
+		},
 	}
 	return opts, cleanup, 0
+}
+
+// dispatchSessionProviderOverride is the runtime the environment names in place
+// of the city's own.
+func dispatchSessionProviderOverride() string {
+	return strings.TrimSpace(os.Getenv("GC_SESSION"))
 }
 
 // buildDispatchIdleProbe builds a best-effort non-blocking idle snapshot probe
@@ -180,7 +218,7 @@ func buildDispatchIdleProbe(cfg *config.City, cityPath string) func(sessionpkg.I
 	if cfg == nil {
 		return nil
 	}
-	providerName := strings.TrimSpace(os.Getenv("GC_SESSION"))
+	providerName := dispatchSessionProviderOverride()
 	if providerName == "" {
 		providerName = strings.TrimSpace(cfg.Session.Provider)
 	}
@@ -205,9 +243,9 @@ func buildDispatchIdleProbe(cfg *config.City, cityPath string) func(sessionpkg.I
 	}
 }
 
-// runDispatchStatus prints the health check freshness line first, followed by
-// explainDispatch's line for every unclaimed (or holder_gone) routed ticket.
-// It is strictly read-only.
+// runDispatchStatus prints the health check freshness line first, whatever fails
+// after it, followed by explainDispatch's line for every routed ticket that no
+// running session holds. It is strictly read-only.
 func runDispatchStatus(opts dispatchScanOptions, stdout, stderr io.Writer) int {
 	now := opts.Now.UTC()
 	if now.IsZero() {
@@ -215,22 +253,28 @@ func runDispatchStatus(opts dispatchScanOptions, stdout, stderr io.Writer) int {
 	}
 	opts.Now = now
 
-	_, explanations, err := buildDispatchHealth(opts)
+	health, explanations, err := buildDispatchHealth(opts)
+	printDispatchStatusFirstLine(opts, health.SkippedScopes, stdout)
+	for _, exp := range explanations {
+		fmt.Fprintln(stdout, exp.Line) //nolint:errcheck // best-effort stdout
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "gc dispatch status: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-
-	fmt.Fprintln(stdout, dispatchHealthStatusLine(opts.CityPath, now, opts.SkippedScopes)) //nolint:errcheck // best-effort stdout
-	for _, exp := range explanations {
-		fmt.Fprintln(stdout, exp.Line) //nolint:errcheck // best-effort stdout
-	}
 	return 0
 }
 
-// runDispatchTick computes the read-only dispatch health snapshot and writes
-// .gc/dispatch/never-silent-health.json atomically by rename. When [dispatch]
-// confirm is not "on", it does nothing and returns 0.
+// printDispatchStatusFirstLine prints how fresh the health file is and which
+// rigs this read or the last check left out.
+func printDispatchStatusFirstLine(opts dispatchScanOptions, skipped []string, stdout io.Writer) {
+	fmt.Fprintln(stdout, dispatchHealthStatusLine(opts.CityPath, opts.Now, skipped)) //nolint:errcheck // best-effort stdout
+}
+
+// runDispatchTick follows up notified mail and owed comment notices, computes
+// the dispatch health snapshot and writes .gc/dispatch/never-silent-health.json
+// atomically by rename. When [dispatch] confirm is not "on", it does nothing and
+// returns 0.
 func runDispatchTick(opts dispatchScanOptions, _, stderr io.Writer) int {
 	if opts.Cfg == nil || !opts.Cfg.Dispatch.ConfirmEnabled() {
 		return 0
@@ -241,14 +285,29 @@ func runDispatchTick(opts dispatchScanOptions, _, stderr io.Writer) int {
 	}
 	opts.Now = now
 
+	turns, err := runDispatchMailTick(opts, stderr)
+	if err != nil {
+		fmt.Fprintf(stderr, "gc dispatch tick: %v\n", err) //nolint:errcheck // best-effort stderr
+		return 1
+	}
+
+	var owed []pendingCommentTicket
+	opts.VisitWork = collectPendingCommentNotices(opts, &owed)
+	prevHealth, hadPrevHealth, _ := readDispatchHealth(opts.CityPath)
 	health, _, err := buildDispatchHealth(opts)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc dispatch tick: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	unread := normalizeDispatchSkippedScopes(health.SkippedScopes, opts.UnopenedScopes)
+	prevHealth = prevHealth.withStoresNamed(opts.Cfg, health, unread)
+	health.keepUnread(prevHealth, unread)
 	if err := writeDispatchHealth(opts.CityPath, health); err != nil {
 		fmt.Fprintf(stderr, "gc dispatch tick: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	emitDispatchOverdueTransitions(opts, prevHealth, hadPrevHealth, health)
+	sendPendingCommentNotices(opts, owed, stderr)
+	askDispatchMailTurns(opts, turns, stderr)
 	return 0
 }

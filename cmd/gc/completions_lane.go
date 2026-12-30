@@ -355,7 +355,7 @@ func (cr *CityRuntime) runCompletionsSweepLoop(ctx context.Context, lane *comple
 		if !due {
 			continue
 		}
-		cr.safeTick(func() { cr.runCompletionsSweepChunk(backstop, lane, reason) }, "completions-sweep")
+		cr.safeTick(func() { cr.runCompletionsSweepChunk(ctx, backstop, lane, reason) }, "completions-sweep")
 	}
 }
 
@@ -363,7 +363,12 @@ func (cr *CityRuntime) runCompletionsSweepLoop(ctx context.Context, lane *comple
 // reports what it repaired. The cadence latch advances only on a COMPLETE
 // traversal, so a sweep spread over several chunks keeps running rather than
 // being counted as done after its first one.
-func (cr *CityRuntime) runCompletionsSweepChunk(backstop *executionevent.CompletionBackstop, lane *completionsLane, reason string) executionevent.CompletionBackstopResult {
+//
+// The chunk stops between roots once ctx ends: a city stop waits for this
+// goroutine (shutdown(), before it closes the storage binding) before it stops
+// the city's bead provider, so that wait is one root's store calls, not the
+// rest of a chunk.
+func (cr *CityRuntime) runCompletionsSweepChunk(ctx context.Context, backstop *executionevent.CompletionBackstop, lane *completionsLane, reason string) executionevent.CompletionBackstopResult {
 	if cr.cs == nil {
 		return executionevent.CompletionBackstopResult{SweepComplete: true}
 	}
@@ -375,7 +380,7 @@ func (cr *CityRuntime) runCompletionsSweepChunk(backstop *executionevent.Complet
 	// cadence optimization whose stale entries (hand-reopened steps, vacuous
 	// stamps from a past wedge) are healed by the per-boot full traversal.
 	backstop.VisitStamped = reason == backstopReasonStartup
-	result := backstop.Pass(ep, graphStores, "execution-reconcile")
+	result := backstop.PassContext(ctx, ep, graphStores, "execution-reconcile")
 	if result.WarmFailed {
 		// The chunk read nothing: its idempotency record could not be loaded.
 		// Back the retry off instead of re-issuing the journal read at the

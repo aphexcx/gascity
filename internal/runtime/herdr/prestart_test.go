@@ -205,6 +205,14 @@ func TestRunPreStartDeadlineIsNeverPending(t *testing.T) {
 	}
 }
 
+// A start that ends in its pre_start step says that nothing was launched.
+func TestRunPreStartFailureEndsBeforeTheLaunch(t *testing.T) {
+	err := newTestProvider(t, 10*time.Second).runPreStart(t.Context(), runtime.Config{PreStart: []string{"exit 3"}})
+	if !errors.Is(err, runtime.ErrPreStartFailed) || errors.Is(err, runtime.ErrPreStartPending) {
+		t.Fatalf("runPreStart = %v, want ErrPreStartFailed and not ErrPreStartPending", err)
+	}
+}
+
 // Failures are fatal — an agent must never launch into an unprepared workDir.
 // The error identifies which command failed and carries its output tail.
 func TestRunPreStartFailureIsFatal(t *testing.T) {

@@ -1524,8 +1524,9 @@ Inspect routed ticket claim state and run the dispatch confirmation health check
 Use "gc dispatch status" to read the health file freshness and explain every
 open routed ticket that is not currently claimed by a live session.
 
-Use "gc dispatch tick" to refresh .gc/dispatch/never-silent-health.json when
-[dispatch] confirm = "on" is enabled in city.toml.
+Use "gc dispatch tick" to follow up notified mail and refresh
+.gc/dispatch/never-silent-health.json when [dispatch] confirm = "on" is enabled
+in city.toml.
 
 ```
 gc dispatch
@@ -1534,7 +1535,7 @@ gc dispatch
 | Subcommand | Description |
 |------------|-------------|
 | [gc dispatch status](#gc-dispatch-status) | Show dispatch check health and explain unclaimed routed tickets |
-| [gc dispatch tick](#gc-dispatch-tick) | Write the dispatch confirmation health file |
+| [gc dispatch tick](#gc-dispatch-tick) | Follow up notified mail and write the dispatch health file |
 
 ## gc dispatch status
 
@@ -1548,9 +1549,22 @@ gc dispatch status
 
 ## gc dispatch tick
 
-Run one read-only dispatch confirmation check and atomically write
-.gc/dispatch/never-silent-health.json. When [dispatch] confirm is not "on",
-tick exits 0 without writing any file.
+Run one dispatch confirmation check. It writes to the city's mail and sessions:
+
+- Notified mail whose reader has ended before acknowledging it: forwards it to
+  the live session that holds the reader's ticket now, or else returns it to its
+  sender ([session] park_alert_to when the sender has ended too), archives the
+  original, and asks for a turn of whoever gets it.
+- Notified mail a live Claude session has not acknowledged after two minutes:
+  pastes one reminder into the session's prompt while it is idle.
+- Ticket comments whose notice could not be sent before: mails the notice to the
+  session that holds the ticket.
+
+It also atomically writes .gc/dispatch/never-silent-health.json, which lists the
+routed tickets and notified mail that are queued or overdue.
+
+When [dispatch] confirm is not "on", tick exits 0, sends nothing and writes no
+file. Use "gc dispatch status" for a check that only reads.
 
 ```
 gc dispatch tick
@@ -2265,6 +2279,7 @@ gc hook run -- <gc args...> [flags]
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
+| `--optional-pack` | bool |  | run only a discovered pack command, silently succeeding if absent |
 | `--timeout` | duration | `15s` | hard timeout for the managed hook command |
 | `--timeout-exit-code` | int | `124` | exit code to return when the managed hook command times out |
 
@@ -2656,6 +2671,8 @@ gc mail
 | [gc mail read](#gc-mail-read) | Read a message and mark it as read |
 | [gc mail reply](#gc-mail-reply) | Reply to a message |
 | [gc mail send](#gc-mail-send) | Send a message to a session alias or human |
+| [gc mail sent](#gc-mail-sent) | List messages sent by the current identity and their delivery states |
+| [gc mail status](#gc-mail-status) | Show delivery and acknowledgement status of a message |
 | [gc mail thread](#gc-mail-thread) | List all messages in a thread |
 
 ## gc mail archive
@@ -2670,13 +2687,26 @@ For large advisory backlogs, use --to or --all-recipients with
 --subject-prefix, --subject-contains, or --from to archive a bounded matching
 slice without enumerating IDs by hand.
 
+Use --dedup &lt;key&gt; with --to or --all-recipients to retire what
+gc mail send --dedup &lt;key&gt; sent, once the condition it reports is over. No mail
+under another key is read. Add --include-read to take a copy the recipient has
+read as well.
+
 ```
 gc mail archive <id>... [flags]
+```
+
+**Example:**
+
+```
+gc mail archive gc-42 gc-43
+gc mail archive --all-recipients --dedup "disk-warn:hq" --include-read
 ```
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `--all-recipients` | bool |  | archive matching messages across all recipients |
+| `--dedup` | string |  | archive matching unread messages sent under this dedup key, with --to or --all-recipients (provider permitting) |
 | `--dry-run` | bool |  | list matching messages without archiving them |
 | `--empty-body` | bool |  | only archive matching messages whose body is empty |
 | `--from` | string |  | archive matching unread messages from this exact sender |
@@ -2796,8 +2826,9 @@ decided as the receiving city decides a peer's notify request through its API.
 A recipient with a mail_wake_from list is reminded, or started under
 mail_wake_start, only when the list names city:&lt;city&gt;, within its budget of
 three wakes per peer city in 15 minutes; the sender the mail writes is never
-matched against the list. A recipient with no list gets the explicit request
-that --notify makes. Mail for human requests nothing.
+matched against the list. The relay uses --require-listed so a missing or
+empty list declines the request. Without that flag a recipient with no list
+gets the explicit request that --notify makes. Mail for human requests nothing.
 
 A declined request is not an error: the mail stays in the inbox, the reason
 is printed on stderr, and the command exits 0. That covers the list, the
@@ -2824,6 +2855,7 @@ gc mail notify --json --peer hub gm-abc123
 |------|------|---------|-------------|
 | `--json` | bool |  | emit the policy's answer as one JSON object |
 | `--peer` | string |  | the peer city that sent the mail, as a wake list names it after city: |
+| `--require-listed` | bool |  | decline unless the recipient's wake list names the peer city |
 
 ## gc mail peek
 
@@ -2845,6 +2877,8 @@ gc mail peek <id> [flags]
 Display a message and mark it as read.
 
 Shows the full message details (ID, sender, recipient, subject, date, body).
+A session the message is not for, such as its sender, sees it and leaves it
+unread, so that it stays in the recipient's inbox and reminders.
 The message stays in the store — use "gc mail archive" to remove it.
 
 ```
@@ -2861,12 +2895,15 @@ Reply to a message. The reply is addressed to the original sender.
 
 Local replies inherit the original thread ID. A From of the form CITY/AGENT
 that is not a sender of this city is answered in CITY: the reply starts a new
-message in that city's inbox through the context whose city is CITY. The From
-alone chooses the city, so the answer goes to the city the From names, which
-may not be the city the mail came from. A sender name that contains a slash is
-read as CITY/AGENT. A From that a session or a configured agent of this city
-sent is answered here. If no context matches, two match, or the From also
-matches a local rig or session, the command exits with an error before sending.
+message in that city's inbox through the context whose city is CITY. If no
+context's city is CITY and CITY is the id of the registered key that delivered
+the mail, the reply goes through the context named CITY, and one leading
+"&lt;that context's city&gt;/" is dropped from AGENT. Otherwise the From alone
+chooses the city, so the answer goes to the city the From names, which may not
+be the city the mail came from. A sender name that contains a slash is read as
+CITY/AGENT. A From that a session or a configured agent of this city sent is
+answered here. If no context matches, two match, or the From also matches a
+local rig or session, the command exits with an error before sending.
 To choose the destination yourself, use gc --context CITY mail send AGENT.
 An unqualified From override is indistinguishable from local mail.
 A qualified override is trusted as written.
@@ -2883,6 +2920,19 @@ here-document after -m -.
 With --context/--city-url, the message ID and its thread belong to the
 selected city. Both remote delivery modes use the sender
 "&lt;local city&gt;/&lt;identity&gt;" and require replying without --notify.
+
+Exit codes for mail in this city: 0 when the mail is stored and every turn
+--notify asked for was requested, 4 when the mail is stored but a requested turn
+was not, and 1 when the command failed and the mail was not stored (a broadcast
+that fails part way has stored the mails before it, and 1 can also mean that the
+--json result of a stored mail could not be written). Do not send again on 4:
+the recipient has the mail and would get it twice. The last line on standard
+error names the mail and the command that asks for the turn alone; with --json,
+"notify" is "failed" and "notify_failures" lists each such mail. While the nudge
+queue is busy the command keeps trying: up to 40 seconds for one mail, and in a
+broadcast 8 seconds for each recipient and 32 more in all. A request that still
+finds it busy is kept beside the queue, goes in with its next change, and counts
+as made.
 
 ```
 gc mail reply <id> [-s subject] [-m body] [flags]
@@ -2911,7 +2961,9 @@ EOF
 Send a message to a session alias or human.
 
 Creates a message bead addressed to the recipient. The sender defaults
-to $GC_SESSION_ID, $GC_ALIAS, $GC_AGENT, or "human". Use --notify to request
+to $GC_SESSION_ID, $GC_ALIAS, $GC_AGENT, or "human". Mail that an exec order's
+script sends is from order:&lt;name&gt;, which has no mailbox to answer to; a
+mail_wake_from list names it with human. Use --notify to request
 a recipient turn after sending. In a managed city, it can request a wake for
 a non-running recipient. Unread mail alone does not request a wake.
 A recipient can use mail_wake_from to request a reminder for listed local senders.
@@ -2922,14 +2974,17 @@ gc reads standard input only for -m -, so a body of several lines goes in a
 here-document after -m -. A send given no body while text waits on standard
 input is refused, not sent without it; a subject-only send is otherwise fine.
 Use --all to broadcast to all live sessions (excluding sender and "human").
+A recipient is a session, or a [[named_session]], whose mailbox is kept while no
+session runs. Mail to a configured agent that is neither is refused, with its
+state or the names it can be mailed as.
 
 Use --dedup &lt;key&gt; for repeating notifications (patrol and cooldown orders
 that re-detect the same condition every run): the send is suppressed while
 a previous message with the same key is still live (un-archived) in the same
 mailbox, and an alias and the session behind it count as one mailbox.
-Suppression exits 0. Once the recipient archives the message the stream may
-alert again; senders that want a longer re-alert cadence keep their own
-last-sent state. Dedup needs a provider that can query its own message
+Suppression exits 0 and asks for no turn. Once the recipient archives the
+message the stream may alert again; senders that want a longer re-alert cadence
+keep their own last-sent state. Dedup needs a provider that can query its own message
 history. The built-in provider can; one that cannot sends normally and says
 so on stderr, because a duplicate notification beats a dropped one.
 
@@ -2942,7 +2997,21 @@ if it has a session whose alias equals that string (a rig named after the
 sending city) the message binds to that session — do not name a rig after a
 city that mails you. Use --notify to ask the receiving city for a recipient
 turn after delivery. An older peer still receives the mail. With --notify,
---json reports whether the peer accepted the turn request. --all is local only.
+--json reports whether the peer accepted the turn request; the exit code does
+not. --all is local only.
+
+Exit codes for mail in this city: 0 when the mail is stored and every turn
+--notify asked for was requested, 4 when the mail is stored but a requested turn
+was not, and 1 when the command failed and the mail was not stored (a broadcast
+that fails part way has stored the mails before it, and 1 can also mean that the
+--json result of a stored mail could not be written). Do not send again on 4:
+the recipient has the mail and would get it twice. The last line on standard
+error names the mail and the command that asks for the turn alone; with --json,
+"notify" is "failed" and "notify_failures" lists each such mail. While the nudge
+queue is busy the command keeps trying: up to 40 seconds for one mail, and in a
+broadcast 8 seconds for each recipient and 32 more in all. A request that still
+finds it busy is kept beside the queue, goes in with its next change, and counts
+as made.
 
 ```
 gc mail send [<to>] [<body>] [flags]
@@ -2974,7 +3043,56 @@ gc mail send worker -s "disk warning" --dedup "disk-warn:hq"
 | `-m`, `--message` | string |  | message body text ("-" reads it from standard input) |
 | `--notify` | bool |  | request a recipient turn (including a managed wake if not running), even with earlier unread mail |
 | `-s`, `--subject` | string |  | message subject line |
+| `--ticket` | string |  | address the live session currently holding this ticket |
 | `--to` | string |  | recipient address (alternative to positional argument) |
+
+## gc mail sent
+
+List messages sent by the current identity (or --from) with their
+delivery and acknowledgement state. Use --unacked to show only messages still
+waiting for acknowledgement. In an order's script the current identity is the
+order, "order:&lt;name&gt;".
+
+Read-only. Changes no store state.
+
+```
+gc mail sent [flags]
+```
+
+**Example:**
+
+```
+gc mail sent --unacked
+gc mail sent --from mayor --unacked --json
+```
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `--from` | string |  | sender identity to filter by (default: current identity) |
+| `--json` | bool |  | emit JSON result |
+| `--unacked` | bool |  | show only messages waiting for acknowledgement |
+
+## gc mail status
+
+Show the current delivery state of a message bead (pending, in_flight,
+acked, overdue, or returned) without mutating store state.
+
+Read-only. Works whether [dispatch] confirm is enabled or absent.
+
+```
+gc mail status <id> [flags]
+```
+
+**Example:**
+
+```
+gc mail status gc-42
+gc mail status gc-42 --json
+```
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `--json` | bool |  | emit JSON result |
 
 ## gc mail thread
 
@@ -3229,6 +3347,12 @@ gc nudge replay ITEM [flags]
 ## gc nudge status
 
 Show queued and dead-letter nudges for a session.
+
+A pending nudge shows its attempts, how many tries were refused, and the time
+and reason of the last refusal. Refused tries do not count towards the dead
+letter. A look that found the session at work changes the time and reason, not
+the count. A due nudge without attempts and without a last refusal has not been
+tried from the queue, or its text is pasted already and waits in the input line.
 
 Defaults to $GC_ALIAS or $GC_SESSION_ID when run inside a session.
 
@@ -4558,7 +4682,9 @@ the reason, start time and pending count. Repeating --reason keeps the queue.
 --release waits for an idle session and an answered summary turn, then sends
 one message at a time in arrival order, waiting for idle between turns.
 The 50-turn limit includes the summary. It lists older (over 48h), superseded
-and excess items by source and count. Their payloads stay in the queue record.
+and excess items by source and count, and drops a nudge when the mail it is
+about (gc session nudge --mail) has left its mailbox by its turn. Their
+payloads stay in the queue record.
 On failure the remaining messages stay held. Arrivals during replay wait for
 the next --release. Releasing an unheld session has no effect.
 
@@ -4694,6 +4820,11 @@ equivalent to typing the message into the session's terminal.
 Accepts a session ID or session alias. Multi-word messages are
 joined automatically.
 
+Use --mail &lt;id&gt; when the message is about something that mail reports. A nudge
+that has to wait, in the queue or behind a session hold, is dropped when the
+mail has left its mailbox in the meantime. With --dedupe-key too, it takes the
+place of an earlier one in the queue about the same mail.
+
 ```
 gc session nudge <id-or-alias> <message...> [flags]
 ```
@@ -4703,6 +4834,7 @@ gc session nudge <id-or-alias> <message...> [flags]
 | `--dedupe-key` | string |  | Keep only the latest nudge with this key in a session hold replay |
 | `--delivery` | string | `wait-idle` | delivery mode: immediate, wait-idle, or queue |
 | `--json` | bool |  | JSON output |
+| `--mail` | string |  | Drop a queued or held nudge once this mail has left its mailbox |
 | `--order-key` | string |  | Identify a routed order for session hold replay |
 
 ## gc session peek
@@ -5010,6 +5142,14 @@ unless the compiled root is Ready-visible — a v2 workflow root or a
 root-only wisp. See docs/reference/specs/formula-spec-v2.md for the formula
 format and contract details.
 
+A routed bead no worker will claim (blocked by another bead, open with a
+shipped gc.work_outcome, assigned to somebody the target does not serve, or
+routed to a lane whose starts keep failing) prints NOT CLAIMABLE with the
+cause and exits 4. --reassign releases the bead before routing it: it clears
+the assignee, a park, and the record an ended run left on it. The old assignee
+and the old values of that record stay in gc.reassign_log on the bead. It
+refuses a bead in progress, which its holder has to release first.
+
 Examples:
   gc sling my-rig/worker BL-42              # route existing bead
   gc sling my-rig/worker "write a README"   # create bead from text, then route
@@ -5034,7 +5174,7 @@ gc sling [target] <bead-or-formula-or-text> [flags]
 | `--nudge` | bool |  | nudge target after routing |
 | `--on` | string |  | attach wisp from formula to bead before routing |
 | `--owned` | bool |  | mark auto-convoy as owned (skip auto-close) |
-| `--reassign` | bool |  | clear any existing human assignee before routing (for human→pool handoff) |
+| `--reassign` | bool |  | release the bead before routing: clear its assignee, a park, and an ended run's record; the old assignee and the record's old values stay in gc.reassign_log |
 | `--scope-kind` | string |  | logical workflow scope kind for formulas v2 launches |
 | `--scope-ref` | string |  | logical workflow scope ref for formulas v2 launches |
 | `--stdin` | bool |  | read bead text from stdin (first line = title, rest = description) |

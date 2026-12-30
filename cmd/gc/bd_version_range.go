@@ -40,7 +40,12 @@ const (
 	// it into the launchd and systemd service files.
 	bdVersionGuardEnv = "GC_BD_VERSION_GUARD"
 
-	bdOutOfRangeInstallHint = "install a bd 1.3.x or 1.4.x release (brew install beads pins the current release), or upgrade Gas City"
+	// Fork patch: the hint names the fork's own bd builds (bdSupportedBuilds).
+	// brew installs upstream's bd, which cannot open this fork's stores.
+	bdOutOfRangeInstallHint = "install " + bdSupportedBuilds + ", or upgrade Gas City"
+
+	// bdSupportedBuilds is the bd 1.3.x and the bd 1.4.x this gc supports.
+	bdSupportedBuilds = bdWayBackBuild + " or " + bd14ForkBuild
 )
 
 // bdVersionVerdict classifies one `bd version` line against the supported
@@ -222,7 +227,7 @@ func bdOutOfRangeFixHint(binary string) string {
 	if !filepath.IsAbs(binary) {
 		return bdOutOfRangeInstallHint
 	}
-	return bdPinnedFix(binary, "a bd 1.3.x or 1.4.x release") + ", or upgrade Gas City"
+	return bdPinnedFix(binary, bdSupportedBuilds) + ", or upgrade Gas City"
 }
 
 // bdBinaryFingerprint identifies a bd executable by its resolved path, size

@@ -202,6 +202,41 @@ func TestNamedOnDemand_MissingConfiguredIdentityAssignedWorkVetoesIdleSleep(t *t
 // (collectActiveBeads / collectCreatingBeads) must also exclude them — else
 // a configured named session could be woken by template scale_check demand,
 // re-introducing the #1493 failure shape from a different direction.
+func TestComputeAwakeSetRoutedPoolGuards(t *testing.T) {
+	// Supply the selection directly so a planner refusal cannot mask a
+	// missing guard in the awake loop.
+	for _, tc := range []struct {
+		name string
+		edit func(*AwakeSessionBead, *AwakeAgent)
+	}{
+		{"eligible", nil},
+		{"manual", func(b *AwakeSessionBead, _ *AwakeAgent) { b.ManualSession = true }},
+		{"named flag", func(b *AwakeSessionBead, _ *AwakeAgent) { b.ConfiguredNamedSession = true }},
+		{"bare identity", func(b *AwakeSessionBead, _ *AwakeAgent) { b.NamedIdentity = "named" }},
+		{"dependency only", func(b *AwakeSessionBead, _ *AwakeAgent) { b.DependencyOnly = true }},
+		{"suspended", func(_ *AwakeSessionBead, a *AwakeAgent) { a.Suspended = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// A drained manual session has no independent manual wake.
+			b := AwakeSessionBead{ID: "holder", SessionName: "s-lane", Template: "lane", State: "asleep", Drained: true}
+			a := AwakeAgent{QualifiedName: b.Template}
+			if tc.edit != nil {
+				tc.edit(&b, &a)
+			}
+			result := ComputeAwakeSet(AwakeInput{
+				Agents: []AwakeAgent{a}, SessionBeads: []AwakeSessionBead{b},
+				RoutedPoolWakeIDs: map[string]bool{b.ID: true}, Now: now,
+			})
+			if tc.edit == nil {
+				assertAwake(t, result, b.SessionName)
+				assertReason(t, result, b.SessionName, "routed-demand")
+			} else {
+				assertAsleep(t, result, b.SessionName)
+			}
+		})
+	}
+}
+
 func TestConfiguredNamedSessionExcludedFromPoolCandidatesEvenWhenIdentityMissing(t *testing.T) {
 	// Setup: an on_demand named session with a configured-but-identity-missing
 	// bead in state=active. No work demand is signaled. The bead should not

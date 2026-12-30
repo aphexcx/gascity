@@ -3,11 +3,18 @@ package doctor
 import (
 	"fmt"
 	"strings"
+
+	"github.com/gastownhall/gascity/internal/deps"
 )
 
 // bd14SchemaMain is the main schema cursor of the bd 1.4 series (beads
 // v1.4.0); a store past it needs a bd newer than 1.4.
-const bd14SchemaMain = 74
+//
+// Fork patch: 78, the top main migration of this fork's bd 1.4.0, where
+// upstream's stops at 74. It moves again whenever a later beads upmerge moves
+// the fork's top main migration, together with cmd/gc's constant of the same
+// name.
+const bd14SchemaMain = 78
 
 // BeadsSchemaScope is one bd scope's schema verdict, as the gc command probed
 // it.
@@ -50,6 +57,9 @@ type BeadsSchemaMigrationReport struct {
 	Scopes    []BeadsSchemaScope
 	// Guidance is the full operator text for pending and ahead scopes.
 	Guidance string
+	// BD14Build names the bd 1.4 build a store at the bd 1.4 schema needs
+	// ("bd 1.4.0 built from ..."); "" names none.
+	BD14Build string
 }
 
 // BeadsSchemaMigrationCheck reports bd scopes whose store bd refuses until
@@ -112,14 +122,11 @@ func (c *BeadsSchemaMigrationCheck) Run(_ *CheckContext) *CheckResult {
 		r.FixHint = strings.Join(guidanceLines(rep.Guidance), "\n      ")
 	case len(ahead) > 0:
 		r.Status = StatusError
+		need := storeAheadNeed(rep, ahead[0])
 		if ahead[0].OpenedByNewerBD {
-			r.Message = fmt.Sprintf("beads store %s was opened by a newer bd, and bd %s cannot open it: the store needs bd >= 1.4",
-				scopeLabels(ahead), rep.BDVersion)
+			r.Message = fmt.Sprintf("beads store %s was opened by a newer bd, and bd %s cannot open it: %s",
+				scopeLabels(ahead), rep.BDVersion, need)
 		} else {
-			need := "the store needs bd >= 1.4"
-			if ahead[0].DBVersion > bd14SchemaMain {
-				need = fmt.Sprintf("the store needs a newer bd than bd %s", rep.BDVersion)
-			}
 			r.Message = fmt.Sprintf("beads store %s is at schema v%d, newer than bd %s knows (v%d): %s",
 				scopeLabels(ahead), ahead[0].DBVersion, rep.BDVersion, ahead[0].BinaryVersion, need)
 		}
@@ -155,9 +162,30 @@ func (c *BeadsSchemaMigrationCheck) Run(_ *CheckContext) *CheckResult {
 		}
 	default:
 		r.Status = StatusOK
-		r.Message = fmt.Sprintf("bd %s: all %d beads stores use the bd 1.4 schema (gc uses the bd CLI for them)", rep.BDVersion, len(current))
+		// Which store serves each scope (the linked library or the bd CLI) is
+		// the beads-store row's to report; this row speaks to the schema only.
+		r.Message = fmt.Sprintf("bd %s: all %d beads stores use the bd 1.4 schema", rep.BDVersion, len(current))
 	}
 	return r
+}
+
+// storeAheadNeed says which bd the ahead store s needs, under the city's bd
+// (rep.BDVersion): bd 1.4 for a store at or below the bd 1.4 schema while the
+// city runs an older bd, or one a newer bd opened; rep.BD14Build for such a
+// store under a bd 1.4 that knows an older schema (upstream's); else a bd
+// newer than the city's. A bd 1.4 prerelease counts as bd 1.4.
+func storeAheadNeed(rep BeadsSchemaMigrationReport, s BeadsSchemaScope) string {
+	atBD14Schema := s.OpenedByNewerBD || s.DBVersion <= bd14SchemaMain
+	switch {
+	case atBD14Schema && (s.OpenedByNewerBD || deps.CompareVersions(rep.BDVersion, "1.4.0") < 0):
+		if rep.BD14Build == "" {
+			return "the store needs bd >= 1.4"
+		}
+		return "the store needs bd >= 1.4; that bd is " + rep.BD14Build
+	case atBD14Schema && rep.BD14Build != "":
+		return "the store needs " + rep.BD14Build
+	}
+	return fmt.Sprintf("the store needs a newer bd than bd %s", rep.BDVersion)
 }
 
 // CanFix returns false: gc never migrates a beads store.

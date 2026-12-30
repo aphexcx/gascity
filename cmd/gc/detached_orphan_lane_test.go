@@ -85,7 +85,7 @@ func TestDetachedOrphanSweepSteadyTickIssuesZeroWorkLedgerReads(t *testing.T) {
 	}
 
 	// Control: the backstop over the identical store DOES scan and DOES repair.
-	report := cr.runDetachedOrphanBackstop(backstopReasonCadence)
+	report := cr.runDetachedOrphanBackstop(context.Background(), backstopReasonCadence)
 	if report.restored != 1 {
 		t.Fatalf("backstop restored %d (err=%v), want 1 — the zero-read assertion above measured a lane that cannot repair", report.restored, report.err)
 	}
@@ -170,7 +170,7 @@ func TestDetachedOrphanBackstopHealsWhatTheEventFeedLost(t *testing.T) {
 	if report := cr.sweepDetachedHandoffOrphansDelta(); report.restored != 0 {
 		t.Fatalf("the delta pass repaired %d bead(s) with no event naming any; it is scanning", report.restored)
 	}
-	if report := cr.runDetachedOrphanBackstop(backstopReasonCadence); report.restored != 1 {
+	if report := cr.runDetachedOrphanBackstop(context.Background(), backstopReasonCadence); report.restored != 1 {
 		t.Fatalf("the backstop restored %d (err=%v), want 1 — a lost event is a permanent loss", report.restored, report.err)
 	}
 	if got := mustRoutedTo(t, store, "D-1"); got != detachedOrphanTestPool {
@@ -224,7 +224,7 @@ func TestDetachedOrphanRuntimePlaneReadsTheBindingAndNeverTheLedger(t *testing.T
 
 	// The reconcile plane does not narrow: it repairs both.
 	plan, ledger, binding, sessions = newCity(t)
-	conv := newDetachedOrphanLane().backstopPassOnPlane(plan, sessions, backstopReasonCadence, reconcilePlane)
+	conv := newDetachedOrphanLane().backstopPassOnPlane(context.Background(), plan, sessions, backstopReasonCadence, reconcilePlane)
 	if conv.restored != 2 {
 		t.Fatalf("the convergence scan restored %d (err=%v), want 2 — a leg it skips is a leg nothing converges", conv.restored, conv.err)
 	}
@@ -315,7 +315,7 @@ func TestDetachedOrphanBackstopAlwaysReportsItselfAndItsAge(t *testing.T) {
 	store := &countingRouteStore{Store: beads.NewMemStore()} // nothing to repair
 	cr := &CityRuntime{cityName: "city", standaloneCityStore: store, logPrefix: "gc", stderr: &stderr}
 
-	report := cr.runDetachedOrphanBackstop(backstopReasonCadence)
+	report := cr.runDetachedOrphanBackstop(context.Background(), backstopReasonCadence)
 	if report.restored != 0 {
 		t.Fatalf("the fixture had something to repair (restored=%d); it is not testing the QUIET pass", report.restored)
 	}

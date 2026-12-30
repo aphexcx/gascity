@@ -29,9 +29,13 @@
 # every 5m to detect threshold/interval crossings promptly, but any single
 # gate is re-nudged at most once per GC_STALE_GATE_RENUDGE_INTERVAL (default
 # 1h). The controller runs it via exec — no agent context burned.
+#
+# The timeout leaves room for sends that wait on a busy nudge queue, up to 40
+# seconds each, and stays below the interval: the cooldown counts from a run's
+# start, so a timed-out sweep would otherwise be followed at once by the next.
 [order]
 description = "Re-mail + re-nudge the addressee of a human gate left open past a staleness threshold"
 trigger = "cooldown"
 interval = "5m"
-timeout = "120s"
+timeout = "4m"
 exec = "$PACK_DIR/assets/scripts/renudge-stale-human-gates.sh"

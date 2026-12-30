@@ -78,7 +78,12 @@ func itoa(n int) string {
 
 func listenOnRandomPort(t *testing.T) net.Listener {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	return listenOnTCPAddress(t, "127.0.0.1:0")
+}
+
+func listenOnTCPAddress(t *testing.T, addr string) net.Listener {
+	t.Helper()
+	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}

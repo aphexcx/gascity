@@ -1426,6 +1426,71 @@ func TestArchiveManyDoesNotUseCloseAll(t *testing.T) {
 	}
 }
 
+// listQueryRecorder keeps every query a provider sends to its store.
+type listQueryRecorder struct {
+	*beads.MemStore
+	queries []beads.ListQuery
+}
+
+func (s *listQueryRecorder) List(q beads.ListQuery) ([]beads.Bead, error) {
+	s.queries = append(s.queries, q)
+	return s.MemStore.List(q)
+}
+
+// TestArchiveMatchingByDedupKey pins how a sender retires its own notification:
+// the key alone selects it, in every mailbox and whether or not it was read,
+// nothing under another key is touched, and the store is asked for that key's
+// messages rather than for all open mail.
+func TestArchiveMatchingByDedupKey(t *testing.T) {
+	store := &listQueryRecorder{MemStore: beads.NewMemStore()}
+	p := New(store)
+	send := func(to, key string) string {
+		t.Helper()
+		m, suppressed, err := p.SendDeduped("order:watch", to, "Gate open", "body", key)
+		if err != nil || suppressed {
+			t.Fatalf("SendDeduped(%s, %s) = %+v, %t, %v", to, key, m, suppressed, err)
+		}
+		return m.ID
+	}
+	unread, read := send("human", "gate:hq-1"), send("mayor", "gate:hq-1")
+	other, longer := send("human", "gate:hq-2"), send("human", "gate:hq-10")
+	plain, err := p.Send("human", "human", "Gate open", "gate:hq-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.MarkRead(read); err != nil {
+		t.Fatal(err)
+	}
+
+	left, err := p.ArchiveCandidates(ArchiveFilter{DedupKey: "gate:hq-1"})
+	if err != nil || len(left) != 1 || left[0].ID != unread {
+		t.Fatalf("unread under the key = %+v, %v; want only %s", left, err, unread)
+	}
+
+	store.queries = nil
+	matches, results, err := p.ArchiveMatching(ArchiveFilter{DedupKey: " gate:hq-1 ", IncludeRead: true})
+	if err != nil || len(matches) != 2 || len(results) != 2 {
+		t.Fatalf("ArchiveMatching = %+v, %+v, %v; want both copies", matches, results, err)
+	}
+	for _, q := range store.queries {
+		if q.Metadata[mail.DedupKeyMetadataKey] != "gate:hq-1" {
+			t.Errorf("archive by key read more than that key's messages: %+v", q)
+		}
+	}
+	for id, want := range map[string]string{unread: "closed", read: "closed", other: "open", longer: "open", plain.ID: "open"} {
+		b, err := store.Get(id)
+		if err != nil {
+			t.Fatalf("Get(%s): %v, want the message kept", id, err)
+		}
+		if b.Status != want {
+			t.Errorf("message %s status = %q, want %q", id, b.Status, want)
+		}
+	}
+	if _, suppressed, err := p.SendDeduped("order:watch", "human", "Gate open", "body", "gate:hq-1"); err != nil || suppressed {
+		t.Fatalf("send after the archive: suppressed=%t err=%v, want sent", suppressed, err)
+	}
+}
+
 func TestArchiveMatchingSkipsPerMessageGet(t *testing.T) {
 	base := beads.NewMemStore()
 	store := noMessageGetStore{MemStore: base}
@@ -1582,6 +1647,88 @@ func TestReply(t *testing.T) {
 	}
 	if len(issueMessages) != 0 {
 		t.Fatalf("issue-tier messages = %#v, want none", issueMessages)
+	}
+}
+
+// TestReplyToAnOrderIsRefused pins that no reply is stored for the sender of an
+// order's mail, which has no mailbox, whether the order is this city's or
+// another's. An agent of a rig whose name looks like an order's is no order.
+func TestReplyToAnOrderIsRefused(t *testing.T) {
+	for _, tc := range []struct {
+		from    string
+		refused bool
+	}{
+		{"order:reaper", true},
+		{"alpha/order:reaper", true},
+		{"k1/alpha/order:reaper", true},
+		{"order:forge/worker", false},
+		{"reorder:desk", false},
+	} {
+		t.Run(tc.from, func(t *testing.T) {
+			store := beads.NewMemStore()
+			p := New(store)
+			original, err := p.Send(tc.from, "human", "Anomalies", "Look here")
+			if err != nil {
+				t.Fatal(err)
+			}
+			reply, err := p.Reply(original.ID, "human", "", "An answer")
+			stored, listErr := store.List(beads.ListQuery{Type: "message", TierMode: beads.TierBoth})
+			if listErr != nil {
+				t.Fatal(listErr)
+			}
+			if !tc.refused {
+				if err != nil || reply.To != tc.from {
+					t.Fatalf("Reply = %+v, %v; want it stored for %s", reply, err, tc.from)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "the mail is from "+tc.from+", an order, which has no mailbox to reply to") {
+				t.Errorf("Reply = %+v, %v; want it refused as an order's", reply, err)
+			}
+			if len(stored) != 1 {
+				t.Errorf("messages stored = %d, want the original alone", len(stored))
+			}
+		})
+	}
+}
+
+// TestReplyToKeepsTheThread pins that a reply to someone other than the original
+// sender is still an answer to the original, and is routed to nobody else.
+func TestReplyToKeepsTheThread(t *testing.T) {
+	store := beads.NewMemStore()
+	p := New(store)
+	asker, err := store.Create(beads.Bead{
+		Type: session.BeadType, Labels: []string{session.LabelSession},
+		Metadata: map[string]string{"alias": "asker", "session_name": "asker-session"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	question, err := p.Send("asker", "helper", "which one?", "body")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if question.FromSessionID != asker.ID {
+		t.Fatalf("FromSessionID = %q, want %q", question.FromSessionID, asker.ID)
+	}
+	var replier mail.RedirectedReplier = p
+	reply, err := replier.ReplyTo(question.ID, "helper", "second", "", "this one")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply.To != "second" || reply.ToSessionID != "" || reply.From != "helper" || reply.Subject != "Re: which one?" {
+		t.Errorf("reply = %+v, want it from helper to second alone", reply)
+	}
+	if reply.ThreadID != question.ThreadID || reply.ReplyTo != question.ID {
+		t.Errorf("thread %q, reply-to %q; want %q, %q", reply.ThreadID, reply.ReplyTo, question.ThreadID, question.ID)
+	}
+	for recipient, want := range map[string]int{"second": 1, "asker": 0} {
+		if inbox, err := p.Inbox(recipient); err != nil || len(inbox) != want {
+			t.Errorf("%s has %d mails (%v), want %d", recipient, len(inbox), err, want)
+		}
+	}
+	if _, err := replier.ReplyTo(question.ID, "helper", "", "", "this one"); err == nil {
+		t.Error("a reply to nobody was stored")
 	}
 }
 
@@ -3239,9 +3386,13 @@ func TestSendDedupedSuppressesAcrossRoutesOnBdStoreIDCollision(t *testing.T) {
 			var typeFilter, labelFilter, statusFilter string
 			includeAll := false
 			metaFilter := map[string]string{}
+			var ids []string
 			for i := 1; i < len(args); i++ {
 				a := args[i]
 				switch {
+				case a == "--id" && i+1 < len(args):
+					i++
+					ids = strings.Split(args[i], ",")
 				case a == "--all":
 					includeAll = true
 				case strings.HasPrefix(a, "--type="):
@@ -3258,7 +3409,16 @@ func TestSendDedupedSuppressesAcrossRoutesOnBdStoreIDCollision(t *testing.T) {
 				}
 			}
 			out := make([]beads.Bead, 0)
-			for _, b := range durable {
+			rows := durable
+			if slices.Contains(args, "--include-infra") {
+				// bd prefers matching wisps over durable rows with the same ID.
+				rows = slices.Concat(ephemeral, durable)
+			}
+			seen := make(map[string]bool)
+			for _, b := range rows {
+				if seen[b.ID] || (len(ids) > 0 && !slices.Contains(ids, b.ID)) {
+					continue
+				}
 				if !includeAll && statusFilter == "" && b.Status == "closed" {
 					continue
 				}
@@ -3280,6 +3440,7 @@ func TestSendDedupedSuppressesAcrossRoutesOnBdStoreIDCollision(t *testing.T) {
 				}
 				if ok {
 					out = append(out, b)
+					seen[b.ID] = true
 				}
 			}
 			return json.Marshal(out)
@@ -3398,3 +3559,40 @@ var (
 	_ mail.Provider    = (*Provider)(nil)
 	_ mail.DedupSender = (*Provider)(nil)
 )
+
+// TestReplyToChecksTheRecipientItWillHave pins which address decides whether a
+// redirected reply is refused as one to an order: the one the reply goes to, not
+// the original sender it replaces.
+func TestReplyToChecksTheRecipientItWillHave(t *testing.T) {
+	for _, tc := range []struct {
+		name, from, to string
+		refused        bool
+	}{
+		{"an order's mail, answered to somebody", "order:reaper", "second", false},
+		{"ordinary mail, answered to an order", "asker", "order:reaper", true},
+		{"ordinary mail, answered to another city's order", "asker", "alpha/order:reaper", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := beads.NewMemStore()
+			p := New(store)
+			original, err := p.Send(tc.from, "helper", "Anomalies", "Look here")
+			if err != nil {
+				t.Fatal(err)
+			}
+			reply, err := p.ReplyTo(original.ID, "helper", tc.to, "", "An answer")
+			stored, listErr := store.List(beads.ListQuery{Type: "message", TierMode: beads.TierBoth})
+			if listErr != nil {
+				t.Fatal(listErr)
+			}
+			if !tc.refused {
+				if err != nil || reply.To != tc.to || len(stored) != 2 {
+					t.Fatalf("ReplyTo = %+v, %v with %d messages stored; want the reply stored for %s", reply, err, len(stored), tc.to)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.to+" is an order, which has no mailbox to reply to") || len(stored) != 1 {
+				t.Fatalf("ReplyTo = %+v, %v with %d messages stored; want it refused and the original alone", reply, err, len(stored))
+			}
+		})
+	}
+}

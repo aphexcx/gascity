@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"log"
 	"regexp"
 	"slices"
 	"strconv"
@@ -26,6 +27,19 @@ const nudgeDraftPayloadOption = "@gc-nudge-draft-payload"
 // nudgeDraftGenerationOption distinguishes renewed pastes even when both their
 // payload and retry owner are unchanged. Cleanup compares it atomically.
 const nudgeDraftGenerationOption = "@gc-nudge-draft-generation"
+
+// nudgeDraftSubmitOption marks a paste whose submit key went out: it holds the
+// paste's digest. The tmux command that sends the key writes it after the key,
+// and staging a fresh paste removes it. Without a retry receipt, an emptied
+// input line is read as a paste's submit only beside this mark
+// (recordLateNudgeSubmit): a paste that never got its Enter left the line some
+// other way. It is taken back when gc may have emptied a line it could not
+// read (forgetNudgeSubmit).
+const nudgeDraftSubmitOption = "@gc-nudge-draft-submit"
+
+// errNudgeDraftHookNotFirst reports an attachment hook that can no longer
+// invalidate provenance before a client's first key.
+var errNudgeDraftHookNotFirst = errors.New("draft ownership hook is not first")
 
 // nudgeDraftOwnershipHook invalidates provenance when a client attaches or switches sessions.
 // Invalidation runs before user hooks, which may block. Checking that ordering
@@ -51,7 +65,7 @@ func (t *Tmux) nudgeDraftOwnershipHook(session, target string, install bool) (st
 			continue
 		}
 		if !install {
-			return "", fmt.Errorf("draft ownership hook %q is not first", event)
+			return "", fmt.Errorf("%w: %q", errNudgeDraftHookNotFirst, event)
 		}
 		if strings.TrimSpace(hooks) == "" {
 			// A local array masks the inherited global array. Preserve its
@@ -89,7 +103,8 @@ func (t *Tmux) stageNudgeDraftProvenance(pane, message string, deliveryID ...str
 	if len(deliveryID) > 0 {
 		id = deliveryID[0]
 	}
-	if _, err := t.run("set-option", "-p", "-t", exactPaneTarget(pane), nudgeDraftGenerationOption, rand.Text()); err != nil {
+	if _, err := t.run("set-option", "-p", "-u", "-t", exactPaneTarget(pane), nudgeDraftSubmitOption, ";",
+		"set-option", "-p", "-t", exactPaneTarget(pane), nudgeDraftGenerationOption, rand.Text()); err != nil {
 		return err
 	}
 	if _, err := t.run("set-option", "-p", "-t", exactPaneTarget(pane), nudgeDraftIdentityOption,
@@ -229,12 +244,36 @@ func (t *Tmux) observeNudgeDraftRendering(ctx context.Context, target, message, 
 	if err != nil {
 		return nudgeRendering{}, err
 	}
-	reading := readNudgeComposer(content, prefix, claude)
+	// With the cursor, as the look before the paste: a hint the TUI has not
+	// replaced yet is an empty line, not a rendering that does not match.
+	reading := t.readPaneComposer(target, content, prefix, claude)
 	draft, observed := reading.draft, reading.observed
 	if !observed || draft == "" {
 		return nudgeRendering{}, nil
 	}
-	collapsed := collapsedNudgeDraftMatches(draft, message) ||
+	var earlier []earlierPaste
+	if claude && !attachedStage {
+		if earlier, err = t.earlierNudgePastes(ctx, target); err != nil {
+			return nudgeRendering{}, err
+		}
+	}
+	_, together := showsOwnPastes(draft, payload, strings.TrimSpace(shape), earlier)
+	// A row that an earlier look of this wait has recorded.
+	together = together || (len(earlier) > 0 && parts[4] == runtime.NudgePayloadDigest(draft))
+	alone := len(earlier) > 0 && !together
+	if alone {
+		// An earlier paste shows before this one. Only a line that stays as it
+		// is can show this paste, and says then that the earlier ones are lost.
+		time.Sleep(earlierPasteGrace)
+		if content, err = t.runCtx(ctx, "capture-pane", "-p", "-e", "-J", "-t", exactPaneTarget(target), "-S", fmt.Sprintf("-%d", promptObservationLines)); err != nil {
+			return nudgeRendering{}, err
+		}
+		if reading = readNudgeComposer(content, prefix, claude); !reading.observed || reading.draft != draft {
+			return nudgeRendering{}, nil
+		}
+		lineReadEmpty = false // an earlier paste of gc can have put it there
+	}
+	collapsed := together || collapsedNudgeDraftMatches(draft, message) ||
 		(claude && lineReadEmpty && !attachedStage && claudeCollapsedPaste.MatchString(draft))
 	var clipped bool
 	if !collapsed {
@@ -249,14 +288,10 @@ func (t *Tmux) observeNudgeDraftRendering(ctx context.Context, target, message, 
 		// must never acquire a reusable rendering mark.
 		return nudgeRendering{draft: draft, clipped: clipped, hookPhase: hookPhase}, nil
 	}
-	if err := t.recordNudgeDraftRendering(ctx, target, payload, draft, parts, collapsed); err != nil {
+	if err := t.saveNudgeDraftShape(ctx, target, strings.TrimSpace(shape), payload, observedNudgeShape(parts, draft, collapsed && showsCollapsedPaste(draft)), alone); err != nil {
 		return nudgeRendering{}, err
 	}
 	return nudgeRendering{draft: draft, clipped: clipped, hookPhase: hookPhase}, nil
-}
-
-func (t *Tmux) recordNudgeDraftRendering(ctx context.Context, target, payload, draft string, parts []string, collapsed bool) error {
-	return t.saveNudgeDraftShape(ctx, target, strings.TrimSpace(strings.Join(parts, ":")), payload, observedNudgeShape(parts, draft, collapsed))
 }
 
 // observedNudgeShape fills a staged shape's rendering slots from the draft the
@@ -313,11 +348,18 @@ func lateInlineRenderingIs(draft string, newlines int, want string) bool {
 	return reads(1, newlines, rows[0])
 }
 
-func (t *Tmux) saveNudgeDraftShape(ctx context.Context, target, shape, payload, updated string) error {
+// saveNudgeDraftShape records the observed rendering of the current paste. alone
+// says that the line showed this paste and none of the earlier ones on record:
+// those are lost, and their list goes in the same command, so that no submit of
+// this rendering counts for them.
+func (t *Tmux) saveNudgeDraftShape(ctx context.Context, target, shape, payload, updated string, alone bool) error {
+	save := shellquote.Join([]string{"set-option", "-p", "-t", exactPaneTarget(target), nudgeDraftShapeOption, updated})
+	if alone {
+		save = shellquote.Join([]string{"set-option", "-p", "-t", exactPaneTarget(target), nudgeEarlierPastesOption, ""}) + " ; " + save
+	}
 	out, err := t.runCtx(ctx, "if-shell", "-F", "-t", exactPaneTarget(target),
 		fmt.Sprintf("#{&&:#{==:#{%s},%s},#{&&:#{==:#{%s},%s},#{==:#{session_attached},0}}}", nudgeDraftShapeOption, shape, nudgeDraftPayloadOption, payload),
-		shellquote.Join([]string{"set-option", "-p", "-t", exactPaneTarget(target), nudgeDraftShapeOption, updated}),
-		"display-message -p draft-ownership-changed")
+		save, "display-message -p draft-ownership-changed")
 	if err != nil {
 		return err
 	}
@@ -345,7 +387,7 @@ func (t *Tmux) recordResumedNudgeRendering(target, digest, draft string, clipped
 	if parts[4] == runtime.NudgePayloadDigest(draft) {
 		return nil
 	}
-	if err := t.recordNudgeDraftRendering(context.Background(), target, digest, draft, parts, false); err != nil {
+	if err := t.saveNudgeDraftShape(context.Background(), target, strings.TrimSpace(shape), digest, observedNudgeShape(parts, draft, false), false); err != nil {
 		return fmt.Errorf("%w: recording retry rendering: %w", ErrNudgeDraftDeferred, err)
 	}
 	return nil
@@ -377,9 +419,12 @@ func (t *Tmux) sendNudgeDraftSubmitSequence(target, message string, keys []strin
 // during the settle pause between two keys, and Enter on one picks its
 // highlighted option. A refused look is returned as it is, with no further key
 // sent.
+//
+// A leading Escape is left out while a turn runs (see submitKeysNow).
 func (t *Tmux) sendOwnedNudgeDraftSubmitSequence(target, digest string, keys []string, requireDetached bool, look func() error) (bool, error) {
 	condition := nudgeDraftDigestCondition(digest, requireDetached)
 	sent := false
+	keys = t.submitKeysNow(target, keys)
 	for i, key := range keys {
 		if i > 0 {
 			time.Sleep(nudgeSubmitKeySettle)
@@ -389,9 +434,14 @@ func (t *Tmux) sendOwnedNudgeDraftSubmitSequence(target, digest string, keys []s
 				return sent, err
 			}
 		}
-		out, err := t.run("if-shell", "-F", "-t", exactPaneTarget(target), condition,
-			shellquote.Join([]string{"send-keys", "-t", exactPaneTarget(target), key}),
-			"display-message -p draft-ownership-changed")
+		send := shellquote.Join([]string{"send-keys", "-t", exactPaneTarget(target), key})
+		if i == len(keys)-1 {
+			// The last key submits. Its mark follows it in the same tmux
+			// command, so gc cannot die between the two, and a key that the
+			// check or tmux refuses leaves no mark.
+			send += " ; " + shellquote.Join([]string{"set-option", "-p", "-t", exactPaneTarget(target), nudgeDraftSubmitOption, digest})
+		}
+		out, err := t.run("if-shell", "-F", "-t", exactPaneTarget(target), condition, send, "display-message -p draft-ownership-changed")
 		if err != nil {
 			return sent, err
 		}
@@ -423,7 +473,8 @@ func (t *Tmux) captureNudgeDraftSubmit(target, message string, requireDetached b
 	if err != nil {
 		return nil, err
 	}
-	return strings.Split(runtime.RenderPeek(strings.Join(lines, "\n")).Output, "\n"), nil
+	input, _, err := t.composerInput(target, strings.Join(lines, "\n"))
+	return input, err
 }
 
 func (t *Tmux) captureOwnedNudgeDraftInput(target, digest string, requireDetached bool) ([]string, error) {
@@ -542,10 +593,71 @@ func (r composerReading) shows(message string, width int) bool {
 		(r.literal != r.draft && matchNudgeRows(r.literal, message, width, r.inputColumn))
 }
 
-// readNudgeComposer keeps the observed input column and literal row padding
-// when matching Claude pastes. Other providers retain their existing reader.
+// composerInput checks a possible hint against the physical screen. -J can
+// hide a wrapped row and -S includes history, so neither the line number nor
+// the shape of the joined capture alone establishes the cursor position.
+func (t *Tmux) composerInput(target, content string) ([]string, int, error) {
+	text, row := runtime.ComposerHintCandidate(content)
+	if text == "" && content != "" {
+		return nil, -1, fmt.Errorf("unreadable composer capture for %q", target)
+	}
+	lines := strings.Split(text, "\n")
+	if row < 0 {
+		return lines, -1, nil
+	}
+	// Keep the cursor and screen in one tmux command queue. The header
+	// preserves leading blank rows when the executor trims its output.
+	pane := exactPaneTarget(target)
+	out, err := t.run("display-message", "-p", "-t", pane, "#{cursor_x} #{cursor_y}", ";",
+		"capture-pane", "-p", "-e", "-t", pane)
+	if err != nil {
+		return nil, -1, fmt.Errorf("checking composer cursor for %q: %w", target, err)
+	}
+	cursor, screen, ok := strings.Cut(out, "\n")
+	physical, y := runtime.ComposerHintCandidate(screen)
+	rows := strings.Split(physical, "\n")
+	if !ok || cursor == "" || y < 0 ||
+		strings.TrimRight(lines[row], " ") != strings.TrimRight(rows[y], " ") {
+		return nil, -1, fmt.Errorf("composer changed or unreadable during cursor check for %q", target)
+	}
+	// Codex can park the terminal cursor below its footer. Accept that
+	// position only for the known faint label and matching footer layout
+	// in both captures. Other hints need the caret on the first input cell.
+	parked := cursor == "0 "+strconv.Itoa(y+3) && codexPlaceholderFooter(rows, y) &&
+		codexPlaceholderFooter(lines, row) && strings.TrimRight(rows[y+2], " ") == strings.TrimRight(lines[row+2], " ")
+	if !parked && cursor != "2 "+strconv.Itoa(y) {
+		return lines, -1, nil
+	}
+	// A draft drawn exactly like a hint with the caret back at the first
+	// input cell is indistinguishable from that hint in both captures.
+	lines[row] = string([]rune(lines[row])[:2])
+	return lines, row, nil
+}
+
+func codexPlaceholderFooter(lines []string, row int) bool {
+	return row+2 < len(lines) && strings.TrimRight(lines[row], " ") == "› Explain this codebase" &&
+		strings.TrimSpace(lines[row+1]) == "" && codexComposerFooter(lines[row+2]) &&
+		strings.TrimSpace(strings.Join(lines[row+3:], "\n")) == ""
+}
+
+func (t *Tmux) readPaneComposer(target, content, prefix string, claude bool) composerReading {
+	lines, hint, err := t.composerInput(target, content)
+	if err != nil {
+		log.Printf("tmux nudge: %v", err)
+		return composerReading{}
+	}
+	return readComposerLines(lines, prefix, claude, hint)
+}
+
+// A capture without cursor evidence must retain even faint or grey drafts.
 func readNudgeComposer(content, prefix string, claude bool) composerReading {
 	lines := strings.Split(runtime.ComposerInputText(content), "\n")
+	return readComposerLines(lines, prefix, claude, -1)
+}
+
+// readComposerLines keeps the observed input column and literal row padding
+// when matching Claude pastes. Other providers retain their existing reader.
+func readComposerLines(lines []string, prefix string, claude bool, hint int) composerReading {
 	start := -1
 	frame, promptIndent := -1, 0
 	inputColumn := -1
@@ -612,14 +724,9 @@ func readNudgeComposer(content, prefix string, claude bool) composerReading {
 			footer, framed = true, true
 		}
 	}
-	// An attributed placeholder is evidence of empty input. Without a frame
-	// or that signal, a blank row cannot distinguish a footer from more input.
-	emptySuggestion := false
-	if !framed && strings.TrimSpace(draft) == "" {
-		rawLines := strings.Split(runtime.RenderPeek(content).Output, "\n")
-		rawDraft, ok := lastComposerRemainder([]string{rawLines[start]}, prefix)
-		emptySuggestion = ok && strings.TrimSpace(rawDraft) != ""
-	}
+	// Without a frame or a confirmed placeholder a blank row cannot
+	// distinguish a footer from more input.
+	emptySuggestion := start == hint
 	for i, line := range lines[start+1:] {
 		trimmed := strings.TrimSpace(line)
 		if composerFrameBoundary(line) {

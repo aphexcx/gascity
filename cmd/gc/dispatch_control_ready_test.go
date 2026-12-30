@@ -336,7 +336,7 @@ func TestTryControlReadyFromCacheOrFallbackAnswersFromCacheWithZeroSubprocessCal
 	agentCfg := config.Agent{Name: config.ControlDispatcherAgentName, Dir: "gascity"}
 	query := workflowServeControlReadyQuery(agentCfg)
 
-	queue, handled, err := tryControlReadyFromCacheOrFallback(query, cityDir, nil)
+	queue, handled, err := tryControlReadyFromCacheOrFallback("", query, cityDir, nil)
 	if err != nil {
 		t.Fatalf("tryControlReadyFromCacheOrFallback: %v", err)
 	}
@@ -356,7 +356,7 @@ func TestTryControlReadyFromCacheOrFallbackAnswersFromCacheWithZeroSubprocessCal
 
 func TestTryControlReadyFromCacheOrFallbackReturnsUnhandledForNonControlQuery(t *testing.T) {
 	cityDir := t.TempDir()
-	_, handled, err := tryControlReadyFromCacheOrFallback("bd ready --json --limit=20", cityDir, nil)
+	_, handled, err := tryControlReadyFromCacheOrFallback("", "bd ready --json --limit=20", cityDir, nil)
 	if handled {
 		t.Fatalf("handled = true, want false for a non-control-ready query")
 	}
@@ -406,7 +406,7 @@ esac
 	agentCfg := config.Agent{Name: config.ControlDispatcherAgentName, Dir: "gascity"}
 	query := workflowServeControlReadyQuery(agentCfg)
 
-	queue, handled, err := tryControlReadyFromCacheOrFallback(query, cityDir, nil)
+	queue, handled, err := tryControlReadyFromCacheOrFallback("", query, cityDir, nil)
 	if err != nil {
 		t.Fatalf("tryControlReadyFromCacheOrFallback: %v", err)
 	}
@@ -483,35 +483,48 @@ func TestControlReadyFallbackReadyLogsWhenResultHitsLimit(t *testing.T) {
 
 // TestControlReadyFallbackReadyNoWarningBelowLimit is the negative case: a
 // batch below the limit is a complete result, not a truncation signal, and
-// must not log a fallback warning. The standalone query still reports its
-// explicit cache-validation scope exemption.
+// must not log a fallback warning. Nor may the batched ready log anything
+// else: an idle dispatcher runs it at every capped sweep, so a line it wrote
+// would fill the dispatcher's log every few seconds. That holds for a caller
+// with a loaded city and for a standalone one with none.
 func TestControlReadyFallbackReadyNoWarningBelowLimit(t *testing.T) {
-	configureIsolatedRuntimeEnv(t)
-	tmp := t.TempDir()
-	bdPath := filepath.Join(tmp, "bd")
-	if err := os.WriteFile(bdPath, []byte("#!/bin/sh\nprintf '[{\"id\":\"ga-fallback-only\"}]'\n"), 0o755); err != nil {
-		t.Fatalf("write fake bd: %v", err)
-	}
-	t.Setenv("PATH", tmp+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("GC_BEADS", "bd")
+	for _, tc := range []struct {
+		name     string
+		withCity bool
+	}{
+		{name: "loaded city", withCity: true},
+		{name: "standalone, no city", withCity: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			configureIsolatedRuntimeEnv(t)
+			tmp := t.TempDir()
+			bdPath := filepath.Join(tmp, "bd")
+			if err := os.WriteFile(bdPath, []byte("#!/bin/sh\nprintf '[{\"id\":\"ga-fallback-only\"}]'\n"), 0o755); err != nil {
+				t.Fatalf("write fake bd: %v", err)
+			}
+			t.Setenv("PATH", tmp+string(os.PathListSeparator)+os.Getenv("PATH"))
+			t.Setenv("GC_BEADS", "bd")
 
-	var logBuf bytes.Buffer
-	restore := captureLogOutput(&logBuf)
-	defer restore()
+			var logBuf bytes.Buffer
+			restore := captureLogOutput(&logBuf)
+			defer restore()
 
-	dir := t.TempDir()
-	result, err := controlReadyFallbackReady(dir, dir, nil, false)
-	if err != nil {
-		t.Fatalf("controlReadyFallbackReady: %v", err)
-	}
-	if len(result) != 1 {
-		t.Fatalf("len(result) = %d, want 1", len(result))
-	}
-	if strings.Contains(logBuf.String(), "control-ready fallback:") {
-		t.Fatalf("unexpected fallback warning below the limit: %q", logBuf.String())
-	}
-	if !strings.Contains(logBuf.String(), "cache validation without a city:") {
-		t.Fatalf("standalone query did not report its scope exemption: %q", logBuf.String())
+			dir := t.TempDir()
+			cityPath := ""
+			if tc.withCity {
+				cityPath = dir
+			}
+			result, err := controlReadyFallbackReady(dir, cityPath, nil, false)
+			if err != nil {
+				t.Fatalf("controlReadyFallbackReady: %v", err)
+			}
+			if len(result) != 1 {
+				t.Fatalf("len(result) = %d, want 1", len(result))
+			}
+			if logBuf.Len() != 0 {
+				t.Fatalf("the batched ready below the limit logged: %q", logBuf.String())
+			}
+		})
 	}
 }
 

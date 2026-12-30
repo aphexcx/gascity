@@ -240,7 +240,10 @@ func TestMigrateProxiedRetiresGCsOwnRuntimePublication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	residue := []string{layout.StateFile, layout.LogFile, layout.ConfigFile, layout.LockFile, layout.PIDFile, managedDoltStatePath(city)}
+	residue := []string{
+		layout.StateFile, layout.LogFile, layout.ConfigFile, layout.LockFile, layout.PIDFile, managedDoltStatePath(city),
+		filepath.Join(layout.PackStateDir, "last-recover"), filepath.Join(layout.PackStateDir, "busy-since"),
+	}
 	if err := os.MkdirAll(layout.PackStateDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -264,7 +267,7 @@ func TestMigrateProxiedRetiresGCsOwnRuntimePublication(t *testing.T) {
 	if code := doBeadsCityMigrateProxied(city, migrateProxiedOptions{JSON: true}, &stdout, &stderr); code != 0 {
 		t.Fatalf("doBeadsCityMigrateProxied() = %d, want 0\nstdout=%s\nstderr=%s", code, stdout.String(), stderr.String())
 	}
-	for _, path := range residue {
+	for _, path := range append(residue, layout.PackStateDir) {
 		if _, err := os.Stat(path); !os.IsNotExist(err) {
 			t.Errorf("gc runtime residue survived the migration: %s (%v)", path, err)
 		}

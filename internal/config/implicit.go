@@ -58,6 +58,13 @@ func readImplicitImportsWithData() (map[string]ImplicitImport, string, []byte, e
 	return file.Imports, path, data, nil
 }
 
+// ImplicitImportPath returns the path of the implicit-import file config
+// composition reads, whether or not it exists, or "" when there is no GC_HOME
+// to hold one (see ImplicitGCHome).
+func ImplicitImportPath() string {
+	return implicitImportPath()
+}
+
 func implicitImportPath() string {
 	home := ImplicitGCHome()
 	if home == "" {

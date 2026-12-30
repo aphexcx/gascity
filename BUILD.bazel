@@ -167,6 +167,8 @@ go_library(
 exports_files([
     ".claude/skills/gascity-docs/references/verification.md",
     ".claude/skills/verify/SKILL.md",
+    "CONTRIBUTING.md",
+    "GNUmakefile",
     "Makefile",
     "TESTING.md",
     "go.mod",
@@ -183,6 +185,7 @@ filegroup(
         ":.gitignore",
         ":.golangci.yml",
         ":.trivyignore.yaml",
+        ":GNUmakefile",
         ":Makefile",
         ":TESTING.md",
         ":deps.env",

@@ -2,9 +2,11 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"strings"
+	"time"
 )
 
 const (
@@ -27,6 +29,49 @@ func writeProviderHookContextForEvent(stdout io.Writer, format, eventName, conte
 	}
 	_, err := io.WriteString(stdout, content)
 	return err
+}
+
+// writeHookTimeoutNotice says in one line that the hook command args ran out of
+// time and that its output was dropped. A hook that fails open exits 0, and
+// without the line the model takes it for a hook that had nothing to say.
+//
+// The line goes out in the format the command itself was asked for. payload is
+// what the provider sent the hook; the event it names gets no line in two cases.
+// Cursor's beforeSubmitPrompt takes only JSON, with no field that reaches the
+// model. On Stop, a Codex hook speaks by refusing the stop (codexHookOutput), so
+// a slow store would keep the session from ending.
+func writeHookTimeoutNotice(stdout io.Writer, args []string, timeout time.Duration, payload []byte) error {
+	event := hookEventName(payload)
+	switch event {
+	case "beforeSubmitPrompt", "Stop":
+		return nil
+	case "":
+		event = "UserPromptSubmit"
+	}
+	command := strings.Join(strings.Fields(strings.Join(args, " ")), " ")
+	return writeProviderHookContextForEvent(stdout, hookFormatArg(args), event, fmt.Sprintf(
+		"gc hook run: gc %s ran out of time after %s and its output was dropped; mail or work may be waiting\n", command, timeout))
+}
+
+// hookEventName returns the event that payload, what the provider sent a hook,
+// names. A payload that is no JSON names none.
+func hookEventName(payload []byte) string {
+	var input primeHookInput
+	_ = json.Unmarshal(payload, &input)
+	return strings.TrimSpace(input.HookEventName)
+}
+
+// hookFormatArg returns the --hook-format among the arguments of a gc command.
+func hookFormatArg(args []string) string {
+	for i, arg := range args {
+		if value, ok := strings.CutPrefix(arg, "--hook-format="); ok {
+			return value
+		}
+		if arg == "--hook-format" && i+1 < len(args) {
+			return args[i+1]
+		}
+	}
+	return ""
 }
 
 func antigravityHookAdditionalContext(content string) map[string]any {

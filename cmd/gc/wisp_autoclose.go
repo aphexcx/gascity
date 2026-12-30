@@ -87,15 +87,19 @@ func doWispAutoclose(beadID string, stdout, stderr io.Writer) {
 // graph store. It is required rather than variadic: as a variadic with a
 // collapse-to-store default, both hook-path callers silently omitted it.
 func doWispAutocloseWith(store beads.Store, identity, beadID string, stdout io.Writer, graphClassStore beads.GraphStore) {
+	parent, err := beads.HandlesFor(store).Live.Get(beadID)
+	if err != nil || parent.Status != "closed" {
+		return
+	}
+	autocloseWispAttachments(store, identity, parent, stdout, graphClassStore)
+}
+
+func autocloseWispAttachments(store beads.Store, identity string, parent beads.Bead, stdout io.Writer, graphClassStore beads.GraphStore) {
 	// Unwrapped for internal use: the helpers below assert optional store
 	// capabilities, which do not promote through the class wrapper.
 	graphStore := graphClassStore.Store
 	if graphStore == nil {
 		graphStore = store
-	}
-	parent, err := beads.HandlesFor(store).Live.Get(beadID)
-	if err != nil {
-		return
 	}
 	attachments, err := collectAttachedBeads(parent, graphStore, beads.HandlesFor(graphStore).Live)
 	seen := make(map[string]bool, len(attachments))
@@ -118,17 +122,17 @@ func doWispAutocloseWith(store beads.Store, identity, beadID string, stdout io.W
 			if err != nil || closed == 0 {
 				continue
 			}
-			fmt.Fprintf(stdout, "Auto-closed %s %s on %s\n", attachmentLabel(attached), attached.ID, beadID) //nolint:errcheck // best-effort stdout
+			fmt.Fprintf(stdout, "Auto-closed %s %s on %s\n", attachmentLabel(attached), attached.ID, parent.ID) //nolint:errcheck // best-effort stdout
 		}
 	}
-	if parent.Status != "closed" || !sourceworkflow.IsWorkflowRoot(parent) || !convoyAutocloseOwnerMatches(parent.Labels, identity) {
+	if !sourceworkflow.IsWorkflowRoot(parent) || !convoyAutocloseOwnerMatches(parent.Labels, identity) {
 		return
 	}
 	closed, err := sourceworkflow.CloseSpecSidecarsForRoot(graphStore, parent.ID, "")
 	if err != nil || closed == 0 {
 		return
 	}
-	fmt.Fprintf(stdout, "Auto-closed %d generated spec bead(s) on %s\n", closed, beadID) //nolint:errcheck // best-effort stdout
+	fmt.Fprintf(stdout, "Auto-closed %d generated spec bead(s) on %s\n", closed, parent.ID) //nolint:errcheck // best-effort stdout
 }
 
 // attachedMoleculeIsParked reports whether the attached root is a live molecule

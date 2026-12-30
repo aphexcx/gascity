@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -539,6 +540,10 @@ func TestProductionUploadHTTPClientValidatorRejectsPolicyDrift(t *testing.T) {
 		},
 		"TLS clock override": func(client *http.Client) {
 			client.Transport.(*http.Transport).TLSClientConfig.Time = func() time.Time { return time.Unix(1, 0) }
+		},
+		"TLS Rand source": func(client *http.Client) {
+			//nolint:staticcheck // The production guard must cover the deprecated Rand source.
+			client.Transport.(*http.Transport).TLSClientConfig.Rand = rand.Reader
 		},
 		"TLS verification hook": func(client *http.Client) {
 			client.Transport.(*http.Transport).TLSClientConfig.EncryptedClientHelloRejectionVerify = func(tls.ConnectionState) error { return nil }

@@ -10,7 +10,7 @@ import (
 
 func TestSettingsDefaults(t *testing.T) {
 	s := DefaultSettings(func(string) string { return "" })
-	if s.Wait != 25*time.Second || s.RequestLimit != 35*time.Second || s.GC != "gc" {
+	if s.Wait != 25*time.Second || s.RequestLimit != 35*time.Second || s.TellLimit != 120*time.Second || s.GC != "gc" {
 		t.Fatalf("defaults %+v", s)
 	}
 	if s.StateDir != "" || s.EncryptionKeysDir != "" || s.Socket != "" {
@@ -41,6 +41,28 @@ gc = "/file/gc"
 	}
 	if s.City != "from-flag" || s.Wait != 12*time.Second || s.RelayURL != "https://relay.example" || s.GC != "/file/gc" || s.StateDir != "/env/state" {
 		t.Fatalf("layered settings %+v", s)
+	}
+}
+
+func TestDoorNotifySettings(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "agent.toml")
+	if err := os.WriteFile(file, []byte(`door-notify = "on"`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{"GC_MAIL_RELAY_CONFIG": file}
+	getenv := func(k string) string { return env[k] }
+	s, err := ResolveSettings(getenv, nil)
+	if err != nil || !s.DoorNotify {
+		t.Fatalf("file: want door notifications on, got %+v, %v", s, err)
+	}
+	env["GC_MAIL_RELAY_DOOR_NOTIFY"] = "off"
+	s, err = ResolveSettings(getenv, nil)
+	if err != nil || s.DoorNotify {
+		t.Fatalf("environment: want door notifications off, got %+v, %v", s, err)
+	}
+	if _, err := ResolveSettings(getenv, map[string]string{"door-notify": "typo"}); err == nil ||
+		!strings.Contains(err.Error(), "door-notify") || strings.Contains(err.Error(), "typo") {
+		t.Fatalf("expected a refusal naming only the setting, got %v", err)
 	}
 }
 
@@ -85,6 +107,10 @@ func TestSettingsCheckTimes(t *testing.T) {
 	c.settings.Wait = 0
 	if err := c.settings.checkRun(); err == nil {
 		t.Fatal("accepted a zero wait")
+	}
+	c.settings.Wait, c.settings.TellLimit = time.Second, 0
+	if err := c.settings.checkRun(); err == nil || !strings.Contains(err.Error(), SettingTellLimit) {
+		t.Fatalf("a zero tell limit: %v, want a refusal that names it", err)
 	}
 }
 

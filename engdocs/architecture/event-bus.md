@@ -270,6 +270,7 @@ API/SSE projection:
 | `SessionIdleKilled` | `session.idle_killed` | `cmd/gc/session_reconciler.go` when idle timeout handling stops a session |
 | `SessionSuspended` | `session.suspended` | Registered/reserved; no production emitter today |
 | `SessionUpdated` | `session.updated` | `cmd/gc/session_reconciler.go` on live-only config drift repair |
+| `SessionDialogUnanswered` | `session.dialog_unanswered` | Worker session and runtime handles when a message is refused at a dialog the runtime could not answer |
 | `BeadCreated` | `bead.created` | Bead creation hooks |
 | `BeadClosed` | `bead.closed` | Bead close hooks |
 | `BeadUpdated` | `bead.updated` | Bead update hooks |

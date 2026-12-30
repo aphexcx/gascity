@@ -44,7 +44,9 @@ func TestProbeSessionClosesEveryConnectionItOpens(t *testing.T) {
 	})
 
 	t.Run("a failed cursor read", func(t *testing.T) {
-		fake := &fakeProbeConnector{queryErr: errors.New("Error 1146 (42S02): Table doesn't exist")}
+		// A missing cursor table reads as version 0, so the failure here is
+		// one that is not about a table at all.
+		fake := &fakeProbeConnector{queryErr: errors.New("Error 1105 (HY000): read failed")}
 		if _, err := readCursorsOver(context.Background(), fake); err == nil {
 			t.Fatal("readCursorsOver reported success for a failing query")
 		}
@@ -342,9 +344,10 @@ func (c *fakeProbeConn) Begin() (driver.Tx, error) {
 // Ping answers the probe's handshake check.
 func (c *fakeProbeConn) Ping(context.Context) error { return c.connector.pingErr }
 
-// QueryContext answers the existence probe, both cursor reads and the
-// one-round-trip read of both lanes, which is the whole statement surface the
-// cursor readers use. It records every statement asked.
+// QueryContext answers both cursor reads and the one-round-trip read of both
+// lanes, which is the whole statement surface the cursor readers use. The
+// one-round-trip read answers from both when set, and otherwise from cursors
+// when both lanes are there. It records every statement asked.
 func (c *fakeProbeConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
 	c.connector.mu.Lock()
 	c.connector.queries = append(c.connector.queries, query)
@@ -352,14 +355,18 @@ func (c *fakeProbeConn) QueryContext(_ context.Context, query string, _ []driver
 	if err, ok := c.connector.queryErrs[query]; ok {
 		return nil, err
 	}
-	if c.connector.queryErr != nil && query != cursorExistsQuery {
+	if c.connector.queryErr != nil {
 		return nil, c.connector.queryErr
 	}
-	if query == cursorExistsQuery {
-		return &fakeProbeRows{values: []int64{1}}, nil
-	}
-	if query == bothCursorsQuery && c.connector.both != nil {
-		return &fakeProbeRows{values: c.connector.both}, nil
+	if query == bothCursorsQuery {
+		if c.connector.both != nil {
+			return &fakeProbeRows{values: c.connector.both}, nil
+		}
+		mainValue, mainOK := c.connector.cursors[mainCursorQuery]
+		ignoredValue, ignoredOK := c.connector.cursors[ignoredCursorQuery]
+		if mainOK && ignoredOK {
+			return &fakeProbeRows{values: []int64{mainValue, ignoredValue}}, nil
+		}
 	}
 	value, ok := c.connector.cursors[query]
 	if !ok {

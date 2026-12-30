@@ -85,10 +85,14 @@ func (c *captureSink) Record(_ context.Context, f usage.Fact) error {
 	return nil
 }
 
-type erroringSink struct{ calls int }
+type erroringSink struct {
+	calls    int
+	deadline time.Time
+}
 
-func (e *erroringSink) Record(context.Context, usage.Fact) error {
+func (e *erroringSink) Record(ctx context.Context, _ usage.Fact) error {
 	e.calls++
+	e.deadline, _ = ctx.Deadline()
 	return errors.New("disk full")
 }
 
@@ -237,6 +241,56 @@ func TestEmitComputeFactForBeadSinkErrorIsLogged(t *testing.T) {
 	}
 }
 
+func TestEmitComputeFactForBeadMarkerWriteFailure(t *testing.T) {
+	start := time.Date(2026, 6, 15, 10, 0, 0, 0, time.UTC)
+	awake := start.Format(time.RFC3339)
+	for _, tc := range []struct {
+		key     string
+		pending string
+	}{
+		{usageComputePendingAtKey, ""},
+		{usageComputeEmittedAtKey, ""},
+		{usageComputeEmittedAtKey, awake},
+	} {
+		t.Run(tc.key+"/pending="+tc.pending, func(t *testing.T) {
+			store := beads.NewMemStore()
+			b, err := store.Create(beads.Bead{Title: "session", Metadata: map[string]string{
+				"awake_started_at":       awake,
+				usageComputePendingAtKey: tc.pending,
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sink := &captureSink{}
+			var logged string
+			logf := func(format string, args ...any) { logged = fmt.Sprintf(format, args...) }
+			emit := func(s beads.Store) bool {
+				return emitComputeFactForBead(t.Context(), sink, s, b, "fake", "demo", start.Add(time.Minute), logf, tc.key == usageComputeEmittedAtKey)
+			}
+			if got := emit(failingSetMetadataStore{Store: store}); got != (tc.pending == "") {
+				t.Fatalf("recorded = %v with pending %q", got, tc.pending)
+			}
+			if !strings.Contains(logged, tc.key) || !strings.Contains(logged, b.ID) || !strings.Contains(logged, "metadata write failed") {
+				t.Fatalf("missing marker failure context in %q", logged)
+			}
+			// A pending compute row survives a failed promotion. Otherwise
+			// the retry can only replay the same idempotency key.
+			emit(store)
+			if tc.pending != "" {
+				if len(sink.facts) != 0 {
+					t.Fatal("retrying the final marker re-recorded pending compute")
+				}
+			} else if len(sink.facts) != 2 || sink.facts[0].IdempotencyKey != sink.facts[1].IdempotencyKey {
+				t.Fatal("unmarked compute must retry with the original idempotency key")
+			}
+			after, err := store.Get(b.ID)
+			if err != nil || after.Metadata[tc.key] != awake {
+				t.Fatalf("retry marker = %q, err = %v", after.Metadata[tc.key], err)
+			}
+		})
+	}
+}
+
 func TestEmitComputeFactForBeadNoOps(t *testing.T) {
 	store := beads.NewMemStore()
 	ctx := context.Background()
@@ -352,6 +406,11 @@ func kindCount(facts []usage.Fact, kind usage.Kind) int {
 // silently pass even if a tick re-recorded work the cursor should have skipped.
 func rawSinkModelFactCount(t *testing.T, path string) int {
 	t.Helper()
+	return rawSinkFactCount(t, path, usage.KindModel)
+}
+
+func rawSinkFactCount(t *testing.T, path string, kind usage.Kind) int {
+	t.Helper()
 	body, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return 0
@@ -368,7 +427,7 @@ func rawSinkModelFactCount(t *testing.T, path string) int {
 		if err := json.Unmarshal([]byte(line), &f); err != nil {
 			t.Fatalf("malformed usage fact %q: %v", line, err)
 		}
-		if f.Kind == usage.KindModel {
+		if f.Kind == kind {
 			n++
 		}
 	}
@@ -474,6 +533,7 @@ func (h liveSweepHarness) memo() liveSweepMemo {
 func (h liveSweepHarness) expireSweepThrottle() {
 	memo := h.memo()
 	memo.nextSweepAt = time.Time{}
+	memo.terminalRetryAt = time.Time{}
 	h.cr.storeLiveSweepMemo(h.beadID, memo)
 }
 
@@ -945,20 +1005,18 @@ func TestEmitDueComputeFactsRetriesUnsettledModelSweep(t *testing.T) {
 	cr := &CityRuntime{cs: cs, cfg: cfg, sp: runtime.NewFake(), cityName: "demo", cityPath: cityPath, stderr: io.Discard}
 	info := session.Info{ID: b.ID, MetadataState: "asleep", AwakeStartedAt: start.Format(time.RFC3339)}
 
-	// Tick 1: the rollout is not on disk yet → the sweep misses (transient). The
-	// compute fact still records, but neither the compute marker nor the sweep
-	// marker is stamped, so the interval stays open for retry.
+	// The rollout has not flushed. Record compute and leave the interval open.
 	cr.emitDueComputeFacts(context.Background(), []session.Info{info}, false)
-	facts1, _, err := usage.ReadFacts(sinkPath)
-	if err != nil {
-		t.Fatalf("ReadFacts (tick 1): %v", err)
+	checkRows := func(stage string, wantModel int) {
+		t.Helper()
+		if got := rawSinkFactCount(t, sinkPath, usage.KindCompute); got != 1 {
+			t.Errorf("%s: got %d raw compute rows, want 1", stage, got)
+		}
+		if got := rawSinkModelFactCount(t, sinkPath); got != wantModel {
+			t.Errorf("%s: got %d raw model rows, want %d", stage, got, wantModel)
+		}
 	}
-	if kindCount(facts1, usage.KindCompute) != 1 {
-		t.Fatalf("tick 1 compute facts = %d, want 1 (compute is never delayed by a pending sweep)", kindCount(facts1, usage.KindCompute))
-	}
-	if kindCount(facts1, usage.KindModel) != 0 {
-		t.Fatalf("tick 1 model facts = %d, want 0 (rollout not flushed yet)", kindCount(facts1, usage.KindModel))
-	}
+	checkRows("initial miss", 0)
 	afterTick1, err := store.Get(b.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -970,46 +1028,44 @@ func TestEmitDueComputeFactsRetriesUnsettledModelSweep(t *testing.T) {
 		t.Fatal("tick 1 must leave the sweep marker unset (the sweep did not settle)")
 	}
 
-	// The transcript is flushed to disk between ticks.
+	// A new controller must also skip the recorded compute row before the flush.
+	cr = &CityRuntime{cs: cs, cfg: cfg, sp: runtime.NewFake(), cityName: "demo", cityPath: cityPath, stderr: io.Discard}
+	cr.emitDueComputeFacts(context.Background(), []session.Info{info}, false)
+	checkRows("still pending", 0)
+
 	writeCodexRolloutForSweep(t, codexRoot, workDir, [][3]int{
 		{150, 100, 50},
 		{450, 200, 100},
 	})
 
-	// Tick 2: the interval is still a candidate → the sweep retries, discovers the
-	// rollout, and recovers the model facts. No duplicate compute fact.
+	// The retry discovers the rollout and recovers the model facts.
 	cr.emitDueComputeFacts(context.Background(), []session.Info{info}, false)
-	facts2, _, err := usage.ReadFacts(sinkPath)
-	if err != nil {
-		t.Fatalf("ReadFacts (tick 2): %v", err)
-	}
-	if got := kindCount(facts2, usage.KindCompute); got != 1 {
-		t.Fatalf("tick 2 compute facts = %d, want 1 (the re-recorded compute fact dedups by IdempotencyKey)", got)
-	}
-	if got := kindCount(facts2, usage.KindModel); got != 2 {
-		t.Fatalf("tick 2 model facts = %d, want 2 (recovered on retry): %+v", got, facts2)
-	}
-	afterTick2, err := store.Get(b.ID)
+	checkRows("settled", 2)
+	afterFlush, err := store.Get(b.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	awake := start.Format(time.RFC3339)
-	if afterTick2.Metadata[usageComputeEmittedAtKey] != awake {
-		t.Fatalf("tick 2 must commit the interval (usage_compute_emitted_at=%q), got %q", awake, afterTick2.Metadata[usageComputeEmittedAtKey])
+	if afterFlush.Metadata[usageComputeEmittedAtKey] != awake {
+		t.Fatalf("retry must commit the interval (usage_compute_emitted_at=%q), got %q", awake, afterFlush.Metadata[usageComputeEmittedAtKey])
 	}
-	if afterTick2.Metadata[usageModelSweptAtKey] != awake {
-		t.Fatalf("tick 2 must stamp the sweep marker (%q), got %q", awake, afterTick2.Metadata[usageModelSweptAtKey])
+	if afterFlush.Metadata[usageModelSweptAtKey] != awake {
+		t.Fatalf("retry must stamp the sweep marker (%q), got %q", awake, afterFlush.Metadata[usageModelSweptAtKey])
 	}
 
-	// Tick 3: both markers set → no re-Get work, no new facts.
+	// Both markers set → no re-Get work, no new facts.
 	info.UsageComputeEmittedAt = awake // reflects the committed interval on the snapshot
 	cr.emitDueComputeFacts(context.Background(), []session.Info{info}, false)
-	facts3, _, err := usage.ReadFacts(sinkPath)
-	if err != nil {
-		t.Fatalf("ReadFacts (tick 3): %v", err)
+	checkRows("already committed", 2)
+
+	// The pending write from the previous interval cannot suppress a new one.
+	info.AwakeStartedAt = start.Add(time.Second).Format(time.RFC3339)
+	if err := store.SetMetadata(b.ID, "awake_started_at", info.AwakeStartedAt); err != nil {
+		t.Fatal(err)
 	}
-	if kindCount(facts3, usage.KindCompute) != 1 || kindCount(facts3, usage.KindModel) != 2 {
-		t.Fatalf("tick 3 changed counts: compute=%d model=%d, want 1/2", kindCount(facts3, usage.KindCompute), kindCount(facts3, usage.KindModel))
+	cr.emitDueComputeFacts(t.Context(), []session.Info{info}, false)
+	if got := rawSinkFactCount(t, sinkPath, usage.KindCompute); got != 2 {
+		t.Fatalf("got %d raw compute rows across two intervals, want 2", got)
 	}
 }
 
@@ -1149,6 +1205,168 @@ func TestIsComputeTerminalState(t *testing.T) {
 	for _, s := range []string{"active", "awake", "creating", "draining", "closed", ""} {
 		if isComputeTerminalState(s) {
 			t.Errorf("%q should not be terminal", s)
+		}
+	}
+}
+
+// The usage pass works from rows loaded earlier in the tick. A nudge or message
+// delivered in between records the same invocations and moves the session's
+// cursor in the store. It can come from another gc process, whose write the
+// controller's cache has not seen. So the pass must ask the store itself for the
+// cursor before it records, and only for a session with something to record.
+func TestEmitDueComputeFactsCountsInvocationsOnceWhenTheCursorMovesAfterTheSnapshot(t *testing.T) {
+	for _, state := range []string{"active", "asleep"} {
+		t.Run(state, func(t *testing.T) {
+			workDir, codexRoot := t.TempDir(), t.TempDir()
+			start := liveSweepStart()
+			meta := liveCodexSessionMeta(start, workDir, codexSweepSessionKey)
+			meta["state"] = state
+			if state == "asleep" {
+				meta["slept_at"] = start.Add(time.Minute).Format(time.RFC3339)
+			}
+			h := newLiveSweepHarness(t, codexRoot, meta)
+			counter := &getCountingStore{Store: h.store}
+			cache := beads.NewCachingStore(counter, nil)
+			if err := cache.Prime(t.Context()); err != nil {
+				t.Fatalf("Prime: %v", err)
+			}
+			h.cr.cs.cityBeadStore = cache
+
+			snap, err := loadSessionBeadSnapshot(cache)
+			if err != nil {
+				t.Fatalf("loadSessionBeadSnapshot: %v", err)
+			}
+			rows := snap.OpenForReconcile()
+
+			// Another process recorded the first two invocations. A third follows.
+			if err := h.store.SetMetadata(h.beadID, session.MetadataKeyInvocationUsageCursor, "total:450"); err != nil {
+				t.Fatal(err)
+			}
+			writeCodexRolloutForSweepAt(t, codexRoot, start, workDir, codexSweepSessionKey, [][3]int{
+				{150, 100, 50},
+				{450, 200, 100},
+				{750, 300, 150},
+			})
+			h.cr.emitDueComputeFactsFromReconcileRows(context.Background(), rows, false)
+
+			facts, _, err := usage.ReadFacts(h.sinkPath)
+			if err != nil {
+				t.Fatalf("ReadFacts: %v", err)
+			}
+			if got := kindCount(facts, usage.KindModel); got != 1 {
+				t.Fatalf("model facts = %d, want 1 (the nudge already recorded the other two): %+v", got, facts)
+			}
+			if got := h.cursor(t); got != "total:750" {
+				t.Fatalf("invocation_usage_cursor = %q, want total:750", got)
+			}
+
+			// A pass with nothing left to record reads no session. It runs without
+			// the cache, which reads a row again after each marker write.
+			h.cr.cs.cityBeadStore = counter
+			for _, marker := range []string{usageModelSweptAtKey, usageComputeEmittedAtKey} {
+				if err := h.store.SetMetadata(h.beadID, marker, ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if snap, err = loadSessionBeadSnapshot(h.store); err != nil {
+				t.Fatalf("loadSessionBeadSnapshot (second pass): %v", err)
+			}
+			h.expireSweepThrottle()
+			counter.reset()
+			h.cr.emitDueComputeFactsFromReconcileRows(context.Background(), snap.OpenForReconcile(), false)
+			if got := counter.count(); got != 0 {
+				t.Errorf("a pass with nothing to record issued %d store.Get calls, want 0", got)
+			}
+			if got := rawSinkModelFactCount(t, h.sinkPath); got != 1 {
+				t.Errorf("raw model facts after the second pass = %d, want 1", got)
+			}
+		})
+	}
+}
+
+func TestEmitDueComputeFactsDoesNotCallStoreGetPerSession(t *testing.T) {
+	cityPath := t.TempDir()
+	codexRoot := t.TempDir()
+	sinkPath := filepath.Join(cityPath, ".gc", "usage.jsonl")
+	base := beads.NewMemStore()
+	start := time.Now().UTC().Add(-2 * time.Minute).Truncate(time.Second)
+	slept := start.Add(60 * time.Second)
+
+	// Seed 5 awake (live) sessions and 5 terminal (asleep) sessions due for
+	// compute facts, all loaded in one tick snapshot.
+	for i := 0; i < 5; i++ {
+		if _, err := base.Create(beads.Bead{
+			Type:   session.BeadType,
+			Status: "open",
+			Title:  fmt.Sprintf("live-%d", i),
+			Labels: []string{session.LabelSession},
+			Metadata: map[string]string{
+				"state":            "active",
+				"session_name":     fmt.Sprintf("live-%d", i),
+				"awake_started_at": start.Format(time.RFC3339),
+				"work_dir":         t.TempDir(),
+				"provider":         "codex",
+				"builtin_ancestor": "codex",
+				"molecule_id":      fmt.Sprintf("run-live-%d", i),
+			},
+		}); err != nil {
+			t.Fatalf("create live session %d: %v", i, err)
+		}
+		if _, err := base.Create(beads.Bead{
+			Type:   session.BeadType,
+			Status: "open",
+			Title:  fmt.Sprintf("term-%d", i),
+			Labels: []string{session.LabelSession},
+			Metadata: map[string]string{
+				"state":            "asleep",
+				"session_name":     fmt.Sprintf("term-%d", i),
+				"awake_started_at": start.Format(time.RFC3339),
+				"slept_at":         slept.Format(time.RFC3339),
+				"work_dir":         t.TempDir(),
+				"provider":         "codex",
+				"builtin_ancestor": "codex",
+				"molecule_id":      fmt.Sprintf("run-term-%d", i),
+			},
+		}); err != nil {
+			t.Fatalf("create terminal session %d: %v", i, err)
+		}
+	}
+
+	snap, err := loadSessionBeadSnapshot(base)
+	if err != nil {
+		t.Fatalf("loadSessionBeadSnapshot: %v", err)
+	}
+	counter := &getCountingStore{Store: base}
+	cfg := &config.City{Daemon: config.DaemonConfig{ObservePaths: []string{codexRoot}}}
+	cs := &controllerState{
+		cityBeadStore: counter,
+		usageSink:     usage.NewLocalSink(sinkPath),
+		cityName:      "demo",
+		cityPath:      cityPath,
+	}
+	cr := &CityRuntime{cs: cs, cfg: cfg, sp: runtime.NewFake(), cityName: "demo", cityPath: cityPath, stderr: io.Discard}
+
+	cr.emitDueComputeFactsFromReconcileRows(context.Background(), snap.OpenForReconcile(), false)
+
+	if got := counter.count(); got != 0 {
+		t.Fatalf("emitDueComputeFactsFromReconcileRows issued %d store.Get calls for 10 snapshot sessions, want 0", got)
+	}
+	facts, warnings, err := usage.ReadFacts(sinkPath)
+	if err != nil {
+		t.Fatalf("ReadFacts: %v", err)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected sink warnings: %v", warnings)
+	}
+	if got := kindCount(facts, usage.KindCompute); got != 5 {
+		t.Fatalf("compute facts emitted = %d, want 5", got)
+	}
+	for _, f := range facts {
+		if f.Kind == usage.KindCompute && f.WallSeconds != 60 {
+			t.Fatalf("compute fact %s WallSeconds = %v, want 60 (slept_at - awake_started_at)", f.SessionID, f.WallSeconds)
+		}
+		if f.Kind == usage.KindCompute && !strings.HasPrefix(f.RunID, "run-term-") {
+			t.Fatalf("compute fact %s RunID = %q, want run-term-* from UsageMeta", f.SessionID, f.RunID)
 		}
 	}
 }

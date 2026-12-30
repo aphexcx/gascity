@@ -607,6 +607,46 @@ func TestSupportsIDLookup(t *testing.T) {
 	}
 }
 
+func TestKeyedFileExists(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	base := t.TempDir()
+	target, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "linked")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	for file, text := range map[string]string{
+		filepath.Join(base, sessionlog.ProjectSlug(target), "key-1.jsonl"):                 "{}\n",
+		filepath.Join(base, "2026", "12", "29", "rollout-2026-12-29T00-00-00-key-1.jsonl"): `{"type":"session_meta","payload":{"id":"key-1","cwd":"` + target + `"}}` + "\n",
+		filepath.Join(base, "2026", "12", "29", "rollout-2026-12-29T00-00-00-key-2.jsonl"): `{"type":"session_meta","payload":{"id":"key-2","cwd":"/elsewhere"}}` + "\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, provider := range []string{"claude", "codex"} {
+		for _, workDir := range []string{target, link} {
+			if !KeyedFileExists([]string{base}, provider, workDir, "key-1") {
+				t.Errorf("%s in %s: the file is not found", provider, workDir)
+			}
+		}
+		for _, key := range []string{"key-2", "key-3", ""} {
+			if KeyedFileExists([]string{base}, provider, target, key) {
+				t.Errorf("%s: a file is found for %q", provider, key)
+			}
+		}
+		if KeyedFileExists([]string{base}, provider, filepath.Join(target, "gone"), "key-1") {
+			t.Errorf("%s: a file is found for a folder that is not there", provider)
+		}
+	}
+}
+
 func TestHasKeyedTranscript(t *testing.T) {
 	base := t.TempDir()
 	workDir := filepath.Join(t.TempDir(), "claude-project")

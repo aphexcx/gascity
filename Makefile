@@ -1,4 +1,4 @@
-GOLANGCI_LINT_VERSION := 2.12.0
+GOLANGCI_LINT_VERSION := 2.14.0
 BUILDX_VERSION := 0.21.2
 
 # Resolve once, before any Go probes. The fallback supports make -f from a
@@ -146,7 +146,7 @@ CHECK_ICU = $(if $(ICU_DISCOVERY_ERROR),sh "$(ICU_CHECK_HELPER)",true)
 # Selection-owning runners receive the same helper, without shell evaluation.
 ICU_CHECK_ENV = GC_ICU_CHECK_HELPER="$(if $(ICU_DISCOVERY_ERROR),$(abspath $(ICU_CHECK_HELPER)))"
 
-.PHONY: build check check-all check-bd check-docker check-docs check-dolt check-hooks check-eventexport-isolation check-gomod-replace check-core-boundary check-native-dependency-surface check-routed-test-rows check-split-topology-rows check-version-tag lint lint-full lint-new lint-changed lint-affected fmt-check fmt-check-changed fmt vet test test-ci-policy test-pkg test-mac test-fast-parallel test-fsys-darwin-compile test-herdr-live test-pack-registry-live test-native-doltlite-beads test-cmd-gc-process test-cmd-gc-process-shard test-cmd-gc-process-parallel test-productmetrics-testhook test-worker-core test-worker-core-phase2 test-worker-core-phase2-all test-worker-core-phase2-real-transport setup-worker-inference test-worker-inference test-worker-inference-phase3 test-acceptance test-beads-topology-matrix test-bd-cli-contract test-bd-conditional-release-contract test-acceptance-b test-acceptance-split-storage test-acceptance-c test-acceptance-all test-tutorial-goldens test-tutorial-regression test-tutorial test-integration test-integration-shards test-integration-shards-parallel test-integration-shards-cover test-integration-packages test-integration-packages-cover test-integration-review-formulas test-integration-review-formulas-cover test-integration-review-formulas-basic test-integration-review-formulas-basic-cover test-integration-review-formulas-retries test-integration-review-formulas-retries-cover test-integration-review-formulas-recovery test-integration-review-formulas-recovery-cover test-integration-bdstore test-integration-bdstore-cover test-integration-rest test-integration-rest-cover test-integration-rest-smoke test-integration-rest-smoke-cover test-integration-rest-full test-integration-rest-full-cover test-local-full-parallel test-mail-wisp-insert test-mcp-mail test-openclaw-bridge test-docker test-k8s test-cover test-cover-mac test-cover-noncmdgc test-cover-cmdgc-shard cover check-self-contained install install-tools install-buildx setup clean generate check-schema complexity complexity-diff complexity-check complexity-update docker-base docker-agent docker-controller docs-dev diagrams-excalidraw dashboard-smoke dashboard-e2e-go dashboard-e2e-play dashboard-e2e
+.PHONY: build check check-all check-bd check-docker check-docs check-dolt check-hooks check-eventexport-isolation check-gomod-replace check-core-boundary check-native-dependency-surface check-range check-routed-test-rows check-split-topology-rows check-version-tag lint lint-full lint-new lint-changed lint-affected fmt-check fmt-check-changed fmt vet test test-ci-policy test-pkg test-mac test-fast-parallel test-fsys-darwin-compile test-herdr-live test-pack-registry-live test-native-doltlite-beads test-cmd-gc-process test-cmd-gc-process-shard test-cmd-gc-process-parallel test-productmetrics-testhook test-worker-core test-worker-core-phase2 test-worker-core-phase2-all test-worker-core-phase2-real-transport setup-worker-inference test-worker-inference test-worker-inference-phase3 test-acceptance test-beads-topology-matrix test-bd-cli-contract test-bd-conditional-release-contract test-acceptance-b test-acceptance-split-storage test-acceptance-c test-acceptance-all test-tutorial-goldens test-tutorial-regression test-tutorial test-integration test-integration-shards test-integration-shards-parallel test-integration-shards-cover test-integration-packages test-integration-packages-cover test-integration-review-formulas test-integration-review-formulas-cover test-integration-review-formulas-basic test-integration-review-formulas-basic-cover test-integration-review-formulas-retries test-integration-review-formulas-retries-cover test-integration-review-formulas-recovery test-integration-review-formulas-recovery-cover test-integration-bdstore test-integration-bdstore-cover test-integration-rest test-integration-rest-cover test-integration-rest-smoke test-integration-rest-smoke-cover test-integration-rest-full test-integration-rest-full-cover test-local-full-parallel test-mail-wisp-insert test-mcp-mail test-openclaw-bridge test-docker test-k8s test-cover test-cover-mac test-cover-noncmdgc test-cover-cmdgc-shard cover check-self-contained install install-tools install-buildx setup clean generate check-schema complexity complexity-diff complexity-check complexity-update docker-base docker-agent docker-controller docs-dev diagrams-excalidraw dashboard-smoke dashboard-e2e-go dashboard-e2e-play dashboard-e2e
 .PHONY: check-release-dist-ignore
 .PHONY: print-cgo-env
 
@@ -315,6 +315,12 @@ check-gomod-replace:
 check-core-boundary:
 	bash scripts/check-core-boundary.sh
 
+## check-private-values: refuse the private values and the run capture this public tree removed
+.PHONY: check-private-values
+check-private-values:
+	PYTHONDONTWRITEBYTECODE=1 python3 -S -m unittest discover -s scripts -p 'test_check_private_values.py'
+	PYTHONDONTWRITEBYTECODE=1 python3 -S scripts/check-private-values.py
+
 ## check-native-dependency-surface: guard native beads dependency and binary growth
 check-native-dependency-surface:
 	bash scripts/check-native-dependency-surface.sh
@@ -371,6 +377,13 @@ LINT_BASE ?= origin/main
 LINT_CHANGED_REF ?= HEAD
 LINT_CHANGED_SCOPE ?= worktree
 LINT_FLAGS ?=
+# Without a limit a lint of the whole tree takes 15 GB and leaves a hosted runner
+# of 16 GB with under 300 MB, so some runs lose their runner. 8GiB leaves 6 GB
+# free. 6GiB leaves hardly more, because the linter then still takes 8 GB, and
+# costs two to three minutes of garbage collection. "off" removes the limit;
+# 0 means zero bytes.
+LINT_GOMEMLIMIT ?= 8GiB
+LINT_ENV = GOFLAGS="$(QUALITY_GATE_GOFLAGS)" GOMEMLIMIT=$(LINT_GOMEMLIMIT)
 QUALITY_GATE_GOFLAGS = $$(go env GOFLAGS | sed -E 's/(^|[[:space:]])-mod=[^[:space:]]+//g') -mod=readonly
 # npm dependencies can contain Go packages. Keep them out of repository gates
 # without introducing a module boundary around the embedded dashboard.
@@ -403,23 +416,42 @@ lint-full: $(GOLANGCI_LINT)
 	pkgs="$(LINT_PKGS)" || exit $$?; \
 	[ -n "$$pkgs" ] || exit 0; \
 	GOFLAGS="$(QUALITY_GATE_GOFLAGS)" $(CHECK_ICU) --lint $(LINT_FLAGS) -- $$pkgs || exit $$?; \
-	GOFLAGS="$(QUALITY_GATE_GOFLAGS)" $(GOLANGCI_LINT) run $(LINT_FLAGS) $$pkgs
+	$(LINT_ENV) $(GOLANGCI_LINT) run $(LINT_FLAGS) $$pkgs
 
 ## lint-new: run golangci-lint for issues introduced since LINT_BASE
 lint-new: $(GOLANGCI_LINT)
 	pkgs="$(LINT_PKGS)" || exit $$?; \
 	[ -n "$$pkgs" ] || exit 0; \
 	GOFLAGS="$(QUALITY_GATE_GOFLAGS)" $(CHECK_ICU) --lint $(LINT_FLAGS) -- $$pkgs || exit $$?; \
-	GOFLAGS="$(QUALITY_GATE_GOFLAGS)" $(GOLANGCI_LINT) run $(LINT_FLAGS) --new-from-merge-base=$(LINT_BASE) --whole-files $$pkgs
+	$(LINT_ENV) $(GOLANGCI_LINT) run $(LINT_FLAGS) --new-from-merge-base=$(LINT_BASE) --whole-files $$pkgs
+
+## check-range: run every pre-commit check over the committed change BASE..HEAD (BASE: a full commit sha)
+## This is .githooks/pre-commit itself, aimed at commits instead of at the index.
+## The result, with the commit and tree it is about, is the line that begins with
+## `check-range: result=`. Make can add lines of its own after it.
+check-range:
+	@.githooks/pre-commit --range '$(subst ','"'"',$(value BASE))'
 
 .PHONY: lint-fix
 ## lint-fix: apply fixes in staged Go packages; review git diff before staging
 lint-fix:
 	$(MAKE) lint-changed LINT_CHANGED_SCOPE=staged LINT_FLAGS="$(LINT_FLAGS) --fix"
 
+# The scope alone. GNUmakefile asks for it before the goal waits.
+.PHONY: check-lint-changed
+check-lint-changed:
+	@case "$(LINT_CHANGED_SCOPE)" in \
+		staged|tracked|worktree) ;; \
+		*) \
+			echo "unknown LINT_CHANGED_SCOPE=$(LINT_CHANGED_SCOPE); expected staged, tracked, or worktree" >&2; \
+			exit 2; \
+			;; \
+	esac
+
 ## lint-changed: run golangci-lint only for packages touched by changed Go files
-lint-changed: $(GOLANGCI_LINT)
+lint-changed: check-lint-changed $(GOLANGCI_LINT)
 	@export GOFLAGS="$(QUALITY_GATE_GOFLAGS)"; \
+	export GOMEMLIMIT="$(LINT_GOMEMLIMIT)"; \
 	files= dirs=; \
 	case "$(LINT_CHANGED_SCOPE)" in \
 		staged) \
@@ -438,10 +470,6 @@ lint-changed: $(GOLANGCI_LINT)
 				git diff --cached --name-only --diff-filter=ACMRT -- '*.go'; \
 				git ls-files --others --exclude-standard -- '*.go'; \
 			)"; \
-			;; \
-		*) \
-			echo "unknown LINT_CHANGED_SCOPE=$(LINT_CHANGED_SCOPE); expected staged, tracked, or worktree" >&2; \
-			exit 2; \
 			;; \
 	esac; \
 	if [ -n "$$files" ]; then \
@@ -479,19 +507,19 @@ lint-changed: $(GOLANGCI_LINT)
 
 ## lint-affected: lint packages affected by changed Go build inputs or embedded files
 lint-affected: $(GOLANGCI_LINT)
-	@GOFLAGS="$(QUALITY_GATE_GOFLAGS)" $(ICU_CHECK_ENV) "$(CI_STATIC_SELECT)" lint-affected "$(GOLANGCI_LINT)" "$(CI_STATIC_GO)" $(LINT_FLAGS)
+	@$(LINT_ENV) $(ICU_CHECK_ENV) "$(CI_STATIC_SELECT)" lint-affected "$(GOLANGCI_LINT)" "$(CI_STATIC_GO)" $(LINT_FLAGS)
 
 ## fmt-check: fail if formatting would change files
 fmt-check: $(GOLANGCI_LINT)
-	GOFLAGS="$(QUALITY_GATE_GOFLAGS)" $(GOLANGCI_LINT) fmt --diff ./...
+	$(LINT_ENV) $(GOLANGCI_LINT) fmt --diff ./...
 
 ## fmt-check-changed: fail if formatting would change a regular changed Go file
 fmt-check-changed: $(GOLANGCI_LINT)
-	@GOFLAGS="$(QUALITY_GATE_GOFLAGS)" "$(CI_STATIC_SELECT)" fmt-check-changed "$(GOLANGCI_LINT)"
+	@$(LINT_ENV) "$(CI_STATIC_SELECT)" fmt-check-changed "$(GOLANGCI_LINT)"
 
 ## fmt: auto-fix formatting
 fmt: $(GOLANGCI_LINT)
-	$(GOLANGCI_LINT) fmt ./...
+	GOMEMLIMIT=$(LINT_GOMEMLIMIT) $(GOLANGCI_LINT) fmt ./...
 
 .PHONY: fmt-staged-go
 fmt-staged-go: $(GOLANGCI_LINT)
@@ -516,12 +544,16 @@ vet:
 ## city-wide (ga-w2kh1r). Do not add them. For a bare `go test` that bypasses
 ## this wrapper, internal/testenv scrubs these vars at test-binary init in every
 ## covered package (enforced by TestRequiresDedicatedTestenvImportFile).
+##
+## GC_HEAVY_SLOT is always set below this line. A whole run has its heavy slot
+## by now (GNUmakefile), and a short one needs none. A Make target or a hook
+## that a test starts must not ask for another: scripts/lib/heavy-slot.sh.
 GOPATH_VAL    := $(shell $(GO_TOOLCHAIN_ENV) go env GOPATH)
 GOCACHE_VAL   := $(shell $(GO_TOOLCHAIN_ENV) go env GOCACHE)
 GOMODCACHE_VAL := $(shell $(GO_TOOLCHAIN_ENV) go env GOMODCACHE)
 GOTMPDIR_VAL  := $(shell $(GO_TOOLCHAIN_ENV) go env GOTMPDIR)
 TEST_ENV = env -i \
-	PATH="$$PATH" \
+	PATH="$$(scripts/test-path)" \
 	HOME="$$HOME" \
 	USER="$$USER" \
 	LOGNAME="$$LOGNAME" \
@@ -533,6 +565,7 @@ TEST_ENV = env -i \
 	OBSERVABLE_TEST_LOG="$${OBSERVABLE_TEST_LOG-}" \
 	OBSERVABLE_FAILURE_LINES="$${OBSERVABLE_FAILURE_LINES-}" \
 	GC_TEST_NO_SLICE="$${GC_TEST_NO_SLICE-}" \
+	GC_HEAVY_SLOT="$${GC_HEAVY_SLOT:-none}" \
 	GC_TEST_BD="$${GC_TEST_BD-}" \
 	XDG_RUNTIME_DIR="$$XDG_RUNTIME_DIR" \
 	GOPATH="$(GOPATH_VAL)" \
@@ -612,12 +645,14 @@ check-bd-parent-grammar:
 
 COUNT ?= 1
 RUN ?= .
+# Per package, as for `go test`. The run's closing lines name this setting.
+TEST_PKG_TIMEOUT ?= 15m
 
-## test-pkg: fast tests for required PKG, optional RUN regexp and COUNT (default: 1)
+## test-pkg: fast tests for required PKG, optional RUN regexp, COUNT (default: 1) and TEST_PKG_TIMEOUT (default: 15m)
 test-pkg:
 	@if [ -z '$(strip $(PKG))' ]; then echo 'PKG is required: make test-pkg PKG=./internal/doctor' >&2; exit 1; fi
 	@$(TEST_ENV) GOFLAGS="$(QUALITY_GATE_GOFLAGS)" GC_FAST_UNIT=1 $(CHECK_ICU) -test $(PKG)
-	$(TEST_ENV) GOFLAGS="$(QUALITY_GATE_GOFLAGS)" GC_FAST_UNIT=1 scripts/go-test-observable test-pkg -- -p=4 -count=$(COUNT) -timeout 15m -run '$(subst ','"'"',$(value RUN))' $(PKG)
+	$(TEST_ENV) GOFLAGS="$(QUALITY_GATE_GOFLAGS)" GC_FAST_UNIT=1 OBSERVABLE_TIMEOUT_SETTING=TEST_PKG_TIMEOUT scripts/go-test-observable test-pkg -- -p=4 -count=$(COUNT) -timeout $(TEST_PKG_TIMEOUT) -run '$(subst ','"'"',$(value RUN))' $(PKG)
 
 ## test-herdr-live: run the live herdr journeys against a real herdr server —
 ## the provider's own tier under internal/runtime/herdr, plus the controller's
@@ -651,10 +686,22 @@ CORE_SHARD_TOTAL ?=
 # TMPDIR keeps its caller value so the runner can select its platform default.
 # The sibling *-parallel targets run without env -i and inherit overrides.
 GO_TEST_TIMEOUT ?=
+PARALLEL_REQUEST = CORE_SHARD_TOTAL=$(CORE_SHARD_TOTAL) LOCAL_TEST_JOBS=$(LOCAL_TEST_JOBS) CMD_GC_PROCESS_TOTAL=$(CMD_GC_PROCESS_TOTAL) GO_TEST_TIMEOUT=$(GO_TEST_TIMEOUT)
 
 ## test-fast-parallel: run the default fast suite with core packages and cmd/gc sharded locally
-test-fast-parallel:
-	$(TEST_ENV) $(ICU_CHECK_ENV) TMPDIR="$${TMPDIR-}" GC_TEST_INNER_P="$${GC_TEST_INNER_P-}" LOCAL_TEST_LOG_DIR="$${LOCAL_TEST_LOG_DIR-}" GC_PUSH_GATE_NO_CAP="$${GC_PUSH_GATE_NO_CAP-}" PUSH_GATE_MAX_CONCURRENT="$${PUSH_GATE_MAX_CONCURRENT-}" PUSH_GATE_MAX_WAIT_SECONDS="$${PUSH_GATE_MAX_WAIT_SECONDS-}" PUSH_GATE_POLL_SECONDS="$${PUSH_GATE_POLL_SECONDS-}" CORE_SHARD_TOTAL=$(CORE_SHARD_TOTAL) LOCAL_TEST_JOBS=$(LOCAL_TEST_JOBS) CMD_GC_PROCESS_TOTAL=$(CMD_GC_PROCESS_TOTAL) GO_TEST_TIMEOUT=$(GO_TEST_TIMEOUT) ./scripts/test-local-parallel fast
+test-fast-parallel: check-test-fast-parallel
+	$(TEST_ENV) $(ICU_CHECK_ENV) TMPDIR="$${TMPDIR-}" GC_TEST_INNER_P="$${GC_TEST_INNER_P-}" LOCAL_TEST_LOG_DIR="$${LOCAL_TEST_LOG_DIR-}" GC_PUSH_GATE_NO_CAP="$${GC_PUSH_GATE_NO_CAP-}" PUSH_GATE_MAX_CONCURRENT="$${PUSH_GATE_MAX_CONCURRENT-}" PUSH_GATE_MAX_WAIT_SECONDS="$${PUSH_GATE_MAX_WAIT_SECONDS-}" PUSH_GATE_POLL_SECONDS="$${PUSH_GATE_POLL_SECONDS-}" $(PARALLEL_REQUEST) ./scripts/test-local-parallel fast
+
+# The request alone, the same for each of the four. GNUmakefile asks for it
+# before the goal waits, and each goal before its recipe. The runner reads it from
+# the environment, where Make puts what the caller set, as it is. So a recipe
+# gives a shell only what has passed here: numbers and a duration.
+.PHONY: check-test-fast-parallel check-test-cmd-gc-process-parallel check-test-integration-shards-parallel check-test-local-full-parallel
+check-test-fast-parallel:
+	@./scripts/test-local-parallel --check-only fast
+check-test-cmd-gc-process-parallel: check-test-fast-parallel
+check-test-integration-shards-parallel: check-test-fast-parallel
+check-test-local-full-parallel: check-test-fast-parallel
 
 ## test-fsys-darwin-compile: cross-compile internal/fsys for macOS so
 ## unix.Stat_t field-type regressions fail in the default fast test path.
@@ -709,8 +756,15 @@ CMD_GC_COVER_SHARD ?= 1
 test-cmd-gc-process-shard:
 	$(TEST_ENV) GC_FAST_UNIT=0 GO_TEST_COUNT=1 GO_TEST_TIMEOUT=20m ./scripts/test-go-test-shard ./cmd/gc $(CMD_GC_PROCESS_SHARD) $(CMD_GC_PROCESS_TOTAL)
 
+# The shard number alone. GNUmakefile asks for it before the goal waits.
+.PHONY: check-test-cmd-gc-process-shard check-test-cover-cmdgc-shard
+check-test-cmd-gc-process-shard:
+	@./scripts/test-go-test-shard --check-only ./cmd/gc $(CMD_GC_PROCESS_SHARD) $(CMD_GC_PROCESS_TOTAL)
+check-test-cover-cmdgc-shard:
+	@./scripts/test-go-test-shard --check-only ./cmd/gc $(CMD_GC_COVER_SHARD) $(CMD_GC_COVER_TOTAL)
+
 ## test-cmd-gc-process-parallel: run all cmd/gc process shards concurrently
-test-cmd-gc-process-parallel:
+test-cmd-gc-process-parallel: check-test-cmd-gc-process-parallel
 	LOCAL_TEST_JOBS=$(LOCAL_TEST_JOBS) CMD_GC_PROCESS_TOTAL=$(CMD_GC_PROCESS_TOTAL) ./scripts/test-local-parallel cmd-gc-process
 
 ## test-worker-core: run deterministic worker transcript and continuation conformance
@@ -888,11 +942,11 @@ test-integration-huma:
 test-integration-shards: test-integration-packages test-integration-review-formulas test-integration-bdstore test-integration-rest-smoke test-integration-rest-full
 
 ## test-integration-shards-parallel: run the CI integration shards concurrently
-test-integration-shards-parallel:
+test-integration-shards-parallel: check-test-integration-shards-parallel
 	LOCAL_TEST_JOBS=$(LOCAL_TEST_JOBS) ./scripts/test-local-parallel integration
 
 ## test-local-full-parallel: run fast unit, cmd/gc process, and integration shards concurrently
-test-local-full-parallel:
+test-local-full-parallel: check-test-local-full-parallel
 	CORE_SHARD_TOTAL=$(CORE_SHARD_TOTAL) LOCAL_TEST_JOBS=$(LOCAL_TEST_JOBS) CMD_GC_PROCESS_TOTAL=$(CMD_GC_PROCESS_TOTAL) ./scripts/test-local-parallel full
 
 ## test-integration-shards-cover: run the CI integration coverage shards sequentially
@@ -1296,7 +1350,7 @@ k8s-secret:
 
 ## help: show this help
 help:
-	@grep -E '^## ' $(MAKEFILE_LIST) | sed 's/## //' | column -t -s ':'
+	@tab="$$(printf '\t')"; grep -hE '^## ' $(MAKEFILE_LIST) | sed -E "s/^## (([a-z0-9-]+): )?/\2$$tab/; s/^$$tab//" | column -t -s "$$tab"
 
 ## check-inventories: check BUILD generation, integration shard routing, and the resource census without running test shards
 .PHONY: check-inventories

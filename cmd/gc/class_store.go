@@ -560,6 +560,11 @@ func newCityExtMsgServices(routes *storageRoutes, workStore beads.Store, cfg *co
 		fmt.Fprintf(os.Stderr, "api: external messaging services: %v\n", err) //nolint:errcheck // best-effort stderr
 		return refusedExtMsgServices(err)
 	}
+	if msgStore != nil && sessStore != nil {
+		if err := svc.PrimeInboundRoutes(cfg != nil && len(cfg.ExtMsg.DefaultRoutes) > 0); err != nil {
+			fmt.Fprintf(os.Stderr, "api: warming external message routes: %v\n", err)
+		}
+	}
 	return &svc
 }
 

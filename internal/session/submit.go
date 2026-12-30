@@ -110,7 +110,7 @@ func submitDelivered(sessName string, delivery runtime.NudgeDelivery, err error)
 func (m *Manager) submit(ctx context.Context, id, message, resumeCommand string, hints runtime.Config, intent SubmitIntent) (SubmitOutcome, error) {
 	var outcome SubmitOutcome
 	err := withSessionMutationLock(id, func() error {
-		b, sessName, err := m.sessionBead(id)
+		b, sessName, err := m.messageSessionBead(id)
 		if err != nil {
 			return err
 		}
@@ -178,6 +178,7 @@ func (m *Manager) submit(ctx context.Context, id, message, resumeCommand string,
 			}
 			resuming := State(b.Metadata["state"]) == StateSuspended || !running
 			delivery, err := m.sendLocked(ctx, id, b, sessName, message, resumeCommand, hints, usesImmediateDefaultSubmit(b, resuming))
+			outcome.Queued = delivery.Queued
 			return submitDelivered(sessName, delivery, err)
 		}
 	})
@@ -737,7 +738,7 @@ func ensureSessionSubmitPoller(cityPath, agentName, sessionName string) error {
 
 func ensureSessionSubmitPollerWithPIDWriter(cityPath, agentName, sessionName string, writePID func(string, int) error) error {
 	pidPath := sessionSubmitPollerPIDPath(cityPath, sessionName, agentName)
-	return withSessionSubmitPollerPIDLock(pidPath, func() error {
+	return nudgepoller.WithPIDLock(pidPath, func() error {
 		if running, _ := existingSessionSubmitPollerPID(pidPath, cityPath, sessionName, agentName); running {
 			return nil
 		}
@@ -745,7 +746,7 @@ func ensureSessionSubmitPollerWithPIDWriter(cityPath, agentName, sessionName str
 		if err != nil {
 			return err
 		}
-		if isGoTestExecutable(exe) {
+		if nudgepoller.IsGoTestExecutable(exe) {
 			return fmt.Errorf("refusing to start nudge poller with Go test binary %q", exe)
 		}
 		cmd := exec.Command(exe, nudgepoller.CommandArgs(cityPath, sessionName, agentName)...)
@@ -762,16 +763,6 @@ func ensureSessionSubmitPollerWithPIDWriter(cityPath, agentName, sessionName str
 			return writePID(pidPath, pid)
 		})
 	})
-}
-
-func isGoTestExecutable(path string) bool {
-	// The running bazel test binary drops the .test suffix but keeps the
-	// <target>_test name and exports TEST_SRCDIR; probes that exec a renamed
-	// spy binary must not match.
-	if os.Getenv("TEST_SRCDIR") != "" && path == os.Args[0] && strings.HasSuffix(filepath.Base(path), "_test") {
-		return true
-	}
-	return strings.HasSuffix(filepath.Base(path), ".test")
 }
 
 func sessionSubmitPollerPIDPath(cityPath, sessionName, agentName string) string {
@@ -813,21 +804,4 @@ func writeSessionSubmitPollerPID(pidPath string, pid int) error {
 		return fmt.Errorf("write nudge poller pid: %w", err)
 	}
 	return nil
-}
-
-func withSessionSubmitPollerPIDLock(pidPath string, fn func() error) error {
-	lockPath := pidPath + ".lock"
-	if err := os.MkdirAll(filepath.Dir(pidPath), 0o755); err != nil {
-		return fmt.Errorf("creating nudge poller dir: %w", err)
-	}
-	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return fmt.Errorf("opening nudge poller lock: %w", err)
-	}
-	defer lockFile.Close() //nolint:errcheck
-	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
-		return fmt.Errorf("locking nudge poller: %w", err)
-	}
-	defer syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) //nolint:errcheck
-	return fn()
 }

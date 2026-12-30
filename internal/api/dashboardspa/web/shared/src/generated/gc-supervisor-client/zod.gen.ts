@@ -564,6 +564,13 @@ export const zExtMsgOutboundInputBody = z.object({
     text: z.string().optional()
 });
 
+export const zExtMsgOutboundReceiptOutputBody = z.object({
+    Delivered: z.boolean().nullable(),
+    FailureKind: z.string(),
+    IdempotencyKey: z.string(),
+    MessageID: z.string()
+});
+
 export const zExtMsgParticipantRemoveInputBody = z.object({
     group_id: z.string().min(1),
     handle: z.string().min(1)
@@ -812,6 +819,16 @@ export const zInboundNotSubmittedEventPayload = z.object({
     target_session: z.string()
 });
 
+export const zInboundUndeliveredEventPayload = z.object({
+    conversation_id: z.string(),
+    provider: z.string(),
+    provider_message_id: z.string().optional(),
+    refusal: z.string(),
+    selector: z.string().optional(),
+    target_session: z.string(),
+    waited_ms: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' })
+});
+
 export const zListBodyBead = z.object({
     items: z.array(zBead).nullable(),
     next_cursor: z.string().optional(),
@@ -983,14 +1000,19 @@ export const zNudgeHeld = z.object({
 });
 
 export const zInboundDeliveryMember = z.object({
+    acknowledged_at: z.iso.datetime().optional(),
     delivered_bytes: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
     digest: z.string(),
     error: z.string().optional(),
     expected_bytes: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
     held: zNudgeHeld.optional(),
+    pasted_at: z.iso.datetime().optional(),
+    queued_at: z.iso.datetime().optional(),
+    refusal: z.string().optional(),
     selector: z.string().optional(),
     session_id: z.string(),
     status: z.string(),
+    submitted_at: z.iso.datetime().optional(),
     terminal: z.boolean().optional()
 });
 
@@ -1008,6 +1030,7 @@ export const zInboundReceiptStatus = z.object({
     concluded_at: z.iso.datetime().optional(),
     delivery: zInboundDelivery.optional(),
     receipt_id: z.string(),
+    session_ids: z.array(z.string()).nullish(),
     state: z.enum([
         'pending',
         'concluded',
@@ -1278,6 +1301,7 @@ export const zAgentPatch = z.object({
     SessionSetup: z.array(z.string()).nullable(),
     SessionSetupAppend: z.array(z.string()).nullable(),
     SessionSetupScript: z.string().nullable(),
+    SetupTimeout: z.string().nullable(),
     Skills: z.array(z.string()).nullable(),
     SkillsAppend: z.array(z.string()).nullable(),
     SleepAfterIdle: z.string().nullable(),
@@ -1432,8 +1456,9 @@ export const zProviderUpdateInputBody = z.object({
 
 export const zPublishReceipt = z.object({
     Conversation: zConversationRef,
-    Delivered: z.boolean(),
+    Delivered: z.boolean().nullable(),
     FailureKind: z.string(),
+    IdempotencyKey: z.string().optional(),
     MessageID: z.string(),
     Metadata: z.record(z.string(), z.string()).optional(),
     RetryAfter: z.coerce.bigint().min(BigInt('-9223372036854775808'), { error: 'Invalid value: Expected int64 to be >= -9223372036854775808' }).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' })
@@ -1759,6 +1784,13 @@ export const zSessionDemandClaimDivergencePayload = z.object({
     template: z.string(),
     trigger_bead_id: z.string().optional(),
     trigger_status_at_drain: z.string().optional()
+});
+
+export const zSessionDialogUnansweredPayload = z.object({
+    reason: z.string(),
+    session_id: z.string().optional(),
+    session_name: z.string(),
+    template: z.string().optional()
 });
 
 export const zSessionDrainAckedWithAssignedWorkPayload = z.object({
@@ -3483,6 +3515,7 @@ export const zEventPayload = z.union([
     zInboundDuplicateEventPayload,
     zInboundEventPayload,
     zInboundNotSubmittedEventPayload,
+    zInboundUndeliveredEventPayload,
     zMailEventPayload,
     zMoleculeResolvedPayload,
     zNoPayload,
@@ -3498,6 +3531,7 @@ export const zEventPayload = z.union([
     zRotatedPayload,
     zSessionCreateSucceededPayload,
     zSessionDemandClaimDivergencePayload,
+    zSessionDialogUnansweredPayload,
     zSessionDrainAckedWithAssignedWorkPayload,
     zSessionLifecyclePayload,
     zSessionMessageSucceededPayload,
@@ -3681,6 +3715,24 @@ export const zTypedEventStreamEnvelopeBeadClosed = z.object({
     subject: z.string().optional(),
     ts: z.iso.datetime(),
     type: z.literal('bead.closed'),
+    workflow: zWorkflowEventProjection.optional()
+});
+
+/**
+ * TypedEventStreamEnvelope bead.commented
+ */
+export const zTypedEventStreamEnvelopeBeadCommented = z.object({
+    actor: z.string(),
+    depends_on_step_ids: z.array(z.string()).optional(),
+    message: z.string().optional(),
+    payload: zNoPayload,
+    run_id: z.string().optional(),
+    seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    session_id: z.string().optional(),
+    step_id: z.string().optional(),
+    subject: z.string().optional(),
+    ts: z.iso.datetime(),
+    type: z.literal('bead.commented'),
     workflow: zWorkflowEventProjection.optional()
 });
 
@@ -4063,6 +4115,24 @@ export const zTypedEventStreamEnvelopeCustom = z.object({
 });
 
 /**
+ * TypedEventStreamEnvelope dispatch.overdue
+ */
+export const zTypedEventStreamEnvelopeDispatchOverdue = z.object({
+    actor: z.string(),
+    depends_on_step_ids: z.array(z.string()).optional(),
+    message: z.string().optional(),
+    payload: zNoPayload,
+    run_id: z.string().optional(),
+    seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    session_id: z.string().optional(),
+    step_id: z.string().optional(),
+    subject: z.string().optional(),
+    ts: z.iso.datetime(),
+    type: z.literal('dispatch.overdue'),
+    workflow: zWorkflowEventProjection.optional()
+});
+
+/**
  * TypedEventStreamEnvelope emergency.acked
  */
 export const zTypedEventStreamEnvelopeEmergencyAcked = z.object({
@@ -4387,6 +4457,24 @@ export const zTypedEventStreamEnvelopeExtmsgInboundNotSubmitted = z.object({
 });
 
 /**
+ * TypedEventStreamEnvelope extmsg.inbound_undelivered
+ */
+export const zTypedEventStreamEnvelopeExtmsgInboundUndelivered = z.object({
+    actor: z.string(),
+    depends_on_step_ids: z.array(z.string()).optional(),
+    message: z.string().optional(),
+    payload: zInboundUndeliveredEventPayload,
+    run_id: z.string().optional(),
+    seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    session_id: z.string().optional(),
+    step_id: z.string().optional(),
+    subject: z.string().optional(),
+    ts: z.iso.datetime(),
+    type: z.literal('extmsg.inbound_undelivered'),
+    workflow: zWorkflowEventProjection.optional()
+});
+
+/**
  * TypedEventStreamEnvelope extmsg.outbound
  */
 export const zTypedEventStreamEnvelopeExtmsgOutbound = z.object({
@@ -4531,6 +4619,24 @@ export const zTypedEventStreamEnvelopeHookClaimReclaimedStale = z.object({
 });
 
 /**
+ * TypedEventStreamEnvelope mail.acked
+ */
+export const zTypedEventStreamEnvelopeMailAcked = z.object({
+    actor: z.string(),
+    depends_on_step_ids: z.array(z.string()).optional(),
+    message: z.string().optional(),
+    payload: zNoPayload,
+    run_id: z.string().optional(),
+    seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    session_id: z.string().optional(),
+    step_id: z.string().optional(),
+    subject: z.string().optional(),
+    ts: z.iso.datetime(),
+    type: z.literal('mail.acked'),
+    workflow: zWorkflowEventProjection.optional()
+});
+
+/**
  * TypedEventStreamEnvelope mail.archived
  */
 export const zTypedEventStreamEnvelopeMailArchived = z.object({
@@ -4635,6 +4741,24 @@ export const zTypedEventStreamEnvelopeMailReplied = z.object({
     subject: z.string().optional(),
     ts: z.iso.datetime(),
     type: z.literal('mail.replied'),
+    workflow: zWorkflowEventProjection.optional()
+});
+
+/**
+ * TypedEventStreamEnvelope mail.returned
+ */
+export const zTypedEventStreamEnvelopeMailReturned = z.object({
+    actor: z.string(),
+    depends_on_step_ids: z.array(z.string()).optional(),
+    message: z.string().optional(),
+    payload: zNoPayload,
+    run_id: z.string().optional(),
+    seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    session_id: z.string().optional(),
+    step_id: z.string().optional(),
+    subject: z.string().optional(),
+    ts: z.iso.datetime(),
+    type: z.literal('mail.returned'),
     workflow: zWorkflowEventProjection.optional()
 });
 
@@ -4995,6 +5119,24 @@ export const zTypedEventStreamEnvelopeSessionDemandClaimDivergence = z.object({
     subject: z.string().optional(),
     ts: z.iso.datetime(),
     type: z.literal('session.demand_claim_divergence'),
+    workflow: zWorkflowEventProjection.optional()
+});
+
+/**
+ * TypedEventStreamEnvelope session.dialog_unanswered
+ */
+export const zTypedEventStreamEnvelopeSessionDialogUnanswered = z.object({
+    actor: z.string(),
+    depends_on_step_ids: z.array(z.string()).optional(),
+    message: z.string().optional(),
+    payload: zSessionDialogUnansweredPayload,
+    run_id: z.string().optional(),
+    seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    session_id: z.string().optional(),
+    step_id: z.string().optional(),
+    subject: z.string().optional(),
+    ts: z.iso.datetime(),
+    type: z.literal('session.dialog_unanswered'),
     workflow: zWorkflowEventProjection.optional()
 });
 
@@ -5548,6 +5690,7 @@ export const zTypedEventStreamEnvelope = z.discriminatedUnion('type', [
     zTypedEventStreamEnvelopeBeadClaimRejected.extend({ type: z.literal('bead.claim_rejected') }),
     zTypedEventStreamEnvelopeBeadClaimReleased.extend({ type: z.literal('bead.claim_released') }),
     zTypedEventStreamEnvelopeBeadClosed.extend({ type: z.literal('bead.closed') }),
+    zTypedEventStreamEnvelopeBeadCommented.extend({ type: z.literal('bead.commented') }),
     zTypedEventStreamEnvelopeBeadCreated.extend({ type: z.literal('bead.created') }),
     zTypedEventStreamEnvelopeBeadDeadAssigneeReopened.extend({ type: z.literal('bead.dead_assignee_reopened') }),
     zTypedEventStreamEnvelopeBeadDeleted.extend({ type: z.literal('bead.deleted') }),
@@ -5568,6 +5711,7 @@ export const zTypedEventStreamEnvelope = z.discriminatedUnion('type', [
     zTypedEventStreamEnvelopeControllerStopped.extend({ type: z.literal('controller.stopped') }),
     zTypedEventStreamEnvelopeConvoyClosed.extend({ type: z.literal('convoy.closed') }),
     zTypedEventStreamEnvelopeConvoyCreated.extend({ type: z.literal('convoy.created') }),
+    zTypedEventStreamEnvelopeDispatchOverdue.extend({ type: z.literal('dispatch.overdue') }),
     zTypedEventStreamEnvelopeEmergencyAcked.extend({ type: z.literal('emergency.acked') }),
     zTypedEventStreamEnvelopeEmergencySignaled.extend({ type: z.literal('emergency.signaled') }),
     zTypedEventStreamEnvelopeEventsRotated.extend({ type: z.literal('events.rotated') }),
@@ -5586,6 +5730,7 @@ export const zTypedEventStreamEnvelope = z.discriminatedUnion('type', [
     zTypedEventStreamEnvelopeExtmsgInboundDropped.extend({ type: z.literal('extmsg.inbound_dropped') }),
     zTypedEventStreamEnvelopeExtmsgInboundDuplicate.extend({ type: z.literal('extmsg.inbound_duplicate') }),
     zTypedEventStreamEnvelopeExtmsgInboundNotSubmitted.extend({ type: z.literal('extmsg.inbound_not_submitted') }),
+    zTypedEventStreamEnvelopeExtmsgInboundUndelivered.extend({ type: z.literal('extmsg.inbound_undelivered') }),
     zTypedEventStreamEnvelopeExtmsgOutbound.extend({ type: z.literal('extmsg.outbound') }),
     zTypedEventStreamEnvelopeExtmsgOutboundChannelMismatch.extend({ type: z.literal('extmsg.outbound_channel_mismatch') }),
     zTypedEventStreamEnvelopeExtmsgUnbound.extend({ type: z.literal('extmsg.unbound') }),
@@ -5594,12 +5739,14 @@ export const zTypedEventStreamEnvelope = z.discriminatedUnion('type', [
     zTypedEventStreamEnvelopeGcStoreMaintenanceDone.extend({ type: z.literal('gc.store.maintenance.done') }),
     zTypedEventStreamEnvelopeGcStoreMaintenanceFailed.extend({ type: z.literal('gc.store.maintenance.failed') }),
     zTypedEventStreamEnvelopeHookClaimReclaimedStale.extend({ type: z.literal('hook.claim.reclaimed_stale') }),
+    zTypedEventStreamEnvelopeMailAcked.extend({ type: z.literal('mail.acked') }),
     zTypedEventStreamEnvelopeMailArchived.extend({ type: z.literal('mail.archived') }),
     zTypedEventStreamEnvelopeMailDeleted.extend({ type: z.literal('mail.deleted') }),
     zTypedEventStreamEnvelopeMailMarkedRead.extend({ type: z.literal('mail.marked_read') }),
     zTypedEventStreamEnvelopeMailMarkedUnread.extend({ type: z.literal('mail.marked_unread') }),
     zTypedEventStreamEnvelopeMailRead.extend({ type: z.literal('mail.read') }),
     zTypedEventStreamEnvelopeMailReplied.extend({ type: z.literal('mail.replied') }),
+    zTypedEventStreamEnvelopeMailReturned.extend({ type: z.literal('mail.returned') }),
     zTypedEventStreamEnvelopeMailSent.extend({ type: z.literal('mail.sent') }),
     zTypedEventStreamEnvelopeMoleculeResolved.extend({ type: z.literal('molecule.resolved') }),
     zTypedEventStreamEnvelopeOrderCompleted.extend({ type: z.literal('order.completed') }),
@@ -5620,6 +5767,7 @@ export const zTypedEventStreamEnvelope = z.discriminatedUnion('type', [
     zTypedEventStreamEnvelopeSessionColdStartTimeout.extend({ type: z.literal('session.cold_start_timeout') }),
     zTypedEventStreamEnvelopeSessionCrashed.extend({ type: z.literal('session.crashed') }),
     zTypedEventStreamEnvelopeSessionDemandClaimDivergence.extend({ type: z.literal('session.demand_claim_divergence') }),
+    zTypedEventStreamEnvelopeSessionDialogUnanswered.extend({ type: z.literal('session.dialog_unanswered') }),
     zTypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork.extend({ type: z.literal('session.drain_acked_with_assigned_work') }),
     zTypedEventStreamEnvelopeSessionDrainFenceUnavailable.extend({ type: z.literal('session.drain_fence_unavailable') }),
     zTypedEventStreamEnvelopeSessionDrainStopEscalated.extend({ type: z.literal('session.drain_stop_escalated') }),
@@ -5734,6 +5882,25 @@ export const zTypedTaggedEventStreamEnvelopeBeadClosed = z.object({
     subject: z.string().optional(),
     ts: z.iso.datetime(),
     type: z.literal('bead.closed'),
+    workflow: zWorkflowEventProjection.optional()
+});
+
+/**
+ * TypedTaggedEventStreamEnvelope bead.commented
+ */
+export const zTypedTaggedEventStreamEnvelopeBeadCommented = z.object({
+    actor: z.string(),
+    city: z.string(),
+    depends_on_step_ids: z.array(z.string()).optional(),
+    message: z.string().optional(),
+    payload: zNoPayload,
+    run_id: z.string().optional(),
+    seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    session_id: z.string().optional(),
+    step_id: z.string().optional(),
+    subject: z.string().optional(),
+    ts: z.iso.datetime(),
+    type: z.literal('bead.commented'),
     workflow: zWorkflowEventProjection.optional()
 });
 
@@ -6137,6 +6304,25 @@ export const zTypedTaggedEventStreamEnvelopeCustom = z.object({
 });
 
 /**
+ * TypedTaggedEventStreamEnvelope dispatch.overdue
+ */
+export const zTypedTaggedEventStreamEnvelopeDispatchOverdue = z.object({
+    actor: z.string(),
+    city: z.string(),
+    depends_on_step_ids: z.array(z.string()).optional(),
+    message: z.string().optional(),
+    payload: zNoPayload,
+    run_id: z.string().optional(),
+    seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    session_id: z.string().optional(),
+    step_id: z.string().optional(),
+    subject: z.string().optional(),
+    ts: z.iso.datetime(),
+    type: z.literal('dispatch.overdue'),
+    workflow: zWorkflowEventProjection.optional()
+});
+
+/**
  * TypedTaggedEventStreamEnvelope emergency.acked
  */
 export const zTypedTaggedEventStreamEnvelopeEmergencyAcked = z.object({
@@ -6479,6 +6665,25 @@ export const zTypedTaggedEventStreamEnvelopeExtmsgInboundNotSubmitted = z.object
 });
 
 /**
+ * TypedTaggedEventStreamEnvelope extmsg.inbound_undelivered
+ */
+export const zTypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered = z.object({
+    actor: z.string(),
+    city: z.string(),
+    depends_on_step_ids: z.array(z.string()).optional(),
+    message: z.string().optional(),
+    payload: zInboundUndeliveredEventPayload,
+    run_id: z.string().optional(),
+    seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    session_id: z.string().optional(),
+    step_id: z.string().optional(),
+    subject: z.string().optional(),
+    ts: z.iso.datetime(),
+    type: z.literal('extmsg.inbound_undelivered'),
+    workflow: zWorkflowEventProjection.optional()
+});
+
+/**
  * TypedTaggedEventStreamEnvelope extmsg.outbound
  */
 export const zTypedTaggedEventStreamEnvelopeExtmsgOutbound = z.object({
@@ -6631,6 +6836,25 @@ export const zTypedTaggedEventStreamEnvelopeHookClaimReclaimedStale = z.object({
 });
 
 /**
+ * TypedTaggedEventStreamEnvelope mail.acked
+ */
+export const zTypedTaggedEventStreamEnvelopeMailAcked = z.object({
+    actor: z.string(),
+    city: z.string(),
+    depends_on_step_ids: z.array(z.string()).optional(),
+    message: z.string().optional(),
+    payload: zNoPayload,
+    run_id: z.string().optional(),
+    seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    session_id: z.string().optional(),
+    step_id: z.string().optional(),
+    subject: z.string().optional(),
+    ts: z.iso.datetime(),
+    type: z.literal('mail.acked'),
+    workflow: zWorkflowEventProjection.optional()
+});
+
+/**
  * TypedTaggedEventStreamEnvelope mail.archived
  */
 export const zTypedTaggedEventStreamEnvelopeMailArchived = z.object({
@@ -6741,6 +6965,25 @@ export const zTypedTaggedEventStreamEnvelopeMailReplied = z.object({
     subject: z.string().optional(),
     ts: z.iso.datetime(),
     type: z.literal('mail.replied'),
+    workflow: zWorkflowEventProjection.optional()
+});
+
+/**
+ * TypedTaggedEventStreamEnvelope mail.returned
+ */
+export const zTypedTaggedEventStreamEnvelopeMailReturned = z.object({
+    actor: z.string(),
+    city: z.string(),
+    depends_on_step_ids: z.array(z.string()).optional(),
+    message: z.string().optional(),
+    payload: zNoPayload,
+    run_id: z.string().optional(),
+    seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    session_id: z.string().optional(),
+    step_id: z.string().optional(),
+    subject: z.string().optional(),
+    ts: z.iso.datetime(),
+    type: z.literal('mail.returned'),
     workflow: zWorkflowEventProjection.optional()
 });
 
@@ -7121,6 +7364,25 @@ export const zTypedTaggedEventStreamEnvelopeSessionDemandClaimDivergence = z.obj
     subject: z.string().optional(),
     ts: z.iso.datetime(),
     type: z.literal('session.demand_claim_divergence'),
+    workflow: zWorkflowEventProjection.optional()
+});
+
+/**
+ * TypedTaggedEventStreamEnvelope session.dialog_unanswered
+ */
+export const zTypedTaggedEventStreamEnvelopeSessionDialogUnanswered = z.object({
+    actor: z.string(),
+    city: z.string(),
+    depends_on_step_ids: z.array(z.string()).optional(),
+    message: z.string().optional(),
+    payload: zSessionDialogUnansweredPayload,
+    run_id: z.string().optional(),
+    seq: z.coerce.bigint().gte(BigInt(0)).max(BigInt('9223372036854775807'), { error: 'Invalid value: Expected int64 to be <= 9223372036854775807' }),
+    session_id: z.string().optional(),
+    step_id: z.string().optional(),
+    subject: z.string().optional(),
+    ts: z.iso.datetime(),
+    type: z.literal('session.dialog_unanswered'),
     workflow: zWorkflowEventProjection.optional()
 });
 
@@ -7704,6 +7966,7 @@ export const zTypedTaggedEventStreamEnvelope = z.discriminatedUnion('type', [
     zTypedTaggedEventStreamEnvelopeBeadClaimRejected.extend({ type: z.literal('bead.claim_rejected') }),
     zTypedTaggedEventStreamEnvelopeBeadClaimReleased.extend({ type: z.literal('bead.claim_released') }),
     zTypedTaggedEventStreamEnvelopeBeadClosed.extend({ type: z.literal('bead.closed') }),
+    zTypedTaggedEventStreamEnvelopeBeadCommented.extend({ type: z.literal('bead.commented') }),
     zTypedTaggedEventStreamEnvelopeBeadCreated.extend({ type: z.literal('bead.created') }),
     zTypedTaggedEventStreamEnvelopeBeadDeadAssigneeReopened.extend({ type: z.literal('bead.dead_assignee_reopened') }),
     zTypedTaggedEventStreamEnvelopeBeadDeleted.extend({ type: z.literal('bead.deleted') }),
@@ -7724,6 +7987,7 @@ export const zTypedTaggedEventStreamEnvelope = z.discriminatedUnion('type', [
     zTypedTaggedEventStreamEnvelopeControllerStopped.extend({ type: z.literal('controller.stopped') }),
     zTypedTaggedEventStreamEnvelopeConvoyClosed.extend({ type: z.literal('convoy.closed') }),
     zTypedTaggedEventStreamEnvelopeConvoyCreated.extend({ type: z.literal('convoy.created') }),
+    zTypedTaggedEventStreamEnvelopeDispatchOverdue.extend({ type: z.literal('dispatch.overdue') }),
     zTypedTaggedEventStreamEnvelopeEmergencyAcked.extend({ type: z.literal('emergency.acked') }),
     zTypedTaggedEventStreamEnvelopeEmergencySignaled.extend({ type: z.literal('emergency.signaled') }),
     zTypedTaggedEventStreamEnvelopeEventsRotated.extend({ type: z.literal('events.rotated') }),
@@ -7742,6 +8006,7 @@ export const zTypedTaggedEventStreamEnvelope = z.discriminatedUnion('type', [
     zTypedTaggedEventStreamEnvelopeExtmsgInboundDropped.extend({ type: z.literal('extmsg.inbound_dropped') }),
     zTypedTaggedEventStreamEnvelopeExtmsgInboundDuplicate.extend({ type: z.literal('extmsg.inbound_duplicate') }),
     zTypedTaggedEventStreamEnvelopeExtmsgInboundNotSubmitted.extend({ type: z.literal('extmsg.inbound_not_submitted') }),
+    zTypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered.extend({ type: z.literal('extmsg.inbound_undelivered') }),
     zTypedTaggedEventStreamEnvelopeExtmsgOutbound.extend({ type: z.literal('extmsg.outbound') }),
     zTypedTaggedEventStreamEnvelopeExtmsgOutboundChannelMismatch.extend({ type: z.literal('extmsg.outbound_channel_mismatch') }),
     zTypedTaggedEventStreamEnvelopeExtmsgUnbound.extend({ type: z.literal('extmsg.unbound') }),
@@ -7750,12 +8015,14 @@ export const zTypedTaggedEventStreamEnvelope = z.discriminatedUnion('type', [
     zTypedTaggedEventStreamEnvelopeGcStoreMaintenanceDone.extend({ type: z.literal('gc.store.maintenance.done') }),
     zTypedTaggedEventStreamEnvelopeGcStoreMaintenanceFailed.extend({ type: z.literal('gc.store.maintenance.failed') }),
     zTypedTaggedEventStreamEnvelopeHookClaimReclaimedStale.extend({ type: z.literal('hook.claim.reclaimed_stale') }),
+    zTypedTaggedEventStreamEnvelopeMailAcked.extend({ type: z.literal('mail.acked') }),
     zTypedTaggedEventStreamEnvelopeMailArchived.extend({ type: z.literal('mail.archived') }),
     zTypedTaggedEventStreamEnvelopeMailDeleted.extend({ type: z.literal('mail.deleted') }),
     zTypedTaggedEventStreamEnvelopeMailMarkedRead.extend({ type: z.literal('mail.marked_read') }),
     zTypedTaggedEventStreamEnvelopeMailMarkedUnread.extend({ type: z.literal('mail.marked_unread') }),
     zTypedTaggedEventStreamEnvelopeMailRead.extend({ type: z.literal('mail.read') }),
     zTypedTaggedEventStreamEnvelopeMailReplied.extend({ type: z.literal('mail.replied') }),
+    zTypedTaggedEventStreamEnvelopeMailReturned.extend({ type: z.literal('mail.returned') }),
     zTypedTaggedEventStreamEnvelopeMailSent.extend({ type: z.literal('mail.sent') }),
     zTypedTaggedEventStreamEnvelopeMoleculeResolved.extend({ type: z.literal('molecule.resolved') }),
     zTypedTaggedEventStreamEnvelopeOrderCompleted.extend({ type: z.literal('order.completed') }),
@@ -7776,6 +8043,7 @@ export const zTypedTaggedEventStreamEnvelope = z.discriminatedUnion('type', [
     zTypedTaggedEventStreamEnvelopeSessionColdStartTimeout.extend({ type: z.literal('session.cold_start_timeout') }),
     zTypedTaggedEventStreamEnvelopeSessionCrashed.extend({ type: z.literal('session.crashed') }),
     zTypedTaggedEventStreamEnvelopeSessionDemandClaimDivergence.extend({ type: z.literal('session.demand_claim_divergence') }),
+    zTypedTaggedEventStreamEnvelopeSessionDialogUnanswered.extend({ type: z.literal('session.dialog_unanswered') }),
     zTypedTaggedEventStreamEnvelopeSessionDrainAckedWithAssignedWork.extend({ type: z.literal('session.drain_acked_with_assigned_work') }),
     zTypedTaggedEventStreamEnvelopeSessionDrainFenceUnavailable.extend({ type: z.literal('session.drain_fence_unavailable') }),
     zTypedTaggedEventStreamEnvelopeSessionDrainStopEscalated.extend({ type: z.literal('session.drain_stop_escalated') }),
@@ -8645,6 +8913,25 @@ export const zPostV0CityByCityNameExtmsgInboundPath = z.object({
  */
 export const zPostV0CityByCityNameExtmsgInboundResponse = zInboundResult;
 
+export const zGetV0CityByCityNameExtmsgInboundReceiptsPath = z.object({
+    cityName: z.string().min(1).regex(/\S/)
+});
+
+export const zGetV0CityByCityNameExtmsgInboundReceiptsQuery = z.object({
+    provider: z.string().min(1),
+    account_id: z.string().min(1),
+    scope_id: z.string().min(1),
+    conversation_id: z.string().min(1),
+    parent_conversation_id: z.string().optional(),
+    kind: zConversationKind,
+    provider_message_id: z.string().min(1)
+});
+
+/**
+ * OK
+ */
+export const zGetV0CityByCityNameExtmsgInboundReceiptsResponse = zInboundReceiptStatus;
+
 export const zGetV0CityByCityNameExtmsgInboundReceiptsByReceiptIdPath = z.object({
     cityName: z.string().min(1).regex(/\S/),
     receipt_id: z.string()
@@ -8669,6 +8956,20 @@ export const zPostV0CityByCityNameExtmsgOutboundPath = z.object({
  * OK
  */
 export const zPostV0CityByCityNameExtmsgOutboundResponse = zOutboundResult;
+
+export const zGetV0CityByCityNameExtmsgOutboundReceiptPath = z.object({
+    cityName: z.string().min(1).regex(/\S/)
+});
+
+export const zGetV0CityByCityNameExtmsgOutboundReceiptQuery = z.object({
+    session_id: z.string().min(1),
+    idempotency_key: z.string().min(1)
+});
+
+/**
+ * OK
+ */
+export const zGetV0CityByCityNameExtmsgOutboundReceiptResponse = zExtMsgOutboundReceiptOutputBody;
 
 export const zDeleteV0CityByCityNameExtmsgParticipantsBody = zExtMsgParticipantRemoveInputBody;
 

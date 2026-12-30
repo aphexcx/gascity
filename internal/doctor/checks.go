@@ -1,6 +1,7 @@
 package doctor
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -746,9 +747,10 @@ func (c *BeadsStoreCheck) Run(_ *CheckContext) *CheckResult {
 		return r
 	}
 	if result.Diagnostic.Store == beads.BeadsStoreNameBdStore && result.Diagnostic.ExpectedFallback {
-		// Not a degraded fallback either: bd is a newer release series than
-		// the linked beads library, or the store is ahead of it, and this gc
-		// serves such scopes through the bd CLI by design.
+		// Not a degraded fallback either: bd is another release series than
+		// the linked beads library, the store is not at its schema, or it is
+		// an external endpoint gc can neither read nor open as a gateway, and
+		// this gc serves such scopes through the bd CLI by design.
 		r.Status = StatusOK
 		r.Message = fmt.Sprintf("beads store on the bd CLI (expected: %s)", result.Diagnostic.PreflightReason)
 		return r
@@ -1923,18 +1925,15 @@ func managedDoltDoctorProcessOwnsRuntime(pid int, dataDir, configPath string) bo
 	return false
 }
 
+// managedDoltDoctorProcCmdline returns pid's command line, or "" when it cannot
+// be read. pidutil reads it from the kernel on Linux and macOS, so the answer
+// does not depend on starting ps, which a macOS sandbox refuses.
 func managedDoltDoctorProcCmdline(pid int) string {
-	data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
-	if err == nil {
-		return strings.ReplaceAll(string(data), "\x00", " ")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, "ps", "-p", strconv.Itoa(pid), "-o", "args=").Output()
+	argv, err := pidutil.Cmdline(pid)
 	if err != nil {
 		return ""
 	}
-	return strings.TrimSpace(string(out))
+	return strings.Join(argv, " ")
 }
 
 func managedDoltDoctorPortHolderPID(port int) int {
@@ -2968,12 +2967,22 @@ func (c *DoltVersionCheck) Run(_ *CheckContext) *CheckResult {
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), doltVersionCommandTimeout)
 			defer cancel()
+			// Standard output alone is the answer: beside it dolt can write
+			// warnings to standard error. An error holds the words of both.
+			var stdout, stderr bytes.Buffer
 			cmd := exec.CommandContext(ctx, path, "version")
-			out, err := cmd.CombinedOutput()
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			err := cmd.Run()
 			if ctx.Err() == context.DeadlineExceeded {
-				return string(out), fmt.Errorf("dolt version timed out after %s", doltVersionCommandTimeout)
+				err = fmt.Errorf("dolt version timed out after %s", doltVersionCommandTimeout)
 			}
-			return string(out), err
+			if err == nil {
+				return stdout.String(), nil
+			}
+			if words := strings.TrimSpace(stderr.String() + "\n" + stdout.String()); words != "" {
+				err = fmt.Errorf("%w: %s", err, strings.ReplaceAll(words, "\n", "; "))
+			}
+			return "", err
 		}
 	}
 

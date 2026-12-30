@@ -184,6 +184,31 @@ func workflowTracef(format string, args ...any) {
 	fmt.Fprintf(f, "%s %s\n", workflowTraceNow().UTC().Format(time.RFC3339Nano), fmt.Sprintf(format, args...)) //nolint:errcheck
 }
 
+// workflowTraceVerboseEnv turns on the serve loop's idle-cycle trace lines.
+const workflowTraceVerboseEnv = "GC_WORKFLOW_TRACE_VERBOSE"
+
+// workflowTraceVerbosef writes a trace line that only describes the serve loop
+// idling (a sweep that found nothing, the wait after it, an event it ignored),
+// and only when GC_WORKFLOW_TRACE_VERBOSE=1. An idle dispatcher repeats those
+// lines every one to five seconds for as long as its session lives. Error,
+// dispatch, wake and transition lines go through workflowTracef unconditionally.
+func workflowTraceVerbosef(format string, args ...any) {
+	if os.Getenv(workflowTraceVerboseEnv) != "1" {
+		return
+	}
+	workflowTracef(format, args...)
+}
+
+// workflowTraceIdlef traces through workflowTraceVerbosef when idle, and
+// through workflowTracef otherwise.
+func workflowTraceIdlef(idle bool, format string, args ...any) {
+	if idle {
+		workflowTraceVerbosef(format, args...)
+		return
+	}
+	workflowTracef(format, args...)
+}
+
 func workflowTraceWarnOpenFailure(path string, err error) {
 	if strings.TrimSpace(path) == "" || err == nil {
 		return
@@ -459,7 +484,7 @@ func drainWorkflowServeWork(agentCfg config.Agent, cityPath, storePath, workQuer
 				time.Sleep(workflowServeIdlePollInterval)
 				continue
 			}
-			workflowTracef("serve idle-exit agent=%s", agentCfg.QualifiedName())
+			workflowTraceIdlef(!result.processedAny, "serve idle-exit agent=%s", agentCfg.QualifiedName())
 			return result, nil
 		}
 		idlePolls = 0
@@ -510,6 +535,12 @@ func drainWorkflowServeWork(agentCfg config.Agent, cityPath, storePath, workQuer
 			processedThisCycle = true
 		}
 		if processedThisCycle {
+			// This cycle wrote to the ledger the queue is read from. The next
+			// listing must read it again: a snapshot primed before those
+			// writes re-offers the beads it just closed, and each re-offer is
+			// a no-op that counts as progress, so the loop would spin on them
+			// until the snapshot aged out.
+			invalidateControlReadyCache(storePath)
 			// Signal workers to skip their poll sleep: new step beads may be ready.
 			writeDispatchWakeFile(cityPath)
 			continue
@@ -541,7 +572,7 @@ func runWorkflowServeFollow(agentCfg config.Agent, cityPath, storePath, workQuer
 	defer close(done)
 
 	eventCh := make(chan workflowWatchResult, 1)
-	go pumpWorkflowEvents(done, watcher, eventCh)
+	go pumpWorkflowEvents(done, watcher, eventCh, workflowServeWakeScope(cityPath, storePath, workQuery))
 
 	// This process lives as long as its session and memoizes the storage
 	// binding's engine; the controller's stand-down cannot fence it, so the
@@ -578,7 +609,8 @@ func runWorkflowServeFollow(agentCfg config.Agent, cityPath, storePath, workQuer
 			idleSweeps = 0
 		}
 		sleepDur := followSleepDuration(idleSweeps)
-		workflowTracef(
+		workflowTraceIdlef(
+			!drainResult.processedAny && !drainResult.pendingAny,
 			"serve wait agent=%s idle_sweeps=%d sleep=%s processed=%t pending=%t",
 			agentCfg.QualifiedName(),
 			idleSweeps,
@@ -587,6 +619,11 @@ func runWorkflowServeFollow(agentCfg config.Agent, cityPath, storePath, workQuer
 			drainResult.pendingAny,
 		)
 		eventWake, err := workflowServeWaitForWake(eventCh, sleepDur, idleSweeps)
+		if eventWake {
+			// A bead in a ledger this loop reads changed. The drain this wake
+			// promises must read that change, not a snapshot primed before it.
+			invalidateControlReadyCache(storePath)
+		}
 		if err != nil {
 			if !eventWake {
 				// Fatal stream error with no relevant event observed: nothing to
@@ -614,9 +651,16 @@ type workflowWatchResult struct {
 	err error
 }
 
-func pumpWorkflowEvents(done <-chan struct{}, watcher events.Watcher, eventCh chan<- workflowWatchResult) {
+// pumpWorkflowEvents forwards the watcher's events to the follow loop, except
+// bead events whose ids the wake scope places in a ledger the loop does not
+// read.
+func pumpWorkflowEvents(done <-chan struct{}, watcher events.Watcher, eventCh chan<- workflowWatchResult, wake workflowWakeScope) {
 	for {
 		evt, err := watcher.Next()
+		if err == nil && wake.excludes(evt) {
+			workflowTraceVerbosef("serve ignore-foreign-event type=%s subject=%s", evt.Type, evt.Subject)
+			continue
+		}
 		select {
 		case eventCh <- workflowWatchResult{evt: evt, err: err}:
 		case <-done:
@@ -670,7 +714,7 @@ func waitForRelevantWorkflowWakeWithTrace(eventCh <-chan workflowWatchResult, sl
 					// ignoring them — while a foreign bead.* event (the worker
 					// close this emission exists to make visible) still wakes
 					// the loop immediately.
-					workflowTracef("serve ignore-self-event type=%s subject=%s", res.evt.Type, res.evt.Subject)
+					workflowTraceVerbosef("serve ignore-self-event type=%s subject=%s", res.evt.Type, res.evt.Subject)
 					continue
 				}
 				if idleSweeps >= 0 {
@@ -696,12 +740,12 @@ func waitForRelevantWorkflowWakeWithTrace(eventCh <-chan workflowWatchResult, sl
 				// a dispatcher restart re-scans.
 				return true, coalesceErr
 			}
-			workflowTracef("serve ignore-event type=%s subject=%s", res.evt.Type, res.evt.Subject)
+			workflowTraceVerbosef("serve ignore-event type=%s subject=%s", res.evt.Type, res.evt.Subject)
 		case <-timer.C:
 			if idleSweeps >= 0 {
-				workflowTracef("serve wake-sweep idle_sweeps=%d sleep=%s", idleSweeps, sleepDur)
+				workflowTraceVerbosef("serve wake-sweep idle_sweeps=%d sleep=%s", idleSweeps, sleepDur)
 			} else {
-				workflowTracef("serve wake-sweep")
+				workflowTraceVerbosef("serve wake-sweep")
 			}
 			return false, nil
 		}
@@ -942,7 +986,7 @@ func nextWorkflowServeBeads(cityPath, workQuery, dir string, env map[string]stri
 	if workQuery == "" {
 		return nil, nil
 	}
-	if queue, handled, err := tryControlReadyFromCacheOrFallback(workQuery, dir, env); handled {
+	if queue, handled, err := tryControlReadyFromCacheOrFallback(cityPath, workQuery, dir, env); handled {
 		return queue, err
 	}
 	output, err := shellWorkQueryForCity(cityPath, workQuery, dir, mergeRuntimeEnv(os.Environ(), env))

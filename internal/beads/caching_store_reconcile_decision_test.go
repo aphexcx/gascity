@@ -26,6 +26,9 @@ func expectedDecision(in mergeRowInput) mergeDecision {
 		if in.deletedAtSeq > in.startSeq || in.beadAtSeq > in.startSeq {
 			return mergeDecision{action: mergeSkipFenced, degradeDepsComplete: in.cachedExists && !in.hasCachedDeps}
 		}
+		if in.unread {
+			return mergeDecision{action: mergeSkipUnread, degradeDepsComplete: in.cachedExists && (!in.hasCachedDeps || depsChanged(in.cachedDeps, in.freshDeps))}
+		}
 		if in.cachedExists && recentLocalMutation(in.localAt, in.now) && beadChanged(in.cached, in.fresh, in.skipLabels) {
 			return mergeDecision{action: mergeSkipRecentLocal, degradeDepsComplete: !in.hasCachedDeps || depsChanged(in.cachedDeps, in.freshDeps)}
 		}
@@ -43,7 +46,7 @@ func expectedDecision(in mergeRowInput) mergeDecision {
 		if in.deletedAtSeq > in.startSeq || in.beadAtSeq > in.startSeq {
 			return mergeDecision{action: mergeSkipFenced}
 		}
-		if in.cached.Status != "closed" && recentLocalMutation(in.localAt, in.now) {
+		if !in.readClosed && in.cached.Status != "closed" && recentLocalMutation(in.localAt, in.now) {
 			return mergeDecision{action: mergeSkipRecentLocal}
 		}
 		n := ""
@@ -87,28 +90,32 @@ func TestReconcileMergeDecision_Exhaustive(t *testing.T) {
 									for _, bs := range seqVals {
 										for _, rec := range recVals {
 											for _, skip := range []bool{true, false} {
-												in := mergeRowInput{
-													freshExists:   fe,
-													fresh:         fresh,
-													freshDeps:     fdeps,
-													cachedExists:  ce,
-													cached:        cached,
-													cachedDeps:    cdeps,
-													hasCachedDeps: hcd,
-													deletedAtSeq:  del,
-													beadAtSeq:     bs,
-													startSeq:      startSeq,
-													localAt:       rec,
-													now:           now,
-													skipLabels:    skip,
+												for _, read := range []bool{true, false} {
+													in := mergeRowInput{
+														freshExists:   fe,
+														unread:        fe && !read,
+														readClosed:    !fe && read,
+														fresh:         fresh,
+														freshDeps:     fdeps,
+														cachedExists:  ce,
+														cached:        cached,
+														cachedDeps:    cdeps,
+														hasCachedDeps: hcd,
+														deletedAtSeq:  del,
+														beadAtSeq:     bs,
+														startSeq:      startSeq,
+														localAt:       rec,
+														now:           now,
+														skipLabels:    skip,
+													}
+													got := reconcileMergeDecision(in)
+													want := expectedDecision(in)
+													if got != want {
+														t.Fatalf("decision mismatch\n in=%+v\n got=%+v\n want=%+v", in, got, want)
+													}
+													assertDecisionInvariants(t, in, got)
+													count++
 												}
-												got := reconcileMergeDecision(in)
-												want := expectedDecision(in)
-												if got != want {
-													t.Fatalf("decision mismatch\n in=%+v\n got=%+v\n want=%+v", in, got, want)
-												}
-												assertDecisionInvariants(t, in, got)
-												count++
 											}
 										}
 									}
@@ -138,7 +145,7 @@ func assertDecisionInvariants(t *testing.T, in mergeRowInput, d mergeDecision) {
 	// INV-C: degradeDepsComplete is only ever set on absorb-cell skip arms.
 	if d.degradeDepsComplete {
 		absorbCellSkip := in.freshExists &&
-			(d.action == mergeSkipFenced || d.action == mergeSkipRecentLocal)
+			(d.action == mergeSkipFenced || d.action == mergeSkipRecentLocal || d.action == mergeSkipUnread)
 		if !absorbCellSkip {
 			t.Fatalf("degradeDepsComplete set outside an absorb-cell skip arm: in=%+v d=%+v", in, d)
 		}
@@ -160,6 +167,17 @@ func assertDecisionInvariants(t *testing.T, in mergeRowInput, d mergeDecision) {
 	default:
 		if d.notification != "" {
 			t.Fatalf("action %v produced notification %q", d.action, d.notification)
+		}
+	}
+	// INV-F: in the eviction cell a live row that no newer mutation fences is
+	// announced closed whenever a read confirmed it, however recent its last
+	// local write; without a read a recent local write keeps it.
+	if !in.freshExists && in.cachedExists && in.cached.Status != "closed" {
+		fenced := in.deletedAtSeq > in.startSeq || in.beadAtSeq > in.startSeq
+		recent := recentLocalMutation(in.localAt, in.now)
+		announced := d.action == mergeEvict && d.notification == "bead.closed"
+		if want := !fenced && (in.readClosed || !recent); announced != want {
+			t.Fatalf("eviction announced=%v, want %v: in=%+v d=%+v", announced, want, in, d)
 		}
 	}
 }

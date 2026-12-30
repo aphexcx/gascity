@@ -66,6 +66,37 @@ func TestGenerateCitySchema(t *testing.T) {
 	}
 }
 
+// TestHookTextIsACitySchemaKeyOnly verifies that [agent_defaults].hook_text is
+// listed in the city schema and not in the pack schema: a pack's
+// agent_defaults never reach the prompt hooks.
+func TestHookTextIsACitySchemaKeyOnly(t *testing.T) {
+	chdirModuleRootForBazel(t)
+	city, err := GenerateCitySchema()
+	if err != nil {
+		t.Fatalf("GenerateCitySchema: %v", err)
+	}
+	if def := city.Definitions["AgentDefaults"]; def == nil {
+		t.Fatal("city schema has no AgentDefaults definition")
+	} else if _, ok := def.Properties.Get("hook_text"); !ok {
+		t.Error("city schema AgentDefaults should list hook_text")
+	}
+
+	pack, err := GeneratePackSchema()
+	if err != nil {
+		t.Fatalf("GeneratePackSchema: %v", err)
+	}
+	def := pack.Definitions["AgentDefaults"]
+	if def == nil {
+		t.Fatal("pack schema has no AgentDefaults definition")
+	}
+	if _, ok := def.Properties.Get("hook_text"); ok {
+		t.Error("pack schema AgentDefaults must not list hook_text; it is a city key only")
+	}
+	if _, ok := def.Properties.Get("provider"); !ok {
+		t.Error("pack schema AgentDefaults should still list provider")
+	}
+}
+
 func TestGenerateSupervisorSchema(t *testing.T) {
 	chdirModuleRootForBazel(t)
 	s, err := GenerateSupervisorSchema()

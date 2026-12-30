@@ -65,12 +65,11 @@ func StartCommandInNewGroup(cmd *exec.Cmd) {
 // kills the child and is returned to the caller. The caller must not wait
 // on or signal the child after StartDetached returns. Exit status is discarded.
 func StartDetached(cmd *exec.Cmd, register func(int) error) error {
-	if err := cmd.Start(); err != nil {
+	wait, err := startDetachedImpl(cmd)
+	if err != nil {
 		return err
 	}
-	return finishDetachedStart(cmd.Process.Pid, register, cmd.Process.Kill, func() {
-		go func() { _ = cmd.Wait() }()
-	})
+	return finishDetachedStart(cmd.Process.Pid, register, cmd.Process.Kill, func() { go wait() })
 }
 
 func finishDetachedStart(pid int, register func(int) error, kill func() error, startWait func()) error {

@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -32,6 +33,8 @@ import (
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/storeref"
 	"github.com/gastownhall/gascity/internal/telemetry"
+	"github.com/gastownhall/gascity/internal/worker"
+	workertranscript "github.com/gastownhall/gascity/internal/worker/transcript"
 )
 
 const maxIdleSleepProbesPerTick = 3
@@ -804,13 +807,12 @@ func finalizeDrainAckStoppedSession(
 			Payload:   api.SessionLifecyclePayloadJSON(info.ID, template, "drain acknowledged"),
 		})
 	}
-	hasAssignedWork, assignedErr := sessionHasOpenAssignedWorkForReachableStoreForCloseGate(cityPath, cfg, store, rigStores, info)
-	if assignedErr != nil {
-		fmt.Fprintf(stderr, "session reconciler: checking assigned work for drain-acked %s: %v\n", name, assignedErr) //nolint:errcheck
-		hasAssignedWork = true
-	}
-	if closeIfUnassigned && !hasAssignedWork {
-		if closeSessionBeadIfReachableStoreUnassigned(cityPath, cfg, store, rigStores, info, "drained", clk.Now().UTC(), stderr, true) {
+	var hasAssignedWork bool
+	if closeIfUnassigned {
+		closed, assigned, assignedErr := closeSessionBeadIfReachableStoreUnassignedWithOutcome(
+			cityPath, cfg, store, rigStores, info, "drained", clk.Now().UTC(), stderr, true,
+		)
+		if closed {
 			closePatch := sessionpkg.ClosePatch(clk.Now().UTC(), "drained")
 			if dops != nil {
 				_ = dops.clearDrain(name)
@@ -826,36 +828,51 @@ func finalizeDrainAckStoppedSession(
 			// close reader now, and the telemetry close-path test re-pins on it.
 			return drainAckFinalizeResult{batch: closePatch, closed: true}
 		}
-		if witnessInfo, err := sessionFrontDoor(store).Get(info.ID); err == nil && witnessInfo.Closed {
-			// NDI witness close: another observer already closed the bead. The
-			// session-front-door Get returns the authoritative closed Info directly —
-			// the one documented status-close Store.Get refresh (a metadata patch
-			// cannot express a status close, so no local fold reproduces it). It is a
-			// rare non-fast-path branch, so it does not affect the tick Get budget.
-			// The witness Info (already Closed) is the caller's snapshot fold; the raw
-			// session.Status="closed" mirror is deleted. Behaviorally equivalent to the
-			// old raw store.Get + reproject on well-formed session beads, with two
-			// intentional front-door deltas: Get applies the IsSessionBeadOrRepairable
-			// class gate (a corrupt non-session bead admitted only by a stale session
-			// label now errs → falls through to the assigned-work close gate instead of
-			// witnessing) and projects the fully-latest bead fields — both confined to
-			// corrupt-class / concurrent-mutation edges.
-			if dops != nil {
-				_ = dops.clearDrain(name)
+		switch {
+		case assignedErr != nil:
+			fmt.Fprintf(stderr, "session reconciler: checking assigned work for drain-acked %s: %v\n", name, assignedErr) //nolint:errcheck
+			hasAssignedWork = true
+		case assigned:
+			hasAssignedWork = true
+		default:
+			if witnessInfo, err := sessionFrontDoor(store).Get(info.ID); err == nil && witnessInfo.Closed {
+				// NDI witness close: another observer already closed the bead. The
+				// session-front-door Get returns the authoritative closed Info directly —
+				// the one documented status-close Store.Get refresh (a metadata patch
+				// cannot express a status close, so no local fold reproduces it). It is a
+				// rare non-fast-path branch, so it does not affect the tick Get budget.
+				// The witness Info (already Closed) is the caller's snapshot fold; the raw
+				// session.Status="closed" mirror is deleted. Behaviorally equivalent to the
+				// old raw store.Get + reproject on well-formed session beads, with two
+				// intentional front-door deltas: Get applies the IsSessionBeadOrRepairable
+				// class gate (a corrupt non-session bead admitted only by a stale session
+				// label now errs → falls through to the assigned-work close gate instead of
+				// witnessing) and projects the fully-latest bead fields — both confined to
+				// corrupt-class / concurrent-mutation edges.
+				if dops != nil {
+					_ = dops.clearDrain(name)
+				}
+				if dt != nil {
+					dt.clearIdleProbe(info.ID)
+					dt.remove(info.ID)
+				}
+				recordStopped(false)
+				return drainAckFinalizeResult{witnessInfo: &witnessInfo}
 			}
-			if dt != nil {
-				dt.clearIdleProbe(info.ID)
-				dt.remove(info.ID)
+			assignedAfterCloseGate, closeGateAssignedErr := sessionHasOpenAssignedWorkForReachableStoreForCloseGate(cityPath, cfg, store, rigStores, info)
+			if closeGateAssignedErr != nil {
+				fmt.Fprintf(stderr, "session reconciler: checking assigned work after failed drain-ack close gate for %s: %v\n", name, closeGateAssignedErr) //nolint:errcheck
+				assignedAfterCloseGate = true
 			}
-			recordStopped(false)
-			return drainAckFinalizeResult{witnessInfo: &witnessInfo}
+			if assignedAfterCloseGate {
+				hasAssignedWork = true
+			}
 		}
-		assignedAfterCloseGate, closeGateAssignedErr := sessionHasOpenAssignedWorkForReachableStoreForCloseGate(cityPath, cfg, store, rigStores, info)
-		if closeGateAssignedErr != nil {
-			fmt.Fprintf(stderr, "session reconciler: checking assigned work after failed drain-ack close gate for %s: %v\n", name, closeGateAssignedErr) //nolint:errcheck
-			assignedAfterCloseGate = true
-		}
-		if assignedAfterCloseGate {
+	} else {
+		var assignedErr error
+		hasAssignedWork, assignedErr = sessionHasOpenAssignedWorkForReachableStoreForCloseGate(cityPath, cfg, store, rigStores, info)
+		if assignedErr != nil {
+			fmt.Fprintf(stderr, "session reconciler: checking assigned work for drain-acked %s: %v\n", name, assignedErr) //nolint:errcheck
 			hasAssignedWork = true
 		}
 	}
@@ -1257,6 +1274,10 @@ func pendingCreateLeaseActiveInfo(i sessionpkg.Info, clk clock.Clock, startupTim
 // window still handles corrupt/unparseable last_woke_at metadata and generic
 // creating-state cleanup, while never-started creates need enough time to sit
 // behind a busy pool start queue.
+//
+// It does not run while the create is queued (sessionpkg.StartQueuedAtKey): a
+// pass can take longer than this timeout, so age alone cannot tell a create
+// that died from one that waits for its turn.
 const pendingCreateNeverStartedTimeout = 10 * time.Minute
 
 // pendingCreateNeverStartedExpiredInfo reports whether a never-started
@@ -1274,12 +1295,12 @@ func pendingCreateNeverStartedExpiredInfo(i sessionpkg.Info, clk clock.Clock) bo
 
 // pendingCreateNeverStartedLeaseExpiredInfo reports whether a pending-create
 // claim that never recorded a start (no last_woke_at) has aged past the
-// never-started timeout.
+// never-started timeout. One that still waits for its turn never has.
 func pendingCreateNeverStartedLeaseExpiredInfo(i sessionpkg.Info, clk clock.Clock) bool {
 	if !i.PendingCreateClaim {
 		return false
 	}
-	if strings.TrimSpace(i.LastWokeAt) != "" {
+	if strings.TrimSpace(i.LastWokeAt) != "" || strings.TrimSpace(i.StartQueuedAt) != "" {
 		return false
 	}
 	anchor := i.CreatedAt
@@ -1295,6 +1316,10 @@ func pendingCreateNeverStartedLeaseExpiredInfo(i sessionpkg.Info, clk clock.Cloc
 	}
 	return now.After(anchor.Add(pendingCreateNeverStartedTimeout))
 }
+
+// pendingCreateLeaseExpired is the reason code of a roll-back for a create claim
+// that ran out with no live runtime.
+const pendingCreateLeaseExpired = "pending_create_lease_expired"
 
 // pendingCreateLeaseExpiredForRollbackInfo reports whether a pending-create
 // lease has expired such that the reconciler should roll it back. Each sub-leaf
@@ -1374,6 +1399,27 @@ func pendingResumePreservingNamedRestartInfo(i sessionpkg.Info, clk clock.Clock,
 	return true
 }
 
+// explicitWakePendingInfo reports whether somebody asked for this session and
+// has not got it yet. A session that is up has what the request asked for, so
+// the request does not keep it from its idle sleep.
+func explicitWakePendingInfo(info sessionpkg.Info) bool {
+	return !sessionUpInfo(info) && sessionpkg.ExplicitWakeUnserved(info)
+}
+
+// resetPendingInfo reports whether the row asks for the fresh start of a committed
+// reset. The preparation of that start clears the request.
+func resetPendingInfo(info sessionpkg.Info) bool {
+	return strings.TrimSpace(info.ContinuationResetPending) == "true" && strings.TrimSpace(info.ResetCommittedAt) != ""
+}
+
+// sessionUpInfo reports whether the row says that the session is up.
+func sessionUpInfo(info sessionpkg.Info) bool {
+	state := sessionpkg.State(strings.TrimSpace(info.MetadataState))
+	return state == sessionpkg.StateActive || state == sessionpkg.StateAwake
+}
+
+// wakeDemandOverridesSleepSuppression reports whether a wake that the awake set
+// wants counts more than the session's own idle sleep.
 func wakeDemandOverridesSleepSuppression(
 	decision AwakeDecision,
 	eval wakeEvaluation,
@@ -1385,7 +1431,7 @@ func wakeDemandOverridesSleepSuppression(
 	if hasExplicitSleepIntent {
 		return false
 	}
-	if eval.HasAssignedWork {
+	if eval.HasAssignedWork || decision.ExplicitWake {
 		return true
 	}
 	// Routed demand wakes the canonical alias holder. Alias suppression
@@ -1654,9 +1700,11 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			apply(&reconcileOpts)
 		}
 	}
-	effectiveStartOptions := startOptions
+	turns := newStartTurns(reconcileOpts.dependencyMisses)
+	reconcileOpts.asyncTracker.forgetStartsBefore(reconcileOpts.rowsReadAt)
+	effectiveStartOptions := append(append([]startExecutionOption(nil), startOptions...), withStartTurns(turns))
 	if !storeQueryPartial && reconcileOpts.workDirResolver == nil && len(assignedWorkBeads) > 0 {
-		effectiveStartOptions = append(append([]startExecutionOption(nil), startOptions...), withTaskWorkDirResolver(newAssignedTaskWorkDirResolver(cityPath, assignedWorkBeads)))
+		effectiveStartOptions = append(effectiveStartOptions, withTaskWorkDirResolver(newAssignedTaskWorkDirResolver(cityPath, assignedWorkBeads)))
 	}
 	if startupTimeout <= 0 && cfg != nil {
 		startupTimeout = cfg.Session.StartupTimeoutDuration()
@@ -1836,6 +1884,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 	// Phase 1: Forward pass (topo order) — wake sessions, handle alive state.
 	var startCandidates []startCandidate
 	var wakeTargets []wakeTarget
+	var restartReleases restartReleaseChecks
 	rollbacksThisTick := 0
 	// attemptRollbackPendingCreate returns the metadata batch the rollback mirrored
 	// onto the raw bead, so each forward-pass caller can fold it onto the typed
@@ -1845,6 +1894,22 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 	attemptRollbackPendingCreate := func(info sessionpkg.Info, templateName, name, action, detail string, clearClaim bool) map[string]string {
 		if !releaseBeadScopedPoolRuntime(info, sp, stderr) {
 			return nil
+		}
+		if action == pendingCreateLeaseExpired && configuredNames[name] && namedSessionWasUp(info) {
+			// The controller that wanted this start ended before it did. As after any
+			// failed start, the row stays and its claim becomes the wish to start.
+			patch := askAgain(&preparedStart{}, info, clk)
+			patch["state_reason"] = unlaunchedStartReason(info.Generation)
+			patch["last_woke_at"], patch["pending_create_claim"], patch["pending_create_started_at"] = "", "", ""
+			applied, err := sessFront.ApplyPatchIfLifecycleUnchanged(info, patch)
+			fmt.Fprintf(stderr, "session reconciler: keeping the row of %s: %s (written=%v, error=%v)\n", name, detail, applied, err) //nolint:errcheck
+			if err != nil || !applied {
+				return nil
+			}
+			if trace != nil {
+				trace.RecordDecision(TraceSiteReconcilerPendingCreate, TraceReasonCode(action), TraceOutcomeKeptOpen, templateName, name, nil)
+			}
+			return patch
 		}
 		rollbacksThisTick++
 		var batch map[string]string
@@ -1902,6 +1967,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		// transient spec-enumeration collapse.
 		if desired {
 			dt.clearSuspendDeferral(id)
+			turns.want(id, tp.TemplateName)
 		}
 
 		// A `gc session kill` is mid-teardown: it recorded the asleep intent
@@ -1988,6 +2054,24 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			tick.apply(id, fold)
 		}
 
+		if (info.PendingCreateClaim || strings.TrimSpace(info.MetadataState) == string(sessionpkg.StateCreating)) &&
+			reconcileOpts.asyncTracker.startActiveSince(id, reconcileOpts.rowsReadAt) {
+			// The row shows a start under way and is older than what that start
+			// has written. Its lease is as fresh as the start itself.
+			lease := sessionpkg.MetadataPatch{"last_woke_at": clk.Now().UTC().Format(time.RFC3339)}
+			if !info.PendingCreateClaim {
+				lease["pending_create_started_at"] = pendingCreateStartedAtNow(clk.Now())
+			}
+			info = tick.apply(id, lease)
+		}
+		if !storeQueryPartial && info.PendingCreateClaim && strings.TrimSpace(info.LastWokeAt) == "" &&
+			!queuedCreateWanted(tp, desired) {
+			turns.refuse(id)
+			if strings.TrimSpace(info.StartQueuedAt) != "" {
+				info = tick.applyStore(id, sessFront, sessionpkg.MetadataPatch{sessionpkg.StartQueuedAtKey: ""})
+			}
+		}
+
 		// Orphan/suspended: bead exists but not in desired state.
 		// Handle BEFORE heal/stability to avoid false crash detection —
 		// a running session that leaves the desired set is not a crash.
@@ -2033,7 +2117,10 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				if cfg != nil {
 					startupTimeout = cfg.Session.StartupTimeoutDuration()
 				}
-				if pendingCreateLeaseExpiredForRollbackInfo(info, clk, startupTimeout) {
+				// A refused create has left the queue. It no longer needs the
+				// never-started grace period, but all rollback fences still apply.
+				refused := reconcileOpts.refusedPoolCreates.matches(info)
+				if refused || pendingCreateLeaseExpiredForRollbackInfo(info, clk, startupTimeout) {
 					template := normalizedSessionTemplateInfo(info, cfg)
 					if template == "" {
 						template = info.Template
@@ -2047,7 +2134,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						// destructive rollback for now.
 						fmt.Fprintf(stderr, "session reconciler: skipping pending-create rollback of '%s': liveness observation failed: %v\n", name, livenessErr) //nolint:errcheck
 						if trace != nil {
-							trace.RecordDecision(TraceSiteReconcilerPendingCreate, TraceReasonCode("pending_create_lease_expired"), TraceOutcomeSkippedLivenessError, template, name, traceRecordPayload{
+							trace.RecordDecision(TraceSiteReconcilerPendingCreate, TraceReasonCode(pendingCreateLeaseExpired), TraceOutcomeSkippedLivenessError, template, name, traceRecordPayload{
 								"liveness_error": livenessErr.Error(),
 							})
 						}
@@ -2066,7 +2153,11 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					// Fold the rollback's mirrored metadata onto the snapshot (Step 6d
 					// write-returns-Info; no Closed change — store-only close).
 					// Pre-pass-masked (STEP6-PREPASS-AUDIT group 2).
-					tick.apply(id, attemptRollbackPendingCreate(infoByID[id], template, name, "pending_create_lease_expired", "lease expired and no live runtime", clearClaim))
+					action, detail := pendingCreateLeaseExpired, "lease expired and no live runtime"
+					if refused {
+						action, detail = "pool_start_limit", "routed start limit reached and no live runtime"
+					}
+					tick.apply(id, attemptRollbackPendingCreate(infoByID[id], template, name, action, detail, clearClaim))
 					continue
 				}
 			}
@@ -2152,6 +2243,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					template = info.Template
 				}
 				if pendingCreateSessionStillLeasedInfo(info, cfg, clk) {
+					turns.record(id, startTurnPassedOver)
 					if trace != nil {
 						trace.RecordDecision(TraceSiteReconcilerPendingCreatePreserved, TraceReasonPendingCreate, TraceOutcomeKeptOpen, template, name, traceRecordPayload{
 							"pending_create_claim": strings.TrimSpace(infoByID[id].PendingCreateClaimMetadata),
@@ -2272,6 +2364,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				default:
 					tp = preservedTP
 					desired = true
+					turns.want(id, tp.TemplateName)
 				}
 				if trace != nil {
 					outcome := TraceOutcomeResolutionFailed
@@ -2284,6 +2377,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					})
 				}
 			case pendingCreateSessionStillLeasedInfo(infoPostHeal, cfg, clk):
+				turns.record(id, startTurnPassedOver)
 				template := normalizedSessionTemplateInfo(infoPostHeal, cfg)
 				if template == "" {
 					template = infoPostHeal.Template
@@ -2293,6 +2387,15 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						"pending_create_claim": strings.TrimSpace(infoByID[id].PendingCreateClaimMetadata),
 						"provider_alive":       providerAlive,
 						"state":                infoByID[id].MetadataState,
+					})
+				}
+				continue
+			case reconcileOpts.poolStartDeferredTriggers.refusedWorkerAwaitsRetryInfo(infoPostHeal, cfg, assignedWorkBeads, reconcileOpts.assignedWorkStoreRefs) &&
+				!reconcileOpts.poolPlacesWanted.take(cfg, infoPostHeal):
+				if trace != nil {
+					trace.RecordDecision(TraceSitePoolStartDeferred, TraceReasonStartBackoff, TraceOutcomeKeptOpen, infoPostHeal.Template, name, traceRecordPayload{
+						"trigger_bead": infoPostHeal.TriggerBeadID,
+						"state":        infoPostHeal.MetadataState,
 					})
 				}
 				continue
@@ -2673,6 +2776,9 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			fmt.Fprintf(stderr, "session reconciler: skipping lifecycle reconciliation of '%s': liveness observation failed: %v\n", name, livenessErr) //nolint:errcheck
 			continue
 		}
+		if alive {
+			turns.sawUp(tp.TemplateName, name)
+		}
 		peek := cachedSessionPeek(cityPath, store, sp, cfg, id, tp.Hints.ProcessNames)
 		if running && !alive {
 			// Warm the peek before recordResetStallIfDue may evict the stale
@@ -2775,7 +2881,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				}
 				// Fold the rollback's mirrored metadata onto the snapshot (Step 6d;
 				// no Closed change — store-only close). STEP6-PREPASS-AUDIT group 2.
-				tick.apply(id, attemptRollbackPendingCreate(infoByID[id], tp.TemplateName, name, "pending_create_lease_expired", "lease expired and no live runtime", false))
+				tick.apply(id, attemptRollbackPendingCreate(infoByID[id], tp.TemplateName, name, pendingCreateLeaseExpired, "lease expired and no live runtime", false))
 				continue
 			}
 		}
@@ -3191,6 +3297,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					restartFold[key] = value
 				}
 				tick.apply(id, restartFold)
+				turns.sawUp(tp.TemplateName, name) // a session asks while it runs, even when it has ended since
 				if runtimeRunning {
 					if tmuxRequested && dops != nil {
 						if err := dops.clearRestartRequested(name); err != nil {
@@ -3200,15 +3307,44 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						}
 					}
 					fmt.Fprintf(stdout, "Stopped restart-requested session '%s'\n", name) //nolint:errcheck
-					// Yield this tick so the kill and the next wake run
-					// on separate reconciler passes; the new start should
-					// not race the tmux alias release.
-					continue
+					// Start again in this pass only once nothing of the old
+					// runtime is left: a start that finds its name adopts it
+					// and drops the reset, and a tracked drain completes at
+					// the end of this pass, over the new start.
+					waitReason := errRestartDraining
+					if dt == nil || dt.get(id) == nil {
+						waitReason = restartReleases.confirm(ctx, sp, name)
+					}
+					if waitReason != nil {
+						fmt.Fprintf(stderr, "session reconciler: stopped restart-requested %s, but its start waits for a later pass: %v\n", name, waitReason) //nolint:errcheck
+						if reconcileOpts.asyncFollowUp != nil {
+							reconcileOpts.asyncFollowUp()
+						}
+						continue
+					}
+					running, alive = false, false
+					// The stop was deliberate. Left awake, the state heal below
+					// would read it as a crash and, for all but always-on named
+					// sessions, clear the key rotated above.
+					stopped := sessionpkg.MetadataPatch{"state": string(sessionpkg.StateAsleep)}
+					if err := sessionFrontDoor(store).ApplyPatch(id, stopped); err != nil {
+						fmt.Fprintf(stderr, "session reconciler: recording the stop of restart-requested %s: %v\n", name, err) //nolint:errcheck
+					}
+					// The runtime is gone whether or not that write landed.
+					tick.apply(id, stopped)
+					// The reset marker is the wake reason the next pass would
+					// act on: without it a pool session between beads has none
+					// and can be closed as finished. The batch above stored it,
+					// so only the snapshot still lacks it. An on-demand named
+					// session keeps waiting for demand or the next pass (#2345).
+					if !isNamedSessionInfo(infoByID[id]) || namedSessionModeInfo(infoByID[id]) == "always" {
+						tick.apply(id, sessionpkg.MetadataPatch{sessionpkg.ResetCommittedAtKey: batch[sessionpkg.ResetCommittedAtKey]})
+					}
 				}
-				// Runtime was already dead — no kill happened, no alias
-				// release to wait on. Fall through so the wake decision
-				// can pick up the freshly cleared metadata and emit a
-				// start_candidate on this same tick. See #2345.
+				// Nothing holds the name now: the runtime was already dead
+				// (#2345), or its release was just confirmed. Fall through so
+				// the wake decision can pick up the freshly cleared metadata
+				// and emit a start_candidate on this same tick.
 			}
 		}
 
@@ -3270,27 +3406,16 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		}
 		tick.apply(id, detachedPatch)
 
-		// Stability check: detect rapid crash after state healing. Rate-limit
-		// detection intentionally ran above before healState.
-		// checkStability returns the write-returns-Info result (Step 6d); the input
-		// Info unchanged when no stability event was recorded, so the assignment on the
-		// true branch is the only snapshot advance. Pre-pass-masked (STEP6-PREPASS-AUDIT group 2).
-		if stabInfo, stab := checkStability(infoByID[id], cfg, alive, dt, sessFront, clk, nil); stab {
-			tick.set(id, stabInfo)
-			continue // rapid exit recorded, skip further processing
+		// Consume the wake stamp on the same snapshot used by the wake decision.
+		facts := sessionExitFactsInfo(infoByID[id], cfg, alive, dt, clk, reconcileOpts.controllerStartedAt)
+		exitInfo, exit := checkSessionExit(infoByID[id], cfg, facts, sessFront, clk)
+		cameUp := startCameUp(infoByID[id])
+		tick.set(id, exitInfo)
+		if exit == sessionpkg.ExitRapidCrash && cameUp {
+			tick.set(id, countFailedResume(infoByID[id], sessFront, name, clk, stderr))
 		}
-
-		// Churn check: detect context exhaustion death spiral.
-		// Fires for sessions that survived past stabilityThreshold but
-		// died before churnProductivityThreshold — alive long enough to
-		// not be a rapid crash, but too short to be productive.
-		// Assign checkChurn's write-returns-Info result regardless of the bool —
-		// ExitProductiveDeath may clear churn_count (the default rapid-crash path
-		// returns the input Info unchanged). Pre-pass-masked (STEP6-PREPASS-AUDIT group 5).
-		churnInfo, churn := checkChurn(infoByID[id], cfg, alive, dt, sessFront, clk)
-		tick.set(id, churnInfo)
-		if churn {
-			continue // churn recorded, skip further processing
+		if exit == sessionpkg.ExitRapidCrash || exit == sessionpkg.ExitChurn {
+			continue
 		}
 
 		// Clear wake failures for sessions that have been stable long enough.
@@ -3706,7 +3831,24 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						// Stored hash carries no version prefix or a different
 						// version — silently rebaseline rather than treating
 						// the asleep named session as drifted. ga-s760 FRs 1-3.
-						generatedHooks := generatedHookFilesAdded(storedHash, infoByID[id].CoreHashBreakdown, agentCfg)
+						// The GC_BIN guard gc puts into its own Codex hook lines is no
+						// new configuration either: the conversation goes on.
+						generatedHooks := generatedHookFilesAdded(storedHash, infoByID[id].CoreHashBreakdown, agentCfg) ||
+							codexHookGuardAdded(storedHash, infoByID[id].CoreHashBreakdown, agentCfg)
+						if !generatedHooks {
+							// gc's own rewrite of a hook file is no new configuration
+							// either: a session at rest has nothing of the old file
+							// loaded, so its conversation goes on.
+							var hookErr error
+							generatedHooks, hookErr = generatedHookFilesRewritten(storedHash, infoByID[id].CoreHashBreakdown, agentCfg, cityPath, cfg.Providers)
+							if hookErr != nil {
+								// A reset cannot be undone, and a start now would meet
+								// the same fault and drop the conversation too. The
+								// next pass looks again.
+								fmt.Fprintf(stderr, "session reconciler: leaving %s asleep for this pass: comparing its hook files: %v\n", name, hookErr) //nolint:errcheck
+								continue
+							}
+						}
 						if runtime.IsLegacyOrMismatchedVersion(storedHash) || generatedHooks {
 							outcome := rebaselineLegacyHashOutcome(storedHash)
 							label := "legacy hash"
@@ -3732,13 +3874,36 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 							continue
 						}
 						driftedFields := runtime.CoreFingerprintDriftFieldsFromJSON(infoByID[id].CoreHashBreakdown, agentCfg)
+						lostReason := conversationLostReason(infoByID[id], tp, cfg, driftedFields, cityPath)
+						if lostReason == "" {
+							// The next start reads the new configuration anyway, so it
+							// only has to be recorded here: a stale hash would call the
+							// session drifted again in every pass.
+							rebaseBatch, rebaseErr := acceptConfigAtRest(id, sessFront, agentCfg)
+							if rebaseErr != nil {
+								fmt.Fprintf(stderr, "session reconciler: accepting the changed configuration of %s: %v\n", name, rebaseErr) //nolint:errcheck
+							} else if rebaseBatch != nil {
+								fmt.Fprintf(stderr, "session reconciler: keeping the conversation of %s over its changed configuration (stored=%s current=%s fields=%s)\n", name, truncateHashForLog(storedHash), truncateHashForLog(currentHash), strings.Join(driftedFields, ",")) //nolint:errcheck
+							}
+							tick.apply(id, rebaseBatch)
+							if trace != nil {
+								trace.RecordDecision(TraceSiteReconcilerConfigDrift, TraceReasonConfigDrift, TraceOutcomeRepairInPlace, tp.TemplateName, name, configDriftTracePayload(storedHash, currentHash, driftedFields, traceRecordPayload{
+									"conversation_kept": rebaseBatch != nil,
+								}))
+							}
+							continue
+						}
+						fmt.Fprintf(stderr, "session reconciler: the changed configuration starts a new conversation for %s: %s (stored=%s current=%s fields=%s)\n", name, lostReason, truncateHashForLog(storedHash), truncateHashForLog(currentHash), strings.Join(driftedFields, ",")) //nolint:errcheck
 						// Fold the config-drift reset onto the snapshot (Step 6d
 						// write-returns-Info); this asleep lane `continue`s, so the fold must
 						// run before the continue. Clears restart_requested on the snapshot
 						// (#2574). Pre-pass-masked (STEP6-PREPASS-AUDIT group 10).
 						tick.apply(id, resetConfiguredNamedSessionForConfigDriftInfo(infoByID[id], tp, store, sp, name, false, "asleep", clk.Now().UTC(), stderr))
 						if trace != nil {
-							trace.RecordDecision(TraceSiteReconcilerConfigDrift, TraceReasonConfigDrift, TraceOutcomeRepairInPlace, tp.TemplateName, name, configDriftTracePayload(storedHash, currentHash, driftedFields, nil))
+							trace.RecordDecision(TraceSiteReconcilerConfigDrift, TraceReasonConfigDrift, TraceOutcomeRepairInPlace, tp.TemplateName, name, configDriftTracePayload(storedHash, currentHash, driftedFields, traceRecordPayload{
+								"conversation_kept": false,
+								"reset_reason":      lostReason,
+							}))
 						}
 						continue
 					}
@@ -4064,6 +4229,14 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 	)
 	awakeInput.DeferredTriggers = reconcileOpts.poolStartDeferredTriggers
 	awakeInput.CityPoolDemandSessions = selectedCityPoolDemandSessions(desiredState)
+	for _, tp := range desiredState {
+		if tp.routedPoolWakeID != "" {
+			if awakeInput.RoutedPoolWakeIDs == nil {
+				awakeInput.RoutedPoolWakeIDs = make(map[string]bool)
+			}
+			awakeInput.RoutedPoolWakeIDs[tp.routedPoolWakeID] = true
+		}
+	}
 	awakeDecisions := ComputeAwakeSet(awakeInput)
 	wakeEvals := awakeSetToWakeEvals(awakeDecisions, awakeInput.SessionBeads)
 
@@ -4111,7 +4284,9 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			// from before gc stop must not cancel the post-start guarantee.
 			// Interactive sessions honor their idle window against
 			// pool-scale demand — an idle chat session should still sleep
-			// to release resources.
+			// to release resources. A pending explicit wake overrides for
+			// every class: a person, a message or a sling asked for this
+			// session, and the idle sleep holds back configuration alone.
 			// Explicit sleep_intent always wins — if the session has
 			// signaled it wants to sleep, honor that regardless of demand.
 			template := normalizedSessionTemplateInfo(info, cfg)
@@ -4159,6 +4334,14 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		if observationErr, deferred := runtimeObservationErrors[name]; deferred {
 			fmt.Fprintf(stderr, "session reconciler: deferring lifecycle for %s after runtime observation failure: %v\n", name, observationErr) //nolint:errcheck
 			continue
+		}
+		turns.record(target.info.ID, startTurnPassedOver) // until it becomes a start candidate below
+		// Whatever the row shows by now, for example after a reset during the
+		// start: a session is not started while another start of it runs.
+		startInFlight := pendingCreateStartInFlightInfo(info, clk, startupTimeout) ||
+			reconcileOpts.asyncTracker.startActiveSince(target.info.ID, reconcileOpts.rowsReadAt)
+		if startInFlight {
+			turns.record(target.info.ID, startTurnUnderWay)
 		}
 		decision, hasDec := awakeDecisions[name]
 		shouldWake := hasDec && decision.ShouldWake
@@ -4257,7 +4440,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 					continue // startup-health crash-loop protection (pending-create failures)
 				}
 			}
-			if pendingCreateStartInFlightInfo(info, clk, startupTimeout) {
+			if startInFlight {
 				if trace != nil {
 					trace.RecordDecision(TraceSiteReconcilerWakeDecision, TraceReasonWake, TraceOutcomeStartInFlight, target.tp.TemplateName, name, traceRecordPayload{
 						"pending_create_claim": strings.TrimSpace(info.PendingCreateClaimMetadata),
@@ -4324,6 +4507,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 			// session state (the raw bead pointer was deleted in WI-6 R4); the
 			// sanctioned re-reads at prepareStartCandidateForCity / refreshAsyncStartResult
 			// refresh it before the commit decision.
+			turns.record(target.info.ID, startTurnQueued)
 			startCandidates = append(startCandidates, startCandidate{
 				info:       infoByID[target.info.ID],
 				tp:         target.tp,
@@ -4605,6 +4789,9 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				pruneAgentHomeWorktreeIfSafeInfo(infoByID[target.info.ID], cityPath, cfg, stderr)
 			}
 		}
+		if infoByID[target.info.ID].Closed {
+			turns.record(target.info.ID, startTurnUnknown) // the next pass can make another
+		}
 	}
 	recordPhase(TraceSiteSessionReconcileWakeSleep, "session_reconcile.apply_wake_sleep_decisions", phaseStart, map[string]any{
 		"wake_target_count":     len(wakeTargets),
@@ -4638,6 +4825,12 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 
 	if ctx != nil && ctx.Err() != nil {
 		return plannedWakes
+	}
+	if !storeQueryPartial {
+		for _, id := range orderedIDs {
+			tick.set(id, turns.settle(infoByID[id], sessFront, clk, stderr))
+		}
+		turns.countMisses()
 	}
 
 	// Phase 2: Advance all in-flight drains. The drain scan reads the coherent
@@ -6490,6 +6683,94 @@ func namedSessionActiveUseReasonInfo(info sessionpkg.Info, sp runtime.Provider, 
 	return "", false, nil
 }
 
+// conversationLostReason says why a named session at rest whose configuration
+// changed cannot take up its stored conversation again, or "" when it can. The
+// next start then resumes the conversation under the new configuration, as a
+// running session does when its configuration changes.
+//
+// The conversation has to be found on disk where the provider wanted now looks
+// for it. That also tells a change to another provider family: it finds nothing
+// under the old one's key. A provider whose files gc cannot find by that key is
+// treated alike, for nothing shows then that a resume would work.
+//
+// A conversation that ended right after its last start is not tried again under a
+// new configuration. A start that failed before its launch does not count. Nor does
+// one that died and left its conversation to the next start: the changed
+// configuration can be the one that it died on, and the count of such starts goes on.
+func conversationLostReason(info sessionpkg.Info, tp TemplateParams, cfg *config.City, driftedFields []string, cityPath string) string {
+	key := strings.TrimSpace(info.SessionKey)
+	provider := tp.ResolvedProvider
+	switch {
+	case key == "":
+		return "no_conversation"
+	case info.WakeMode == "fresh":
+		return "wake_mode_fresh"
+	case sessionpkg.FailedResumes(info) > 0 && info.StateReason != keptConversationReason(info.Generation):
+		return "last_start_died"
+	case startedOnOtherTemplate(info, tp, cfg, driftedFields):
+		return "template_changed"
+	case provider == nil, tp.IsACP, provider.ResumeFlag == "" && provider.ResumeCommand == "":
+		return "provider_cannot_resume"
+	}
+	workDir := tp.WorkDir
+	if stored := preparedStartSessionWorkDir(info); stored != "" {
+		workDir = resolveWorkDirAgainstCity(cityPath, stored)
+	}
+	if !conversationOnDisk(cfg, sessionTranscriptProvider(provider, info), workDir, key) {
+		return "conversation_not_found"
+	}
+	return ""
+}
+
+// startedOnOtherTemplate reports whether another agent definition stands behind
+// the session's name since its last start. The row keeps the template it was made
+// with, so the name alone would call an old change a new one at every drift; the
+// environment, which carries the template's name, has to have moved as well.
+func startedOnOtherTemplate(info sessionpkg.Info, tp TemplateParams, cfg *config.City, driftedFields []string) bool {
+	template := tp.TemplateName
+	if tp.RigName != "" && !strings.Contains(template, "/") {
+		template = tp.RigName + "/" + template
+	}
+	return info.Template != "" && !agentTemplateIdentitiesEquivalent(cfg, info.Template, template) && slices.Contains(driftedFields, "Env")
+}
+
+// conversationOnDisk reports whether the file of the conversation key lies where
+// provider keeps it.
+func conversationOnDisk(cfg *config.City, provider, workDir, key string) bool {
+	present, probeable := workertranscript.HasKeyedTranscript(worker.DefaultSearchPaths(), provider, workDir, key)
+	if probeable {
+		return present // the next start asks the same and would drop the key
+	}
+	// The next start resumes the others without a look, so look wherever their
+	// files can be.
+	return workertranscript.KeyedFileExists(worker.MergeSearchPaths(cfg.Daemon.ObservePaths), provider, workDir, key)
+}
+
+// acceptConfigAtRest records agentCfg as the configuration of a session that is
+// not running. Unlike silentRebaselineSessionHashes it takes the configuration as
+// the drift check compared it and carries no open repair of delivered content on:
+// the next start delivers all content anew, and a hash the check does not compute
+// would call the session drifted in every pass and keep it from starting.
+//
+// It returns the patch it wrote, or nil when a start still has to settle.
+func acceptConfigAtRest(id string, sessFront *sessionpkg.Store, agentCfg runtime.Config) (map[string]string, error) {
+	_, settled, err := sessionInfoAtRebaseline(sessFront, id)
+	if err != nil {
+		return nil, fmt.Errorf("reading session: %w", err)
+	}
+	if !settled {
+		return nil, nil
+	}
+	patch, err := sessionHashRebaselineMetadata(agentCfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := sessFront.ApplyPatch(id, patch); err != nil {
+		return nil, fmt.Errorf("recording hashes: %w", err)
+	}
+	return patch, nil
+}
+
 // resetConfiguredNamedSessionForConfigDriftInfo repairs a configured-named
 // session whose config drifted, reading the session off the typed Info snapshot.
 //
@@ -6499,9 +6780,10 @@ func namedSessionActiveUseReasonInfo(info sessionpkg.Info, sp runtime.Provider, 
 // `--resume <prior-key>` instead of rotating the key. When the key cannot be
 // preserved, the rotation follows the provider's capability rather than
 // minting unconditionally: see the rotation block below. Preservation is
-// gated on StateStartPending/StateCreating because the asleep repair path must
-// still clear started_config_hash — an asleep-bound reset that preserved the stale
-// hash would re-trigger drift every tick. It reads the current per-session
+// gated on StateStartPending/StateCreating because an asleep-bound reset that
+// preserved the stale hash would re-trigger drift every tick. The asleep repair
+// path calls this only for a conversation that is lost (conversationLostReason)
+// and records the new hash itself for one it keeps. It reads the current per-session
 // snapshot and does not provide CAS protection; if preservation is extended to
 // additional reset sites, reload or add conditional-write support first.
 //
@@ -7242,7 +7524,7 @@ func relaunchAgentForLaunchDrift(
 		// genuine failure (e.g. the warm box vanished → ErrSessionNotFound). Fall
 		// back to the full restart so the launch change is still applied.
 		if !errors.Is(err, runtime.ErrRelaunchUnsupported) {
-			fmt.Fprintf(stderr, "session reconciler: relaunch %s: %v; falling back to full restart\n", name, err) //nolint:errcheck
+			fmt.Fprintf(stderr, "session reconciler: relaunch %s: %s; falling back to full restart\n", name, formatLifecycleError(err)) //nolint:errcheck
 		}
 		// No process received the key stored for this relaunch.
 		if restoreErr := restoreReusedSessionKey(prepared, sessFront); restoreErr != nil {

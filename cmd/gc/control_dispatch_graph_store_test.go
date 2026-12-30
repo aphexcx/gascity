@@ -213,7 +213,7 @@ func newRoutedControlBead(t *testing.T, store beads.Store, rootID, route string)
 func controlReadyScan(t *testing.T, dir string, agentCfg config.Agent, beadsCfg config.BeadsConfig) []string {
 	t.Helper()
 	resetControlReadyCache(t)
-	queue, handled, err := tryControlReadyFromCacheOrFallback(
+	queue, handled, err := tryControlReadyFromCacheOrFallback("",
 		workflowServeControlReadyQueryForBeads(agentCfg, beadsCfg), dir, nil)
 	if err != nil {
 		t.Fatalf("control-ready scan: %v", err)

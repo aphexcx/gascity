@@ -15,10 +15,13 @@ package beadsworkspace
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/beads/beadstest"
 	"github.com/gastownhall/gascity/internal/coordclass"
 	"github.com/gastownhall/gascity/internal/storebinding"
 )
@@ -62,10 +65,12 @@ func makeWorkspace(t *testing.T, root, prefix string) {
 	}
 }
 
-// TestOpenEngineServesTheWorkspaceTheBindingNames is the whole serving claim:
-// the store handed back writes into the workspace the configuration reference
-// names, and the bead is still there after the handle is closed.
-func TestOpenEngineServesTheWorkspaceTheBindingNames(t *testing.T) {
+// TestOpenEngineRefusesARealEmbeddedWorkspaceUntouched is the serving claim as
+// this build makes it. The linked beads library migrates a workspace behind it
+// at the open, and gc cannot read a workspace's schema before that open, so a
+// workspace the library would open in embedded mode is refused before the
+// library sees it, and the real workspace is byte-for-byte what it was.
+func TestOpenEngineRefusesARealEmbeddedWorkspaceUntouched(t *testing.T) {
 	city, provider, spec := cityWithProvider(t)
 	root, err := WorkspaceRoot(city, testConfigRef)
 	if err != nil {
@@ -76,39 +81,51 @@ func TestOpenEngineServesTheWorkspaceTheBindingNames(t *testing.T) {
 	if err != nil {
 		t.Fatalf("building the served class set: %v", err)
 	}
+	before := treeContents(t, root)
 
 	store, closer, err := engineOpener(t, provider).OpenEngine(spec, classes)
-	if err != nil {
-		t.Fatalf("opening the workspace binding: %v", err)
-	}
-	created, err := store.Create(beads.Bead{Title: "served from the workspace", Type: "session", Labels: []string{"gc:session"}})
-	if err != nil {
+	if closer != nil {
 		_ = closer.Close()
-		t.Fatalf("writing through the workspace binding: %v", err)
 	}
-	if err := closer.Close(); err != nil {
-		t.Fatalf("closing the workspace binding: %v", err)
+	if store != nil || !errors.Is(err, ErrWorkspaceBackendRefused) {
+		t.Fatalf("OpenEngine on a real embedded workspace = %v, want %v and no store", err, ErrWorkspaceBackendRefused)
 	}
+	if after := treeContents(t, root); !slices.Equal(before, after) {
+		t.Fatalf("the refused open changed the workspace:\nbefore %v\nafter  %v", before, after)
+	}
+}
 
-	// Reopened from the directory itself rather than from the handle under
-	// test: a bead that survives only in the closed handle's memory would pass
-	// a read-back through the same store.
-	reopened, err := beads.OpenNativeDoltStoreAt(context.Background(), root, nil)
+// openRealWorkspaceAsHostedGateway makes a real workspace through the linked
+// library and serves the binding through the one path this build admits, a
+// hosted gateway binding. Its configuration reads as the gateway's while
+// OpenEngine admits it; the stubbed credential-bridge open then puts the
+// workspace's own (embedded) configuration back and opens it with the real
+// library open and exactly the options OpenEngine passed, so what the rows
+// below prove is the wiring from OpenEngine to a real engine: the fence and
+// the prefix check.
+func openRealWorkspaceAsHostedGateway(t *testing.T, prefix string, assigned storebinding.ClassSet) (beads.Store, io.Closer, error) {
+	t.Helper()
+	city, provider, spec := hostedCityWithProvider(t)
+	root, err := WorkspaceRoot(city, testConfigRef)
 	if err != nil {
-		t.Fatalf("reopening the workspace at %s: %v", root, err)
+		t.Fatalf("resolving the workspace root: %v", err)
 	}
-	t.Cleanup(func() {
-		if err := reopened.CloseStore(); err != nil {
-			t.Errorf("closing the reopened workspace: %v", err)
+	makeWorkspace(t, root, prefix)
+	embedded, err := os.ReadFile(workspaceConfigPath(root))
+	if err != nil {
+		t.Fatalf("reading the workspace configuration: %v", err)
+	}
+	if err := os.WriteFile(workspaceConfigPath(root), []byte(hostedGatewayMetadata), 0o644); err != nil {
+		t.Fatalf("writing the hosted workspace configuration: %v", err)
+	}
+	stubWorkspaceGate(t, func() (string, error) { return "bd version " + beadstest.LinkedSeriesBDVersion(), nil }, func() error { return nil })
+	workspaceOpenHostedStore = func(ctx context.Context, scope, _ string, opts ...beads.NativeDoltStoreOption) (*beads.NativeDoltStore, error) {
+		if err := os.WriteFile(workspaceConfigPath(scope), embedded, 0o644); err != nil {
+			return nil, err
 		}
-	})
-	got, err := reopened.Get(created.ID)
-	if err != nil {
-		t.Fatalf("reading %s back from the workspace: %v", created.ID, err)
+		return beads.OpenNativeDoltStoreAtWithoutAmbientEnv(ctx, scope, opts...)
 	}
-	if got.Title != "served from the workspace" {
-		t.Errorf("bead %s title = %q, want the one written through the binding", got.ID, got.Title)
-	}
+	return engineOpener(t, provider).OpenEngine(spec, assigned)
 }
 
 // openFencedEngine opens the binding for exactly the given classes and returns
@@ -117,17 +134,11 @@ func TestOpenEngineServesTheWorkspaceTheBindingNames(t *testing.T) {
 // full served set — which includes work — is deliberately unfenced.
 func openFencedEngine(t *testing.T, classes ...coordclass.Class) beads.Store {
 	t.Helper()
-	city, provider, spec := cityWithProvider(t)
-	root, err := WorkspaceRoot(city, testConfigRef)
-	if err != nil {
-		t.Fatalf("resolving the workspace root: %v", err)
-	}
-	makeWorkspace(t, root, "gcg")
 	assigned, err := storebinding.NewClassSet(classes...)
 	if err != nil {
 		t.Fatalf("NewClassSet(%v): %v", classes, err)
 	}
-	store, closer, err := engineOpener(t, provider).OpenEngine(spec, assigned)
+	store, closer, err := openRealWorkspaceAsHostedGateway(t, "gcg", assigned)
 	if err != nil {
 		t.Fatalf("opening the workspace binding for %v: %v", classes, err)
 	}
@@ -183,18 +194,12 @@ func TestOpenEngineLeavesAWorkServingBindingUnfenced(t *testing.T) {
 // workspace that mints under the work store's namespace is refused before its
 // store escapes.
 func TestOpenEngineRefusesAWorkspaceOnAnotherIDPrefix(t *testing.T) {
-	city, provider, spec := cityWithProvider(t)
-	root, err := WorkspaceRoot(city, testConfigRef)
-	if err != nil {
-		t.Fatalf("resolving the workspace root: %v", err)
-	}
-	makeWorkspace(t, root, "gc")
 	classes, err := workspaceClasses()
 	if err != nil {
 		t.Fatalf("building the served class set: %v", err)
 	}
 
-	store, closer, err := engineOpener(t, provider).OpenEngine(spec, classes)
+	store, closer, err := openRealWorkspaceAsHostedGateway(t, "gc", classes)
 	if !errors.Is(err, ErrInvalidWorkspaceBinding) {
 		if closer != nil {
 			_ = closer.Close()

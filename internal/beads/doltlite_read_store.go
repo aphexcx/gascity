@@ -37,6 +37,10 @@ type DoltliteReadStore struct {
 
 func (s *DoltliteReadStore) NeedsSessionTypeFallback() bool { return true }
 
+// BoundsListPages declines: this store answers from its own tables, not through
+// the bd commands of the BdStore it embeds.
+func (s *DoltliteReadStore) BoundsListPages(ListQuery) bool { return false }
+
 type doltliteMetadata struct {
 	Backend      string `json:"backend"`
 	Database     string `json:"database"`
@@ -228,6 +232,20 @@ func (s *DoltliteReadStore) Get(id string) (Bead, error) {
 		return Bead{}, fmt.Errorf("getting bead %q: %w", id, ErrNotFound)
 	}
 	return beads[0], nil
+}
+
+// listExact reads the rows from the store's own file, as Get does. Without it
+// the embedded BdStore's would answer, which starts a bd program.
+func (s *DoltliteReadStore) listExact(ids []string) (map[string]Bead, error) {
+	rows, err := s.queryIssues(ListQuery{IDs: ids, IncludeClosed: true, TierMode: TierBoth}, "", nil, 0)
+	if err != nil {
+		return nil, err
+	}
+	found := make(map[string]Bead, len(rows))
+	for _, b := range rows {
+		found[b.ID] = b
+	}
+	return found, nil
 }
 
 func (s *DoltliteReadStore) GetSessionBead(id string) (Bead, error) {

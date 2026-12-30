@@ -213,15 +213,7 @@ func (s *Store) Terminalize(item Item, state, reason, commitBoundary string, now
 	if s == nil || s.store.Store == nil {
 		return nil
 	}
-	update := map[string]string{
-		"state":           state,
-		"last_attempt_at": formatOptionalTime(item.LastAttemptAt),
-		"last_error":      item.LastError,
-		"terminal_reason": reason,
-		"commit_boundary": commitBoundary,
-		"terminal_at":     now.UTC().Format(time.RFC3339),
-		"close_reason":    canonicalCloseReason(state),
-	}
+	update := terminalUpdate(item, state, reason, commitBoundary, now)
 
 	tryTerminalize := func(beadID string) error {
 		if beadID == "" {
@@ -259,6 +251,70 @@ func (s *Store) Terminalize(item Item, state, reason, commitBoundary string, now
 		return err
 	}
 	return nil
+}
+
+// TerminalizeAll is Terminalize for several items that share an outcome. Items
+// that take the same update are written and closed together: on a bd-backed store
+// that is one bd update and one bd close however many there are, where
+// Terminalize runs three processes for each. A group the store does not take
+// whole, for one missing bead say, is terminalized item by item. An item without
+// a bead id has no shadow bead to close: a deferred submit is queued without one.
+func (s *Store) TerminalizeAll(items []Item, state, reason, commitBoundary string, now time.Time) error {
+	if s == nil || s.store.Store == nil {
+		return nil
+	}
+	type attempt struct{ at, err string }
+	groups := make(map[attempt][]Item)
+	for _, item := range items {
+		if item.BeadID == "" {
+			continue
+		}
+		last := attempt{at: formatOptionalTime(item.LastAttemptAt), err: item.LastError}
+		groups[last] = append(groups[last], item)
+	}
+	var errs error
+	for _, group := range groups {
+		if s.TerminalizeTogether(group, state, reason, commitBoundary, now) == nil {
+			continue
+		}
+		for _, item := range group {
+			errs = errors.Join(errs, s.Terminalize(item, state, reason, commitBoundary, now))
+		}
+	}
+	return errs
+}
+
+// TerminalizeTogether is Terminalize for items that share an outcome, the time of
+// their last attempt and its error, in one update and one close. It fails when
+// the store does not take all of them.
+func (s *Store) TerminalizeTogether(items []Item, state, reason, commitBoundary string, now time.Time) error {
+	if s == nil || s.store.Store == nil || len(items) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(items))
+	for _, item := range items {
+		ids = append(ids, item.BeadID)
+	}
+	closed, err := s.store.CloseAll(ids, terminalUpdate(items[0], state, reason, commitBoundary, now))
+	if err != nil {
+		return fmt.Errorf("closing the records of %d nudges: %w", len(ids), err)
+	}
+	if closed != len(ids) {
+		return fmt.Errorf("closing the records of %d nudges: the store closed %d", len(ids), closed)
+	}
+	return nil
+}
+
+func terminalUpdate(item Item, state, reason, commitBoundary string, now time.Time) map[string]string {
+	return map[string]string{
+		"state":           state,
+		"last_attempt_at": formatOptionalTime(item.LastAttemptAt),
+		"last_error":      item.LastError,
+		"terminal_reason": reason,
+		"commit_boundary": commitBoundary,
+		"terminal_at":     now.UTC().Format(time.RFC3339),
+		"close_reason":    canonicalCloseReason(state),
+	}
 }
 
 // RollbackEnqueue stamps the canonical rollback close_reason on a leaked nudge
@@ -387,6 +443,37 @@ func (s *Store) ShadowHistorySince(since time.Time) ([]NudgeShadow, error) {
 	return shadows, nil
 }
 
+// ShadowsByBead returns the shadows that items name by their bead ids, by item id,
+// in one store read. An item is left out when its bead was not found or could not
+// be read, or belongs to another nudge.
+func (s *Store) ShadowsByBead(items []Item) (map[string]NudgeShadow, error) {
+	if s == nil || s.store.Store == nil {
+		return nil, nil
+	}
+	byBead := make(map[string]string, len(items))
+	var ids []string
+	for _, item := range items {
+		if beads.IsBatchReadID(item.BeadID) {
+			byBead[item.BeadID] = item.ID
+			ids = append(ids, item.BeadID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := s.store.List(beads.ListQuery{IDs: ids, IncludeClosed: true, TierMode: beads.TierBoth, Live: true})
+	if err != nil && !beads.IsPartialResult(err) {
+		return nil, err
+	}
+	shadows := make(map[string]NudgeShadow, len(rows))
+	for _, b := range rows {
+		if shadow := decodeNudgeItem(b); shadow.ID != "" && shadow.ID == byBead[b.ID] {
+			shadows[shadow.ID] = shadow
+		}
+	}
+	return shadows, nil
+}
+
 // Find returns the OPEN (or terminal-but-decodable) nudge shadow for nudgeID as
 // a typed NudgeShadow, plus whether one was found. It is the existence gate used
 // by wait readiness; callers receive the decoded view rather than a raw bead.
@@ -478,7 +565,7 @@ func CanonicalCloseReason(stateCode string) string { return canonicalCloseReason
 
 func isTerminalNudgeState(state string) bool {
 	switch state {
-	case "accepted_for_injection", "injected", "expired", "failed", "superseded":
+	case "accepted_for_injection", "injected", "injected_unobserved", "expired", "failed", "superseded":
 		return true
 	default:
 		return false
@@ -489,9 +576,9 @@ func isTerminalNudgeState(state string) bool {
 // human-readable close_reason of at least 20 characters, suitable for
 // `bd close --reason` under validation.on-close=error. Terminalize stamps the
 // result in metadata.close_reason before Close; BdStore.Close forwards it as the
-// --reason argument. Without the canonical reason, validators reject the close,
-// the withNudgeQueueState transaction rolls back, and the nudge bounces between
-// InFlight and Pending until expires_at cuts in.
+// --reason argument. Without the canonical reason, validators reject the close:
+// a withdrawn nudge then goes back to the queue on every pass until expires_at
+// cuts in, and the bead of a delivered one stays owed.
 func canonicalCloseReason(stateCode string) string {
 	switch stateCode {
 	case "failed":

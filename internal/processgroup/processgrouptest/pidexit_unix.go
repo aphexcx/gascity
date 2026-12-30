@@ -18,7 +18,7 @@ import (
 )
 
 // Where /proc is absent (Darwin, the BSDs), ProcessState asks ps(1).
-const procStatusDir = "/proc"
+var procStatusDir = "/proc"
 
 // psTimeout bounds each ps(1) call so a hung ps cannot hang a test.
 const psTimeout = 10 * time.Second
@@ -213,18 +213,18 @@ func RequireProcessGoneFromPIDFile(t *testing.T, path string, limit time.Duratio
 	}
 	deadline := time.NewTimer(limit)
 	defer deadline.Stop()
-	tick := time.NewTicker(20 * time.Millisecond)
+	tick := time.NewTicker(reapPollPeriod)
 	defer tick.Stop()
 	for {
-		err := syscall.Kill(pid, 0)
-		if errors.Is(err, syscall.ESRCH) {
+		state, exists, err := ProcessState(pid)
+		if err == nil && (!exists || state == "Z" || state == "X" || state == "x") {
 			return
 		}
 		select {
 		case <-tick.C:
 		case <-deadline.C:
 			_ = syscall.Kill(pid, syscall.SIGKILL)
-			t.Fatalf("child process %d (from %s) still running %s after its caller's timeout (last signal-0 probe: %v)", pid, path, limit, err)
+			t.Fatalf("child process %d (from %s) still running %s after its caller's timeout (last state %q, read error %v)", pid, path, limit, state, err)
 		}
 	}
 }

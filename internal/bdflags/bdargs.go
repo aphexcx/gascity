@@ -3,6 +3,8 @@ package bdflags
 import (
 	"fmt"
 	"strings"
+
+	"github.com/gastownhall/gascity/internal/beads"
 )
 
 // SplitGlobalFlags splits a bd argv into its subcommand and the arguments that
@@ -13,18 +15,7 @@ import (
 // subcommand — a mutation guard, a routing decision — is then bypassed by a
 // token the caller never meant as a verb.
 func SplitGlobalFlags(args []string) (string, []string) {
-	globals := GlobalValueFlags()
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if !strings.HasPrefix(a, "-") {
-			return a, args[i+1:]
-		}
-		// An inline --flag=value consumes nothing further.
-		if strings.IndexByte(a, '=') < 0 && globals[a] && i+1 < len(args) {
-			i++
-		}
-	}
-	return "", nil
+	return beads.SplitBDGlobalFlags(args)
 }
 
 // Positionals returns the positional arguments of a bd subcommand's argv,

@@ -593,23 +593,30 @@ func TestClaudeInputIgnoresDimPlaceholder(t *testing.T) {
 	typed := "\x1b[39m❯ hello world typed"
 	rule := "\x1b[38;5;244m" + strings.Repeat("─", 80) + "\x1b[39m"
 
-	in, ok := readClaudeInput([]string{stripDimText(rule), stripDimText(placeholder), stripDimText(rule)})
+	read := func(lines ...string) (claudeInput, bool) {
+		in, found, err := paneAtPrompt(strings.Join(lines, "\n")).readInput("%0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return in, found
+	}
+	in, ok := read(rule, placeholder, rule)
 	if !ok || !in.empty() {
 		t.Fatalf("placeholder input box = %q (found %v), want an empty input box", in.rows, ok)
 	}
-	in, ok = readClaudeInput([]string{stripDimText(rule), stripDimText(typed), stripDimText(rule)})
+	in, ok = read(rule, typed, rule)
 	if !ok || in.text() != "hello world typed" {
 		t.Fatalf("typed input box = %q (found %v), want \"hello world typed\"", in.rows, ok)
 	}
 
 	for raw, want := range map[string]string{
 		"\x1b[38;5;2mgreen":                          "green", // color 2 is not the dim attribute
-		"\x1b[2;38;5;246mdim\x1b[22mnormal":          "normal",
+		"\x1b[2;38;5;246mdim\x1b[22mnormal":          "dimnormal",
 		"a\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\b": "alinkb", // OSC 8 hyperlink
-		"\x1b[2mdim\x1b[mback":                       "back",
+		"\x1b[2mdim\x1b[mback":                       "dimback",
 	} {
-		if got := stripDimText(raw); got != want {
-			t.Errorf("stripDimText(%q) = %q, want %q", raw, got, want)
+		if got := runtime.ComposerInputText(raw); got != want {
+			t.Errorf("ComposerInputText(%q) = %q, want %q", raw, got, want)
 		}
 	}
 }

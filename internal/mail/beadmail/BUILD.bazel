@@ -17,11 +17,13 @@ go_test(
     srcs = [
         "beadmail_bench_test.go",
         "beadmail_retention_test.go",
+        "beadmail_sweep_batch_test.go",
         "beadmail_test.go",
         "conformance_test.go",
         "delivery_test.go",
         "handoff_archive_test.go",
         "handoff_test.go",
+        "open_routes_test.go",
         "recipient_filter_test.go",
         "testenv_import_test.go",
     ],

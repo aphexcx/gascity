@@ -37,8 +37,8 @@ fork through their required gates. The twin input may be an existing WIP
 commit; its presence on a branch does not count as a passed commit hook.
 Record the full immutable twin head and its reviewed upstream base. Both
 must exist in the fork, the base must be an ancestor, and their delta must
-be nonempty. Use the authorized GitHub profile for every fetch and push;
-on Citadel it is `/Users/tailor512/.config/gh-aphexcx`.
+be nonempty. Use the authorized GitHub profile for every fetch and push:
+point `GH_CONFIG_DIR` at its directory (`$HOME/.config/gh-fork` below).
 
 ```sh
 gh workflow run bazel-test.yml --repo aphexcx/gascity \
@@ -107,7 +107,7 @@ the failed attempt's server-retained job log in the twin's external evidence
 directory before rerunning; the final artifact upload may have been skipped.
 
 ```sh
-export GH_CONFIG_DIR=/Users/tailor512/.config/gh-aphexcx
+export GH_CONFIG_DIR="$HOME/.config/gh-fork"
 JOB_ID=$(gh api "repos/aphexcx/gascity/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" \
   --jq '.jobs[] | select(.name == "upstream-twin / commit-hook") | .id')
 gh api --allow-escape-sequences "repos/aphexcx/gascity/actions/jobs/$JOB_ID/logs" \
@@ -120,35 +120,35 @@ For a shutdown with no source error, rerun the failed job **once** on the same
 frozen input and recipe:
 
 ```sh
-GH_CONFIG_DIR=/Users/tailor512/.config/gh-aphexcx \
+GH_CONFIG_DIR="$HOME/.config/gh-fork" \
   gh run rerun "$RUN_ID" --failed --repo aphexcx/gascity
 ```
 
 A second shutdown on that input needs a bead with both attempts' logs and
 resource measurements; do not dispatch a third run. Source or generated-tree
 failures need a corrected, reviewed input. A larger paid runner requires
-Afik's approval. Only a successful hook, exact-tree check, and verified bundle
-establish acceptance.
+the repository owner's approval. Only a successful hook, exact-tree check, and
+verified bundle establish acceptance.
 
-## Citadel's known host failures
+## Known failures on the fork's build host
 
 These measurements apply to upstream `6f488617b` on 2026-10-31. Recheck pins
 when upstream changes. The full measurement table and command logs live
 outside the repository in the work item's evidence directory.
 
-| Gate | Citadel cause | What changes the result |
+| Gate | Host cause | What changes the result |
 | --- | --- | --- |
 | Staged formatter | Host golangci-lint 2.12.0 was built with Go 1.26.6; upstream pins 2.14.0 and Go 1.27.3. | Use the compiler-keyed helper, then put its directory first on PATH. |
-| Bazel nogo / cgo link | Pinned LLVM 22.1.8 rejects SDK 27 TAPI `arm64e.x1`. An installed SDK 26.5 and target plus host compile/link flags still leave SDK 27 library search paths in the generated toolchain. `SDKROOT` does not override its absolute `xcrun --sdk macosx` probe. | Use the Linux hook job. A host Xcode change requires Afik's authorization. |
+| Bazel nogo / cgo link | Pinned LLVM 22.1.8 rejects SDK 27 TAPI `arm64e.x1`. An installed SDK 26.5 and target plus host compile/link flags still leave SDK 27 library search paths in the generated toolchain. `SDKROOT` does not override its absolute `xcrun --sdk macosx` probe. | Use the Linux hook job. A host Xcode change requires the repository owner's authorization. |
 | ICU headers | Homebrew advertises ICU79 while the installed headers are under ICU78. Plain Go needs the installed include/library paths; Bazel actions do not inherit those Go environment flags. | Verify the headers before setting Go CGO flags. The Linux job uses declared native dependencies and upstream's Linux sysroot. |
-| `TestInitFromPinsHostedDoltEndpoint` | Citadel Dolt 2.1.10 is below upstream's managed minimum 2.6.0. | Run on an isolated runner with upstream's Dolt pin, or wait for Afik to authorize the shared host upgrade. |
+| `TestInitFromPinsHostedDoltEndpoint` | The host's Dolt 2.1.10 is below upstream's managed minimum 2.6.0. | Run on an isolated runner with upstream's Dolt pin, or wait for the repository owner to authorize the shared host upgrade. |
 | `TestInitFromHostedPreservesRigSiteBindings` | Same host Dolt mismatch; recorded as a base failure before the twin. | Same authorization boundary. Do not rerun the full package merely to rediscover it. |
 
 The two Dolt tests are prior base measurements, not waived passing tests.
 Do not upgrade the shared Dolt process, which hosts beads stores, as part of
 a twin. Upstream's macOS regression workflow provisions its own pinned
 Dolt on macOS 15 runners; it does not establish compatibility with
-Citadel's Xcode 27 installation. The fork's older `fork-verify` workflow
+the build host's Xcode 27 installation. The fork's older `fork-verify` workflow
 uses a different Dolt pin and narrow Go tests, so it cannot replace nogo.
 
 PR 74's startup-overlay port and PR 75's prompt-suggestion port are separate

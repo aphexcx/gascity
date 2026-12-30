@@ -1091,6 +1091,7 @@ type AgentPatch struct {
 	SessionSetup            *[]string          `json:"SessionSetup"`
 	SessionSetupAppend      *[]string          `json:"SessionSetupAppend"`
 	SessionSetupScript      *string            `json:"SessionSetupScript"`
+	SetupTimeout            *string            `json:"SetupTimeout"`
 	Skills                  *[]string          `json:"Skills"`
 	SkillsAppend            *[]string          `json:"SkillsAppend"`
 	SleepAfterIdle          *string            `json:"SleepAfterIdle"`
@@ -2047,6 +2048,15 @@ type ExtMsgOutboundInputBody struct {
 	Text *string `json:"text,omitempty"`
 }
 
+// ExtMsgOutboundReceiptOutputBody defines model for ExtMsgOutboundReceiptOutputBody.
+type ExtMsgOutboundReceiptOutputBody struct {
+	// Delivered True for acceptance, false for refusal, null for an unknown outcome. Never repost on null.
+	Delivered      *bool  `json:"Delivered"`
+	FailureKind    string `json:"FailureKind"`
+	IdempotencyKey string `json:"IdempotencyKey"`
+	MessageID      string `json:"MessageID"`
+}
+
 // ExtMsgParticipantRemoveInputBody defines model for ExtMsgParticipantRemoveInputBody.
 type ExtMsgParticipantRemoveInputBody struct {
 	// GroupId Group ID.
@@ -2356,16 +2366,23 @@ type InboundDelivery struct {
 
 // InboundDeliveryMember defines model for InboundDeliveryMember.
 type InboundDeliveryMember struct {
+	AcknowledgedAt *time.Time `json:"acknowledged_at,omitempty"`
 	DeliveredBytes int64      `json:"delivered_bytes"`
 	Digest         string     `json:"digest"`
 	Error          *string    `json:"error,omitempty"`
 	ExpectedBytes  int64      `json:"expected_bytes"`
 	Held           *NudgeHeld `json:"held,omitempty"`
-	Selector       *string    `json:"selector,omitempty"`
-	SessionId      string     `json:"session_id"`
+	PastedAt       *time.Time `json:"pasted_at,omitempty"`
+	QueuedAt       *time.Time `json:"queued_at,omitempty"`
+
+	// Refusal What kept the payload out of a failed member, in fixed words.
+	Refusal   *string `json:"refusal,omitempty"`
+	Selector  *string `json:"selector,omitempty"`
+	SessionId string  `json:"session_id"`
 
 	// Status One of delivered, no_route, partial, failed, held, pending. When held, nothing landed: retain the message and retry after the composer clears. The held object carries state, since and age_ms. Never automatically redeliver pending.
-	Status string `json:"status"`
+	Status      string     `json:"status"`
+	SubmittedAt *time.Time `json:"submitted_at,omitempty"`
 
 	// Terminal When pending, true means this hold cannot progress automatically. Stop polling, do not redeliver, and require operator attention. This restriction does not apply to held: retain the message and retry after the composer clears.
 	Terminal *bool `json:"terminal,omitempty"`
@@ -2415,6 +2432,7 @@ type InboundReceiptStatus struct {
 	ConcludedAt *time.Time                `json:"concluded_at,omitempty"`
 	Delivery    *InboundDelivery          `json:"delivery,omitempty"`
 	ReceiptId   string                    `json:"receipt_id"`
+	SessionIds  *[]string                 `json:"session_ids,omitempty"`
 	State       InboundReceiptStatusState `json:"state"`
 }
 
@@ -2431,6 +2449,17 @@ type InboundResult struct {
 	TargetSessionID string                        `json:"TargetSessionID"`
 	TranscriptEntry *ConversationTranscriptRecord `json:"TranscriptEntry,omitempty"`
 	Delivery        *InboundDelivery              `json:"delivery,omitempty"`
+}
+
+// InboundUndeliveredEventPayload defines model for InboundUndeliveredEventPayload.
+type InboundUndeliveredEventPayload struct {
+	ConversationId    string  `json:"conversation_id"`
+	Provider          string  `json:"provider"`
+	ProviderMessageId *string `json:"provider_message_id,omitempty"`
+	Refusal           string  `json:"refusal"`
+	Selector          *string `json:"selector,omitempty"`
+	TargetSession     string  `json:"target_session"`
+	WaitedMs          int64   `json:"waited_ms"`
 }
 
 // ListBodyAgentPatch defines model for ListBodyAgentPatch.
@@ -3375,12 +3404,17 @@ type ProviderUpdateInputBody struct {
 
 // PublishReceipt defines model for PublishReceipt.
 type PublishReceipt struct {
-	Conversation ConversationRef    `json:"Conversation"`
-	Delivered    bool               `json:"Delivered"`
-	FailureKind  string             `json:"FailureKind"`
-	MessageID    string             `json:"MessageID"`
-	Metadata     *map[string]string `json:"Metadata,omitempty"`
-	RetryAfter   int64              `json:"RetryAfter"`
+	Conversation ConversationRef `json:"Conversation"`
+
+	// Delivered True for acceptance, false for a refusal, null when delivery is unknown. Never repost on null.
+	Delivered   *bool  `json:"Delivered"`
+	FailureKind string `json:"FailureKind"`
+
+	// IdempotencyKey Caller key for the outbound receipt lookup.
+	IdempotencyKey *string            `json:"IdempotencyKey,omitempty"`
+	MessageID      string             `json:"MessageID"`
+	Metadata       *map[string]string `json:"Metadata,omitempty"`
+	RetryAfter     int64              `json:"RetryAfter"`
 }
 
 // ReadinessItem defines model for ReadinessItem.
@@ -3839,6 +3873,14 @@ type SessionDemandClaimDivergencePayload struct {
 	Template             string  `json:"template"`
 	TriggerBeadId        *string `json:"trigger_bead_id,omitempty"`
 	TriggerStatusAtDrain *string `json:"trigger_status_at_drain,omitempty"`
+}
+
+// SessionDialogUnansweredPayload defines model for SessionDialogUnansweredPayload.
+type SessionDialogUnansweredPayload struct {
+	Reason      string  `json:"reason"`
+	SessionId   *string `json:"session_id,omitempty"`
+	SessionName string  `json:"session_name"`
+	Template    *string `json:"template,omitempty"`
 }
 
 // SessionDrainAckedWithAssignedWorkPayload defines model for SessionDrainAckedWithAssignedWorkPayload.
@@ -5053,7 +5095,7 @@ type SlingInputBody struct {
 	// Owned Mark the routed bead as owned by the target.
 	Owned *bool `json:"owned,omitempty"`
 
-	// Reassign Clear any existing human assignee on the bead before routing, so a bead claimed via bd update --claim is handed to the target's pool.
+	// Reassign Release the bead before routing: clear its assignee, a park and an ended run's record. The old assignee and the record's old values stay in gc.reassign_log on the bead. A bead in progress is refused; its holder releases it first.
 	Reassign *bool `json:"reassign,omitempty"`
 
 	// Rig Rig name.
@@ -5678,6 +5720,22 @@ type TypedEventStreamEnvelopeBeadClosed struct {
 	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
 }
 
+// TypedEventStreamEnvelopeBeadCommented defines model for TypedEventStreamEnvelopeBeadCommented.
+type TypedEventStreamEnvelopeBeadCommented struct {
+	Actor            string                   `json:"actor"`
+	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
+	Message          *string                  `json:"message,omitempty"`
+	Payload          NoPayload                `json:"payload"`
+	RunId            *string                  `json:"run_id,omitempty"`
+	Seq              int64                    `json:"seq"`
+	SessionId        *string                  `json:"session_id,omitempty"`
+	StepId           *string                  `json:"step_id,omitempty"`
+	Subject          *string                  `json:"subject,omitempty"`
+	Ts               time.Time                `json:"ts"`
+	Type             string                   `json:"type"`
+	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
+}
+
 // TypedEventStreamEnvelopeBeadCreated defines model for TypedEventStreamEnvelopeBeadCreated.
 type TypedEventStreamEnvelopeBeadCreated struct {
 	Actor            string                   `json:"actor"`
@@ -6014,6 +6072,22 @@ type TypedEventStreamEnvelopeCustom struct {
 	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
 }
 
+// TypedEventStreamEnvelopeDispatchOverdue defines model for TypedEventStreamEnvelopeDispatchOverdue.
+type TypedEventStreamEnvelopeDispatchOverdue struct {
+	Actor            string                   `json:"actor"`
+	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
+	Message          *string                  `json:"message,omitempty"`
+	Payload          NoPayload                `json:"payload"`
+	RunId            *string                  `json:"run_id,omitempty"`
+	Seq              int64                    `json:"seq"`
+	SessionId        *string                  `json:"session_id,omitempty"`
+	StepId           *string                  `json:"step_id,omitempty"`
+	Subject          *string                  `json:"subject,omitempty"`
+	Ts               time.Time                `json:"ts"`
+	Type             string                   `json:"type"`
+	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
+}
+
 // TypedEventStreamEnvelopeEmergencyAcked defines model for TypedEventStreamEnvelopeEmergencyAcked.
 type TypedEventStreamEnvelopeEmergencyAcked struct {
 	Actor            string                   `json:"actor"`
@@ -6302,6 +6376,22 @@ type TypedEventStreamEnvelopeExtmsgInboundNotSubmitted struct {
 	Workflow         *WorkflowEventProjection        `json:"workflow,omitempty"`
 }
 
+// TypedEventStreamEnvelopeExtmsgInboundUndelivered defines model for TypedEventStreamEnvelopeExtmsgInboundUndelivered.
+type TypedEventStreamEnvelopeExtmsgInboundUndelivered struct {
+	Actor            string                         `json:"actor"`
+	DependsOnStepIds *[]string                      `json:"depends_on_step_ids,omitempty"`
+	Message          *string                        `json:"message,omitempty"`
+	Payload          InboundUndeliveredEventPayload `json:"payload"`
+	RunId            *string                        `json:"run_id,omitempty"`
+	Seq              int64                          `json:"seq"`
+	SessionId        *string                        `json:"session_id,omitempty"`
+	StepId           *string                        `json:"step_id,omitempty"`
+	Subject          *string                        `json:"subject,omitempty"`
+	Ts               time.Time                      `json:"ts"`
+	Type             string                         `json:"type"`
+	Workflow         *WorkflowEventProjection       `json:"workflow,omitempty"`
+}
+
 // TypedEventStreamEnvelopeExtmsgOutbound defines model for TypedEventStreamEnvelopeExtmsgOutbound.
 type TypedEventStreamEnvelopeExtmsgOutbound struct {
 	Actor            string                   `json:"actor"`
@@ -6430,6 +6520,22 @@ type TypedEventStreamEnvelopeHookClaimReclaimedStale struct {
 	Workflow         *WorkflowEventProjection       `json:"workflow,omitempty"`
 }
 
+// TypedEventStreamEnvelopeMailAcked defines model for TypedEventStreamEnvelopeMailAcked.
+type TypedEventStreamEnvelopeMailAcked struct {
+	Actor            string                   `json:"actor"`
+	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
+	Message          *string                  `json:"message,omitempty"`
+	Payload          NoPayload                `json:"payload"`
+	RunId            *string                  `json:"run_id,omitempty"`
+	Seq              int64                    `json:"seq"`
+	SessionId        *string                  `json:"session_id,omitempty"`
+	StepId           *string                  `json:"step_id,omitempty"`
+	Subject          *string                  `json:"subject,omitempty"`
+	Ts               time.Time                `json:"ts"`
+	Type             string                   `json:"type"`
+	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
+}
+
 // TypedEventStreamEnvelopeMailArchived defines model for TypedEventStreamEnvelopeMailArchived.
 type TypedEventStreamEnvelopeMailArchived struct {
 	Actor            string                   `json:"actor"`
@@ -6516,6 +6622,22 @@ type TypedEventStreamEnvelopeMailReplied struct {
 	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
 	Message          *string                  `json:"message,omitempty"`
 	Payload          MailEventPayload         `json:"payload"`
+	RunId            *string                  `json:"run_id,omitempty"`
+	Seq              int64                    `json:"seq"`
+	SessionId        *string                  `json:"session_id,omitempty"`
+	StepId           *string                  `json:"step_id,omitempty"`
+	Subject          *string                  `json:"subject,omitempty"`
+	Ts               time.Time                `json:"ts"`
+	Type             string                   `json:"type"`
+	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
+}
+
+// TypedEventStreamEnvelopeMailReturned defines model for TypedEventStreamEnvelopeMailReturned.
+type TypedEventStreamEnvelopeMailReturned struct {
+	Actor            string                   `json:"actor"`
+	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
+	Message          *string                  `json:"message,omitempty"`
+	Payload          NoPayload                `json:"payload"`
 	RunId            *string                  `json:"run_id,omitempty"`
 	Seq              int64                    `json:"seq"`
 	SessionId        *string                  `json:"session_id,omitempty"`
@@ -6844,6 +6966,22 @@ type TypedEventStreamEnvelopeSessionDemandClaimDivergence struct {
 	Ts               time.Time                           `json:"ts"`
 	Type             string                              `json:"type"`
 	Workflow         *WorkflowEventProjection            `json:"workflow,omitempty"`
+}
+
+// TypedEventStreamEnvelopeSessionDialogUnanswered defines model for TypedEventStreamEnvelopeSessionDialogUnanswered.
+type TypedEventStreamEnvelopeSessionDialogUnanswered struct {
+	Actor            string                         `json:"actor"`
+	DependsOnStepIds *[]string                      `json:"depends_on_step_ids,omitempty"`
+	Message          *string                        `json:"message,omitempty"`
+	Payload          SessionDialogUnansweredPayload `json:"payload"`
+	RunId            *string                        `json:"run_id,omitempty"`
+	Seq              int64                          `json:"seq"`
+	SessionId        *string                        `json:"session_id,omitempty"`
+	StepId           *string                        `json:"step_id,omitempty"`
+	Subject          *string                        `json:"subject,omitempty"`
+	Ts               time.Time                      `json:"ts"`
+	Type             string                         `json:"type"`
+	Workflow         *WorkflowEventProjection       `json:"workflow,omitempty"`
 }
 
 // TypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork defines model for TypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork.
@@ -7399,6 +7537,23 @@ type TypedTaggedEventStreamEnvelopeBeadClosed struct {
 	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
 }
 
+// TypedTaggedEventStreamEnvelopeBeadCommented defines model for TypedTaggedEventStreamEnvelopeBeadCommented.
+type TypedTaggedEventStreamEnvelopeBeadCommented struct {
+	Actor            string                   `json:"actor"`
+	City             string                   `json:"city"`
+	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
+	Message          *string                  `json:"message,omitempty"`
+	Payload          NoPayload                `json:"payload"`
+	RunId            *string                  `json:"run_id,omitempty"`
+	Seq              int64                    `json:"seq"`
+	SessionId        *string                  `json:"session_id,omitempty"`
+	StepId           *string                  `json:"step_id,omitempty"`
+	Subject          *string                  `json:"subject,omitempty"`
+	Ts               time.Time                `json:"ts"`
+	Type             string                   `json:"type"`
+	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
+}
+
 // TypedTaggedEventStreamEnvelopeBeadCreated defines model for TypedTaggedEventStreamEnvelopeBeadCreated.
 type TypedTaggedEventStreamEnvelopeBeadCreated struct {
 	Actor            string                   `json:"actor"`
@@ -7756,6 +7911,23 @@ type TypedTaggedEventStreamEnvelopeCustom struct {
 	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
 }
 
+// TypedTaggedEventStreamEnvelopeDispatchOverdue defines model for TypedTaggedEventStreamEnvelopeDispatchOverdue.
+type TypedTaggedEventStreamEnvelopeDispatchOverdue struct {
+	Actor            string                   `json:"actor"`
+	City             string                   `json:"city"`
+	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
+	Message          *string                  `json:"message,omitempty"`
+	Payload          NoPayload                `json:"payload"`
+	RunId            *string                  `json:"run_id,omitempty"`
+	Seq              int64                    `json:"seq"`
+	SessionId        *string                  `json:"session_id,omitempty"`
+	StepId           *string                  `json:"step_id,omitempty"`
+	Subject          *string                  `json:"subject,omitempty"`
+	Ts               time.Time                `json:"ts"`
+	Type             string                   `json:"type"`
+	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
+}
+
 // TypedTaggedEventStreamEnvelopeEmergencyAcked defines model for TypedTaggedEventStreamEnvelopeEmergencyAcked.
 type TypedTaggedEventStreamEnvelopeEmergencyAcked struct {
 	Actor            string                   `json:"actor"`
@@ -8062,6 +8234,23 @@ type TypedTaggedEventStreamEnvelopeExtmsgInboundNotSubmitted struct {
 	Workflow         *WorkflowEventProjection        `json:"workflow,omitempty"`
 }
 
+// TypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered defines model for TypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered.
+type TypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered struct {
+	Actor            string                         `json:"actor"`
+	City             string                         `json:"city"`
+	DependsOnStepIds *[]string                      `json:"depends_on_step_ids,omitempty"`
+	Message          *string                        `json:"message,omitempty"`
+	Payload          InboundUndeliveredEventPayload `json:"payload"`
+	RunId            *string                        `json:"run_id,omitempty"`
+	Seq              int64                          `json:"seq"`
+	SessionId        *string                        `json:"session_id,omitempty"`
+	StepId           *string                        `json:"step_id,omitempty"`
+	Subject          *string                        `json:"subject,omitempty"`
+	Ts               time.Time                      `json:"ts"`
+	Type             string                         `json:"type"`
+	Workflow         *WorkflowEventProjection       `json:"workflow,omitempty"`
+}
+
 // TypedTaggedEventStreamEnvelopeExtmsgOutbound defines model for TypedTaggedEventStreamEnvelopeExtmsgOutbound.
 type TypedTaggedEventStreamEnvelopeExtmsgOutbound struct {
 	Actor            string                   `json:"actor"`
@@ -8198,6 +8387,23 @@ type TypedTaggedEventStreamEnvelopeHookClaimReclaimedStale struct {
 	Workflow         *WorkflowEventProjection       `json:"workflow,omitempty"`
 }
 
+// TypedTaggedEventStreamEnvelopeMailAcked defines model for TypedTaggedEventStreamEnvelopeMailAcked.
+type TypedTaggedEventStreamEnvelopeMailAcked struct {
+	Actor            string                   `json:"actor"`
+	City             string                   `json:"city"`
+	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
+	Message          *string                  `json:"message,omitempty"`
+	Payload          NoPayload                `json:"payload"`
+	RunId            *string                  `json:"run_id,omitempty"`
+	Seq              int64                    `json:"seq"`
+	SessionId        *string                  `json:"session_id,omitempty"`
+	StepId           *string                  `json:"step_id,omitempty"`
+	Subject          *string                  `json:"subject,omitempty"`
+	Ts               time.Time                `json:"ts"`
+	Type             string                   `json:"type"`
+	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
+}
+
 // TypedTaggedEventStreamEnvelopeMailArchived defines model for TypedTaggedEventStreamEnvelopeMailArchived.
 type TypedTaggedEventStreamEnvelopeMailArchived struct {
 	Actor            string                   `json:"actor"`
@@ -8290,6 +8496,23 @@ type TypedTaggedEventStreamEnvelopeMailReplied struct {
 	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
 	Message          *string                  `json:"message,omitempty"`
 	Payload          MailEventPayload         `json:"payload"`
+	RunId            *string                  `json:"run_id,omitempty"`
+	Seq              int64                    `json:"seq"`
+	SessionId        *string                  `json:"session_id,omitempty"`
+	StepId           *string                  `json:"step_id,omitempty"`
+	Subject          *string                  `json:"subject,omitempty"`
+	Ts               time.Time                `json:"ts"`
+	Type             string                   `json:"type"`
+	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
+}
+
+// TypedTaggedEventStreamEnvelopeMailReturned defines model for TypedTaggedEventStreamEnvelopeMailReturned.
+type TypedTaggedEventStreamEnvelopeMailReturned struct {
+	Actor            string                   `json:"actor"`
+	City             string                   `json:"city"`
+	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
+	Message          *string                  `json:"message,omitempty"`
+	Payload          NoPayload                `json:"payload"`
 	RunId            *string                  `json:"run_id,omitempty"`
 	Seq              int64                    `json:"seq"`
 	SessionId        *string                  `json:"session_id,omitempty"`
@@ -8638,6 +8861,23 @@ type TypedTaggedEventStreamEnvelopeSessionDemandClaimDivergence struct {
 	Ts               time.Time                           `json:"ts"`
 	Type             string                              `json:"type"`
 	Workflow         *WorkflowEventProjection            `json:"workflow,omitempty"`
+}
+
+// TypedTaggedEventStreamEnvelopeSessionDialogUnanswered defines model for TypedTaggedEventStreamEnvelopeSessionDialogUnanswered.
+type TypedTaggedEventStreamEnvelopeSessionDialogUnanswered struct {
+	Actor            string                         `json:"actor"`
+	City             string                         `json:"city"`
+	DependsOnStepIds *[]string                      `json:"depends_on_step_ids,omitempty"`
+	Message          *string                        `json:"message,omitempty"`
+	Payload          SessionDialogUnansweredPayload `json:"payload"`
+	RunId            *string                        `json:"run_id,omitempty"`
+	Seq              int64                          `json:"seq"`
+	SessionId        *string                        `json:"session_id,omitempty"`
+	StepId           *string                        `json:"step_id,omitempty"`
+	Subject          *string                        `json:"subject,omitempty"`
+	Ts               time.Time                      `json:"ts"`
+	Type             string                         `json:"type"`
+	Workflow         *WorkflowEventProjection       `json:"workflow,omitempty"`
 }
 
 // TypedTaggedEventStreamEnvelopeSessionDrainAckedWithAssignedWork defines model for TypedTaggedEventStreamEnvelopeSessionDrainAckedWithAssignedWork.
@@ -9900,10 +10140,30 @@ type PostV0CityByCityNameExtmsgInboundParams struct {
 	XGCRequest string `json:"X-GC-Request"`
 }
 
+// GetV0CityByCityNameExtmsgInboundReceiptsParams defines parameters for GetV0CityByCityNameExtmsgInboundReceipts.
+type GetV0CityByCityNameExtmsgInboundReceiptsParams struct {
+	Provider             string           `form:"provider" json:"provider"`
+	AccountId            string           `form:"account_id" json:"account_id"`
+	ScopeId              string           `form:"scope_id" json:"scope_id"`
+	ConversationId       string           `form:"conversation_id" json:"conversation_id"`
+	ParentConversationId *string          `form:"parent_conversation_id,omitempty" json:"parent_conversation_id,omitempty"`
+	Kind                 ConversationKind `form:"kind" json:"kind"`
+	ProviderMessageId    string           `form:"provider_message_id" json:"provider_message_id"`
+}
+
 // PostV0CityByCityNameExtmsgOutboundParams defines parameters for PostV0CityByCityNameExtmsgOutbound.
 type PostV0CityByCityNameExtmsgOutboundParams struct {
 	// XGCRequest Anti-CSRF header required on mutation requests. Any non-empty value is accepted; the header's presence is what the server checks.
 	XGCRequest string `json:"X-GC-Request"`
+}
+
+// GetV0CityByCityNameExtmsgOutboundReceiptParams defines parameters for GetV0CityByCityNameExtmsgOutboundReceipt.
+type GetV0CityByCityNameExtmsgOutboundReceiptParams struct {
+	// SessionId Session ID used on the outbound request.
+	SessionId string `form:"session_id" json:"session_id"`
+
+	// IdempotencyKey Original outbound idempotency key.
+	IdempotencyKey string `form:"idempotency_key" json:"idempotency_key"`
 }
 
 // DeleteV0CityByCityNameExtmsgParticipantsParams defines parameters for DeleteV0CityByCityNameExtmsgParticipants.
@@ -11431,6 +11691,32 @@ func (t *EventPayload) MergeInboundNotSubmittedEventPayload(v InboundNotSubmitte
 	return err
 }
 
+// AsInboundUndeliveredEventPayload returns the union data inside the EventPayload as a InboundUndeliveredEventPayload
+func (t EventPayload) AsInboundUndeliveredEventPayload() (InboundUndeliveredEventPayload, error) {
+	var body InboundUndeliveredEventPayload
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromInboundUndeliveredEventPayload overwrites any union data inside the EventPayload as the provided InboundUndeliveredEventPayload
+func (t *EventPayload) FromInboundUndeliveredEventPayload(v InboundUndeliveredEventPayload) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeInboundUndeliveredEventPayload performs a merge with any union data inside the EventPayload, using the provided InboundUndeliveredEventPayload
+func (t *EventPayload) MergeInboundUndeliveredEventPayload(v InboundUndeliveredEventPayload) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
 // AsMailEventPayload returns the union data inside the EventPayload as a MailEventPayload
 func (t EventPayload) AsMailEventPayload() (MailEventPayload, error) {
 	var body MailEventPayload
@@ -11811,6 +12097,32 @@ func (t *EventPayload) FromSessionDemandClaimDivergencePayload(v SessionDemandCl
 
 // MergeSessionDemandClaimDivergencePayload performs a merge with any union data inside the EventPayload, using the provided SessionDemandClaimDivergencePayload
 func (t *EventPayload) MergeSessionDemandClaimDivergencePayload(v SessionDemandClaimDivergencePayload) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsSessionDialogUnansweredPayload returns the union data inside the EventPayload as a SessionDialogUnansweredPayload
+func (t EventPayload) AsSessionDialogUnansweredPayload() (SessionDialogUnansweredPayload, error) {
+	var body SessionDialogUnansweredPayload
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromSessionDialogUnansweredPayload overwrites any union data inside the EventPayload as the provided SessionDialogUnansweredPayload
+func (t *EventPayload) FromSessionDialogUnansweredPayload(v SessionDialogUnansweredPayload) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeSessionDialogUnansweredPayload performs a merge with any union data inside the EventPayload, using the provided SessionDialogUnansweredPayload
+func (t *EventPayload) MergeSessionDialogUnansweredPayload(v SessionDialogUnansweredPayload) error {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -14180,6 +14492,34 @@ func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeBeadClosed(v Typ
 	return err
 }
 
+// AsTypedEventStreamEnvelopeBeadCommented returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopeBeadCommented
+func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopeBeadCommented() (TypedEventStreamEnvelopeBeadCommented, error) {
+	var body TypedEventStreamEnvelopeBeadCommented
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedEventStreamEnvelopeBeadCommented overwrites any union data inside the TypedEventStreamEnvelope as the provided TypedEventStreamEnvelopeBeadCommented
+func (t *TypedEventStreamEnvelope) FromTypedEventStreamEnvelopeBeadCommented(v TypedEventStreamEnvelopeBeadCommented) error {
+	v.Type = "bead.commented"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedEventStreamEnvelopeBeadCommented performs a merge with any union data inside the TypedEventStreamEnvelope, using the provided TypedEventStreamEnvelopeBeadCommented
+func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeBeadCommented(v TypedEventStreamEnvelopeBeadCommented) error {
+	v.Type = "bead.commented"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
 // AsTypedEventStreamEnvelopeBeadCreated returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopeBeadCreated
 func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopeBeadCreated() (TypedEventStreamEnvelopeBeadCreated, error) {
 	var body TypedEventStreamEnvelopeBeadCreated
@@ -14740,6 +15080,34 @@ func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeConvoyCreated(v 
 	return err
 }
 
+// AsTypedEventStreamEnvelopeDispatchOverdue returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopeDispatchOverdue
+func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopeDispatchOverdue() (TypedEventStreamEnvelopeDispatchOverdue, error) {
+	var body TypedEventStreamEnvelopeDispatchOverdue
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedEventStreamEnvelopeDispatchOverdue overwrites any union data inside the TypedEventStreamEnvelope as the provided TypedEventStreamEnvelopeDispatchOverdue
+func (t *TypedEventStreamEnvelope) FromTypedEventStreamEnvelopeDispatchOverdue(v TypedEventStreamEnvelopeDispatchOverdue) error {
+	v.Type = "dispatch.overdue"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedEventStreamEnvelopeDispatchOverdue performs a merge with any union data inside the TypedEventStreamEnvelope, using the provided TypedEventStreamEnvelopeDispatchOverdue
+func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeDispatchOverdue(v TypedEventStreamEnvelopeDispatchOverdue) error {
+	v.Type = "dispatch.overdue"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
 // AsTypedEventStreamEnvelopeEmergencyAcked returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopeEmergencyAcked
 func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopeEmergencyAcked() (TypedEventStreamEnvelopeEmergencyAcked, error) {
 	var body TypedEventStreamEnvelopeEmergencyAcked
@@ -15244,6 +15612,34 @@ func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeExtmsgInboundNot
 	return err
 }
 
+// AsTypedEventStreamEnvelopeExtmsgInboundUndelivered returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopeExtmsgInboundUndelivered
+func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopeExtmsgInboundUndelivered() (TypedEventStreamEnvelopeExtmsgInboundUndelivered, error) {
+	var body TypedEventStreamEnvelopeExtmsgInboundUndelivered
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedEventStreamEnvelopeExtmsgInboundUndelivered overwrites any union data inside the TypedEventStreamEnvelope as the provided TypedEventStreamEnvelopeExtmsgInboundUndelivered
+func (t *TypedEventStreamEnvelope) FromTypedEventStreamEnvelopeExtmsgInboundUndelivered(v TypedEventStreamEnvelopeExtmsgInboundUndelivered) error {
+	v.Type = "extmsg.inbound_undelivered"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedEventStreamEnvelopeExtmsgInboundUndelivered performs a merge with any union data inside the TypedEventStreamEnvelope, using the provided TypedEventStreamEnvelopeExtmsgInboundUndelivered
+func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeExtmsgInboundUndelivered(v TypedEventStreamEnvelopeExtmsgInboundUndelivered) error {
+	v.Type = "extmsg.inbound_undelivered"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
 // AsTypedEventStreamEnvelopeExtmsgOutbound returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopeExtmsgOutbound
 func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopeExtmsgOutbound() (TypedEventStreamEnvelopeExtmsgOutbound, error) {
 	var body TypedEventStreamEnvelopeExtmsgOutbound
@@ -15468,6 +15864,34 @@ func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeHookClaimReclaim
 	return err
 }
 
+// AsTypedEventStreamEnvelopeMailAcked returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopeMailAcked
+func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopeMailAcked() (TypedEventStreamEnvelopeMailAcked, error) {
+	var body TypedEventStreamEnvelopeMailAcked
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedEventStreamEnvelopeMailAcked overwrites any union data inside the TypedEventStreamEnvelope as the provided TypedEventStreamEnvelopeMailAcked
+func (t *TypedEventStreamEnvelope) FromTypedEventStreamEnvelopeMailAcked(v TypedEventStreamEnvelopeMailAcked) error {
+	v.Type = "mail.acked"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedEventStreamEnvelopeMailAcked performs a merge with any union data inside the TypedEventStreamEnvelope, using the provided TypedEventStreamEnvelopeMailAcked
+func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeMailAcked(v TypedEventStreamEnvelopeMailAcked) error {
+	v.Type = "mail.acked"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
 // AsTypedEventStreamEnvelopeMailArchived returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopeMailArchived
 func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopeMailArchived() (TypedEventStreamEnvelopeMailArchived, error) {
 	var body TypedEventStreamEnvelopeMailArchived
@@ -15626,6 +16050,34 @@ func (t *TypedEventStreamEnvelope) FromTypedEventStreamEnvelopeMailReplied(v Typ
 // MergeTypedEventStreamEnvelopeMailReplied performs a merge with any union data inside the TypedEventStreamEnvelope, using the provided TypedEventStreamEnvelopeMailReplied
 func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeMailReplied(v TypedEventStreamEnvelopeMailReplied) error {
 	v.Type = "mail.replied"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsTypedEventStreamEnvelopeMailReturned returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopeMailReturned
+func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopeMailReturned() (TypedEventStreamEnvelopeMailReturned, error) {
+	var body TypedEventStreamEnvelopeMailReturned
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedEventStreamEnvelopeMailReturned overwrites any union data inside the TypedEventStreamEnvelope as the provided TypedEventStreamEnvelopeMailReturned
+func (t *TypedEventStreamEnvelope) FromTypedEventStreamEnvelopeMailReturned(v TypedEventStreamEnvelopeMailReturned) error {
+	v.Type = "mail.returned"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedEventStreamEnvelopeMailReturned performs a merge with any union data inside the TypedEventStreamEnvelope, using the provided TypedEventStreamEnvelopeMailReturned
+func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeMailReturned(v TypedEventStreamEnvelopeMailReturned) error {
+	v.Type = "mail.returned"
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -16186,6 +16638,34 @@ func (t *TypedEventStreamEnvelope) FromTypedEventStreamEnvelopeSessionDemandClai
 // MergeTypedEventStreamEnvelopeSessionDemandClaimDivergence performs a merge with any union data inside the TypedEventStreamEnvelope, using the provided TypedEventStreamEnvelopeSessionDemandClaimDivergence
 func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeSessionDemandClaimDivergence(v TypedEventStreamEnvelopeSessionDemandClaimDivergence) error {
 	v.Type = "session.demand_claim_divergence"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsTypedEventStreamEnvelopeSessionDialogUnanswered returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopeSessionDialogUnanswered
+func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopeSessionDialogUnanswered() (TypedEventStreamEnvelopeSessionDialogUnanswered, error) {
+	var body TypedEventStreamEnvelopeSessionDialogUnanswered
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedEventStreamEnvelopeSessionDialogUnanswered overwrites any union data inside the TypedEventStreamEnvelope as the provided TypedEventStreamEnvelopeSessionDialogUnanswered
+func (t *TypedEventStreamEnvelope) FromTypedEventStreamEnvelopeSessionDialogUnanswered(v TypedEventStreamEnvelopeSessionDialogUnanswered) error {
+	v.Type = "session.dialog_unanswered"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedEventStreamEnvelopeSessionDialogUnanswered performs a merge with any union data inside the TypedEventStreamEnvelope, using the provided TypedEventStreamEnvelopeSessionDialogUnanswered
+func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeSessionDialogUnanswered(v TypedEventStreamEnvelopeSessionDialogUnanswered) error {
+	v.Type = "session.dialog_unanswered"
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -17088,6 +17568,8 @@ func (t TypedEventStreamEnvelope) ValueByDiscriminator() (interface{}, error) {
 		return t.AsTypedEventStreamEnvelopeBeadClaimReleased()
 	case "bead.closed":
 		return t.AsTypedEventStreamEnvelopeBeadClosed()
+	case "bead.commented":
+		return t.AsTypedEventStreamEnvelopeBeadCommented()
 	case "bead.created":
 		return t.AsTypedEventStreamEnvelopeBeadCreated()
 	case "bead.dead_assignee_reopened":
@@ -17128,6 +17610,8 @@ func (t TypedEventStreamEnvelope) ValueByDiscriminator() (interface{}, error) {
 		return t.AsTypedEventStreamEnvelopeConvoyClosed()
 	case "convoy.created":
 		return t.AsTypedEventStreamEnvelopeConvoyCreated()
+	case "dispatch.overdue":
+		return t.AsTypedEventStreamEnvelopeDispatchOverdue()
 	case "emergency.acked":
 		return t.AsTypedEventStreamEnvelopeEmergencyAcked()
 	case "emergency.signaled":
@@ -17164,6 +17648,8 @@ func (t TypedEventStreamEnvelope) ValueByDiscriminator() (interface{}, error) {
 		return t.AsTypedEventStreamEnvelopeExtmsgInboundDuplicate()
 	case "extmsg.inbound_not_submitted":
 		return t.AsTypedEventStreamEnvelopeExtmsgInboundNotSubmitted()
+	case "extmsg.inbound_undelivered":
+		return t.AsTypedEventStreamEnvelopeExtmsgInboundUndelivered()
 	case "extmsg.outbound":
 		return t.AsTypedEventStreamEnvelopeExtmsgOutbound()
 	case "extmsg.outbound_channel_mismatch":
@@ -17180,6 +17666,8 @@ func (t TypedEventStreamEnvelope) ValueByDiscriminator() (interface{}, error) {
 		return t.AsTypedEventStreamEnvelopeGcStoreMaintenanceFailed()
 	case "hook.claim.reclaimed_stale":
 		return t.AsTypedEventStreamEnvelopeHookClaimReclaimedStale()
+	case "mail.acked":
+		return t.AsTypedEventStreamEnvelopeMailAcked()
 	case "mail.archived":
 		return t.AsTypedEventStreamEnvelopeMailArchived()
 	case "mail.deleted":
@@ -17192,6 +17680,8 @@ func (t TypedEventStreamEnvelope) ValueByDiscriminator() (interface{}, error) {
 		return t.AsTypedEventStreamEnvelopeMailRead()
 	case "mail.replied":
 		return t.AsTypedEventStreamEnvelopeMailReplied()
+	case "mail.returned":
+		return t.AsTypedEventStreamEnvelopeMailReturned()
 	case "mail.sent":
 		return t.AsTypedEventStreamEnvelopeMailSent()
 	case "molecule.resolved":
@@ -17232,6 +17722,8 @@ func (t TypedEventStreamEnvelope) ValueByDiscriminator() (interface{}, error) {
 		return t.AsTypedEventStreamEnvelopeSessionCrashed()
 	case "session.demand_claim_divergence":
 		return t.AsTypedEventStreamEnvelopeSessionDemandClaimDivergence()
+	case "session.dialog_unanswered":
+		return t.AsTypedEventStreamEnvelopeSessionDialogUnanswered()
 	case "session.drain_acked_with_assigned_work":
 		return t.AsTypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork()
 	case "session.drain_fence_unavailable":
@@ -17409,6 +17901,34 @@ func (t *TypedTaggedEventStreamEnvelope) FromTypedTaggedEventStreamEnvelopeBeadC
 // MergeTypedTaggedEventStreamEnvelopeBeadClosed performs a merge with any union data inside the TypedTaggedEventStreamEnvelope, using the provided TypedTaggedEventStreamEnvelopeBeadClosed
 func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeBeadClosed(v TypedTaggedEventStreamEnvelopeBeadClosed) error {
 	v.Type = "bead.closed"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsTypedTaggedEventStreamEnvelopeBeadCommented returns the union data inside the TypedTaggedEventStreamEnvelope as a TypedTaggedEventStreamEnvelopeBeadCommented
+func (t TypedTaggedEventStreamEnvelope) AsTypedTaggedEventStreamEnvelopeBeadCommented() (TypedTaggedEventStreamEnvelopeBeadCommented, error) {
+	var body TypedTaggedEventStreamEnvelopeBeadCommented
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedTaggedEventStreamEnvelopeBeadCommented overwrites any union data inside the TypedTaggedEventStreamEnvelope as the provided TypedTaggedEventStreamEnvelopeBeadCommented
+func (t *TypedTaggedEventStreamEnvelope) FromTypedTaggedEventStreamEnvelopeBeadCommented(v TypedTaggedEventStreamEnvelopeBeadCommented) error {
+	v.Type = "bead.commented"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedTaggedEventStreamEnvelopeBeadCommented performs a merge with any union data inside the TypedTaggedEventStreamEnvelope, using the provided TypedTaggedEventStreamEnvelopeBeadCommented
+func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeBeadCommented(v TypedTaggedEventStreamEnvelopeBeadCommented) error {
+	v.Type = "bead.commented"
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -17979,6 +18499,34 @@ func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeConv
 	return err
 }
 
+// AsTypedTaggedEventStreamEnvelopeDispatchOverdue returns the union data inside the TypedTaggedEventStreamEnvelope as a TypedTaggedEventStreamEnvelopeDispatchOverdue
+func (t TypedTaggedEventStreamEnvelope) AsTypedTaggedEventStreamEnvelopeDispatchOverdue() (TypedTaggedEventStreamEnvelopeDispatchOverdue, error) {
+	var body TypedTaggedEventStreamEnvelopeDispatchOverdue
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedTaggedEventStreamEnvelopeDispatchOverdue overwrites any union data inside the TypedTaggedEventStreamEnvelope as the provided TypedTaggedEventStreamEnvelopeDispatchOverdue
+func (t *TypedTaggedEventStreamEnvelope) FromTypedTaggedEventStreamEnvelopeDispatchOverdue(v TypedTaggedEventStreamEnvelopeDispatchOverdue) error {
+	v.Type = "dispatch.overdue"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedTaggedEventStreamEnvelopeDispatchOverdue performs a merge with any union data inside the TypedTaggedEventStreamEnvelope, using the provided TypedTaggedEventStreamEnvelopeDispatchOverdue
+func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeDispatchOverdue(v TypedTaggedEventStreamEnvelopeDispatchOverdue) error {
+	v.Type = "dispatch.overdue"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
 // AsTypedTaggedEventStreamEnvelopeEmergencyAcked returns the union data inside the TypedTaggedEventStreamEnvelope as a TypedTaggedEventStreamEnvelopeEmergencyAcked
 func (t TypedTaggedEventStreamEnvelope) AsTypedTaggedEventStreamEnvelopeEmergencyAcked() (TypedTaggedEventStreamEnvelopeEmergencyAcked, error) {
 	var body TypedTaggedEventStreamEnvelopeEmergencyAcked
@@ -18483,6 +19031,34 @@ func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeExtm
 	return err
 }
 
+// AsTypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered returns the union data inside the TypedTaggedEventStreamEnvelope as a TypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered
+func (t TypedTaggedEventStreamEnvelope) AsTypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered() (TypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered, error) {
+	var body TypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered overwrites any union data inside the TypedTaggedEventStreamEnvelope as the provided TypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered
+func (t *TypedTaggedEventStreamEnvelope) FromTypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered(v TypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered) error {
+	v.Type = "extmsg.inbound_undelivered"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered performs a merge with any union data inside the TypedTaggedEventStreamEnvelope, using the provided TypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered
+func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered(v TypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered) error {
+	v.Type = "extmsg.inbound_undelivered"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
 // AsTypedTaggedEventStreamEnvelopeExtmsgOutbound returns the union data inside the TypedTaggedEventStreamEnvelope as a TypedTaggedEventStreamEnvelopeExtmsgOutbound
 func (t TypedTaggedEventStreamEnvelope) AsTypedTaggedEventStreamEnvelopeExtmsgOutbound() (TypedTaggedEventStreamEnvelopeExtmsgOutbound, error) {
 	var body TypedTaggedEventStreamEnvelopeExtmsgOutbound
@@ -18707,6 +19283,34 @@ func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeHook
 	return err
 }
 
+// AsTypedTaggedEventStreamEnvelopeMailAcked returns the union data inside the TypedTaggedEventStreamEnvelope as a TypedTaggedEventStreamEnvelopeMailAcked
+func (t TypedTaggedEventStreamEnvelope) AsTypedTaggedEventStreamEnvelopeMailAcked() (TypedTaggedEventStreamEnvelopeMailAcked, error) {
+	var body TypedTaggedEventStreamEnvelopeMailAcked
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedTaggedEventStreamEnvelopeMailAcked overwrites any union data inside the TypedTaggedEventStreamEnvelope as the provided TypedTaggedEventStreamEnvelopeMailAcked
+func (t *TypedTaggedEventStreamEnvelope) FromTypedTaggedEventStreamEnvelopeMailAcked(v TypedTaggedEventStreamEnvelopeMailAcked) error {
+	v.Type = "mail.acked"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedTaggedEventStreamEnvelopeMailAcked performs a merge with any union data inside the TypedTaggedEventStreamEnvelope, using the provided TypedTaggedEventStreamEnvelopeMailAcked
+func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeMailAcked(v TypedTaggedEventStreamEnvelopeMailAcked) error {
+	v.Type = "mail.acked"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
 // AsTypedTaggedEventStreamEnvelopeMailArchived returns the union data inside the TypedTaggedEventStreamEnvelope as a TypedTaggedEventStreamEnvelopeMailArchived
 func (t TypedTaggedEventStreamEnvelope) AsTypedTaggedEventStreamEnvelopeMailArchived() (TypedTaggedEventStreamEnvelopeMailArchived, error) {
 	var body TypedTaggedEventStreamEnvelopeMailArchived
@@ -18865,6 +19469,34 @@ func (t *TypedTaggedEventStreamEnvelope) FromTypedTaggedEventStreamEnvelopeMailR
 // MergeTypedTaggedEventStreamEnvelopeMailReplied performs a merge with any union data inside the TypedTaggedEventStreamEnvelope, using the provided TypedTaggedEventStreamEnvelopeMailReplied
 func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeMailReplied(v TypedTaggedEventStreamEnvelopeMailReplied) error {
 	v.Type = "mail.replied"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsTypedTaggedEventStreamEnvelopeMailReturned returns the union data inside the TypedTaggedEventStreamEnvelope as a TypedTaggedEventStreamEnvelopeMailReturned
+func (t TypedTaggedEventStreamEnvelope) AsTypedTaggedEventStreamEnvelopeMailReturned() (TypedTaggedEventStreamEnvelopeMailReturned, error) {
+	var body TypedTaggedEventStreamEnvelopeMailReturned
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedTaggedEventStreamEnvelopeMailReturned overwrites any union data inside the TypedTaggedEventStreamEnvelope as the provided TypedTaggedEventStreamEnvelopeMailReturned
+func (t *TypedTaggedEventStreamEnvelope) FromTypedTaggedEventStreamEnvelopeMailReturned(v TypedTaggedEventStreamEnvelopeMailReturned) error {
+	v.Type = "mail.returned"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedTaggedEventStreamEnvelopeMailReturned performs a merge with any union data inside the TypedTaggedEventStreamEnvelope, using the provided TypedTaggedEventStreamEnvelopeMailReturned
+func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeMailReturned(v TypedTaggedEventStreamEnvelopeMailReturned) error {
+	v.Type = "mail.returned"
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -19425,6 +20057,34 @@ func (t *TypedTaggedEventStreamEnvelope) FromTypedTaggedEventStreamEnvelopeSessi
 // MergeTypedTaggedEventStreamEnvelopeSessionDemandClaimDivergence performs a merge with any union data inside the TypedTaggedEventStreamEnvelope, using the provided TypedTaggedEventStreamEnvelopeSessionDemandClaimDivergence
 func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeSessionDemandClaimDivergence(v TypedTaggedEventStreamEnvelopeSessionDemandClaimDivergence) error {
 	v.Type = "session.demand_claim_divergence"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsTypedTaggedEventStreamEnvelopeSessionDialogUnanswered returns the union data inside the TypedTaggedEventStreamEnvelope as a TypedTaggedEventStreamEnvelopeSessionDialogUnanswered
+func (t TypedTaggedEventStreamEnvelope) AsTypedTaggedEventStreamEnvelopeSessionDialogUnanswered() (TypedTaggedEventStreamEnvelopeSessionDialogUnanswered, error) {
+	var body TypedTaggedEventStreamEnvelopeSessionDialogUnanswered
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedTaggedEventStreamEnvelopeSessionDialogUnanswered overwrites any union data inside the TypedTaggedEventStreamEnvelope as the provided TypedTaggedEventStreamEnvelopeSessionDialogUnanswered
+func (t *TypedTaggedEventStreamEnvelope) FromTypedTaggedEventStreamEnvelopeSessionDialogUnanswered(v TypedTaggedEventStreamEnvelopeSessionDialogUnanswered) error {
+	v.Type = "session.dialog_unanswered"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedTaggedEventStreamEnvelopeSessionDialogUnanswered performs a merge with any union data inside the TypedTaggedEventStreamEnvelope, using the provided TypedTaggedEventStreamEnvelopeSessionDialogUnanswered
+func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeSessionDialogUnanswered(v TypedTaggedEventStreamEnvelopeSessionDialogUnanswered) error {
+	v.Type = "session.dialog_unanswered"
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -20327,6 +20987,8 @@ func (t TypedTaggedEventStreamEnvelope) ValueByDiscriminator() (interface{}, err
 		return t.AsTypedTaggedEventStreamEnvelopeBeadClaimReleased()
 	case "bead.closed":
 		return t.AsTypedTaggedEventStreamEnvelopeBeadClosed()
+	case "bead.commented":
+		return t.AsTypedTaggedEventStreamEnvelopeBeadCommented()
 	case "bead.created":
 		return t.AsTypedTaggedEventStreamEnvelopeBeadCreated()
 	case "bead.dead_assignee_reopened":
@@ -20367,6 +21029,8 @@ func (t TypedTaggedEventStreamEnvelope) ValueByDiscriminator() (interface{}, err
 		return t.AsTypedTaggedEventStreamEnvelopeConvoyClosed()
 	case "convoy.created":
 		return t.AsTypedTaggedEventStreamEnvelopeConvoyCreated()
+	case "dispatch.overdue":
+		return t.AsTypedTaggedEventStreamEnvelopeDispatchOverdue()
 	case "emergency.acked":
 		return t.AsTypedTaggedEventStreamEnvelopeEmergencyAcked()
 	case "emergency.signaled":
@@ -20403,6 +21067,8 @@ func (t TypedTaggedEventStreamEnvelope) ValueByDiscriminator() (interface{}, err
 		return t.AsTypedTaggedEventStreamEnvelopeExtmsgInboundDuplicate()
 	case "extmsg.inbound_not_submitted":
 		return t.AsTypedTaggedEventStreamEnvelopeExtmsgInboundNotSubmitted()
+	case "extmsg.inbound_undelivered":
+		return t.AsTypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered()
 	case "extmsg.outbound":
 		return t.AsTypedTaggedEventStreamEnvelopeExtmsgOutbound()
 	case "extmsg.outbound_channel_mismatch":
@@ -20419,6 +21085,8 @@ func (t TypedTaggedEventStreamEnvelope) ValueByDiscriminator() (interface{}, err
 		return t.AsTypedTaggedEventStreamEnvelopeGcStoreMaintenanceFailed()
 	case "hook.claim.reclaimed_stale":
 		return t.AsTypedTaggedEventStreamEnvelopeHookClaimReclaimedStale()
+	case "mail.acked":
+		return t.AsTypedTaggedEventStreamEnvelopeMailAcked()
 	case "mail.archived":
 		return t.AsTypedTaggedEventStreamEnvelopeMailArchived()
 	case "mail.deleted":
@@ -20431,6 +21099,8 @@ func (t TypedTaggedEventStreamEnvelope) ValueByDiscriminator() (interface{}, err
 		return t.AsTypedTaggedEventStreamEnvelopeMailRead()
 	case "mail.replied":
 		return t.AsTypedTaggedEventStreamEnvelopeMailReplied()
+	case "mail.returned":
+		return t.AsTypedTaggedEventStreamEnvelopeMailReturned()
 	case "mail.sent":
 		return t.AsTypedTaggedEventStreamEnvelopeMailSent()
 	case "molecule.resolved":
@@ -20471,6 +21141,8 @@ func (t TypedTaggedEventStreamEnvelope) ValueByDiscriminator() (interface{}, err
 		return t.AsTypedTaggedEventStreamEnvelopeSessionCrashed()
 	case "session.demand_claim_divergence":
 		return t.AsTypedTaggedEventStreamEnvelopeSessionDemandClaimDivergence()
+	case "session.dialog_unanswered":
+		return t.AsTypedTaggedEventStreamEnvelopeSessionDialogUnanswered()
 	case "session.drain_acked_with_assigned_work":
 		return t.AsTypedTaggedEventStreamEnvelopeSessionDrainAckedWithAssignedWork()
 	case "session.drain_fence_unavailable":
@@ -20820,6 +21492,9 @@ type ClientInterface interface {
 
 	PostV0CityByCityNameExtmsgInbound(ctx context.Context, cityName string, params *PostV0CityByCityNameExtmsgInboundParams, body PostV0CityByCityNameExtmsgInboundJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
+	// GetV0CityByCityNameExtmsgInboundReceipts request
+	GetV0CityByCityNameExtmsgInboundReceipts(ctx context.Context, cityName string, params *GetV0CityByCityNameExtmsgInboundReceiptsParams, reqEditors ...RequestEditorFn) (*http.Response, error)
+
 	// GetV0CityByCityNameExtmsgInboundReceiptsByReceiptId request
 	GetV0CityByCityNameExtmsgInboundReceiptsByReceiptId(ctx context.Context, cityName string, receiptId string, reqEditors ...RequestEditorFn) (*http.Response, error)
 
@@ -20827,6 +21502,9 @@ type ClientInterface interface {
 	PostV0CityByCityNameExtmsgOutboundWithBody(ctx context.Context, cityName string, params *PostV0CityByCityNameExtmsgOutboundParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	PostV0CityByCityNameExtmsgOutbound(ctx context.Context, cityName string, params *PostV0CityByCityNameExtmsgOutboundParams, body PostV0CityByCityNameExtmsgOutboundJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// GetV0CityByCityNameExtmsgOutboundReceipt request
+	GetV0CityByCityNameExtmsgOutboundReceipt(ctx context.Context, cityName string, params *GetV0CityByCityNameExtmsgOutboundReceiptParams, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// DeleteV0CityByCityNameExtmsgParticipantsWithBody request with any body
 	DeleteV0CityByCityNameExtmsgParticipantsWithBody(ctx context.Context, cityName string, params *DeleteV0CityByCityNameExtmsgParticipantsParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
@@ -22077,6 +22755,18 @@ func (c *Client) PostV0CityByCityNameExtmsgInbound(ctx context.Context, cityName
 	return c.Client.Do(req)
 }
 
+func (c *Client) GetV0CityByCityNameExtmsgInboundReceipts(ctx context.Context, cityName string, params *GetV0CityByCityNameExtmsgInboundReceiptsParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGetV0CityByCityNameExtmsgInboundReceiptsRequest(c.Server, cityName, params)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
 func (c *Client) GetV0CityByCityNameExtmsgInboundReceiptsByReceiptId(ctx context.Context, cityName string, receiptId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewGetV0CityByCityNameExtmsgInboundReceiptsByReceiptIdRequest(c.Server, cityName, receiptId)
 	if err != nil {
@@ -22103,6 +22793,18 @@ func (c *Client) PostV0CityByCityNameExtmsgOutboundWithBody(ctx context.Context,
 
 func (c *Client) PostV0CityByCityNameExtmsgOutbound(ctx context.Context, cityName string, params *PostV0CityByCityNameExtmsgOutboundParams, body PostV0CityByCityNameExtmsgOutboundJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewPostV0CityByCityNameExtmsgOutboundRequest(c.Server, cityName, params, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+func (c *Client) GetV0CityByCityNameExtmsgOutboundReceipt(ctx context.Context, cityName string, params *GetV0CityByCityNameExtmsgOutboundReceiptParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGetV0CityByCityNameExtmsgOutboundReceiptRequest(c.Server, cityName, params)
 	if err != nil {
 		return nil, err
 	}
@@ -27288,6 +27990,134 @@ func NewPostV0CityByCityNameExtmsgInboundRequestWithBody(server string, cityName
 	return req, nil
 }
 
+// NewGetV0CityByCityNameExtmsgInboundReceiptsRequest generates requests for GetV0CityByCityNameExtmsgInboundReceipts
+func NewGetV0CityByCityNameExtmsgInboundReceiptsRequest(server string, cityName string, params *GetV0CityByCityNameExtmsgInboundReceiptsParams) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "cityName", cityName, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/v0/city/%s/extmsg/inbound/receipts", pathParam0)
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	if params != nil {
+		queryValues := queryURL.Query()
+
+		if queryFrag, err := runtime.StyleParamWithOptions("form", false, "provider", params.Provider, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+			return nil, err
+		} else if parsed, err := url.ParseQuery(queryFrag); err != nil {
+			return nil, err
+		} else {
+			for k, v := range parsed {
+				for _, v2 := range v {
+					queryValues.Add(k, v2)
+				}
+			}
+		}
+
+		if queryFrag, err := runtime.StyleParamWithOptions("form", false, "account_id", params.AccountId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+			return nil, err
+		} else if parsed, err := url.ParseQuery(queryFrag); err != nil {
+			return nil, err
+		} else {
+			for k, v := range parsed {
+				for _, v2 := range v {
+					queryValues.Add(k, v2)
+				}
+			}
+		}
+
+		if queryFrag, err := runtime.StyleParamWithOptions("form", false, "scope_id", params.ScopeId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+			return nil, err
+		} else if parsed, err := url.ParseQuery(queryFrag); err != nil {
+			return nil, err
+		} else {
+			for k, v := range parsed {
+				for _, v2 := range v {
+					queryValues.Add(k, v2)
+				}
+			}
+		}
+
+		if queryFrag, err := runtime.StyleParamWithOptions("form", false, "conversation_id", params.ConversationId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+			return nil, err
+		} else if parsed, err := url.ParseQuery(queryFrag); err != nil {
+			return nil, err
+		} else {
+			for k, v := range parsed {
+				for _, v2 := range v {
+					queryValues.Add(k, v2)
+				}
+			}
+		}
+
+		if params.ParentConversationId != nil {
+
+			if queryFrag, err := runtime.StyleParamWithOptions("form", false, "parent_conversation_id", *params.ParentConversationId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			} else if parsed, err := url.ParseQuery(queryFrag); err != nil {
+				return nil, err
+			} else {
+				for k, v := range parsed {
+					for _, v2 := range v {
+						queryValues.Add(k, v2)
+					}
+				}
+			}
+
+		}
+
+		if queryFrag, err := runtime.StyleParamWithOptions("form", false, "kind", params.Kind, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+			return nil, err
+		} else if parsed, err := url.ParseQuery(queryFrag); err != nil {
+			return nil, err
+		} else {
+			for k, v := range parsed {
+				for _, v2 := range v {
+					queryValues.Add(k, v2)
+				}
+			}
+		}
+
+		if queryFrag, err := runtime.StyleParamWithOptions("form", false, "provider_message_id", params.ProviderMessageId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+			return nil, err
+		} else if parsed, err := url.ParseQuery(queryFrag); err != nil {
+			return nil, err
+		} else {
+			for k, v := range parsed {
+				for _, v2 := range v {
+					queryValues.Add(k, v2)
+				}
+			}
+		}
+
+		queryURL.RawQuery = queryValues.Encode()
+	}
+
+	req, err := http.NewRequest("GET", queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
 // NewGetV0CityByCityNameExtmsgInboundReceiptsByReceiptIdRequest generates requests for GetV0CityByCityNameExtmsgInboundReceiptsByReceiptId
 func NewGetV0CityByCityNameExtmsgInboundReceiptsByReceiptIdRequest(server string, cityName string, receiptId string) (*http.Request, error) {
 	var err error
@@ -27384,6 +28214,70 @@ func NewPostV0CityByCityNameExtmsgOutboundRequestWithBody(server string, cityNam
 
 		req.Header.Set("X-GC-Request", headerParam0)
 
+	}
+
+	return req, nil
+}
+
+// NewGetV0CityByCityNameExtmsgOutboundReceiptRequest generates requests for GetV0CityByCityNameExtmsgOutboundReceipt
+func NewGetV0CityByCityNameExtmsgOutboundReceiptRequest(server string, cityName string, params *GetV0CityByCityNameExtmsgOutboundReceiptParams) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "cityName", cityName, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/v0/city/%s/extmsg/outbound/receipt", pathParam0)
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	if params != nil {
+		queryValues := queryURL.Query()
+
+		if queryFrag, err := runtime.StyleParamWithOptions("form", false, "session_id", params.SessionId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+			return nil, err
+		} else if parsed, err := url.ParseQuery(queryFrag); err != nil {
+			return nil, err
+		} else {
+			for k, v := range parsed {
+				for _, v2 := range v {
+					queryValues.Add(k, v2)
+				}
+			}
+		}
+
+		if queryFrag, err := runtime.StyleParamWithOptions("form", false, "idempotency_key", params.IdempotencyKey, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+			return nil, err
+		} else if parsed, err := url.ParseQuery(queryFrag); err != nil {
+			return nil, err
+		} else {
+			for k, v := range parsed {
+				for _, v2 := range v {
+					queryValues.Add(k, v2)
+				}
+			}
+		}
+
+		queryURL.RawQuery = queryValues.Encode()
+	}
+
+	req, err := http.NewRequest("GET", queryURL.String(), nil)
+	if err != nil {
+		return nil, err
 	}
 
 	return req, nil
@@ -34554,6 +35448,9 @@ type ClientWithResponsesInterface interface {
 
 	PostV0CityByCityNameExtmsgInboundWithResponse(ctx context.Context, cityName string, params *PostV0CityByCityNameExtmsgInboundParams, body PostV0CityByCityNameExtmsgInboundJSONRequestBody, reqEditors ...RequestEditorFn) (*PostV0CityByCityNameExtmsgInboundResponse, error)
 
+	// GetV0CityByCityNameExtmsgInboundReceiptsWithResponse request
+	GetV0CityByCityNameExtmsgInboundReceiptsWithResponse(ctx context.Context, cityName string, params *GetV0CityByCityNameExtmsgInboundReceiptsParams, reqEditors ...RequestEditorFn) (*GetV0CityByCityNameExtmsgInboundReceiptsResponse, error)
+
 	// GetV0CityByCityNameExtmsgInboundReceiptsByReceiptIdWithResponse request
 	GetV0CityByCityNameExtmsgInboundReceiptsByReceiptIdWithResponse(ctx context.Context, cityName string, receiptId string, reqEditors ...RequestEditorFn) (*GetV0CityByCityNameExtmsgInboundReceiptsByReceiptIdResponse, error)
 
@@ -34561,6 +35458,9 @@ type ClientWithResponsesInterface interface {
 	PostV0CityByCityNameExtmsgOutboundWithBodyWithResponse(ctx context.Context, cityName string, params *PostV0CityByCityNameExtmsgOutboundParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*PostV0CityByCityNameExtmsgOutboundResponse, error)
 
 	PostV0CityByCityNameExtmsgOutboundWithResponse(ctx context.Context, cityName string, params *PostV0CityByCityNameExtmsgOutboundParams, body PostV0CityByCityNameExtmsgOutboundJSONRequestBody, reqEditors ...RequestEditorFn) (*PostV0CityByCityNameExtmsgOutboundResponse, error)
+
+	// GetV0CityByCityNameExtmsgOutboundReceiptWithResponse request
+	GetV0CityByCityNameExtmsgOutboundReceiptWithResponse(ctx context.Context, cityName string, params *GetV0CityByCityNameExtmsgOutboundReceiptParams, reqEditors ...RequestEditorFn) (*GetV0CityByCityNameExtmsgOutboundReceiptResponse, error)
 
 	// DeleteV0CityByCityNameExtmsgParticipantsWithBodyWithResponse request with any body
 	DeleteV0CityByCityNameExtmsgParticipantsWithBodyWithResponse(ctx context.Context, cityName string, params *DeleteV0CityByCityNameExtmsgParticipantsParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*DeleteV0CityByCityNameExtmsgParticipantsResponse, error)
@@ -36420,6 +37320,29 @@ func (r PostV0CityByCityNameExtmsgInboundResponse) StatusCode() int {
 	return 0
 }
 
+type GetV0CityByCityNameExtmsgInboundReceiptsResponse struct {
+	Body                          []byte
+	HTTPResponse                  *http.Response
+	JSON200                       *InboundReceiptStatus
+	ApplicationproblemJSONDefault *ErrorModel
+}
+
+// Status returns HTTPResponse.Status
+func (r GetV0CityByCityNameExtmsgInboundReceiptsResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r GetV0CityByCityNameExtmsgInboundReceiptsResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
 type GetV0CityByCityNameExtmsgInboundReceiptsByReceiptIdResponse struct {
 	Body                          []byte
 	HTTPResponse                  *http.Response
@@ -36465,6 +37388,32 @@ func (r PostV0CityByCityNameExtmsgOutboundResponse) Status() string {
 
 // StatusCode returns HTTPResponse.StatusCode
 func (r PostV0CityByCityNameExtmsgOutboundResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+type GetV0CityByCityNameExtmsgOutboundReceiptResponse struct {
+	Body                      []byte
+	HTTPResponse              *http.Response
+	JSON200                   *ExtMsgOutboundReceiptOutputBody
+	ApplicationproblemJSON404 *ErrorModel
+	ApplicationproblemJSON422 *ErrorModel
+	ApplicationproblemJSON500 *ErrorModel
+	ApplicationproblemJSON503 *ErrorModel
+}
+
+// Status returns HTTPResponse.Status
+func (r GetV0CityByCityNameExtmsgOutboundReceiptResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r GetV0CityByCityNameExtmsgOutboundReceiptResponse) StatusCode() int {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.StatusCode
 	}
@@ -37160,6 +38109,7 @@ type ReplyMailResponse struct {
 	Body                      []byte
 	HTTPResponse              *http.Response
 	JSON201                   *Message
+	ApplicationproblemJSON400 *ErrorModel
 	ApplicationproblemJSON401 *ErrorModel
 	ApplicationproblemJSON403 *ErrorModel
 	ApplicationproblemJSON404 *ErrorModel
@@ -40035,6 +40985,15 @@ func (c *ClientWithResponses) PostV0CityByCityNameExtmsgInboundWithResponse(ctx 
 	return ParsePostV0CityByCityNameExtmsgInboundResponse(rsp)
 }
 
+// GetV0CityByCityNameExtmsgInboundReceiptsWithResponse request returning *GetV0CityByCityNameExtmsgInboundReceiptsResponse
+func (c *ClientWithResponses) GetV0CityByCityNameExtmsgInboundReceiptsWithResponse(ctx context.Context, cityName string, params *GetV0CityByCityNameExtmsgInboundReceiptsParams, reqEditors ...RequestEditorFn) (*GetV0CityByCityNameExtmsgInboundReceiptsResponse, error) {
+	rsp, err := c.GetV0CityByCityNameExtmsgInboundReceipts(ctx, cityName, params, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseGetV0CityByCityNameExtmsgInboundReceiptsResponse(rsp)
+}
+
 // GetV0CityByCityNameExtmsgInboundReceiptsByReceiptIdWithResponse request returning *GetV0CityByCityNameExtmsgInboundReceiptsByReceiptIdResponse
 func (c *ClientWithResponses) GetV0CityByCityNameExtmsgInboundReceiptsByReceiptIdWithResponse(ctx context.Context, cityName string, receiptId string, reqEditors ...RequestEditorFn) (*GetV0CityByCityNameExtmsgInboundReceiptsByReceiptIdResponse, error) {
 	rsp, err := c.GetV0CityByCityNameExtmsgInboundReceiptsByReceiptId(ctx, cityName, receiptId, reqEditors...)
@@ -40059,6 +41018,15 @@ func (c *ClientWithResponses) PostV0CityByCityNameExtmsgOutboundWithResponse(ctx
 		return nil, err
 	}
 	return ParsePostV0CityByCityNameExtmsgOutboundResponse(rsp)
+}
+
+// GetV0CityByCityNameExtmsgOutboundReceiptWithResponse request returning *GetV0CityByCityNameExtmsgOutboundReceiptResponse
+func (c *ClientWithResponses) GetV0CityByCityNameExtmsgOutboundReceiptWithResponse(ctx context.Context, cityName string, params *GetV0CityByCityNameExtmsgOutboundReceiptParams, reqEditors ...RequestEditorFn) (*GetV0CityByCityNameExtmsgOutboundReceiptResponse, error) {
+	rsp, err := c.GetV0CityByCityNameExtmsgOutboundReceipt(ctx, cityName, params, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseGetV0CityByCityNameExtmsgOutboundReceiptResponse(rsp)
 }
 
 // DeleteV0CityByCityNameExtmsgParticipantsWithBodyWithResponse request with arbitrary body returning *DeleteV0CityByCityNameExtmsgParticipantsResponse
@@ -44580,6 +45548,39 @@ func ParsePostV0CityByCityNameExtmsgInboundResponse(rsp *http.Response) (*PostV0
 	return response, nil
 }
 
+// ParseGetV0CityByCityNameExtmsgInboundReceiptsResponse parses an HTTP response from a GetV0CityByCityNameExtmsgInboundReceiptsWithResponse call
+func ParseGetV0CityByCityNameExtmsgInboundReceiptsResponse(rsp *http.Response) (*GetV0CityByCityNameExtmsgInboundReceiptsResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &GetV0CityByCityNameExtmsgInboundReceiptsResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest InboundReceiptStatus
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && true:
+		var dest ErrorModel
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSONDefault = &dest
+
+	}
+
+	return response, nil
+}
+
 // ParseGetV0CityByCityNameExtmsgInboundReceiptsByReceiptIdResponse parses an HTTP response from a GetV0CityByCityNameExtmsgInboundReceiptsByReceiptIdWithResponse call
 func ParseGetV0CityByCityNameExtmsgInboundReceiptsByReceiptIdResponse(rsp *http.Response) (*GetV0CityByCityNameExtmsgInboundReceiptsByReceiptIdResponse, error) {
 	bodyBytes, err := io.ReadAll(rsp.Body)
@@ -44647,6 +45648,60 @@ func ParsePostV0CityByCityNameExtmsgOutboundResponse(rsp *http.Response) (*PostV
 			return nil, err
 		}
 		response.ApplicationproblemJSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest ErrorModel
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 422:
+		var dest ErrorModel
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON422 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest ErrorModel
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON500 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 503:
+		var dest ErrorModel
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON503 = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseGetV0CityByCityNameExtmsgOutboundReceiptResponse parses an HTTP response from a GetV0CityByCityNameExtmsgOutboundReceiptWithResponse call
+func ParseGetV0CityByCityNameExtmsgOutboundReceiptResponse(rsp *http.Response) (*GetV0CityByCityNameExtmsgOutboundReceiptResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &GetV0CityByCityNameExtmsgOutboundReceiptResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest ExtMsgOutboundReceiptOutputBody
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
 		var dest ErrorModel
@@ -46296,6 +47351,13 @@ func ParseReplyMailResponse(rsp *http.Response) (*ReplyMailResponse, error) {
 			return nil, err
 		}
 		response.JSON201 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest ErrorModel
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON400 = &dest
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
 		var dest ErrorModel

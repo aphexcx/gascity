@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -472,39 +473,30 @@ func TestReconcileSessionBeads_ClaimHolderStallKeepsPoolClaimForFreshWorker(t *t
 		t.Fatalf("Update(work): %v", err)
 	}
 
-	// First pass performs the fresh-restart handoff. The worker is its pool's
+	env.sp.Calls = nil
+
+	// One pass performs the fresh-restart handoff. The worker is its pool's
 	// minimum-floor member, proving that the idle-floor exemption cannot hide a
-	// real claim. The handoff must leave the claim attached to the canonical
-	// pool-session bead rather than silently reopen it.
+	// real claim. This is the re-adoption guarantee: a fresh process starts on
+	// the same pool-session bead and the claim stays attached to it, rather than
+	// being silently reopened or left to a replacement that cannot see it.
 	env.reconcileAtPath(t.TempDir(), []beads.Bead{session})
-	if env.sp.IsRunning(sessionName) {
-		t.Fatalf("pool session %q still running after claim-holder restart request", sessionName)
+	if methods, _ := restartCalls(env.sp, sessionName); !slices.Equal(methods, []string{"Stop", "Start"}) {
+		t.Fatalf("calls for %q = %v, want a Stop followed by a Start; stderr=%s", sessionName, methods, env.stderr.String())
+	}
+	restarted, err := env.store.Get(session.ID)
+	if err != nil {
+		t.Fatalf("Get(session): %v", err)
+	}
+	if key := restarted.Metadata["session_key"]; restarted.Status == "closed" || key == "" || key == "original-key" {
+		t.Fatalf("session after restart = status=%q session_key=%q, want the same bead open with a rotated key", restarted.Status, key)
 	}
 	gotWork, err := env.store.Get(work.ID)
 	if err != nil {
 		t.Fatalf("Get(work): %v", err)
 	}
 	if gotWork.Status != "in_progress" || gotWork.Assignee != session.ID {
-		t.Fatalf("work after stop = status=%q assignee=%q, want in_progress assigned to session %q", gotWork.Status, gotWork.Assignee, session.ID)
-	}
-
-	// The next reconciliation wakes the same pool-session bead. This is the
-	// re-adoption guarantee: a fresh process resumes responsibility for the
-	// existing claim instead of creating a replacement that cannot see it.
-	restarted, err := env.store.Get(session.ID)
-	if err != nil {
-		t.Fatalf("Get(session): %v", err)
-	}
-	env.reconcileAtPath(t.TempDir(), []beads.Bead{restarted})
-	if !env.sp.IsRunning(sessionName) {
-		t.Fatalf("pool session %q was not re-woken to re-adopt its claim; stderr=%s", sessionName, env.stderr.String())
-	}
-	gotWork, err = env.store.Get(work.ID)
-	if err != nil {
-		t.Fatalf("Get(work) after wake: %v", err)
-	}
-	if gotWork.Status != "in_progress" || gotWork.Assignee != session.ID {
-		t.Fatalf("work after fresh pool wake = status=%q assignee=%q, want unchanged claim on %q", gotWork.Status, gotWork.Assignee, session.ID)
+		t.Fatalf("work after restart = status=%q assignee=%q, want in_progress assigned to session %q", gotWork.Status, gotWork.Assignee, session.ID)
 	}
 }
 

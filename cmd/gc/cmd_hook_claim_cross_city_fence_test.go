@@ -531,7 +531,8 @@ func TestHookClaimCrossCityWriteFenceJudgesTheStoreCopy(t *testing.T) {
 // read that fails surfaces as the seam's own error, so each tier handles it
 // exactly as a failing write at that point:
 //
-//	fresh claim, not-found or store error  → skipped, drain claims_errored
+//	fresh claim, not-found                 → skipped, drain claims_errored
+//	fresh claim, store error               → skipped, exit 1 with no drain
 //	ready assignment, not-found            → skipped as held elsewhere, drain claims_errored
 //	ready assignment, store error          → fail-closed exit 1 (the tier's own rule)
 //	existing assignment, unresolved        → fail-closed exit 1 (not found in any leg, or a store error)
@@ -550,9 +551,12 @@ func TestHookClaimCrossCityWriteFenceReadFailureFailsClosed(t *testing.T) {
 			ops := crossCityOps(nil, crossCityNeverClaim(t), crossCityBlindRow(beadID, "open", ""))
 			ops.ReadWorkMeta = failingRead(readErr)
 			var stdout, stderr bytes.Buffer
-			doHookClaim("bd ready --json", "/tmp/work", crossCityClaimOptions(), ops, &stdout, &stderr)
-			result := decodeCrossCityResult(t, &stdout)
-			if result.Action != "drain" || result.Reason != hookClaimReasonClaimsErrored {
+			code := doHookClaim("bd ready --json", "/tmp/work", crossCityClaimOptions(), ops, &stdout, &stderr)
+			if !errors.Is(readErr, beads.ErrNotFound) {
+				if code != 1 || stdout.Len() != 0 {
+					t.Fatalf("want exit 1 with no drain record for a failed store read, got code=%d stdout=%q", code, stdout.String())
+				}
+			} else if result := decodeCrossCityResult(t, &stdout); result.Action != "drain" || result.Reason != hookClaimReasonClaimsErrored {
 				t.Fatalf("want a claims_errored drain for an unverifiable candidate, got action=%q reason=%q\nstderr: %s", result.Action, result.Reason, stderr.String())
 			}
 			if !strings.Contains(stderr.String(), "could not be verified before the claim") {

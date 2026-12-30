@@ -7,6 +7,8 @@
 #
 # Operations:
 #   deploy <city-path>  — Create controller pod, copy city dir, verify start
+#   start <city-path>   — Start gc in a pod deployed with GC_K8S_HOLD_START=1,
+#                         then bootstrap beads
 #   stop                — Delete controller pod (graceful shutdown)
 #   status              — Show pod phase and age
 #   logs [--follow]     — Tail controller output
@@ -18,6 +20,10 @@
 #   GC_K8S_IMAGE              — Agent image (passed to controller env)
 #   GC_DOLT_HOST              — Canonical explicit Dolt host override for controller bootstrap
 #   GC_DOLT_PORT              — Canonical explicit Dolt port override for controller bootstrap
+#   GC_K8S_HOLD_START         — 1 to deploy without starting gc: the pod waits,
+#                               initialized, until `start`. That is the window
+#                               for the backup and bd migration an image with a
+#                               newer bd release series needs (contrib/k8s/README.md).
 #
 # Prerequisites:
 #   - kubectl configured with cluster access
@@ -31,7 +37,7 @@
 
 set -euo pipefail
 
-op="${1:?Usage: gc-controller-k8s <deploy|stop|status|logs> [args...]}"
+op="${1:?Usage: gc-controller-k8s <deploy|start|stop|status|logs> [args...]}"
 shift || true
 
 # --- Configuration ---
@@ -242,6 +248,56 @@ init_controller_beads() {
   flush_rig
 }
 
+# start_controller signals the controller pod's gc start, waits for the
+# controller to report it, and bootstraps beads on it.
+start_controller() {
+  local city_path="$1"
+  local controller_started logs
+
+  # Signal gc start to begin.
+  "${KUBECTL[@]}" exec "$POD_NAME" -- touch /city/.gc-start
+
+  # Wait for controller to start (gc start enters reconcile loop).
+  echo "Waiting for controller startup..."
+  controller_started=false
+  for i in $(seq 1 30); do
+    logs=$("${KUBECTL[@]}" logs "$POD_NAME" --tail=50 2>/dev/null || true)
+    if echo "$logs" | grep -Eq "Controller started\.|City started\."; then
+      controller_started=true
+      break
+    fi
+    sleep 2
+  done
+  if ! $controller_started; then
+    echo "Controller logs did not confirm startup; attempting bootstrap anyway."
+  fi
+
+  echo "Initializing beads on controller..."
+  init_controller_beads "$city_path"
+}
+
+# hold_start_requested reports whether GC_K8S_HOLD_START asks deploy to leave
+# gc unstarted.
+hold_start_requested() {
+  case "${GC_K8S_HOLD_START:-}" in
+    1 | true | TRUE | yes | YES) return 0 ;;
+  esac
+  return 1
+}
+
+# print_held_start names the held pod and the steps that resume it.
+print_held_start() {
+  local city_path="$1"
+  echo "Controller held before gc start (GC_K8S_HOLD_START): /city is initialized and gc has not started."
+  echo "Before starting it on stores an earlier image served, follow contrib/k8s/README.md"
+  echo "(\"Upgrading to an image with a newer bd\"): back up the Dolt volume, then migrate each"
+  echo "store from this pod:"
+  echo "  kubectl -n $NS exec $POD_NAME -- gc bd --city /city migrate schema"
+  echo "  kubectl -n $NS exec $POD_NAME -- gc bd --city /city --rig <name> migrate schema"
+  echo "Then start it:"
+  echo "  $0 start $city_path"
+}
+
 case "$op" in
   sync-creds)
     sync_creds
@@ -392,27 +448,24 @@ case "$op" in
       sleep 1
     done
 
-    # Signal gc start to begin.
-    "${KUBECTL[@]}" exec "$POD_NAME" -- touch /city/.gc-start
-
-    # Wait for controller to start (gc start enters reconcile loop).
-    echo "Waiting for controller startup..."
-    controller_started=false
-    for i in $(seq 1 30); do
-      logs=$("${KUBECTL[@]}" logs "$POD_NAME" --tail=50 2>/dev/null || true)
-      if echo "$logs" | grep -Eq "Controller started\.|City started\."; then
-        controller_started=true
-        break
-      fi
-      sleep 2
-    done
-    if ! $controller_started; then
-      echo "Controller logs did not confirm startup; attempting bootstrap anyway."
+    if hold_start_requested; then
+      print_held_start "$city_path"
+      exit 0
     fi
 
-    echo "Initializing beads on controller..."
-    init_controller_beads "$city_path"
+    start_controller "$city_path"
     echo "Controller deployed successfully."
+    ;;
+
+  start)
+    city_path="${1:?start: missing city-path argument}"
+    city_path=$(cd "$city_path" && pwd)
+    if ! "${KUBECTL[@]}" exec "$POD_NAME" -- test -f /city/.gc-init-done 2>/dev/null; then
+      echo "start: controller pod $POD_NAME is not deployed and initialized; run deploy first" >&2
+      exit 1
+    fi
+    start_controller "$city_path"
+    echo "Controller started."
     ;;
 
   stop)
@@ -443,7 +496,7 @@ case "$op" in
     ;;
 
   *)
-    echo "Usage: gc-controller-k8s <deploy|stop|status|logs> [args...]" >&2
+    echo "Usage: gc-controller-k8s <deploy|start|stop|status|logs> [args...]" >&2
     exit 1
     ;;
 esac

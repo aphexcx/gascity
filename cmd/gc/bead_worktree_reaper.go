@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -92,12 +93,17 @@ type reapReport struct {
 // skip. It never changes what is reaped or what the returned report contains —
 // see reapSkipTracker.
 //
+// ctx is the city's context, and its end is the order to stop the city: the
+// bead read or worktree removal in hand is finished and no further one is
+// begun. The report then covers only the worktrees the pass had decided on.
+//
 // rigStores is spelled that way on purpose: the obvious `rigBeadStores` is
 // residency-boundary vocabulary (a:rigBeadStores), and ast:vocabulary-alias
 // guards that NAME without type resolution, so an unrelated parameter carrying
 // it counts as a store-enumeration site. See the alias-rule block in
 // scripts/residency-boundary-patterns.txt.
 func reapClosedBeadWorktrees(
+	ctx context.Context,
 	cityPath string,
 	cfg *config.City,
 	rigStores map[string]beads.Store,
@@ -114,7 +120,7 @@ func reapClosedBeadWorktrees(
 	if rec == nil {
 		rec = events.Discard
 	}
-	if cfg == nil || len(rigStores) == 0 {
+	if cfg == nil || len(rigStores) == 0 || ctx.Err() != nil {
 		return report
 	}
 
@@ -161,7 +167,10 @@ func reapClosedBeadWorktrees(
 		// narrows to gc-owned candidates before anything is ever reaped;
 		// pass 2 reuses the liveness already computed here instead of
 		// re-scanning per candidate.
-		worktreeLivenessResults, err := discoverWorktreeLiveness(rigRoot, live, liveSessionDirs)
+		worktreeLivenessResults, err := discoverWorktreeLiveness(ctx, rigRoot, live, liveSessionDirs)
+		if ctx.Err() != nil {
+			return report
+		}
 		if err != nil {
 			fmt.Fprintf(stderr, "reapClosedBeadWorktrees: listing worktrees for rig %s (%s): %v\n", rigName, rigRoot, err) //nolint:errcheck
 			continue
@@ -178,6 +187,9 @@ func reapClosedBeadWorktrees(
 		// (FR-3) instead of once per worktree.
 		var candidates []reapCandidate
 		for _, wt := range worktreeLivenessResults {
+			if ctx.Err() != nil {
+				return report
+			}
 			worktreePath := wt.Path
 
 			// Only per-bead worktrees under this rig's .gc/worktrees/<rig>/
@@ -247,15 +259,24 @@ func reapClosedBeadWorktrees(
 		if len(candidates) == 0 {
 			continue
 		}
+		if ctx.Err() != nil {
+			return report
+		}
 
 		// Borrow-veto scan (FR-1/FR-2/FR-3): one batched query for every
 		// surviving candidate in this rig instead of one query per candidate.
 		// A query error fails closed — every remaining candidate in this
 		// rig's tick is protected (NFR-1).
-		referencingBeads, listErr := scanBorrowVetoReferences(store, candidates)
+		referencingBeads, listErr := scanBorrowVetoReferences(ctx, store, candidates)
+		if ctx.Err() != nil {
+			return report
+		}
 		if listErr != nil {
 			reason := fmt.Sprintf("borrow-veto scan failed (failing closed): %v", listErr)
 			for _, c := range candidates {
+				if ctx.Err() != nil {
+					return report
+				}
 				branch, _ := git.New(c.worktreePath).CurrentBranch()
 				if skips.shouldSurface(c.worktreePath, reason) {
 					fmt.Fprintf(stderr, //nolint:errcheck
@@ -274,6 +295,9 @@ func reapClosedBeadWorktrees(
 		// Pass 2: apply the borrow-veto verdict, then the existing
 		// liveness/git-safety gates, to each surviving candidate.
 		for _, c := range candidates {
+			if ctx.Err() != nil {
+				return report
+			}
 			worktreePath := c.worktreePath
 			beadID := c.beadID
 
@@ -489,7 +513,10 @@ func computeWorktreeAge(worktreePath string) (age time.Duration, ok bool) {
 // metadata path recorded in a different-but-equivalent form still vetoes.
 // A query error is returned as-is; the caller must fail closed and protect
 // every candidate in the rig (NFR-1).
-func scanBorrowVetoReferences(store beads.Store, candidates []reapCandidate) (map[string][]string, error) {
+//
+// No further candidate or bead is begun once ctx has ended. A scan cut short
+// returns ctx's error and no references.
+func scanBorrowVetoReferences(ctx context.Context, store beads.Store, candidates []reapCandidate) (map[string][]string, error) {
 	// The query excludes closed beads at the store level (IsTerminalStatus
 	// would discard them anyway) and skips label hydration this scan never
 	// reads. TierBoth is explicit so the reaper's safety contract does not
@@ -500,10 +527,16 @@ func scanBorrowVetoReferences(store beads.Store, candidates []reapCandidate) (ma
 	}
 	byNorm := make(map[string]string, len(candidates)) // normalized -> raw candidate path
 	for _, c := range candidates {
-		byNorm[pathutil.NormalizePathForCompare(c.worktreePath)] = c.worktreePath
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		byNorm[resolveScannedPath(c.worktreePath)] = c.worktreePath
 	}
 	refs := make(map[string][]string)
 	for _, b := range all {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if convoycore.IsTerminalStatus(b.Status) {
 			continue
 		}
@@ -512,7 +545,7 @@ func scanBorrowVetoReferences(store beads.Store, candidates []reapCandidate) (ma
 			if p == "" {
 				continue
 			}
-			if raw, hit := byNorm[pathutil.NormalizePathForCompare(p)]; hit {
+			if raw, hit := byNorm[resolveScannedPath(p)]; hit {
 				refs[raw] = append(refs[raw], b.ID)
 				break
 			}

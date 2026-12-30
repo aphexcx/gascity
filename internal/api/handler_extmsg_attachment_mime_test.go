@@ -26,8 +26,8 @@ func inboundNormalizedBodyWithAttachment(t *testing.T, mimeType string) []byte {
 		t.Fatalf("Unmarshal(fixture): %v", err)
 	}
 	att := map[string]any{
-		"provider_id": "F0C0W3GM8KA",
-		"url":         "file:///tmp/gc-slack-adapter/inbound/C0AP0KV9S9E/1788826440.901429-Audio Clip.m4a",
+		"provider_id": "F0EXAMPLE01",
+		"url":         "file:///tmp/gc-slack-adapter/inbound/C0EXAMPLE02/1733333333.000400-Audio Clip.m4a",
 	}
 	if mimeType != "" {
 		att["mime_type"] = mimeType

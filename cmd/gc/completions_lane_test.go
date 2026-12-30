@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -191,7 +192,7 @@ func TestCompletionsSweepAlwaysReportsItselfAndItsDarkStores(t *testing.T) {
 	}
 	cr := &CityRuntime{cityName: "test-city", cityPath: t.TempDir(), cfg: cs.cfg, cs: cs, logPrefix: "gc", stderr: &stderr}
 
-	cr.runCompletionsSweepChunk(&executionevent.CompletionBackstop{}, cr.completionsLaneOf(), backstopReasonCadence)
+	cr.runCompletionsSweepChunk(context.Background(), &executionevent.CompletionBackstop{}, cr.completionsLaneOf(), backstopReasonCadence)
 	if got := stderr.String(); !strings.Contains(got, "completions sweep: reason=cadence converged") {
 		t.Fatalf("a clean sweep logged %q, want a completion line — a silent convergence lane cannot be told from a stopped one", got)
 	}
@@ -199,7 +200,7 @@ func TestCompletionsSweepAlwaysReportsItselfAndItsDarkStores(t *testing.T) {
 	// A store whose root list fails is named.
 	stderr.Reset()
 	cs.cityBeadStore = errorListStore{Store: beads.NewMemStore(), err: errors.New("dolt circuit breaker is open")}
-	cr.runCompletionsSweepChunk(&executionevent.CompletionBackstop{}, cr.completionsLaneOf(), backstopReasonCursorGap)
+	cr.runCompletionsSweepChunk(context.Background(), &executionevent.CompletionBackstop{}, cr.completionsLaneOf(), backstopReasonCursorGap)
 	got := stderr.String()
 	if !strings.Contains(got, "dolt circuit breaker is open") {
 		t.Fatalf("a dark store logged %q, want the list failure named", got)
@@ -262,7 +263,7 @@ func TestCompletionsStartupSweepRepairsCrashWindowGap(t *testing.T) {
 		t.Fatalf("a fresh lane reports (reason=%q, due=%t), want a startup sweep due immediately: without it the crash-window gap waits out the full cadence", reason, due)
 	}
 
-	result := cr.runCompletionsSweepChunk(&executionevent.CompletionBackstop{}, lane, reason)
+	result := cr.runCompletionsSweepChunk(context.Background(), &executionevent.CompletionBackstop{}, lane, reason)
 	if result.Emitted != 1 || !result.SweepComplete {
 		t.Fatalf("startup sweep = %+v, want one repaired fact and a complete traversal", result)
 	}
@@ -279,7 +280,7 @@ func TestCompletionsStartupSweepRepairsCrashWindowGap(t *testing.T) {
 
 	// Idempotency: the journal's exact fact is the record, so the cadence sweep
 	// that follows the startup one does not restate the repair.
-	if again := cr.runCompletionsSweepChunk(&executionevent.CompletionBackstop{}, lane, backstopReasonCadence); again.Emitted != 0 {
+	if again := cr.runCompletionsSweepChunk(context.Background(), &executionevent.CompletionBackstop{}, lane, backstopReasonCadence); again.Emitted != 0 {
 		t.Fatalf("second sweep = %+v, want no new facts", again)
 	}
 }

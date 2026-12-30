@@ -100,6 +100,7 @@ func NewFactory(cfg FactoryConfig) (*Factory, error) {
 	if cfg.StaleKeyDetectionWaiter != nil {
 		opts = append(opts, sessionpkg.WithStaleKeyDetectionWaiter(cfg.StaleKeyDetectionWaiter))
 	}
+	opts = append(opts, sessionpkg.WithTranscriptSearchPaths(cfg.SearchPaths))
 	manager := sessionpkg.NewManagerWithOptions(cfg.Store, cfg.Provider, opts...)
 	return newFactory(manager, cfg)
 }
@@ -170,6 +171,9 @@ func (f *Factory) Session(spec SessionSpec) (*SessionHandle, error) {
 	handle.buildSessionLaunch = f.buildSessionLaunch
 	handle.launchProvider = f.provider
 	handle.controllerRunning = f.controllerRunning
+	if f.store != nil {
+		handle.storedUsageCursor = f.storedUsageCursor
+	}
 	return handle, nil
 }
 

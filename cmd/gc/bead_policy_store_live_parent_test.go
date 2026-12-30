@@ -67,6 +67,7 @@ func (r liveBackingReader) List(q beads.ListQuery) ([]beads.Bead, error) { retur
 func (r liveBackingReader) Ready(q ...beads.ReadyQuery) ([]beads.Bead, error) {
 	return r.s.Ready(q...)
 }
+
 func (r liveBackingReader) DepList(id, dir string) ([]beads.Dep, error) { return r.s.DepList(id, dir) }
 
 // TestBeadPolicyStoreReadsTheParentOwnerFromTheLiveHandle pins the gf-jr0

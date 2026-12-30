@@ -42,11 +42,11 @@ func TestCmdExtMsgBindRejectsInvalidTargetFlags(t *testing.T) {
 }
 
 func TestConversationRefValidatesRequiredFlags(t *testing.T) {
-	// scope-id is set so conversationRef does not need to load city config.
-	if _, err := (&extMsgConversationFlags{scopeID: "alpha", conversationID: "123"}).conversationRef("/nonexistent"); err == nil || !strings.Contains(err.Error(), "--provider is required") {
+	// An explicit scope-id wins over the default scope (the addressed city).
+	if _, err := (&extMsgConversationFlags{scopeID: "alpha", conversationID: "123"}).conversationRef("beta"); err == nil || !strings.Contains(err.Error(), "--provider is required") {
 		t.Fatalf("conversationRef(no provider) err = %v, want --provider is required", err)
 	}
-	if _, err := (&extMsgConversationFlags{scopeID: "alpha", provider: "telegram"}).conversationRef("/nonexistent"); err == nil || !strings.Contains(err.Error(), "--conversation-id is required") {
+	if _, err := (&extMsgConversationFlags{scopeID: "alpha", provider: "telegram"}).conversationRef("beta"); err == nil || !strings.Contains(err.Error(), "--conversation-id is required") {
 		t.Fatalf("conversationRef(no conversation-id) err = %v, want --conversation-id is required", err)
 	}
 
@@ -56,7 +56,7 @@ func TestConversationRefValidatesRequiredFlags(t *testing.T) {
 		accountID:      "default",
 		conversationID: "7113355",
 		kind:           "dm",
-	}).conversationRef("/nonexistent")
+	}).conversationRef("beta")
 	if err != nil {
 		t.Fatalf("conversationRef(valid): %v", err)
 	}
@@ -70,10 +70,18 @@ func TestConversationRefValidatesRequiredFlags(t *testing.T) {
 	if ref != want {
 		t.Fatalf("conversationRef = %+v, want %+v", ref, want)
 	}
+
+	defaulted, err := (&extMsgConversationFlags{provider: "telegram", conversationID: "7113355"}).conversationRef("beta")
+	if err != nil {
+		t.Fatalf("conversationRef(no scope-id): %v", err)
+	}
+	if defaulted.ScopeID != "beta" {
+		t.Fatalf("conversationRef(no scope-id) scope = %q, want the default scope %q", defaulted.ScopeID, "beta")
+	}
 }
 
 func TestConversationRefIfSetIsNilWhenUnset(t *testing.T) {
-	got, err := (&extMsgConversationFlags{}).conversationRefIfSet("/nonexistent")
+	got, err := (&extMsgConversationFlags{}).conversationRefIfSet("beta")
 	if err != nil {
 		t.Fatalf("conversationRefIfSet(unset): %v", err)
 	}
@@ -81,7 +89,7 @@ func TestConversationRefIfSetIsNilWhenUnset(t *testing.T) {
 		t.Fatalf("conversationRefIfSet(unset) = %+v, want nil so unbind filters by session/agent", got)
 	}
 
-	ref, err := (&extMsgConversationFlags{scopeID: "alpha", provider: "telegram", conversationID: "123"}).conversationRefIfSet("/nonexistent")
+	ref, err := (&extMsgConversationFlags{scopeID: "alpha", provider: "telegram", conversationID: "123"}).conversationRefIfSet("beta")
 	if err != nil {
 		t.Fatalf("conversationRefIfSet(set): %v", err)
 	}

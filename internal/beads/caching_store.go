@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"hash/fnv"
 	"log"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -37,7 +39,7 @@ type CachingStore struct {
 	dirty               map[string]struct{}
 	beadSeq             map[string]uint64
 	localBeadAt         map[string]time.Time
-	pendingCloses       map[string]int // local Close calls own the close transition until their refresh completes
+	pendingCloses       map[string]int // local writes of the status own the close transition until their refresh completes (reserveStatus)
 	deletedSeq          map[string]uint64
 	state               cacheState
 	lastFreshAt         time.Time
@@ -58,6 +60,20 @@ type CachingStore struct {
 	// store-wide degrade latch is not enough and why "IsBlocked == nil" is not
 	// the same question (ga-cfhgr).
 	readyProjectionLost map[string]struct{}
+
+	// blockingEdgeNotes counts how often a scan, an event or a write has told this
+	// cache of a ready-blocking edge. It outlives the edge's entry in deps, which a
+	// later event, delete or close can drop. blockingEdgesSettled is what it stood
+	// at when a full scan had last put the notes before it to rest; the two are
+	// equal while no edge is known since (see edgeFreeLocked).
+	blockingEdgeNotes    uint64
+	blockingEdgesSettled uint64
+
+	// listedEdgeless holds, for a row that a live list installed without an edge,
+	// mutationSeq as it was then; a later change of the row ends it. deps keeps no
+	// entry for such a row, because the reads that hand out work go by deps. Only
+	// the strict ready read asks here (see edgeFreeDepsLocked).
+	listedEdgeless map[string]uint64
 
 	// unannouncedCloses holds rows this cache installed as closed over a cached
 	// row that was not closed, on a path that did not itself announce the
@@ -95,6 +111,10 @@ type CachingStore struct {
 	cancelFn    context.CancelFunc
 	stopCh      chan struct{}
 	stopped     bool
+
+	// stopCtx ends when the cache's owner is told to stop
+	// (NewCachingStoreWithContext). Set once at construction.
+	stopCtx context.Context
 
 	// latencyWindow holds the most recent reconciliation bd-list
 	// durations for adaptive cadence decisions. Bounded at
@@ -296,6 +316,20 @@ func NewCachingStore(backing Store, onChange func(eventType, beadID, runID, sess
 	return cs
 }
 
+// NewCachingStoreWithContext is NewCachingStore for an owner that stops when
+// ctx ends. From then on the cache starts no further read of the kind that asks
+// the backing store for one ticket after another to confirm what a list left
+// out: the owner's stop takes the store away, and each such read would then
+// fail slowly while the stop waits for it. Every other read and write still
+// goes through, because the owner's own shutdown needs the store.
+func NewCachingStoreWithContext(ctx context.Context, backing Store, onChange func(eventType, beadID, runID, sessionID, stepID string, dependsOnStepIDs *[]string, payload json.RawMessage)) *CachingStore {
+	cs := NewCachingStore(backing, onChange)
+	if ctx != nil {
+		cs.stopCtx = ctx
+	}
+	return cs
+}
+
 // NewCachingStoreForTest wraps any Store for testing without production prefix
 // validation. It keeps the legacy 3-param onChange (tests do not exercise the
 // typed correlation fields); adaptLegacyOnChange bridges it to production form.
@@ -347,6 +381,7 @@ func newCachingStore(backing Store, idPrefix string, onChange func(eventType, be
 		},
 		primeRetryDelay: defaultCachePrimeRetryDelay,
 		stopCh:          make(chan struct{}),
+		stopCtx:         context.Background(),
 	}
 }
 
@@ -525,6 +560,8 @@ func (c *CachingStore) absorbFreshLocked(id string, bead Bead, now time.Time, op
 	case depsDrop:
 		delete(c.deps, id)
 	}
+	c.noteBlockingEdgesLocked(c.deps[id])
+	c.noteBlockingEdgesLocked(depsFromBeadFields(bead)) // not every mode installs them
 	if opts.clearDirty {
 		delete(c.dirty, id)
 	}
@@ -625,7 +662,7 @@ func (c *CachingStore) absorbReadyProjectionLocked(id string, bead Bead, opts ab
 		// Nothing was lost: a row that never carried a verdict keeps answering
 		// from the dependency-derived predicate, which is all the cache ever
 		// had for it. Marking these would decline readiness for every store
-		// with no projection at all (MemStore, DoltLite) and for the rows the
+		// with no projection at all (DoltLite) and for the rows the
 		// projection skips by design (message and gc:nudge rows).
 		return bead
 	}
@@ -711,7 +748,7 @@ func effectiveAbsorbDeps(cached []Dep, bead Bead, opts absorbOpts) []Dep {
 //
 // Two conditions, and both are needed. The row must have LOST a verdict this
 // cache held — deliberately narrower than "IsBlocked == nil", which is the
-// NORMAL state for a backing with no projection at all (MemStore, DoltLite) and
+// NORMAL state for a backing with no projection at all (DoltLite) and
 // for the rows every projection skips (closed, message, gc:nudge); declining
 // those would send every readiness read to a live backing scan, the
 // multi-second stall the projection exists to remove. And the row's own edges
@@ -1029,6 +1066,7 @@ func (c *CachingStore) PrimeActive() error {
 	defer c.mu.Unlock()
 	now := time.Now()
 	for _, b := range all {
+		c.noteBlockingEdgesLocked(depsFromBeadFields(b))
 		if c.mutationSeq != startSeq {
 			if c.deletedSeq[b.ID] > startSeq {
 				continue
@@ -1093,6 +1131,7 @@ func (c *CachingStore) prime(ctx context.Context) error {
 
 	c.mu.RLock()
 	startSeq := c.mutationSeq
+	edgeNotes := c.blockingEdgeNotes
 	c.mu.RUnlock()
 
 	var all []Bead
@@ -1152,6 +1191,7 @@ func (c *CachingStore) prime(ctx context.Context) error {
 	now := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	edgeNotedMeanwhile := c.blockingEdgeNotes != edgeNotes
 	if c.mutationSeq == startSeq {
 		nextBeads := beadMap
 		nextDeps := depsFromBeads(beadMap, depMap, depsComplete && depErr == nil)
@@ -1214,6 +1254,7 @@ func (c *CachingStore) prime(ctx context.Context) error {
 		}
 		c.depsComplete = false
 	}
+	c.settleBlockingEdgesLocked(edgeNotedMeanwhile, beadMap)
 	c.state = cacheLive
 	c.syncFailures = 0
 	c.circuitTripped = false
@@ -1221,6 +1262,9 @@ func (c *CachingStore) prime(ctx context.Context) error {
 	c.primePartialErr = partialErr
 	c.advanceObservationLocked()
 	c.markFreshLocked(now)
+	// The prime is a full scan. The next one is due an interval from here, not
+	// from the last write, which on a busy store is never that long ago.
+	c.stats.LastReconcileAt = now
 	c.updateStatsLocked()
 	return nil
 }
@@ -1357,6 +1401,12 @@ func (c *CachingStore) cacheContextErr(ctx context.Context) error {
 	default:
 		return nil
 	}
+}
+
+// ownerStopped reports whether the cache's owner was told to stop, by its
+// context or by StopReconciler. Once true it stays true.
+func (c *CachingStore) ownerStopped() bool {
+	return c.cacheContextErr(c.stopCtx) != nil
 }
 
 func (c *CachingStore) cacheSleep(ctx context.Context, d time.Duration) error {
@@ -1522,6 +1572,70 @@ func beadIDs(beadMap map[string]Bead) []string {
 
 type listDependencyCompletenessStore interface {
 	listIncludesCompleteDependencies() bool
+}
+
+// edgeFreeLocked reports whether this cache, though its edges are not known to be
+// complete, sits over a ledger where no row waits on another: bd counted no
+// blocks edge on any row it listed, and nothing told the cache of an edge of any
+// ready-blocking type since the last full scan. bd's count leaves waits-for out,
+// and such a gate can shut through a bead the waiting row has no edge onto, so
+// one of those ends the state too. A cache that has not seen a full scan does not
+// know what it was not told.
+//
+// bd's count speaks for the rows bd listed, so it holds only for a cache right
+// over the BdStore, not over a store that embeds one and lists elsewhere. A store
+// that scans without labels cannot tell bookkeeping from work, so it keeps to the
+// live read. Caller must hold c.mu.
+func (c *CachingStore) edgeFreeLocked() bool {
+	if c.state != cacheLive || c.depsComplete || c.blockingEdgeNotes != c.blockingEdgesSettled {
+		return false
+	}
+	backing, ok := c.backing.(*BdStore)
+	return ok && !backing.ListSkipLabelsEnabled() && backing.listProvesNoBlockingEdges()
+}
+
+// fenceReadRowLocked keeps a read that began earlier from putting its older row
+// over one that a later read has just changed. On any other ledger the next change
+// of a row does that for every row with a verdict (clearAllReadyProjectionsLocked);
+// an edge-free one keeps its verdicts, so the changed row is fenced by itself.
+// previous is the row as it was cached. Caller must hold c.mu in write mode.
+func (c *CachingStore) fenceReadRowLocked(previous Bead, cached bool) {
+	if cached && c.edgeFreeLocked() && beadChanged(previous, c.beads[previous.ID], false) {
+		c.noteMutationLocked(previous.ID)
+	}
+}
+
+// noteBlockingEdgesLocked records that the cache was told of deps, whether or not
+// it keeps them. Caller must hold c.mu in write mode.
+func (c *CachingStore) noteBlockingEdgesLocked(deps []Dep) {
+	if hasReadyBlockingEdge(deps) {
+		c.blockingEdgeNotes++
+	}
+}
+
+// settleBlockingEdgesLocked counts again after a full scan was merged: the edges
+// the cache holds now, and those scanned on rows the merge left alone. Edges noted
+// while the scan was reading may be newer than it, so they stand until the next
+// one. Caller must hold c.mu in write mode.
+func (c *CachingStore) settleBlockingEdgesLocked(notedMeanwhile bool, scanned map[string]Bead) {
+	if !notedMeanwhile {
+		c.blockingEdgesSettled = c.blockingEdgeNotes
+	}
+	for _, deps := range c.deps {
+		c.noteBlockingEdgesLocked(deps)
+	}
+	for _, b := range scanned {
+		c.noteBlockingEdgesLocked(depsFromBeadFields(b))
+	}
+	maps.DeleteFunc(c.listedEdgeless, func(id string, _ uint64) bool {
+		_, known := c.deps[id]
+		_, held := c.beads[id]
+		return known || !held
+	})
+}
+
+func hasReadyBlockingEdge(deps []Dep) bool {
+	return slices.ContainsFunc(deps, func(d Dep) bool { return isReadyBlockingDependencyType(d.Type) })
 }
 
 type cacheDependencySnapshotStore interface {

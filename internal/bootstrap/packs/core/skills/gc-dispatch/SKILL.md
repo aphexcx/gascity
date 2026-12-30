@@ -7,7 +7,7 @@ description: Routing work to agents with gc sling and formulas
 
 `gc sling` routes work to session configs. **Multi-session configs are valid
 targets** — sling to the config and any eligible session can claim the work.
-You do NOT need to find or create an individual session first.
+No session has to exist first.
 
 ## Quick reference
 
@@ -166,7 +166,7 @@ gc sling <agent> <bead-id> --on mol-do-work
 ```
 
 **mol-scoped-work** — Graph-first worktree lifecycle (v2 workflow). Models the
-work as an explicit DAG — a durable scope bead, explicit worktree setup and
+work as an explicit DAG — a durable `body` scope bead, explicit worktree setup and
 teardown, and first-class step beads that can be routed independently, with
 continuation metadata for same-session execution. The opt-in replacement for
 hierarchy-first single-session formulas; agent-managed, with no refinery handoff.
@@ -206,12 +206,6 @@ template, and writes it to a destination path.
 read-only reviewer lanes (lane IDs, providers, models, and dispatch
 targets supplied by formula variables), then routes a synthesis agent to
 combine their durable structured outputs.
-
-**mol-scoped-work** — Graph-first worktree lifecycle; the built-in v2
-workflow prototype. Models work as an explicit DAG with a durable `body`
-scope bead, explicit worktree setup/teardown, independently routable step
-beads, and continuation metadata for same-session execution. Opt-in
-replacement for hierarchy-first single-session formulas.
 
 ### Gastown pack formulas (work variants)
 
@@ -299,8 +293,9 @@ gc convoy stranded                                    # Find convoys with no pro
 gc convoy autoclose <id>                              # Internal: invoked by bd's on_close hook to auto-close a closed bead's completed convoys
 ```
 
-Migration note:
-- Existing epic beads are no longer first-class containers. Migrate open epics to convoys before relying on convoy-only tooling such as `gc convoy target`, `gc sling <convoy>`, or the Gastown refinery convoy flow.
+Group work in convoys, not epics: `gc sling` refuses an epic, and
+`gc convoy target`, `add`, `status`, `close` and `land` accept only a convoy. To
+work an epic's children as a group, put them in a convoy.
 
 ## Orders
 

@@ -32,6 +32,11 @@ Second line.
 EOF
 ```
 
+Add `--notify` to ask for the recipient's turn as well. Exit 4 then means the
+mail is stored but no turn was requested: do not send it again, run the
+`gc session nudge` command the last line names. Exit 1 is a failed command: a
+mail is stored only if a `Sent message` line names it.
+
 For repeating notifications (a patrol or cooldown order that re-detects the
 same condition every run), add `--dedup <key>`: the send is suppressed (exit
 0) while a previous message with the same key is still live in the same

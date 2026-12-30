@@ -84,7 +84,7 @@ func TestNudgeRecoversEarlierOpaquePaste(t *testing.T) {
 						if busy {
 							pane = "esc to interrupt\n" + pane
 						}
-						return pane, nil
+						return captureAtPrompt(args, pane), nil
 					case slices.Contains(args, "display-message") && slices.Contains(args, "#{pane_id}"):
 						return "%0", nil
 					case slices.Contains(args, "display-message") && slices.Contains(args, "#{session_attached}"):
@@ -636,8 +636,9 @@ func checkLateInlinePasteAfterUnseenHold(t *testing.T) {
 }
 
 // An empty-composer hold for an unseen paste runs before the hook-phase check
-// so the mark is preserved while waiting; once the limit retires the mark, the
-// hook-phase check still defers without pasting into the hook phase.
+// so the mark is preserved while waiting. Past the limit the hook-phase check
+// still defers without pasting into the hook phase, and the mark stands: nothing
+// took the paste's place, and it can still show.
 func checkUnseenPasteRetirementDefersToHookPhase(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tm, h := newHookPhasePane(t)
@@ -666,8 +667,8 @@ func checkUnseenPasteRetirementDefersToHookPhase(t *testing.T) {
 		h.ageHold(t, DefaultConfig().NudgeUnseenPasteAge)
 		d, err = tm.nudgeSessionDeliveryWith(t.Name(), "next", refused)
 		requirePlainHookPhaseDeferral(t, d, err)
-		if h.options[nudgeDraftPayloadOption] != "" || h.enters != 0 {
-			t.Fatalf("after limit in hook phase: payload=%q enters=%d, want mark retired and zero enters", h.options[nudgeDraftPayloadOption], h.enters)
+		if h.options[nudgeDraftPayloadOption] != mark || h.enters != 0 {
+			t.Fatalf("after limit in hook phase: payload=%q enters=%d, want mark kept and zero enters", h.options[nudgeDraftPayloadOption], h.enters)
 		}
 	})
 }

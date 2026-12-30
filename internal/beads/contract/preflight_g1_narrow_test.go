@@ -62,7 +62,9 @@ func TestG1DoesNotPromoteOnDeferredExternalProofs(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertCheckState(t, result, PreflightCheckIdentityMatch, PreflightCheckPass)
-	assertCheckState(t, result, PreflightCheckSchemaCompat, PreflightCheckPass)
+	// A deferred schema never admits a native open (the library would migrate
+	// a store behind it at that open), so Check records it as a WARN.
+	assertCheckState(t, result, PreflightCheckSchemaCompat, PreflightCheckWarn)
 	if result.NativeStoreEligible {
 		t.Fatalf("G1 promoted an external endpoint on deferred identity/schema proofs (verdict %s)", result.Verdict)
 	}
@@ -79,7 +81,10 @@ func TestG1DoesNotPromoteOnDeferredExternalProofs(t *testing.T) {
 }
 
 // Outside G1 (bd runs and is the linked series) v1.5.1's promotion keeps its
-// behavior, deferred external identity included.
+// behavior for a store whose cursors gc read. An external endpoint whose
+// cursors it could not read is no longer admitted: the linked beads 1.4
+// library migrates a store behind it at the open, so a deferred schema keeps
+// the scope on the bd CLI.
 func TestUnreachableContextPromotionUnchangedWhenBDRuns(t *testing.T) {
 	checker := schemaGateChecker("bd version 1.3.4 (Homebrew)", cursorsAt(66, 26))
 	checker.BDContext = g1UnreachableContext
@@ -98,9 +103,10 @@ func TestUnreachableContextPromotionUnchangedWhenBDRuns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Verdict != PreflightVerdictEligible {
-		t.Fatalf("external endpoint, bd 1.3 runs, unreachable context: %s, want ELIGIBLE (v1.5.1 behavior)", result.Verdict)
+	if result.NativeStoreEligible {
+		t.Fatalf("external endpoint, bd 1.3 runs, unreachable context, cursors unread: %s, want the bd CLI", result.Verdict)
 	}
+	assertCheckState(t, result, PreflightCheckSchemaCompat, PreflightCheckWarn)
 }
 
 // Adopted from final review B: the G1 exception never promotes past an

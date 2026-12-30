@@ -18,8 +18,11 @@ import (
 // recoveryPane models the pane's conditional option writes as well as its input.
 // It keeps rejected ownership checks from accidentally passing a recovery test.
 type recoveryPane struct {
-	options         map[string]string
-	draft           string
+	options map[string]string
+	draft   string
+	// hint, when set, is drawn in the input box while it is empty and the
+	// pane idle, as Claude Code draws its placeholder or prompt suggestion.
+	hint            string
 	busy, loseEnter bool
 	failConfirm     bool
 	submitted       []string
@@ -29,6 +32,7 @@ type recoveryPane struct {
 	width           int
 	attached        bool
 	keepOnInterrupt bool
+	title           string
 }
 
 var (
@@ -74,7 +78,11 @@ func (p *recoveryPane) enter() {
 }
 
 func (p *recoveryPane) render() string {
-	pane := "────\n❯ " + strings.ReplaceAll(p.draft, "\n", "\n  ") + "\n────"
+	input := strings.ReplaceAll(p.draft, "\n", "\n  ")
+	if p.draft == "" && !p.busy {
+		input = p.hint
+	}
+	pane := "────\n❯ " + input + "\n────"
 	if p.busy {
 		pane = "esc to interrupt\n" + pane
 	}
@@ -82,6 +90,9 @@ func (p *recoveryPane) render() string {
 }
 
 func (p *recoveryPane) exec(args []string) (string, error) {
+	if p.hint != "" && slices.Contains(args, "#{cursor_x} #{cursor_y}") {
+		return captureAtPrompt(args, p.render()), nil
+	}
 	if i := slices.Index(args, ";"); i >= 0 {
 		before, err := p.exec(args[:i])
 		if err != nil {
@@ -109,8 +120,12 @@ func (p *recoveryPane) exec(args []string) (string, error) {
 		case strings.HasPrefix(command, "capture-pane"):
 			return p.render(), nil
 		case strings.HasPrefix(command, "send-keys"):
-			if strings.HasSuffix(command, " Enter") {
+			if sentKey(command, "Enter") {
 				p.enter()
+			}
+			if _, mark, ok := strings.Cut(command, " ; "); ok {
+				fields := strings.Fields(mark)
+				p.options[fields[len(fields)-2]] = fields[len(fields)-1]
 			}
 		case strings.HasPrefix(command, "set-option"):
 			for _, statement := range strings.Split(command, " ; ") {
@@ -132,6 +147,8 @@ func (p *recoveryPane) exec(args []string) (string, error) {
 		return p.render(), nil
 	case slices.Contains(args, "display-message") && slices.Contains(args, "#{pane_id}"):
 		return "%0", nil
+	case slices.Contains(args, "display-message") && strings.Contains(args[len(args)-1], "#{pane_title}"):
+		return strings.ReplaceAll(args[len(args)-1], "#{pane_title}", p.title), nil
 	case slices.Contains(args, "display-message") && slices.Contains(args, "#{session_attached}"):
 		if p.attached {
 			return "1", nil
@@ -1335,13 +1352,14 @@ func TestNudgeWaitsForPasteRendering(t *testing.T) {
 						if input == "" {
 							input = "\x1b[2mExplain this codebase\x1b[22m"
 						}
-						result = "❯ " + input
+						result = "────\n❯ " + input
 						if pane.draft == "" || !sample.missingFooter {
 							result += "\n────"
 						}
 						if pane.busy {
 							result = "esc to interrupt\n" + result
 						}
+						result = captureAtPrompt(args, result)
 					}
 					return result, err
 				}}
@@ -1413,10 +1431,45 @@ func TestNudgeWaitsForPasteRendering(t *testing.T) {
 			})
 		})
 	}
+
+	// A hint stays in the empty box until the TUI draws the paste, which a slow
+	// machine can put off for seconds. Like an empty box, it is no rendering of
+	// the paste, so the wait for one goes on.
+	for _, hint := range []struct{ name, text string }{
+		{"none", ""},
+		{"faint placeholder", "\x1b[2mTry \"fix lint\"\x1b[22m"},
+		{"grey suggestion", "\x1b[38;5;240myes check status\x1b[39m"},
+	} {
+		for _, delay := range []time.Duration{0, time.Second, 2 * time.Second, 3 * time.Second, 5 * time.Second} {
+			t.Run("hint until the paste shows/"+hint.name+"/"+delay.String(), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					const message = "hello there"
+					tm, pane := newRecoveryPane(t)
+					pane.hint = hint.text
+					tm.cfg.NudgeLockTimeout = 30 * time.Second
+					var pasted time.Time
+					drawn := false
+					tm.exec = &fakeExecutor{fn: func(args []string) (string, error) {
+						if !pasted.IsZero() && !drawn && time.Since(pasted) >= delay {
+							pane.draft, drawn = message, true
+						}
+						return pane.exec(args)
+					}}
+					d, err := tm.nudgeSessionDeliveryWith(t.Name(), message, func(_, text string, _ time.Duration) (int, error) {
+						pasted = time.Now()
+						return len(text), nil
+					})
+					if err != nil || d.Submit != runtime.NudgeSubmitConfirmed || !slices.Equal(pane.submitted, []string{message}) {
+						t.Fatalf("delivery = %+v, %v, submitted = %q, want the message submitted once", d, err, pane.submitted)
+					}
+				})
+			})
+		}
+	}
 }
 
 func TestNudgeCodexCapturedComposers(t *testing.T) {
-	// Both frames are from Codex CLI 0.170.0. Text is width-preserving filler.
+	// The first two frames are from Codex CLI 0.170.0. Text is width-preserving filler.
 	// The private pane also supplied its populated frame. The running pane
 	// was captured read-only, so only its prompt text is replaced on paste.
 	const suggestion = "\x1b[1m›\x1b[0m \x1b[2mxxx xxxxx xx xx xxxxxxxx"
@@ -1428,9 +1481,16 @@ func TestNudgeCodexCapturedComposers(t *testing.T) {
 	liveFooter := "\n\x1b[0m \n  \x1b[38;2;246;226;183mxxxxxxxxxxxxx xxxxx\x1b[39m · \x1b[38;2;171;223;167mxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\x1b[39m  " +
 		"\n  \x1b[38;2;171;223;167mxxxxxxxxxxxxxxx\x1b[39m · \x1b[38;2;137;180;250mxxx xx xxxxxxx xxxxx\x1b[39m                                        " +
 		"\n  \x1b[1m←\x1b[0m xxx xxxxxx · \x1b[1mx\x1b[0m xxx xxxxxxxxx                      ⚠ \x1b[38;2;196;167;103mx xxxxxxxx\x1b[39m · \x1b[1mxx\x1b[0m xx xxxx"
+	// Codex CLI 0.177.4 draws a frame around the input, and no blank row or
+	// footer need follow it.
+	border := "\x1b[38;5;244m" + strings.Repeat("─", 90) + "\x1b[39m"
+	framedIdle := border + "\n\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m      \n" + border
+	framedDraft := border + "\n\x1b[1m›\x1b[0m example input                 \n" + border
 	for _, tc := range []struct{ name, idle, draft string }{
 		{"private", privateIdle, privateDraft},
 		{"running", suggestion + liveFooter, "\x1b[1m›\x1b[0m example input" + liveFooter},
+		{"framed", framedIdle, framedDraft},
+		{"framed with footer", framedIdle + "\n  \x1b[1m?\x1b[0m for shortcuts", framedDraft},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -1448,6 +1508,7 @@ func TestNudgeCodexCapturedComposers(t *testing.T) {
 						if pane.busy {
 							out = "• Working (0s • esc to interrupt)\n" + out
 						}
+						out = captureAtPrompt(args, out)
 					}
 					return out, err
 				}}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"io"
 	"testing"
@@ -512,7 +513,7 @@ func TestSweepDetachedHandoffOrphansAcrossStores_RigOrphanCityStoredSession(t *t
 		logPrefix:           "test",
 		stderr:              io.Discard,
 	}
-	report := cr.runDetachedOrphanBackstop(backstopReasonCadence)
+	report := cr.runDetachedOrphanBackstop(context.Background(), backstopReasonCadence)
 	if report.restored != 1 {
 		t.Fatalf("restored=%d (err=%v), want 1 (rig orphan recovered via city-stored session bead)", report.restored, report.err)
 	}

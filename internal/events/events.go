@@ -110,6 +110,10 @@ const (
 	MailMarkedUnread         = "mail.marked_unread"
 	MailReplied              = "mail.replied"
 	MailDeleted              = "mail.deleted"
+	MailAcked                = "mail.acked"
+	MailReturned             = "mail.returned"
+	BeadCommented            = "bead.commented"
+	DispatchOverdue          = "dispatch.overdue"
 	SessionDraining          = "session.draining"
 	SessionUndrained         = "session.undrained"
 	SessionQuarantined       = "session.quarantined"
@@ -241,6 +245,13 @@ const (
 	// Emitted by the session reconciler's start-result commit path; the
 	// envelope's Subject carries the session name.
 	SessionColdStartTimeout = "session.cold_start_timeout"
+	// SessionDialogUnanswered fires when a message to a session is refused at a
+	// dialog the runtime answers by itself but could not: the dialog stayed up,
+	// or the screen did not show for certain that it was that dialog, so no key
+	// was sent. No sender can resolve it, so a subscriber tells someone to look
+	// at the session. It repeats with every refused retry; subscribers dedupe
+	// by session.
+	SessionDialogUnanswered = "session.dialog_unanswered"
 	ConvoyCreated           = "convoy.created"
 	ConvoyClosed            = "convoy.closed"
 	ControllerStarted       = "controller.started"
@@ -406,6 +417,14 @@ const (
 	// text.
 	ExtMsgInboundNotSubmitted = "extmsg.inbound_not_submitted"
 
+	// ExtMsgInboundUndelivered fires when gc gives up an inbound message for a
+	// member session: it waited its two minutes for a session that took no
+	// input, or it could not be typed at all. The member's receipt row says
+	// failed, so a second post of the message is clean. Subject is the session,
+	// empty when gc failed before it knew the members; the payload names the
+	// message and the reason, never the text.
+	ExtMsgInboundUndelivered = "extmsg.inbound_undelivered"
+
 	// EventsRotated is the forensic anchor written as the first event in
 	// a freshly-rotated active log. Its payload carries the prior
 	// archive's filename and seq range so log readers can stitch back
@@ -528,6 +547,7 @@ var KnownEventTypes = []string{
 	SessionDrainFenceUnavailable,
 	SessionDemandClaimDivergence,
 	SessionColdStartTimeout,
+	SessionDialogUnanswered,
 	BeadCreated, BeadClosed, BeadDeleted, BeadUpdated,
 	BeadWorktreeReaped, BeadWorktreeReapSkipped,
 	BeadClaimRejected, BeadClaimReleased,
@@ -538,6 +558,8 @@ var KnownEventTypes = []string{
 	ExecutionStepStalled,
 	MailSent, MailRead, MailArchived, MailMarkedRead, MailMarkedUnread,
 	MailReplied, MailDeleted,
+	MailAcked, MailReturned,
+	BeadCommented, DispatchOverdue,
 	ConvoyCreated, ConvoyClosed,
 	ControllerStarted, ControllerStopped,
 	ControlStalled,
@@ -561,6 +583,7 @@ var KnownEventTypes = []string{
 	ExtMsgInboundDropped,
 	ExtMsgInboundDuplicate,
 	ExtMsgInboundNotSubmitted,
+	ExtMsgInboundUndelivered,
 	EventsRotated,
 	StoreMaintenanceDone, StoreMaintenanceFailed,
 	StoreDiskWarn, StoreDiskCritical,

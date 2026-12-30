@@ -53,12 +53,14 @@ func currentSlingConfirmFlags() slingConfirmFlags {
 // retains its prior meaning; when [dispatch] confirm is off, Claim is nil and
 // omitted so JSON output stays byte-identical.
 type slingJSONClaim struct {
-	State   string `json:"state"`
-	Session string `json:"session,omitempty"`
-	AfterS  int64  `json:"after_s"`
-	Reason  string `json:"reason"`
-	Action  string `json:"action,omitempty"`
-	Behind  string `json:"behind,omitempty"`
+	State      string `json:"state"`
+	Session    string `json:"session,omitempty"`
+	AfterS     int64  `json:"after_s"`
+	Reason     string `json:"reason"`
+	Action     string `json:"action,omitempty"`
+	Behind     string `json:"behind,omitempty"`
+	Group      string `json:"group,omitempty"`
+	PickedLine string `json:"picked_line,omitempty"`
 }
 
 func slingJSONClaimFromExplanation(exp dispatchExplanation) *slingJSONClaim {
@@ -151,6 +153,7 @@ func slingConfirmPreRoute(
 		TargetOverride: target,
 		Force:          opts.Force,
 		Reassign:       opts.Reassign,
+		BeforeRoute:    true,
 	})
 
 	if (preExp.Reason == dispatchReasonNotReady && !opts.Force) ||
@@ -204,7 +207,35 @@ func slingConfirmAfterRoute(
 	dashboardURL string,
 	humanStdout, jsonStdout, stderr io.Writer,
 ) (int, bool) {
+	groupCtx := currentSlingGroupResolution()
 	if !pre.active {
+		if !groupCtx.active || result.DryRun || len(result.Children) > 0 || result.WorkflowID != "" {
+			return 0, false
+		}
+		if groupCtx.result.AllBusy {
+			if jsonOutput {
+				payload := slingJSONFromResult(result)
+				payload.DashboardURL = dashboardURL
+				payload.Queued = true
+				queuedExp := groupAllBusyExplanation(result.BeadID, result.Target, time.Now().UTC(), groupCtx.result)
+				payload.Claim = slingJSONClaimFromExplanation(queuedExp)
+				payload.Claim.Group = groupCtx.result.GroupName
+				payload.Claim.PickedLine = groupCtx.result.Line
+				if err := writeCLIJSONLine(jsonStdout, payload); err != nil {
+					fmt.Fprintf(stderr, "gc sling: %v\n", err) //nolint:errcheck // best-effort stderr
+					return 1, true
+				}
+			} else {
+				fmt.Fprintln(humanStdout, groupCtx.result.Line) //nolint:errcheck // best-effort stdout
+			}
+			if currentSlingConfirmFlags().noWait {
+				return 0, true
+			}
+			return 3, true
+		}
+		if !jsonOutput {
+			fmt.Fprintln(humanStdout, groupCtx.result.Line) //nolint:errcheck // best-effort stdout
+		}
 		return 0, false
 	}
 	if result.DryRun || len(result.Children) > 0 || result.WorkflowID != "" {
@@ -263,6 +294,10 @@ func slingConfirmAfterRoute(
 			payload := slingJSONFromResult(result)
 			payload.DashboardURL = dashboardURL
 			payload.Claim = slingJSONClaimFromExplanation(exp)
+			if groupCtx.active && payload.Claim != nil {
+				payload.Claim.Group = groupCtx.result.GroupName
+				payload.Claim.PickedLine = groupCtx.result.Line
+			}
 			if err := writeCLIJSONLine(jsonStdout, payload); err != nil {
 				fmt.Fprintf(stderr, "gc sling: %v\n", err) //nolint:errcheck // best-effort stderr
 				return 1
@@ -274,6 +309,9 @@ func slingConfirmAfterRoute(
 	}
 
 	if pokeErr != nil {
+		if groupCtx.active && !groupCtx.result.AllBusy && !jsonOutput {
+			fmt.Fprintln(humanStdout, groupCtx.result.Line) //nolint:errcheck // best-effort stdout
+		}
 		exp, _ := readExplain(dispatchedAt, false, pokeErr)
 		if noWaitEffective {
 			return emit(exp, 0), true
@@ -281,11 +319,24 @@ func slingConfirmAfterRoute(
 		return emit(exp, 3), true
 	}
 
+	if groupCtx.active {
+		if groupCtx.result.AllBusy {
+			queuedExp := groupAllBusyExplanation(beadID, target, dispatchedAt, groupCtx.result)
+			if noWaitEffective {
+				return emit(queuedExp, 0), true
+			}
+			return emit(queuedExp, 3), true
+		}
+		if !jsonOutput {
+			fmt.Fprintln(humanStdout, groupCtx.result.Line) //nolint:errcheck // best-effort stdout
+		}
+	}
+
 	// Inspect the lane state after routing to decide whether to request a wake.
 	postExp, postBead := readExplain(dispatchedAt, false, nil)
 	wasAsleep := pre.wasAsleep || postExp.Reason == dispatchReasonLaneAsleep
 	if postExp.Reason == dispatchReasonLaneAsleep && postExp.SessionID != "" && sessStore != nil {
-		wakeRes, err := sessionpkg.NewStore(beads.SessionStore{Store: sessStore}).RequestWakeOnly(postExp.SessionID, dispatchedAt)
+		wakeRes, err := sessionpkg.NewStore(beads.SessionStore{Store: sessStore}).RequestWakeOnly(postExp.SessionID, time.Now().UTC())
 		if err == nil && (wakeRes.Recorded || wakeRes.AlreadyRequested) {
 			wakeRequested = true
 		}
@@ -372,6 +423,9 @@ func shouldReturnImmediatelyAfterRoute(exp dispatchExplanation, b beads.Bead, de
 		return true
 	case dispatchReasonStartFailed:
 		deferReason, until, deferred := workStartDeferral(b, time.Now().UTC())
+		if !deferred && b.Status == "in_progress" {
+			return false // its holder's next start is due
+		}
 		if !deferred || deferReason == TraceReasonParked {
 			return true
 		}
@@ -500,8 +554,9 @@ func isSlingInsideWorkflowStep(deps slingDeps, sessStore beads.Store) bool {
 	if sessID == "" || sessStore == nil {
 		return false
 	}
-	claimID, err := sessionpkg.NewStore(beads.SessionStore{Store: sessStore}).CurrentClaimBeadID(sessID)
-	if err != nil || strings.TrimSpace(claimID) == "" {
+	sess, err := readDispatchBead(sessStore, sessID)
+	claimID := strings.TrimSpace(sess.Metadata[beadmeta.CurrentClaimBeadIDMetadataKey])
+	if err != nil || claimID == "" || !sessionpkg.IsSessionBeadOrRepairable(sess) {
 		return false
 	}
 	if found, isStep := claimBeadIsWorkflowStep(deps.Store, claimID); found {
@@ -517,7 +572,7 @@ func claimBeadIsWorkflowStep(st beads.Store, claimID string) (found, isStep bool
 	if st == nil {
 		return false, false
 	}
-	claimed, err := liveBeadRead(st, claimID)
+	claimed, err := readDispatchBead(st, claimID)
 	if err != nil {
 		return false, false
 	}

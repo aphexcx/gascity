@@ -141,6 +141,7 @@ func dispatchAllQueuedNudges(cityPath string, cfg *config.City, store, sessStore
 		return 0, fmt.Errorf("loading nudge queue: %w", err)
 	}
 	if len(state.Pending) == 0 && len(state.InFlight) == 0 {
+		nudgeInputRests.forgetCity(cityPath)
 		return 0, nil
 	}
 	pendingAgents := make(map[string]bool, len(state.Pending))
@@ -166,6 +167,7 @@ func dispatchAllQueuedNudges(cityPath string, cfg *config.City, store, sessStore
 		pendingAgents[item.Agent] = true
 	}
 	if len(pendingAgents) == 0 {
+		nudgeInputRests.forgetCity(cityPath)
 		return 0, nil
 	}
 
@@ -186,6 +188,7 @@ func dispatchAllQueuedNudges(cityPath string, cfg *config.City, store, sessStore
 	// tick would multiply lock contention against the claim path below for
 	// no benefit (the counters only need tick-granularity, not per-item).
 	skipCounts := make(map[string]int64)
+	var undelivered []undeliveredNudges
 	for _, info := range sessionBeads.OpenInfos() {
 		target := resolveNudgeTargetFromSessionInfo(cityPath, cfg, info)
 		if target.sessionName == "" {
@@ -212,6 +215,7 @@ func dispatchAllQueuedNudges(cityPath string, cfg *config.City, store, sessStore
 			// tell "nothing queued for anyone" apart from the anomalous
 			// skip reasons below at a glance.
 			skipCounts["not-matched"]++
+			nudgeInputRests.forget(target)
 			logNudgeDispatchSkip(debugOut, "not-matched", target.agentKey(), target.sessionName, "")
 			continue
 		}
@@ -238,7 +242,8 @@ func dispatchAllQueuedNudges(cityPath string, cfg *config.City, store, sessStore
 			continue
 		}
 		ok, err := tryDeliverQueuedNudgesByPoller(target, store, sessStore, sp, defaultNudgePollQuiescence, obs)
-		if err != nil && firstErr == nil {
+		atWork := errors.Is(err, errNudgeSessionAtWork)
+		if err != nil && !atWork && firstErr == nil {
 			firstErr = err
 		}
 		if ok {
@@ -252,18 +257,19 @@ func dispatchAllQueuedNudges(cityPath string, cfg *config.City, store, sessStore
 		// this is the class of skip ra-oudpha finding-3 could not otherwise
 		// distinguish from "not matched" or "not running" without a trace.
 		reason := "not-delivered"
-		if err != nil {
+		if err != nil && !atWork {
 			reason = "not-delivered-error"
 		}
 		skipCounts[reason]++
+		undelivered = append(undelivered, undeliveredNudges{target: target, cause: err})
 		detail := ""
 		if err != nil {
 			detail = err.Error()
 		}
 		logNudgeDispatchSkip(debugOut, reason, target.agentKey(), target.sessionName, detail)
 	}
-	if err := recordNudgeDispatchSkips(cityPath, skipCounts); err != nil && firstErr == nil {
-		firstErr = fmt.Errorf("recording nudge dispatch skip counters: %w", err)
+	if err := recordNudgeDispatchSkips(cityPath, skipCounts, undelivered...); err != nil {
+		firstErr = errors.Join(firstErr, fmt.Errorf("recording nudge dispatch skips: %w", err))
 	}
 	return delivered, firstErr
 }

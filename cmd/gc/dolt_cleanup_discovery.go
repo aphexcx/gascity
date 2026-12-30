@@ -14,6 +14,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/pidutil"
+	"github.com/gastownhall/gascity/internal/processgroup"
 	"gopkg.in/yaml.v3"
 )
 
@@ -723,7 +724,7 @@ func readProcStartIdentity(pid int) string {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), procEnumerationTimeout)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, "ps", "-p", strconv.Itoa(pid), "-o", "lstart=").Output()
+	out, err := processgroup.OutputCommand(ctx, exec.CommandContext(ctx, "ps", "-p", strconv.Itoa(pid), "-o", "lstart="))
 	if err != nil {
 		return ""
 	}
@@ -800,7 +801,7 @@ func psLStartCommandLines() ([]string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), psEnumerationTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "ps", "-ax", "-o", psOutputFormat)
-	out, err := cmd.Output()
+	out, err := processgroup.OutputCommand(ctx, cmd)
 	if err != nil {
 		return nil, err
 	}

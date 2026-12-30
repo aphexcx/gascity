@@ -739,7 +739,7 @@ func TestControllerStatusLine(t *testing.T) {
 	}
 }
 
-func startFakeControllerSocket(t *testing.T, cityPath, response string) <-chan struct{} {
+func listenForControllerCommand(t *testing.T, cityPath string) net.Listener {
 	t.Helper()
 	sockPath := controllerSocketPath(cityPath)
 	if err := os.MkdirAll(filepath.Dir(sockPath), 0o755); err != nil {
@@ -753,7 +753,12 @@ func startFakeControllerSocket(t *testing.T, cityPath, response string) <-chan s
 		_ = lis.Close()
 		_ = os.Remove(sockPath)
 	})
+	return lis
+}
 
+func startFakeControllerSocket(t *testing.T, cityPath, response string) <-chan struct{} {
+	t.Helper()
+	lis := listenForControllerCommand(t, cityPath)
 	accepted := make(chan struct{}, 1)
 	go func() {
 		for {

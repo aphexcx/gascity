@@ -66,6 +66,7 @@ go_test(
         "handle_transcriptmeta_test.go",
         "hold_recovery_test.go",
         "invocation_telemetry_label_test.go",
+        "invocation_telemetry_onerow_test.go",
         "invocation_telemetry_recording_test.go",
         "invocation_telemetry_test.go",
         "invocation_telemetry_usagefact_test.go",

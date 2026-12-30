@@ -235,7 +235,111 @@ Silent rebaseline atomically overwrites `started_config_hash`,
 the current binary. The session keeps running, no `SessionDraining` event is
 recorded, and the supervisor log shows one info line for the affected session.
 The `core_hash_breakdown` JSON shape is part of the same upgrade contract: a
-shape change must be paired with a fingerprint version bump.
+shape change must be paired with a fingerprint version bump, except for an
+optional field that only records evidence of the start (see below).
+
+The content of a generated hook file is part of the hash, and a controller pass
+brings that file up to date before it takes the hash. A configured named session
+that is not running has nothing of the old file loaded, so the reconciler accepts
+the change when it is the whole difference and the file holds just what a pass
+writes into an empty work folder. It moves the stored hashes, keeps
+`session_key`, and logs one `rebaselined generated hooks` line. A file that also
+holds something else is drift as before: hooks of a person's own, or a line that
+the install does not bring up to date. A running session may have loaded the old
+file and stays on the drift path.
+
+Switching `install_agent_hooks` on or off can leave such a file too, and the hash
+does not show it when the only name that comes or goes is the session's own
+provider. So a start also records the selected installs in
+`core_hash_breakdown`, as `install_agent_hooks`, and the change is accepted only
+when they are still the same. A repair carries the record on. A session whose
+start did not record them is judged without it until its next start.
+
+### Drift of a Named Session at Rest
+
+An update of the city can change a named session's skills or model while the
+session is stopped. Its next start reads the new configuration anyway, so the
+reconciler moves the stored hashes, keeps `session_key`, and logs one `keeping the
+conversation of NAME` line. The next start resumes the conversation, with the new
+startup prompt as its first message.
+
+The session gets a new conversation, and a log line with the reason, where the old
+one cannot be taken up again:
+
+| Reason in the log | Case |
+| --- | --- |
+| `conversation_not_found` | The provider wanted now has no conversation file under the stored key: the file is gone, or the provider family changed |
+| `last_start_died` | The conversation ended right after its last start. A start that failed before its launch does not count, nor does one that died and left the conversation to the next start (below) |
+| `template_changed` | Another agent definition stands behind the name since the last start |
+| `wake_mode_fresh` | The agent starts a new conversation at every wake |
+| `provider_cannot_resume` | The provider has no resume command, or runs over ACP |
+| `no_conversation` | The session has no stored key |
+
+A conversation can end at every start, with an update or without one. After three
+such starts in a row (`MaxFailedResumes`) gc gives it up for a configured named
+session. Two places count, on one number:
+
+- The start itself (`judgeDeadResume` in `internal/session/chat.go`), when the
+  program ends during the start or within its first two seconds. While the
+  conversation's file is there, the start fails and the next one takes the same
+  conversation up again. The third start in a row goes on with a new conversation.
+  It runs the session's launch command, never what an explicit `resume_command`
+  leaves without its key. When that one dies as well, the old one is not at fault:
+  it goes back on the record, over the key that the dead program's own hook stored,
+  and its count begins again. A new conversation that was not even launched leaves
+  the count as it was. A cause that ends between the third death and the new
+  conversation still costs the old one.
+- The reconciler (`countFailedResume`), when a session that is kept running
+  (`mode = "always"`) ends within 30 seconds after its start. At the third it logs
+  one `gave up the conversation of NAME` line, and the next start makes a new
+  conversation. A Codex conversation goes at the first such end, and so does the
+  one of a session that is woken on demand. The last look at a start, about two
+  seconds after the session layer's own, counts here too, for every named session.
+
+A changed configuration that starts a running session anew does not cut these tries
+short: the start that dies on it is one of the three.
+
+A conversation goes at once, in the same start, when its file is gone or when the
+program refuses it by name. Claude Code and Codex say the same words for a file
+that is missing, empty or damaged. The log line is `dropped the conversation of
+NAME: RULE (failed starts in a row: N, old=KEY)`. Pool workers and sessions opened
+by hand have no count, so their first failed start makes a new conversation.
+
+A start that fails before its launch, for example on a full disk, says nothing
+about the conversation and uses up no try. Such an error carries a mark
+(`runtime.ErrNotLaunched`, `runtime.ErrPreStartFailed`). An error without the mark
+can come from a program that ran.
+
+A start uses up what asks for it on the row: a wake by hand, a reset or a create
+claim. When it fails, a named session that is not `always` gets that wish back as a
+`wake_request`: after a start that failed before its launch, with a conversation or
+without one, after one that the controller's own end cut short, and after one that died
+on its conversation, whether that is tried again or was dropped at that death. It does
+not when a new conversation has died in the place of the old one, when a program with no
+conversation to try again stopped at its usage limit, or after an error that trying
+again cannot mend. After any
+other failure it gets the wish back until the quarantine. What the next pass finds
+anew, such as a pin, a ticket or routed work, is not written down: a session that only
+such a thing wanted stays down once that is gone. The pace is that of any failed wake,
+with a quarantine after five in a row.
+
+When the program of a failed start is gone, the names that tmux keeps with its dead
+pane do not make it a wake. One failed start does not close the row of a named session
+that has been up before, with a conversation or without one, except where a claimed
+start ends in an error that trying again cannot mend. Nor does a claimed start
+that never ended because its controller was killed: the claim runs out after about a
+minute and becomes the wish to start. Without a claim, as after a wake by hand, a kill
+still loses the wish, and `gc stop` in the few seconds in which gc looks at the new
+program still closes the row. A session whose very first start dies or never ends is
+rolled back as a create that failed.
+
+The count stands in `failed_resumes`
+with the key it belongs to, so it outlives a quarantine and ends with the
+conversation or with a start that lives: two seconds for a start by hand or by a
+message, 30 seconds for one by the reconciler. The write that gives a conversation up
+adds a line to `given_up_conversations` on the same record, with the time, the old
+key and the old `started_config_hash`. The line goes only when the conversation
+itself comes back.
 
 Implementation references:
 [`internal/runtime/fingerprint.go`](https://github.com/gastownhall/gascity/blob/main/internal/runtime/fingerprint.go)
@@ -256,7 +360,8 @@ Bump the version when a change:
 - Adds, removes, or reorders an input to `hashCoreFields`, `hashLiveFields`, or
   `buildFingerprintExtra`.
 - Changes `envFingerprintAllow`.
-- Changes the on-disk JSON shape stored in `core_hash_breakdown`.
+- Changes the on-disk JSON shape stored in `core_hash_breakdown`, other than by
+  an optional evidence field.
 - Changes the bytes emitted by an existing input, such as re-encoding
   `CopyEntry` or changing the `HASH_UNAVAILABLE` sentinel used when probed
   file hashing fails.
@@ -266,6 +371,12 @@ Do not bump the version for:
 - Pure refactors that produce the same hash for the same input. Verify with the
   cross-tick stability test for the affected surface.
 - Comments, tests, or documentation.
+- An optional field of `core_hash_breakdown` that only records evidence of the
+  start, such as `overlay_sources` and `install_agent_hooks`. No hash reads it, an
+  older binary ignores it, and a reader has to tell a missing one from an empty
+  one.
+- An edit of a bundled hook template. `TestHookTemplateChangeIsRecorded` in
+  `cmd/gc` names the step it needs instead.
 - Changes to consumers such as `session_reconciler.go` or
   `LogCoreFingerprintDrift` that do not change hash output.
 

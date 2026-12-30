@@ -100,7 +100,7 @@ func (t *Tmux) observeNudgeSubmit(target, message, prefix string, rendering *nud
 	if strings.TrimSpace(content) == "draft-ownership-changed" {
 		return nudgeSubmitLeftLine
 	}
-	reading := readNudgeComposer(content, prefix, true)
+	reading := t.readPaneComposer(target, content, prefix, true)
 	if !reading.observed {
 		return nudgeSubmitUnreadable
 	}

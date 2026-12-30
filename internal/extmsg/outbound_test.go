@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/events"
@@ -27,7 +29,7 @@ func newStubAdapter(name string, ref ConversationRef) *stubAdapter {
 		receipt: PublishReceipt{
 			MessageID:    "ext-msg-1",
 			Conversation: ref,
-			Delivered:    true,
+			Delivered:    new(true),
 		},
 	}
 }
@@ -79,6 +81,191 @@ func newOutboundTestRig(t *testing.T) (Services, *stubAdapter, *[]capturedEvent,
 	return fabric, adapter, &captured, deps
 }
 
+func TestOutboundReservationIsNotReadyWork(t *testing.T) {
+	store := beads.NewMemStore()
+	svc := NewServices(store)
+	req := PublishRequest{SessionID: "sender", IdempotencyKey: "key", Text: "hello"}
+	id, _, err := svc.outbound.reserve(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready, err := store.Ready()
+	if err != nil || len(ready) != 0 {
+		t.Fatalf("receipt %s appeared as work: %v, %v", id, ready, err)
+	}
+}
+
+func TestHandleOutboundRefusalCanRetryButUncertainPostCannot(t *testing.T) {
+	freezeTestClock(t)
+	fabric, _, captured, deps := newOutboundTestRig(t)
+	ref := testConversationRef()
+	_, err := fabric.Bindings.Bind(t.Context(), testControllerCaller(), BindInput{
+		Conversation: ref, SessionID: "sender", Now: testNow(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := &recordingTransport{reply: `{"delivered":false,"failure_kind":"auth"}`}
+	adapter := NewHTTPAdapter("test", "http://local.invalid", AdapterCapabilities{})
+	adapter.client.Transport = transport
+	deps.Registry.Register(AdapterKey{Provider: ref.Provider, AccountID: ref.AccountID}, adapter)
+	req := OutboundRequest{SessionID: "sender", Conversation: ref, Text: "hello", IdempotencyKey: "key"}
+	send := func() PublishReceipt {
+		t.Helper()
+		result, err := HandleOutbound(t.Context(), deps, testControllerCaller(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result.Receipt
+	}
+	if r := send(); r.Delivered == nil || r.Accepted() || r.FailureKind != PublishFailureAuth {
+		t.Fatalf("auth refusal = %+v, want false", r)
+	}
+	if r, err := fabric.OutboundReceipt("sender", "key"); err != nil || r.Delivered == nil || r.Accepted() {
+		t.Fatalf("stored refusal = %+v, %v", r, err)
+	}
+	// Some adapters report a timeout on their own provider POST as transient.
+	transport.reply = `{"delivered":false,"failure_kind":"transient"}`
+	if r := send(); r.Delivered != nil || r.FailureKind != PublishFailureUnknown {
+		t.Fatalf("unconfirmed send = %+v, want unknown", r)
+	}
+	transport.reply = `{"delivered":true,"message_id":"duplicate"}`
+	if r := send(); r.Delivered != nil || len(transport.seen()) != 2 || len(*captured) != 0 {
+		t.Fatalf("ambiguous retry = %+v, attempts=%d events=%d", r, len(transport.seen()), len(*captured))
+	}
+}
+
+func outboundRetryRig(t *testing.T, reply string) (Services, *recordingTransport, func() *OutboundResult) {
+	t.Helper()
+	fabric, _, _, deps := newOutboundTestRig(t)
+	ref := testConversationRef()
+	_, err := fabric.Bindings.Bind(t.Context(), testControllerCaller(), BindInput{
+		Conversation: ref, SessionID: "sender", Now: time.Now(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := &recordingTransport{reply: reply}
+	adapter := NewHTTPAdapter("test", "http://local.invalid", AdapterCapabilities{})
+	adapter.client.Transport = transport
+	deps.Registry.Register(AdapterKey{Provider: ref.Provider, AccountID: ref.AccountID}, adapter)
+	req := OutboundRequest{SessionID: "sender", Conversation: ref, Text: "Done.", IdempotencyKey: "key"}
+	return fabric, transport, func() *OutboundResult {
+		t.Helper()
+		result, err := HandleOutbound(t.Context(), deps, testControllerCaller(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+}
+
+func TestOutboundAcceptedReceiptExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fabric, transport, send := outboundRetryRig(t, `{"delivered":true,"message_id":"first"}`)
+		if first := send(); !first.Receipt.Accepted() || first.Receipt.MessageID != "first" || first.TranscriptEntry == nil {
+			t.Fatalf("first send = %+v", first)
+		}
+		transport.reply = `{"delivered":true,"message_id":"second"}`
+		<-time.After(119 * time.Second)
+		retry := send()
+		if !retry.Replayed || !retry.Receipt.Accepted() || retry.Receipt.MessageID != "first" || retry.TranscriptEntry != nil || len(transport.seen()) != 1 {
+			t.Fatalf("retry = %+v, posts = %d", retry, len(transport.seen()))
+		}
+		// Reading a receipt must not extend its lifetime.
+		<-time.After(time.Second)
+		if r, err := fabric.OutboundReceipt("sender", "key"); err != nil || r.Delivered != nil || r.FailureKind != PublishFailureUnknown {
+			t.Errorf("expired lookup = %+v, %v, want unknown", r, err)
+		}
+		<-time.After(time.Second)
+		next := send()
+		if next.Replayed || !next.Receipt.Accepted() || next.Receipt.MessageID != "second" || len(transport.seen()) != 2 {
+			t.Fatalf("later send = %+v, posts = %d", next, len(transport.seen()))
+		}
+		if next.TranscriptEntry == nil || next.TranscriptEntry.ProviderMessageID != "second" {
+			t.Fatalf("later transcript = %+v", next.TranscriptEntry)
+		}
+		if r, err := fabric.OutboundReceipt("sender", "key"); err != nil || r.MessageID != "second" {
+			t.Fatalf("new lookup = %+v, %v", r, err)
+		}
+	})
+}
+
+func TestOutboundTransientReceiptExpires(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		_, transport, send := outboundRetryRig(t, `{"delivered":false,"failure_kind":"transient"}`)
+		if r := send().Receipt; r.Delivered != nil || r.FailureKind != PublishFailureUnknown {
+			t.Fatalf("transient receipt = %+v, want unknown", r)
+		}
+		transport.reply = `{"delivered":true,"message_id":"recovered"}`
+		<-time.After(time.Minute)
+		retry := send()
+		if !retry.Replayed || retry.Receipt.Delivered != nil || retry.Receipt.FailureKind != PublishFailureUnknown || len(transport.seen()) != 1 {
+			t.Fatalf("retry = %+v, posts = %d", retry, len(transport.seen()))
+		}
+		<-time.After(time.Minute)
+		next := send()
+		if next.Replayed || !next.Receipt.Accepted() || next.Receipt.MessageID != "recovered" || len(transport.seen()) != 2 {
+			t.Fatalf("retry at expiry = %+v, posts = %d", next, len(transport.seen()))
+		}
+	})
+}
+
+func TestOutboundLateSettlementAfterExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		svc := NewServices(beads.NewMemStore())
+		req := PublishRequest{SessionID: "sender", IdempotencyKey: "key", Text: "Done."}
+		first, _, err := svc.outbound.reserve(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-time.After(3 * time.Minute)
+		next, replay, err := svc.outbound.reserve(t.Context(), req)
+		if err != nil || replay != nil || next == "" {
+			t.Fatalf("new reservation = %q, replay = %+v, err = %v", next, replay, err)
+		}
+		svc.outbound.finish(next, PublishReceipt{Delivered: new(true), MessageID: "second"})
+		svc.outbound.finish(first, PublishReceipt{Delivered: new(true), MessageID: "first"})
+		if r, err := svc.OutboundReceipt(req.SessionID, req.IdempotencyKey); err != nil || r.MessageID != "second" {
+			t.Fatalf("late settlement replaced the new receipt: %+v, %v", r, err)
+		}
+	})
+}
+
+type slowSettlementStore struct{ beads.Store }
+
+func (s slowSettlementStore) SetMetadata(id, key, value string) error {
+	if key == "receipt" && value != "" {
+		// The adapter has confirmed the post. Let its deadline expire while
+		// the receipt is being saved, before either history write starts.
+		<-time.After(publishTimeout + time.Second)
+	}
+	return s.Store.SetMetadata(id, key, value)
+}
+
+func TestOutboundHistoryAfterPublishDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fabric, _, _, deps := newOutboundTestRig(t)
+		fabric.outbound.store = slowSettlementStore{fabric.outbound.store}
+		ref := testConversationRef()
+		_, err := fabric.Bindings.Bind(t.Context(), testControllerCaller(), BindInput{
+			Conversation: ref, SessionID: "sender", Now: time.Now(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		result, err := HandleOutbound(t.Context(), deps, testControllerCaller(), OutboundRequest{
+			SessionID: "sender", Conversation: ref, Text: "hello", IdempotencyKey: "late",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !result.Receipt.Accepted() || result.DeliveryContext == nil || result.TranscriptEntry == nil {
+			t.Fatalf("missing history for confirmed post: %+v", result)
+		}
+	})
+}
+
 func TestHandleOutbound_BindingPathUnchanged(t *testing.T) {
 	freezeTestClock(t)
 	fabric, adapter, captured, deps := newOutboundTestRig(t)
@@ -101,7 +288,7 @@ func TestHandleOutbound_BindingPathUnchanged(t *testing.T) {
 	if err != nil {
 		t.Fatalf("HandleOutbound: %v", err)
 	}
-	if !result.Receipt.Delivered {
+	if !result.Receipt.Accepted() {
 		t.Fatalf("Receipt.Delivered = false, want true")
 	}
 	if len(adapter.publishs) != 1 {
@@ -159,7 +346,7 @@ func TestHandleOutbound_RoomBoundParticipantPublishes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("HandleOutbound: %v", err)
 	}
-	if !result.Receipt.Delivered {
+	if !result.Receipt.Accepted() {
 		t.Fatalf("Receipt.Delivered = false, want true")
 	}
 	if len(adapter.publishs) != 1 {

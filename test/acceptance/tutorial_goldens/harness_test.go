@@ -170,29 +170,6 @@ func isTransientGCInitManagedDoltFailure(out string) bool {
 		strings.Contains(msg, "did not become query-ready after 30s")
 }
 
-func (w *tutorialWorkspace) sessionTargetByID(sessionID, template string) (string, error) {
-	w.t.Helper()
-	command := "gc session list"
-	if template != "" {
-		command += " --template " + template
-	}
-	out, err := w.runShell(command, "")
-	if err != nil {
-		return "", err
-	}
-	for _, line := range strings.Split(out, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) < 5 || fields[0] != sessionID {
-			continue
-		}
-		if template != "" && fields[1] != template {
-			continue
-		}
-		return fields[4], nil
-	}
-	return "", fmt.Errorf("session %s not found in `%s`\n%s", sessionID, command, out)
-}
-
 func (w *tutorialWorkspace) firstSessionByTemplate(template string) (string, string, error) {
 	w.t.Helper()
 	command := "gc session list --template " + template
@@ -432,45 +409,6 @@ func (w *tutorialWorkspace) configureInitializedCities() error {
 		}
 		return ensureTutorialObservePaths(path, observePaths)
 	})
-}
-
-func tutorialSocketName(root string) string {
-	base := filepath.Base(root)
-	if len(base) > 20 {
-		base = base[len(base)-20:]
-	}
-	base = strings.Map(func(r rune) rune {
-		switch {
-		case r >= 'a' && r <= 'z':
-			return r
-		case r >= 'A' && r <= 'Z':
-			return r + ('a' - 'A')
-		case r >= '0' && r <= '9':
-			return r
-		case r == '-' || r == '_':
-			return r
-		default:
-			return '-'
-		}
-	}, base)
-	return "tg-" + base
-}
-
-func ensureTutorialSessionSocket(cityTomlPath, socket string) error {
-	data, err := os.ReadFile(cityTomlPath)
-	if err != nil {
-		return err
-	}
-	body := string(data)
-	if strings.Contains(body, "socket = ") {
-		return nil
-	}
-	if !strings.HasSuffix(body, "\n") {
-		body += "\n"
-	}
-	body += "\n[session]\n"
-	body += fmt.Sprintf("socket = %q\n", socket)
-	return os.WriteFile(cityTomlPath, []byte(body), 0o644)
 }
 
 func ensureTutorialObservePaths(cityTomlPath string, observePaths []string) error {

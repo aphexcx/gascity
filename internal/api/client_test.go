@@ -37,6 +37,30 @@ func writeSSEEnvelope(t *testing.T, w http.ResponseWriter, typ string, payload a
 	}
 }
 
+// TestClientCityName pins the city a client's per-city calls address, which
+// callers read to name that city (the extmsg verbs default a conversation's
+// scope to it).
+func TestClientCityName(t *testing.T) {
+	var nilClient *Client
+	cases := []struct {
+		name   string
+		client *Client
+		want   string
+	}{
+		{name: "supervisor-scope", client: NewClient("http://127.0.0.1:1"), want: ""},
+		{name: "city-scoped", client: NewCityScopedClient("http://127.0.0.1:1", "beta"), want: "beta"},
+		{name: "city-scoped-socket", client: NewCityScopedSocketClient("/nonexistent/api.sock", "beta"), want: "beta"},
+		{name: "nil", client: nilClient, want: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.client.CityName(); got != tc.want {
+				t.Fatalf("CityName() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestClientSuspendCity(t *testing.T) {
 	var gotMethod, gotPath string
 	var gotBody map[string]any

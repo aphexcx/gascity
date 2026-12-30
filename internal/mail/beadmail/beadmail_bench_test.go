@@ -1,10 +1,45 @@
 package beadmail
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/mail"
 )
+
+// BenchmarkArchivedDedupProbe measures the store lookup for a new alert
+// and a retry after archive, excluding the cost of sending a new message.
+func BenchmarkArchivedDedupProbe(b *testing.B) {
+	for _, n := range []int{100, 10000} {
+		archive := make([]beads.Bead, n)
+		for i := range archive {
+			id := fmt.Sprintf("message-%d", i)
+			archive[i] = beads.Bead{
+				ID: id, Type: messageBeadType, Status: "closed", Assignee: "operator",
+				Metadata: map[string]string{mail.DedupKeyMetadataKey: id},
+			}
+		}
+		p := New(beads.NewMemStoreFrom(n, archive, nil))
+		for _, tc := range []struct {
+			name, key string
+			want      int
+		}{
+			{"new", "missing", 0},
+			{"retry", archive[n-1].ID, 1},
+		} {
+			b.Run(fmt.Sprintf("%s/%d", tc.name, n), func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					got, err := p.messagesWithKey(mail.DedupKeyMetadataKey, tc.key, true)
+					if err != nil || len(got) != tc.want {
+						b.Fatalf("got %d matches, err %v, want %d", len(got), err, tc.want)
+					}
+				}
+			})
+		}
+	}
+}
 
 // BenchmarkArchiveMany measures the cost of an N-message eager-delete path
 // relative to N single-id Archive calls. Both paths run on a memstore, so

@@ -138,6 +138,25 @@ func acquireControllerLock(cityPath string) (*os.File, error) {
 	return f, nil
 }
 
+type controllerSocketConfig struct {
+	runtimeProvider func() runtime.Provider
+	livenessServer  *controllerRuntimeLivenessServer
+}
+
+type controllerSocketOption func(*controllerSocketConfig)
+
+func withControllerRuntimeProvider(fn func() runtime.Provider) controllerSocketOption {
+	return func(cfg *controllerSocketConfig) {
+		cfg.runtimeProvider = fn
+	}
+}
+
+func withControllerLivenessServer(s *controllerRuntimeLivenessServer) controllerSocketOption {
+	return func(cfg *controllerSocketConfig) {
+		cfg.livenessServer = s
+	}
+}
+
 // startControllerSocket listens on a Unix socket at .gc/controller.sock.
 // When a client sends "stop\n", cancelFn is called to shut down the
 // controller loop. convergenceReqCh is used to route convergence commands
@@ -153,9 +172,16 @@ func startControllerSocket(
 	pokeCh chan struct{},
 	controlDispatcherCh chan struct{},
 	loadHealth *configLoadHealth,
+	opts ...controllerSocketOption,
 ) (net.Listener, error) {
 	if !hostingMode.known() {
 		return nil, fmt.Errorf("starting controller socket: invalid hosting mode %q", hostingMode)
+	}
+	var cfg controllerSocketConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
 	}
 	sockPath := controllerSocketPath(cityPath)
 	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
@@ -167,13 +193,17 @@ func startControllerSocket(
 	if err != nil {
 		return nil, fmt.Errorf("listening on controller socket: %w", err)
 	}
+	livenessServer := cfg.livenessServer
+	if livenessServer == nil {
+		livenessServer = newControllerRuntimeLivenessServer(cfg.runtimeProvider)
+	}
 	go func() {
 		for {
 			conn, err := lis.Accept()
 			if err != nil {
 				return // listener closed
 			}
-			go handleControllerConn(conn, cityPath, hostingMode, cancelFn, forceShutdown, dirty, reloadReqCh, convergenceReqCh, pokeCh, controlDispatcherCh, loadHealth)
+			go handleControllerConn(conn, cityPath, hostingMode, cancelFn, forceShutdown, dirty, reloadReqCh, convergenceReqCh, pokeCh, controlDispatcherCh, loadHealth, withControllerLivenessServer(livenessServer))
 		}
 	}()
 	return lis, nil
@@ -182,8 +212,9 @@ func startControllerSocket(
 // handleControllerConn reads from a connection and dispatches commands.
 // Supported commands: "stop" (shutdown), "stop-force" (shutdown without
 // interrupt grace), "ping" (legacy liveness check, returns numeric PID),
-// "identify" (typed process identity), and "converge:{json}" (convergence
-// commands routed to event loop).
+// "identify" (typed process identity), "runtime-liveness:{json}" (shared
+// cached runtime liveness), and "converge:{json}" (convergence commands
+// routed to event loop).
 func handleControllerConn(
 	conn net.Conn,
 	cityPath string,
@@ -196,7 +227,15 @@ func handleControllerConn(
 	pokeCh chan struct{},
 	controlDispatcherCh chan struct{},
 	loadHealth *configLoadHealth,
+	opts ...controllerSocketOption,
 ) {
+	var cfg controllerSocketConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	livenessServer := cfg.livenessServer
 	defer conn.Close()                                 //nolint:errcheck // best-effort cleanup
 	conn.SetDeadline(time.Now().Add(95 * time.Second)) //nolint:errcheck // symmetric read+write deadline; 5s margin over 30s enqueue + 60s reply
 	scanner := bufio.NewScanner(conn)
@@ -267,6 +306,8 @@ func handleControllerConn(
 			}
 		case line == "trace-status":
 			handleTraceStatusSocketCmd(conn, cityPath)
+		case strings.HasPrefix(line, controllerRuntimeLivenessCommandPrefix):
+			livenessServer.handleSocketCmd(conn, line[len(controllerRuntimeLivenessCommandPrefix):])
 		}
 	}
 }
@@ -703,6 +744,7 @@ var debounceDelay = 200 * time.Millisecond
 // sets dirty to true after a debounce window. Config source directories are
 // watched shallowly to handle vim/emacs rename-swap atomic saves; pack and
 // convention roots are watched recursively because fsnotify is non-recursive.
+// In a target that names its Entries, only a change of those counts.
 // Returns a cleanup function. If the watcher cannot be created, returns a
 // no-op cleanup (degraded to tick-only, no file watching).
 type configWatchRegistrar struct {
@@ -711,6 +753,9 @@ type configWatchRegistrar struct {
 	mu             sync.Mutex
 	recursiveRoots map[string]struct{}
 	discoveryRoots map[string]struct{}
+	// configEntries holds, per shallow root, the entries of it that count
+	// (config.WatchTarget.Entries). A root without a set is not in it.
+	configEntries map[string]map[string]struct{}
 }
 
 func newConfigWatchRegistrar(watcher *fsnotify.Watcher, stderr io.Writer) *configWatchRegistrar {
@@ -719,6 +764,7 @@ func newConfigWatchRegistrar(watcher *fsnotify.Watcher, stderr io.Writer) *confi
 		stderr:         stderr,
 		recursiveRoots: make(map[string]struct{}),
 		discoveryRoots: make(map[string]struct{}),
+		configEntries:  make(map[string]map[string]struct{}),
 	}
 }
 
@@ -814,6 +860,39 @@ func (r *configWatchRegistrar) markDiscoveryRoot(root string) {
 	r.discoveryRoots[normalizePathForCompare(root)] = struct{}{}
 }
 
+func (r *configWatchRegistrar) markConfigEntries(root string, names []string) {
+	entries := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		entries[name] = struct{}{}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.configEntries[normalizePathForCompare(root)] = entries
+}
+
+// countsAsConfig reports whether a change of path can change what the loader
+// reads. Everything below a recursive root does. Directly in a root that names
+// its entries, only those do.
+func (r *configWatchRegistrar) countsAsConfig(path string) bool {
+	parent := filepath.Dir(path)
+	r.mu.Lock()
+	var entries map[string]struct{}
+	for root, names := range r.configEntries {
+		if samePath(root, parent) {
+			entries = names
+			break
+		}
+	}
+	r.mu.Unlock()
+	if entries == nil {
+		return true
+	}
+	if _, ok := entries[filepath.Base(path)]; ok {
+		return true
+	}
+	return r.watchesRecursively(path)
+}
+
 func (r *configWatchRegistrar) watchesRecursively(path string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -905,6 +984,9 @@ func watchConfigTargets(targets []config.WatchTarget, dirty *atomic.Bool, pokeCh
 		if target.DiscoverConventions {
 			registrar.markDiscoveryRoot(target.Path)
 		}
+		if target.Entries != nil {
+			registrar.markConfigEntries(target.Path, target.Entries)
+		}
 		if target.Recursive {
 			registrar.markRecursiveRoot(target.Path)
 		}
@@ -926,7 +1008,7 @@ func watchConfigTargets(targets []config.WatchTarget, dirty *atomic.Bool, pokeCh
 				if !ok {
 					return
 				}
-				if shouldIgnoreConfigWatchEvent(event.Name) {
+				if shouldIgnoreConfigWatchEvent(event.Name) || !registrar.countsAsConfig(event.Name) {
 					continue
 				}
 				if event.Op&(fsnotify.Create|fsnotify.Rename) != 0 {
@@ -968,19 +1050,31 @@ func watchConfigTargets(targets []config.WatchTarget, dirty *atomic.Bool, pokeCh
 	}
 }
 
+// ignoredConfigWatchDirs are the names that never carry configuration, at any
+// depth. They are left out both when a recursive watch is registered
+// (configWatchRegistrar.addPath) and when an event is judged.
+//
+// .gc and .beads are runtime state. .git belongs to git, and gc writes a file
+// of its own there: the receipt of each full check of a cached pack. A reload
+// makes that check, so for a pack cache that is not below a .gc folder,
+// watching .git turns one reload into the next.
+var ignoredConfigWatchDirs = map[string]struct{}{
+	".gc":    {},
+	".beads": {},
+	".git":   {},
+}
+
 func shouldIgnoreConfigWatchEvent(path string) bool {
 	clean := filepath.Clean(path)
 	if clean == "" || clean == "." {
 		return false
 	}
-	sepGC := string(filepath.Separator) + ".gc"
-	sepBeads := string(filepath.Separator) + ".beads"
-	return clean == ".gc" ||
-		clean == ".beads" ||
-		strings.HasSuffix(clean, sepGC) ||
-		strings.HasSuffix(clean, sepBeads) ||
-		strings.Contains(clean, sepGC+string(filepath.Separator)) ||
-		strings.Contains(clean, sepBeads+string(filepath.Separator))
+	for _, part := range strings.Split(filepath.ToSlash(clean), "/") {
+		if _, ok := ignoredConfigWatchDirs[part]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // reloadResult holds the result of a config reload attempt.
@@ -1433,7 +1527,7 @@ func runController(
 		defer lock.Close() //nolint:errcheck // best-effort cleanup
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := newCityContext(cityPath)
 	defer cancel()
 
 	// Signal handler: SIGINT/SIGTERM → cancel.
@@ -1453,7 +1547,13 @@ func runController(
 	sockPath := controllerSocketPath(cityPath)
 	forceShutdown := &atomic.Bool{}
 	loadHealth := &configLoadHealth{}
-	lis, err := startControllerSocket(cityPath, controllerHostingStandalone, cancel, forceShutdown, configDirty, reloadReqCh, convergenceReqCh, pokeCh, controlDispatcherCh, loadHealth)
+	var runtimePtr atomic.Pointer[CityRuntime]
+	lis, err := startControllerSocket(cityPath, controllerHostingStandalone, cancel, forceShutdown, configDirty, reloadReqCh, convergenceReqCh, pokeCh, controlDispatcherCh, loadHealth, withControllerRuntimeProvider(func() runtime.Provider {
+		if active := runtimePtr.Load(); active != nil {
+			return active.currentRuntimeProvider()
+		}
+		return sp
+	}))
 	if err != nil {
 		fmt.Fprintf(stderr, "gc start: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
@@ -1535,6 +1635,7 @@ func runController(
 		fmt.Fprintf(stderr, "gc start: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
 	}
+	runtimePtr.Store(cr)
 
 	// This process is the city's controller — the lock above says so — so its
 	// opened binding is the residency answer the assigned-work spine reads.
@@ -1574,6 +1675,7 @@ func runController(
 	cs.startBeadEventWatcher(ctx)
 	cs.startEmergencyEventRelay(ctx)
 	cs.startMaintenanceLoop(ctx)
+	cs.startToolContextSweep(ctx, stderr)
 
 	// G13 §6 sweep-before-serve: reconcile orphan in_flight rig-create idem
 	// records (their goroutines did not survive this restart) BEFORE the API mux

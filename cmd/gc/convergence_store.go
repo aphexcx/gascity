@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -29,14 +30,61 @@ type convergenceStoreAdapter struct {
 	store              beads.Store
 	formulaSearchPaths []string          // search paths for formula compilation in PourWisp
 	relocated          bool              // store is a class binding, not this scope's work ledger
-	activeIndex        map[string]string // bead ID → target agent; nil until populateIndex
-	indexReady         atomic.Bool       // true once populateIndex has completed
+	activeIndex        map[string]string // bead ID → target agent; nil until the first reconcile ends
+	indexReady         atomic.Bool       // true once populateIndex has completed; until then activeIndex may lack loops
 }
 
 var _ convergence.Store = (*convergenceStoreAdapter)(nil)
 
 func newConvergenceStoreAdapter(store beads.Store, formulaSearchPaths []string, relocated bool) *convergenceStoreAdapter {
 	return &convergenceStoreAdapter{store: store, formulaSearchPaths: formulaSearchPaths, relocated: relocated}
+}
+
+// forChecks returns an adapter for the checks of a stopping city: the same scope
+// and the same loops in the index, read through a convergenceCheckStore.
+func (a *convergenceStoreAdapter) forChecks(mayRead bool) *convergenceStoreAdapter {
+	checks := newConvergenceStoreAdapter(convergenceCheckStore{Store: a.store, mayRead: mayRead}, a.formulaSearchPaths, a.relocated)
+	checks.activeIndex = a.activeIndex
+	checks.indexReady.Store(a.indexReady.Load())
+	return checks
+}
+
+// errConvergenceUnchecked ends a check that only the store could answer, while
+// the store may not be asked.
+var errConvergenceUnchecked = errors.New("the store may not be asked")
+
+// convergenceCheckStore is a scope's store as the checks of a stopping city read
+// it. An open bead comes from gc's cache when that is up to date. Anything else
+// is read from the backing store, if mayRead, and past the cache: a cached read
+// refreshes the row and publishes the close it finds. One bead is read as a list
+// of one id, because on a bd store a Get is bd show, which moves
+// .beads/last-touched, the bead a later bd command without an id acts on.
+type convergenceCheckStore struct {
+	beads.Store
+	mayRead bool
+}
+
+func (s convergenceCheckStore) Get(id string) (beads.Bead, error) {
+	if !beads.IsBatchReadID(id) {
+		// Such an id names no bead, and a bd store would read them all to say so.
+		return beads.Bead{}, fmt.Errorf("getting bead %q: %w", id, beads.ErrNotFound)
+	}
+	if cache, ok := storeLayer[*beads.CachingStore](s.Store); ok {
+		if rows, _ := cache.CachedList(beads.ListQuery{IDs: []string{id}, TierMode: beads.TierBoth}); len(rows) == 1 {
+			return rows[0], nil
+		}
+	}
+	if !s.mayRead {
+		return beads.Bead{}, errConvergenceUnchecked
+	}
+	return beads.ReadExactID(beads.HandlesFor(s.Store).Live, id)
+}
+
+func (s convergenceCheckStore) List(query beads.ListQuery) ([]beads.Bead, error) {
+	if !s.mayRead {
+		return nil, errConvergenceUnchecked
+	}
+	return beads.HandlesFor(s.Store).Live.List(query)
 }
 
 // populateIndex performs a one-time scan of all beads to build the
@@ -161,10 +209,15 @@ func (a *convergenceStoreAdapter) DeleteBead(id string) error {
 }
 
 func (a *convergenceStoreAdapter) Children(parentID string) ([]convergence.BeadInfo, error) {
-	children, err := a.store.List(beads.ListQuery{
-		ParentID: parentID,
-		Sort:     beads.SortCreatedAsc,
-	})
+	return a.listInfo(beads.ListQuery{ParentID: parentID, IncludeClosed: true, Sort: beads.SortCreatedAsc})
+}
+
+func (a *convergenceStoreAdapter) ChildrenToDelete(parentID string) ([]convergence.BeadInfo, error) {
+	return a.listInfo(beads.ListQuery{ParentID: parentID, Sort: beads.SortCreatedAsc})
+}
+
+func (a *convergenceStoreAdapter) listInfo(query beads.ListQuery) ([]convergence.BeadInfo, error) {
+	children, err := a.store.List(query)
 	if err != nil {
 		return nil, err
 	}
@@ -194,6 +247,31 @@ func (a *convergenceStoreAdapter) pourWisp(parentID, formulaName, idempotencyKey
 		return existing, nil
 	}
 
+	recipe, cookVars, err := a.wispRecipe(formulaName, vars, evaluatePrompt)
+	if err != nil {
+		return "", err
+	}
+	result, err := molecule.Instantiate(context.Background(), a.store, recipe, molecule.Options{
+		Vars:           cookVars,
+		ParentID:       parentID,
+		IdempotencyKey: idempotencyKey,
+		DeferAssignees: deferAssignees,
+	})
+	if err != nil {
+		return "", err
+	}
+	return result.RootID, nil
+}
+
+func (a *convergenceStoreAdapter) CheckPour(formula string, vars map[string]string, evaluatePrompt string) error {
+	_, _, err := a.wispRecipe(formula, vars, evaluatePrompt)
+	return err
+}
+
+// wispRecipe compiles the formula a wisp is poured from and returns it with the
+// variables it is poured with, or the error the pour is refused with when no
+// wisp of this scope can be made from them. It reads the formula files only.
+func (a *convergenceStoreAdapter) wispRecipe(formulaName string, vars map[string]string, evaluatePrompt string) (*formula.Recipe, map[string]string, error) {
 	// Build vars map with evaluate_prompt if set.
 	cookVars := make(map[string]string)
 	for k, v := range vars {
@@ -204,16 +282,10 @@ func (a *convergenceStoreAdapter) pourWisp(parentID, formulaName, idempotencyKey
 	}
 	isGraphV2, _, err := graphv2.IsGraphV2Formula(formulaName, a.formulaSearchPaths)
 	if err != nil {
-		return "", fmt.Errorf("checking formulas v2 contract for convergence wisp %q: %w", formulaName, err)
+		return nil, nil, fmt.Errorf("checking formulas v2 contract for convergence wisp %q: %w", formulaName, err)
 	}
 	if isGraphV2 {
-		return "", fmt.Errorf("convergence wisps do not support v2 formula %q; use a v1 formula until convergence has an explicit input convoy target", formulaName)
-	}
-	opts := molecule.Options{
-		Vars:           cookVars,
-		ParentID:       parentID,
-		IdempotencyKey: idempotencyKey,
-		DeferAssignees: deferAssignees,
+		return nil, nil, fmt.Errorf("convergence wisps do not support v2 formula %q; use a v1 formula until convergence has an explicit input convoy target", formulaName)
 	}
 	// molecule.Cook's body, inlined only so the compiled recipe can be classified
 	// before anything is written — the same reason gc formula cook inlines it.
@@ -222,10 +294,10 @@ func (a *convergenceStoreAdapter) pourWisp(parentID, formulaName, idempotencyKey
 	// molecule whose every bead is ClassWork.
 	recipe, err := formula.CompileWithoutRuntimeVarValidation(context.Background(), formulaName, a.formulaSearchPaths, cookVars)
 	if err != nil {
-		return "", fmt.Errorf("compiling formula %q: %w", formulaName, err)
+		return nil, nil, fmt.Errorf("compiling formula %q: %w", formulaName, err)
 	}
-	if err := molecule.ValidateRecipeRuntimeVars(recipe, opts); err != nil {
-		return "", err
+	if err := molecule.ValidateRecipeRuntimeVars(recipe, molecule.Options{Vars: cookVars}); err != nil {
+		return nil, nil, err
 	}
 	if a.relocated && recipeCoordClass(recipe) != coordclass.ClassGraph {
 		// Refuse rather than split the molecule off its parent. The convergence
@@ -234,13 +306,9 @@ func (a *convergenceStoreAdapter) pourWisp(parentID, formulaName, idempotencyKey
 		// and poured anywhere else is a child orphaned from its parent across a
 		// store boundary. Neither is recoverable by the loop itself, so this is
 		// the one place that can still say no.
-		return "", fmt.Errorf("convergence formula %q compiles to work-class beads, which cannot be poured into the relocated graph binding this convergence scope is served from; make the formula root-only (phase = \"vapor\") so it compiles to a graph-class wisp, or move the loop to a rig scope", formulaName)
+		return nil, nil, fmt.Errorf("convergence formula %q compiles to work-class beads, which cannot be poured into the relocated graph binding this convergence scope is served from; make the formula root-only (phase = \"vapor\") so it compiles to a graph-class wisp, or move the loop to a rig scope", formulaName)
 	}
-	result, err := molecule.Instantiate(context.Background(), a.store, recipe, opts)
-	if err != nil {
-		return "", err
-	}
-	return result.RootID, nil
+	return recipe, cookVars, nil
 }
 
 func (a *convergenceStoreAdapter) ActivateWisp(id string) error {
@@ -328,7 +396,7 @@ func (a *convergenceStoreAdapter) findByKeyScan(key string) (string, bool, error
 
 func (a *convergenceStoreAdapter) CountActiveConvergenceLoops(targetAgent string) (int, error) {
 	// Use the in-memory index if populated.
-	if a.activeIndex != nil {
+	if a.indexReady.Load() {
 		count := 0
 		for _, target := range a.activeIndex {
 			if target == targetAgent {
@@ -337,7 +405,8 @@ func (a *convergenceStoreAdapter) CountActiveConvergenceLoops(targetAgent string
 		}
 		return count, nil
 	}
-	// Fallback: full scan (before index is populated at startup).
+	// Fallback: full scan (before the index is populated, at startup or after a
+	// reconcile that was cut short).
 	all, err := a.store.List(beads.ListQuery{Type: "convergence"})
 	if err != nil {
 		return 0, err

@@ -328,7 +328,7 @@ func TestHandleOutboundAgentBoundResolverAuthorizesMatchingSession(t *testing.T)
 	if err != nil {
 		t.Fatalf("HandleOutbound: %v", err)
 	}
-	if !result.Receipt.Delivered {
+	if !result.Receipt.Accepted() {
 		t.Fatalf("Receipt.Delivered = false, want true")
 	}
 	if len(adapter.publishs) != 1 {

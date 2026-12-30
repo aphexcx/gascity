@@ -7,20 +7,32 @@ import (
 	"testing"
 )
 
-// shortHome points socketPath()'s config-dir resolution at a short, isolated
-// temp dir via $XDG_CONFIG_HOME — the env var os.UserConfigDir() consults
-// before $HOME (see socketPath's doc comment) — so these tests never touch
-// the real user's ~/.config/herdr/sessions/. The default t.TempDir()
-// (/var/folders/… on macOS) blows past the 104-byte unix-socket sun_path
-// limit once socketPath() appends herdr/sessions/<name>/herdr.sock, so we
-// root under /tmp instead.
-func shortHome(t *testing.T) {
+// shortSocketDir keeps Unix socket paths within macOS's 103-byte limit
+// even when the test runner gives us a deeply nested TMPDIR.
+func shortSocketDir(t *testing.T) string {
 	t.Helper()
-	configHome, err := os.MkdirTemp("/tmp", "hdr")
+	dir, err := os.MkdirTemp("/tmp", "hdr")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.RemoveAll(configHome) })
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Errorf("cleaning up socket directory: %v", err)
+		}
+	})
+	return dir
+}
+
+// shortHome keeps the client and the herdr process on the same private
+// config directory. On macOS os.UserConfigDir uses HOME and ignores XDG.
+func shortHome(t *testing.T) {
+	t.Helper()
+	t.Setenv("HOME", shortSocketDir(t))
+	t.Setenv("XDG_CONFIG_HOME", "")
+	configHome, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("XDG_CONFIG_HOME", configHome)
 }
 

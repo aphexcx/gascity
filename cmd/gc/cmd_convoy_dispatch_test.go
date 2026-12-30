@@ -6754,6 +6754,79 @@ func TestRunWorkflowServeFollowSurvivesDoltCircuitBreakerOutage(t *testing.T) {
 	}
 }
 
+// The generated query of an agent without a query of its own ends with an exit
+// status of its own when bd failed for a tier and nothing was found. The loop runs
+// the real query here: it must outlive the fault and serve what the store holds
+// once bd answers again.
+func TestRunWorkflowServeFollowSurvivesAnUnreadTier(t *testing.T) {
+	clearGCEnv(t)
+	disableManagedDoltRecoveryForTest(t)
+	ep := newTestProvider(t, t.TempDir())
+	bin, state := t.TempDir(), t.TempDir()
+	const bd = `#!/bin/sh
+if [ -e "$GC_TEST_STATE/down" ]; then printf '{"error": "store unreadable", "schema_version": 1}'; exit 1; fi
+case "$*" in
+  "ready --metadata-field gc.routed_to=worker "*)
+    if [ ! -e "$GC_TEST_STATE/served" ]; then printf '[{"id":"ga-1","status":"open","metadata":{"gc.kind":"scope-check"}}]'; exit 0; fi ;;
+esac
+printf '[]'
+`
+	if err := os.WriteFile(filepath.Join(bin, "bd"), []byte(bd), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mark := func(name string) {
+		if err := os.WriteFile(filepath.Join(state, name), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mark("down")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("GC_TEST_STATE", state)
+
+	prevControl := controlDispatcherServe
+	prevProvider := workflowServeOpenEventsProvider
+	prevWait := workflowServeWaitForWake
+	prevAttempts := workflowServeIdlePollAttempts
+	t.Cleanup(func() {
+		controlDispatcherServe = prevControl
+		workflowServeOpenEventsProvider = prevProvider
+		workflowServeWaitForWake = prevWait
+		workflowServeIdlePollAttempts = prevAttempts
+	})
+	workflowServeIdlePollAttempts = 0
+	workflowServeOpenEventsProvider = func(io.Writer) (events.Provider, error) { return ep, nil }
+	var served []string
+	controlDispatcherServe = func(_, _ string, beadID string, _ io.Writer, _ io.Writer) error {
+		served = append(served, beadID)
+		mark("served")
+		return nil
+	}
+	stop := errors.New("the test is over")
+	waits := 0
+	workflowServeWaitForWake = func(_ <-chan workflowWatchResult, _ time.Duration, _ int) (bool, error) {
+		waits++
+		if waits > 1 {
+			return false, stop
+		}
+		if len(served) != 0 {
+			t.Errorf("served %v while bd was down", served)
+		}
+		if err := os.Remove(filepath.Join(state, "down")); err != nil {
+			t.Fatal(err)
+		}
+		return false, nil
+	}
+
+	agent := config.Agent{Name: "worker"}
+	err := runWorkflowServeFollow(agent, t.TempDir(), t.TempDir(), agent.EffectiveWorkQuery(), nil, io.Discard)
+	if !errors.Is(err, stop) {
+		t.Fatalf("runWorkflowServeFollow err = %v, want the loop to outlive the unread tier", err)
+	}
+	if !slices.Equal(served, []string{"ga-1"}) {
+		t.Errorf("served %v, want ga-1 once bd answered", served)
+	}
+}
+
 func TestWorkflowEventRelevantAcceptsBeadLifecycleEvents(t *testing.T) {
 	for _, evt := range []events.Event{
 		{Type: events.BeadCreated},
@@ -8066,6 +8139,7 @@ func TestWaitForRelevantWorkflowWakeReturnsWatcherErr(t *testing.T) {
 func TestWaitForRelevantWorkflowWakeTraceIncludesBackoffState(t *testing.T) {
 	tracePath := filepath.Join(t.TempDir(), "workflow-trace.log")
 	t.Setenv("GC_WORKFLOW_TRACE", tracePath)
+	t.Setenv(workflowTraceVerboseEnv, "1")
 
 	eventCh := make(chan workflowWatchResult) // never receives
 

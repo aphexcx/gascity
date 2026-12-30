@@ -478,6 +478,12 @@
               "null"
             ]
           },
+          "SetupTimeout": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "Skills": {
             "items": {
               "type": "string"
@@ -558,6 +564,7 @@
           "Lifecycle",
           "Nudge",
           "IdleTimeout",
+          "SetupTimeout",
           "MaxSessionAge",
           "MaxSessionAgeJitter",
           "AssignedWorkDeferLimit",
@@ -2746,6 +2753,9 @@
             "$ref": "#/components/schemas/InboundNotSubmittedEventPayload"
           },
           {
+            "$ref": "#/components/schemas/InboundUndeliveredEventPayload"
+          },
+          {
             "$ref": "#/components/schemas/MailEventPayload"
           },
           {
@@ -2789,6 +2799,9 @@
           },
           {
             "$ref": "#/components/schemas/SessionDemandClaimDivergencePayload"
+          },
+          {
+            "$ref": "#/components/schemas/SessionDialogUnansweredPayload"
           },
           {
             "$ref": "#/components/schemas/SessionDrainAckedWithAssignedWorkPayload"
@@ -3310,6 +3323,34 @@
         },
         "required": [
           "session_id"
+        ],
+        "type": "object"
+      },
+      "ExtMsgOutboundReceiptOutputBody": {
+        "additionalProperties": false,
+        "properties": {
+          "Delivered": {
+            "description": "True for acceptance, false for refusal, null for an unknown outcome. Never repost on null.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "FailureKind": {
+            "type": "string"
+          },
+          "IdempotencyKey": {
+            "type": "string"
+          },
+          "MessageID": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "IdempotencyKey",
+          "Delivered",
+          "MessageID",
+          "FailureKind"
         ],
         "type": "object"
       },
@@ -4193,6 +4234,10 @@
       "InboundDeliveryMember": {
         "additionalProperties": false,
         "properties": {
+          "acknowledged_at": {
+            "format": "date-time",
+            "type": "string"
+          },
           "delivered_bytes": {
             "format": "int64",
             "type": "integer"
@@ -4210,6 +4255,18 @@
           "held": {
             "$ref": "#/components/schemas/NudgeHeld"
           },
+          "pasted_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "queued_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "refusal": {
+            "description": "What kept the payload out of a failed member, in fixed words.",
+            "type": "string"
+          },
           "selector": {
             "type": "string"
           },
@@ -4218,6 +4275,10 @@
           },
           "status": {
             "description": "One of delivered, no_route, partial, failed, held, pending. When held, nothing landed: retain the message and retry after the composer clears. The held object carries state, since and age_ms. Never automatically redeliver pending.",
+            "type": "string"
+          },
+          "submitted_at": {
+            "format": "date-time",
             "type": "string"
           },
           "terminal": {
@@ -4367,6 +4428,15 @@
           "receipt_id": {
             "type": "string"
           },
+          "session_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
           "state": {
             "enum": [
               "pending",
@@ -4415,6 +4485,42 @@
           "TargetSessionID",
           "TargetAgentName",
           "Duplicate"
+        ],
+        "type": "object"
+      },
+      "InboundUndeliveredEventPayload": {
+        "additionalProperties": false,
+        "properties": {
+          "conversation_id": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          },
+          "provider_message_id": {
+            "type": "string"
+          },
+          "refusal": {
+            "type": "string"
+          },
+          "selector": {
+            "type": "string"
+          },
+          "target_session": {
+            "type": "string"
+          },
+          "waited_ms": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "provider",
+          "conversation_id",
+          "target_session",
+          "refusal",
+          "waited_ms"
         ],
         "type": "object"
       },
@@ -6903,9 +7009,17 @@
             "$ref": "#/components/schemas/ConversationRef"
           },
           "Delivered": {
-            "type": "boolean"
+            "description": "True for acceptance, false for a refusal, null when delivery is unknown. Never repost on null.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "FailureKind": {
+            "type": "string"
+          },
+          "IdempotencyKey": {
+            "description": "Caller key for the outbound receipt lookup.",
             "type": "string"
           },
           "MessageID": {
@@ -7981,6 +8095,28 @@
           "template",
           "drain_reason",
           "classification"
+        ],
+        "type": "object"
+      },
+      "SessionDialogUnansweredPayload": {
+        "additionalProperties": false,
+        "properties": {
+          "reason": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "session_name": {
+            "type": "string"
+          },
+          "template": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_name",
+          "reason"
         ],
         "type": "object"
       },
@@ -11610,7 +11746,7 @@
             "type": "boolean"
           },
           "reassign": {
-            "description": "Clear any existing human assignee on the bead before routing, so a bead claimed via bd update --claim is handed to the target's pool.",
+            "description": "Release the bead before routing: clear its assignee, a park and an ended run's record. The old assignee and the record's old values stay in gc.reassign_log on the bead. A bead in progress is refused; its holder releases it first.",
             "type": "boolean"
           },
           "rig": {
@@ -12858,6 +12994,7 @@
             "bead.claim_rejected": "#/components/schemas/TypedEventStreamEnvelopeBeadClaimRejected",
             "bead.claim_released": "#/components/schemas/TypedEventStreamEnvelopeBeadClaimReleased",
             "bead.closed": "#/components/schemas/TypedEventStreamEnvelopeBeadClosed",
+            "bead.commented": "#/components/schemas/TypedEventStreamEnvelopeBeadCommented",
             "bead.created": "#/components/schemas/TypedEventStreamEnvelopeBeadCreated",
             "bead.dead_assignee_reopened": "#/components/schemas/TypedEventStreamEnvelopeBeadDeadAssigneeReopened",
             "bead.deleted": "#/components/schemas/TypedEventStreamEnvelopeBeadDeleted",
@@ -12878,6 +13015,7 @@
             "controller.stopped": "#/components/schemas/TypedEventStreamEnvelopeControllerStopped",
             "convoy.closed": "#/components/schemas/TypedEventStreamEnvelopeConvoyClosed",
             "convoy.created": "#/components/schemas/TypedEventStreamEnvelopeConvoyCreated",
+            "dispatch.overdue": "#/components/schemas/TypedEventStreamEnvelopeDispatchOverdue",
             "emergency.acked": "#/components/schemas/TypedEventStreamEnvelopeEmergencyAcked",
             "emergency.signaled": "#/components/schemas/TypedEventStreamEnvelopeEmergencySignaled",
             "events.rotated": "#/components/schemas/TypedEventStreamEnvelopeEventsRotated",
@@ -12896,6 +13034,7 @@
             "extmsg.inbound_dropped": "#/components/schemas/TypedEventStreamEnvelopeExtmsgInboundDropped",
             "extmsg.inbound_duplicate": "#/components/schemas/TypedEventStreamEnvelopeExtmsgInboundDuplicate",
             "extmsg.inbound_not_submitted": "#/components/schemas/TypedEventStreamEnvelopeExtmsgInboundNotSubmitted",
+            "extmsg.inbound_undelivered": "#/components/schemas/TypedEventStreamEnvelopeExtmsgInboundUndelivered",
             "extmsg.outbound": "#/components/schemas/TypedEventStreamEnvelopeExtmsgOutbound",
             "extmsg.outbound_channel_mismatch": "#/components/schemas/TypedEventStreamEnvelopeExtmsgOutboundChannelMismatch",
             "extmsg.unbound": "#/components/schemas/TypedEventStreamEnvelopeExtmsgUnbound",
@@ -12904,12 +13043,14 @@
             "gc.store.maintenance.done": "#/components/schemas/TypedEventStreamEnvelopeGcStoreMaintenanceDone",
             "gc.store.maintenance.failed": "#/components/schemas/TypedEventStreamEnvelopeGcStoreMaintenanceFailed",
             "hook.claim.reclaimed_stale": "#/components/schemas/TypedEventStreamEnvelopeHookClaimReclaimedStale",
+            "mail.acked": "#/components/schemas/TypedEventStreamEnvelopeMailAcked",
             "mail.archived": "#/components/schemas/TypedEventStreamEnvelopeMailArchived",
             "mail.deleted": "#/components/schemas/TypedEventStreamEnvelopeMailDeleted",
             "mail.marked_read": "#/components/schemas/TypedEventStreamEnvelopeMailMarkedRead",
             "mail.marked_unread": "#/components/schemas/TypedEventStreamEnvelopeMailMarkedUnread",
             "mail.read": "#/components/schemas/TypedEventStreamEnvelopeMailRead",
             "mail.replied": "#/components/schemas/TypedEventStreamEnvelopeMailReplied",
+            "mail.returned": "#/components/schemas/TypedEventStreamEnvelopeMailReturned",
             "mail.sent": "#/components/schemas/TypedEventStreamEnvelopeMailSent",
             "molecule.resolved": "#/components/schemas/TypedEventStreamEnvelopeMoleculeResolved",
             "order.completed": "#/components/schemas/TypedEventStreamEnvelopeOrderCompleted",
@@ -12930,6 +13071,7 @@
             "session.cold_start_timeout": "#/components/schemas/TypedEventStreamEnvelopeSessionColdStartTimeout",
             "session.crashed": "#/components/schemas/TypedEventStreamEnvelopeSessionCrashed",
             "session.demand_claim_divergence": "#/components/schemas/TypedEventStreamEnvelopeSessionDemandClaimDivergence",
+            "session.dialog_unanswered": "#/components/schemas/TypedEventStreamEnvelopeSessionDialogUnanswered",
             "session.drain_acked_with_assigned_work": "#/components/schemas/TypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork",
             "session.drain_fence_unavailable": "#/components/schemas/TypedEventStreamEnvelopeSessionDrainFenceUnavailable",
             "session.drain_stop_escalated": "#/components/schemas/TypedEventStreamEnvelopeSessionDrainStopEscalated",
@@ -12975,6 +13117,9 @@
           },
           {
             "$ref": "#/components/schemas/TypedEventStreamEnvelopeBeadClosed"
+          },
+          {
+            "$ref": "#/components/schemas/TypedEventStreamEnvelopeBeadCommented"
           },
           {
             "$ref": "#/components/schemas/TypedEventStreamEnvelopeBeadCreated"
@@ -13037,6 +13182,9 @@
             "$ref": "#/components/schemas/TypedEventStreamEnvelopeConvoyCreated"
           },
           {
+            "$ref": "#/components/schemas/TypedEventStreamEnvelopeDispatchOverdue"
+          },
+          {
             "$ref": "#/components/schemas/TypedEventStreamEnvelopeEmergencyAcked"
           },
           {
@@ -13091,6 +13239,9 @@
             "$ref": "#/components/schemas/TypedEventStreamEnvelopeExtmsgInboundNotSubmitted"
           },
           {
+            "$ref": "#/components/schemas/TypedEventStreamEnvelopeExtmsgInboundUndelivered"
+          },
+          {
             "$ref": "#/components/schemas/TypedEventStreamEnvelopeExtmsgOutbound"
           },
           {
@@ -13115,6 +13266,9 @@
             "$ref": "#/components/schemas/TypedEventStreamEnvelopeHookClaimReclaimedStale"
           },
           {
+            "$ref": "#/components/schemas/TypedEventStreamEnvelopeMailAcked"
+          },
+          {
             "$ref": "#/components/schemas/TypedEventStreamEnvelopeMailArchived"
           },
           {
@@ -13131,6 +13285,9 @@
           },
           {
             "$ref": "#/components/schemas/TypedEventStreamEnvelopeMailReplied"
+          },
+          {
+            "$ref": "#/components/schemas/TypedEventStreamEnvelopeMailReturned"
           },
           {
             "$ref": "#/components/schemas/TypedEventStreamEnvelopeMailSent"
@@ -13191,6 +13348,9 @@
           },
           {
             "$ref": "#/components/schemas/TypedEventStreamEnvelopeSessionDemandClaimDivergence"
+          },
+          {
+            "$ref": "#/components/schemas/TypedEventStreamEnvelopeSessionDialogUnanswered"
           },
           {
             "$ref": "#/components/schemas/TypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork"
@@ -13514,6 +13674,63 @@
           "payload"
         ],
         "title": "TypedEventStreamEnvelope bead.closed",
+        "type": "object"
+      },
+      "TypedEventStreamEnvelopeBeadCommented": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "depends_on_step_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/NoPayload"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "ts": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "type": {
+            "const": "bead.commented",
+            "type": "string"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowEventProjection"
+          }
+        },
+        "required": [
+          "seq",
+          "type",
+          "ts",
+          "actor",
+          "payload"
+        ],
+        "title": "TypedEventStreamEnvelope bead.commented",
         "type": "object"
       },
       "TypedEventStreamEnvelopeBeadCreated": {
@@ -14717,6 +14934,7 @@
                 "session.drain_fence_unavailable",
                 "session.demand_claim_divergence",
                 "session.cold_start_timeout",
+                "session.dialog_unanswered",
                 "bead.created",
                 "bead.closed",
                 "bead.deleted",
@@ -14741,6 +14959,10 @@
                 "mail.marked_unread",
                 "mail.replied",
                 "mail.deleted",
+                "mail.acked",
+                "mail.returned",
+                "bead.commented",
+                "dispatch.overdue",
                 "convoy.created",
                 "convoy.closed",
                 "controller.started",
@@ -14786,6 +15008,7 @@
                 "extmsg.inbound_dropped",
                 "extmsg.inbound_duplicate",
                 "extmsg.inbound_not_submitted",
+                "extmsg.inbound_undelivered",
                 "events.rotated",
                 "gc.store.maintenance.done",
                 "gc.store.maintenance.failed",
@@ -14818,6 +15041,63 @@
           "payload"
         ],
         "title": "TypedEventStreamEnvelope custom",
+        "type": "object"
+      },
+      "TypedEventStreamEnvelopeDispatchOverdue": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "depends_on_step_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/NoPayload"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "ts": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "type": {
+            "const": "dispatch.overdue",
+            "type": "string"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowEventProjection"
+          }
+        },
+        "required": [
+          "seq",
+          "type",
+          "ts",
+          "actor",
+          "payload"
+        ],
+        "title": "TypedEventStreamEnvelope dispatch.overdue",
         "type": "object"
       },
       "TypedEventStreamEnvelopeEmergencyAcked": {
@@ -15846,6 +16126,63 @@
         "title": "TypedEventStreamEnvelope extmsg.inbound_not_submitted",
         "type": "object"
       },
+      "TypedEventStreamEnvelopeExtmsgInboundUndelivered": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "depends_on_step_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/InboundUndeliveredEventPayload"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "ts": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "type": {
+            "const": "extmsg.inbound_undelivered",
+            "type": "string"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowEventProjection"
+          }
+        },
+        "required": [
+          "seq",
+          "type",
+          "ts",
+          "actor",
+          "payload"
+        ],
+        "title": "TypedEventStreamEnvelope extmsg.inbound_undelivered",
+        "type": "object"
+      },
       "TypedEventStreamEnvelopeExtmsgOutbound": {
         "additionalProperties": false,
         "properties": {
@@ -16302,6 +16639,63 @@
         "title": "TypedEventStreamEnvelope hook.claim.reclaimed_stale",
         "type": "object"
       },
+      "TypedEventStreamEnvelopeMailAcked": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "depends_on_step_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/NoPayload"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "ts": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "type": {
+            "const": "mail.acked",
+            "type": "string"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowEventProjection"
+          }
+        },
+        "required": [
+          "seq",
+          "type",
+          "ts",
+          "actor",
+          "payload"
+        ],
+        "title": "TypedEventStreamEnvelope mail.acked",
+        "type": "object"
+      },
       "TypedEventStreamEnvelopeMailArchived": {
         "additionalProperties": false,
         "properties": {
@@ -16642,6 +17036,63 @@
           "payload"
         ],
         "title": "TypedEventStreamEnvelope mail.replied",
+        "type": "object"
+      },
+      "TypedEventStreamEnvelopeMailReturned": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "depends_on_step_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/NoPayload"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "ts": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "type": {
+            "const": "mail.returned",
+            "type": "string"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowEventProjection"
+          }
+        },
+        "required": [
+          "seq",
+          "type",
+          "ts",
+          "actor",
+          "payload"
+        ],
+        "title": "TypedEventStreamEnvelope mail.returned",
         "type": "object"
       },
       "TypedEventStreamEnvelopeMailSent": {
@@ -17782,6 +18233,63 @@
           "payload"
         ],
         "title": "TypedEventStreamEnvelope session.demand_claim_divergence",
+        "type": "object"
+      },
+      "TypedEventStreamEnvelopeSessionDialogUnanswered": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "depends_on_step_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/SessionDialogUnansweredPayload"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "ts": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "type": {
+            "const": "session.dialog_unanswered",
+            "type": "string"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowEventProjection"
+          }
+        },
+        "required": [
+          "seq",
+          "type",
+          "ts",
+          "actor",
+          "payload"
+        ],
+        "title": "TypedEventStreamEnvelope session.dialog_unanswered",
         "type": "object"
       },
       "TypedEventStreamEnvelopeSessionDrainAckedWithAssignedWork": {
@@ -19502,6 +20010,7 @@
             "bead.claim_rejected": "#/components/schemas/TypedTaggedEventStreamEnvelopeBeadClaimRejected",
             "bead.claim_released": "#/components/schemas/TypedTaggedEventStreamEnvelopeBeadClaimReleased",
             "bead.closed": "#/components/schemas/TypedTaggedEventStreamEnvelopeBeadClosed",
+            "bead.commented": "#/components/schemas/TypedTaggedEventStreamEnvelopeBeadCommented",
             "bead.created": "#/components/schemas/TypedTaggedEventStreamEnvelopeBeadCreated",
             "bead.dead_assignee_reopened": "#/components/schemas/TypedTaggedEventStreamEnvelopeBeadDeadAssigneeReopened",
             "bead.deleted": "#/components/schemas/TypedTaggedEventStreamEnvelopeBeadDeleted",
@@ -19522,6 +20031,7 @@
             "controller.stopped": "#/components/schemas/TypedTaggedEventStreamEnvelopeControllerStopped",
             "convoy.closed": "#/components/schemas/TypedTaggedEventStreamEnvelopeConvoyClosed",
             "convoy.created": "#/components/schemas/TypedTaggedEventStreamEnvelopeConvoyCreated",
+            "dispatch.overdue": "#/components/schemas/TypedTaggedEventStreamEnvelopeDispatchOverdue",
             "emergency.acked": "#/components/schemas/TypedTaggedEventStreamEnvelopeEmergencyAcked",
             "emergency.signaled": "#/components/schemas/TypedTaggedEventStreamEnvelopeEmergencySignaled",
             "events.rotated": "#/components/schemas/TypedTaggedEventStreamEnvelopeEventsRotated",
@@ -19540,6 +20050,7 @@
             "extmsg.inbound_dropped": "#/components/schemas/TypedTaggedEventStreamEnvelopeExtmsgInboundDropped",
             "extmsg.inbound_duplicate": "#/components/schemas/TypedTaggedEventStreamEnvelopeExtmsgInboundDuplicate",
             "extmsg.inbound_not_submitted": "#/components/schemas/TypedTaggedEventStreamEnvelopeExtmsgInboundNotSubmitted",
+            "extmsg.inbound_undelivered": "#/components/schemas/TypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered",
             "extmsg.outbound": "#/components/schemas/TypedTaggedEventStreamEnvelopeExtmsgOutbound",
             "extmsg.outbound_channel_mismatch": "#/components/schemas/TypedTaggedEventStreamEnvelopeExtmsgOutboundChannelMismatch",
             "extmsg.unbound": "#/components/schemas/TypedTaggedEventStreamEnvelopeExtmsgUnbound",
@@ -19548,12 +20059,14 @@
             "gc.store.maintenance.done": "#/components/schemas/TypedTaggedEventStreamEnvelopeGcStoreMaintenanceDone",
             "gc.store.maintenance.failed": "#/components/schemas/TypedTaggedEventStreamEnvelopeGcStoreMaintenanceFailed",
             "hook.claim.reclaimed_stale": "#/components/schemas/TypedTaggedEventStreamEnvelopeHookClaimReclaimedStale",
+            "mail.acked": "#/components/schemas/TypedTaggedEventStreamEnvelopeMailAcked",
             "mail.archived": "#/components/schemas/TypedTaggedEventStreamEnvelopeMailArchived",
             "mail.deleted": "#/components/schemas/TypedTaggedEventStreamEnvelopeMailDeleted",
             "mail.marked_read": "#/components/schemas/TypedTaggedEventStreamEnvelopeMailMarkedRead",
             "mail.marked_unread": "#/components/schemas/TypedTaggedEventStreamEnvelopeMailMarkedUnread",
             "mail.read": "#/components/schemas/TypedTaggedEventStreamEnvelopeMailRead",
             "mail.replied": "#/components/schemas/TypedTaggedEventStreamEnvelopeMailReplied",
+            "mail.returned": "#/components/schemas/TypedTaggedEventStreamEnvelopeMailReturned",
             "mail.sent": "#/components/schemas/TypedTaggedEventStreamEnvelopeMailSent",
             "molecule.resolved": "#/components/schemas/TypedTaggedEventStreamEnvelopeMoleculeResolved",
             "order.completed": "#/components/schemas/TypedTaggedEventStreamEnvelopeOrderCompleted",
@@ -19574,6 +20087,7 @@
             "session.cold_start_timeout": "#/components/schemas/TypedTaggedEventStreamEnvelopeSessionColdStartTimeout",
             "session.crashed": "#/components/schemas/TypedTaggedEventStreamEnvelopeSessionCrashed",
             "session.demand_claim_divergence": "#/components/schemas/TypedTaggedEventStreamEnvelopeSessionDemandClaimDivergence",
+            "session.dialog_unanswered": "#/components/schemas/TypedTaggedEventStreamEnvelopeSessionDialogUnanswered",
             "session.drain_acked_with_assigned_work": "#/components/schemas/TypedTaggedEventStreamEnvelopeSessionDrainAckedWithAssignedWork",
             "session.drain_fence_unavailable": "#/components/schemas/TypedTaggedEventStreamEnvelopeSessionDrainFenceUnavailable",
             "session.drain_stop_escalated": "#/components/schemas/TypedTaggedEventStreamEnvelopeSessionDrainStopEscalated",
@@ -19619,6 +20133,9 @@
           },
           {
             "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeBeadClosed"
+          },
+          {
+            "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeBeadCommented"
           },
           {
             "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeBeadCreated"
@@ -19681,6 +20198,9 @@
             "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeConvoyCreated"
           },
           {
+            "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeDispatchOverdue"
+          },
+          {
             "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeEmergencyAcked"
           },
           {
@@ -19735,6 +20255,9 @@
             "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeExtmsgInboundNotSubmitted"
           },
           {
+            "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered"
+          },
+          {
             "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeExtmsgOutbound"
           },
           {
@@ -19759,6 +20282,9 @@
             "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeHookClaimReclaimedStale"
           },
           {
+            "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeMailAcked"
+          },
+          {
             "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeMailArchived"
           },
           {
@@ -19775,6 +20301,9 @@
           },
           {
             "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeMailReplied"
+          },
+          {
+            "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeMailReturned"
           },
           {
             "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeMailSent"
@@ -19835,6 +20364,9 @@
           },
           {
             "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeSessionDemandClaimDivergence"
+          },
+          {
+            "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeSessionDialogUnanswered"
           },
           {
             "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeSessionDrainAckedWithAssignedWork"
@@ -20174,6 +20706,67 @@
           "city"
         ],
         "title": "TypedTaggedEventStreamEnvelope bead.closed",
+        "type": "object"
+      },
+      "TypedTaggedEventStreamEnvelopeBeadCommented": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "city": {
+            "type": "string"
+          },
+          "depends_on_step_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/NoPayload"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "ts": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "type": {
+            "const": "bead.commented",
+            "type": "string"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowEventProjection"
+          }
+        },
+        "required": [
+          "seq",
+          "type",
+          "ts",
+          "actor",
+          "payload",
+          "city"
+        ],
+        "title": "TypedTaggedEventStreamEnvelope bead.commented",
         "type": "object"
       },
       "TypedTaggedEventStreamEnvelopeBeadCreated": {
@@ -21460,6 +22053,7 @@
                 "session.drain_fence_unavailable",
                 "session.demand_claim_divergence",
                 "session.cold_start_timeout",
+                "session.dialog_unanswered",
                 "bead.created",
                 "bead.closed",
                 "bead.deleted",
@@ -21484,6 +22078,10 @@
                 "mail.marked_unread",
                 "mail.replied",
                 "mail.deleted",
+                "mail.acked",
+                "mail.returned",
+                "bead.commented",
+                "dispatch.overdue",
                 "convoy.created",
                 "convoy.closed",
                 "controller.started",
@@ -21529,6 +22127,7 @@
                 "extmsg.inbound_dropped",
                 "extmsg.inbound_duplicate",
                 "extmsg.inbound_not_submitted",
+                "extmsg.inbound_undelivered",
                 "events.rotated",
                 "gc.store.maintenance.done",
                 "gc.store.maintenance.failed",
@@ -21562,6 +22161,67 @@
           "city"
         ],
         "title": "TypedTaggedEventStreamEnvelope custom",
+        "type": "object"
+      },
+      "TypedTaggedEventStreamEnvelopeDispatchOverdue": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "city": {
+            "type": "string"
+          },
+          "depends_on_step_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/NoPayload"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "ts": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "type": {
+            "const": "dispatch.overdue",
+            "type": "string"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowEventProjection"
+          }
+        },
+        "required": [
+          "seq",
+          "type",
+          "ts",
+          "actor",
+          "payload",
+          "city"
+        ],
+        "title": "TypedTaggedEventStreamEnvelope dispatch.overdue",
         "type": "object"
       },
       "TypedTaggedEventStreamEnvelopeEmergencyAcked": {
@@ -22662,6 +23322,67 @@
         "title": "TypedTaggedEventStreamEnvelope extmsg.inbound_not_submitted",
         "type": "object"
       },
+      "TypedTaggedEventStreamEnvelopeExtmsgInboundUndelivered": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "city": {
+            "type": "string"
+          },
+          "depends_on_step_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/InboundUndeliveredEventPayload"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "ts": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "type": {
+            "const": "extmsg.inbound_undelivered",
+            "type": "string"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowEventProjection"
+          }
+        },
+        "required": [
+          "seq",
+          "type",
+          "ts",
+          "actor",
+          "payload",
+          "city"
+        ],
+        "title": "TypedTaggedEventStreamEnvelope extmsg.inbound_undelivered",
+        "type": "object"
+      },
       "TypedTaggedEventStreamEnvelopeExtmsgOutbound": {
         "additionalProperties": false,
         "properties": {
@@ -23150,6 +23871,67 @@
         "title": "TypedTaggedEventStreamEnvelope hook.claim.reclaimed_stale",
         "type": "object"
       },
+      "TypedTaggedEventStreamEnvelopeMailAcked": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "city": {
+            "type": "string"
+          },
+          "depends_on_step_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/NoPayload"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "ts": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "type": {
+            "const": "mail.acked",
+            "type": "string"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowEventProjection"
+          }
+        },
+        "required": [
+          "seq",
+          "type",
+          "ts",
+          "actor",
+          "payload",
+          "city"
+        ],
+        "title": "TypedTaggedEventStreamEnvelope mail.acked",
+        "type": "object"
+      },
       "TypedTaggedEventStreamEnvelopeMailArchived": {
         "additionalProperties": false,
         "properties": {
@@ -23514,6 +24296,67 @@
           "city"
         ],
         "title": "TypedTaggedEventStreamEnvelope mail.replied",
+        "type": "object"
+      },
+      "TypedTaggedEventStreamEnvelopeMailReturned": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "city": {
+            "type": "string"
+          },
+          "depends_on_step_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/NoPayload"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "ts": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "type": {
+            "const": "mail.returned",
+            "type": "string"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowEventProjection"
+          }
+        },
+        "required": [
+          "seq",
+          "type",
+          "ts",
+          "actor",
+          "payload",
+          "city"
+        ],
+        "title": "TypedTaggedEventStreamEnvelope mail.returned",
         "type": "object"
       },
       "TypedTaggedEventStreamEnvelopeMailSent": {
@@ -24734,6 +25577,67 @@
           "city"
         ],
         "title": "TypedTaggedEventStreamEnvelope session.demand_claim_divergence",
+        "type": "object"
+      },
+      "TypedTaggedEventStreamEnvelopeSessionDialogUnanswered": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "city": {
+            "type": "string"
+          },
+          "depends_on_step_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/SessionDialogUnansweredPayload"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "ts": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "type": {
+            "const": "session.dialog_unanswered",
+            "type": "string"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowEventProjection"
+          }
+        },
+        "required": [
+          "seq",
+          "type",
+          "ts",
+          "actor",
+          "payload",
+          "city"
+        ],
+        "title": "TypedTaggedEventStreamEnvelope session.dialog_unanswered",
         "type": "object"
       },
       "TypedTaggedEventStreamEnvelopeSessionDrainAckedWithAssignedWork": {
@@ -35512,6 +36416,130 @@
         "summary": "Post v0 city by city name extmsg inbound"
       }
     },
+    "/v0/city/{cityName}/extmsg/inbound/receipts": {
+      "get": {
+        "operationId": "get-v0-city-by-city-name-extmsg-inbound-receipts",
+        "parameters": [
+          {
+            "description": "City name.",
+            "in": "path",
+            "name": "cityName",
+            "required": true,
+            "schema": {
+              "description": "City name.",
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "provider",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "account_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "scope_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "conversation_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "parent_conversation_id",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "kind",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/ConversationKind",
+              "enum": [
+                "dm",
+                "room",
+                "thread"
+              ]
+            }
+          },
+          {
+            "explode": false,
+            "in": "query",
+            "name": "provider_message_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboundReceiptStatus"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "X-GC-Request-Id": {
+                "$ref": "#/components/headers/X-GC-Request-Id"
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Error",
+            "headers": {
+              "X-GC-Request-Id": {
+                "$ref": "#/components/headers/X-GC-Request-Id"
+              }
+            }
+          }
+        },
+        "summary": "Get v0 city by city name extmsg inbound receipts"
+      }
+    },
     "/v0/city/{cityName}/extmsg/inbound/receipts/{receipt_id}": {
       "get": {
         "operationId": "get-v0-city-by-city-name-extmsg-inbound-receipts-by-receipt-id",
@@ -35720,6 +36748,132 @@
           }
         },
         "summary": "Post v0 city by city name extmsg outbound"
+      }
+    },
+    "/v0/city/{cityName}/extmsg/outbound/receipt": {
+      "get": {
+        "operationId": "get-v0-city-by-city-name-extmsg-outbound-receipt",
+        "parameters": [
+          {
+            "description": "City name.",
+            "in": "path",
+            "name": "cityName",
+            "required": true,
+            "schema": {
+              "description": "City name.",
+              "minLength": 1,
+              "pattern": "\\S",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Session ID used on the outbound request.",
+            "explode": false,
+            "in": "query",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "description": "Session ID used on the outbound request.",
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Original outbound idempotency key.",
+            "explode": false,
+            "in": "query",
+            "name": "idempotency_key",
+            "required": true,
+            "schema": {
+              "description": "Original outbound idempotency key.",
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExtMsgOutboundReceiptOutputBody"
+                }
+              }
+            },
+            "description": "OK",
+            "headers": {
+              "Cache-Control": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-GC-Request-Id": {
+                "$ref": "#/components/headers/X-GC-Request-Id"
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Not Found",
+            "headers": {
+              "X-GC-Request-Id": {
+                "$ref": "#/components/headers/X-GC-Request-Id"
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Unprocessable Entity",
+            "headers": {
+              "X-GC-Request-Id": {
+                "$ref": "#/components/headers/X-GC-Request-Id"
+              }
+            }
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Internal Server Error",
+            "headers": {
+              "X-GC-Request-Id": {
+                "$ref": "#/components/headers/X-GC-Request-Id"
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Service Unavailable",
+            "headers": {
+              "X-GC-Request-Id": {
+                "$ref": "#/components/headers/X-GC-Request-Id"
+              }
+            }
+          }
+        },
+        "summary": "Get v0 city by city name extmsg outbound receipt"
       }
     },
     "/v0/city/{cityName}/extmsg/participants": {
@@ -39620,6 +40774,21 @@
                   "type": "integer"
                 }
               },
+              "X-GC-Request-Id": {
+                "$ref": "#/components/headers/X-GC-Request-Id"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorModel"
+                }
+              }
+            },
+            "description": "Bad Request",
+            "headers": {
               "X-GC-Request-Id": {
                 "$ref": "#/components/headers/X-GC-Request-Id"
               }

@@ -241,7 +241,7 @@ func TestInboundReceiptStoreLatestForFollowsMessageIndex(t *testing.T) {
 	now := time.Date(2026, 9, 11, 8, 24, 0, 0, time.UTC)
 	s := newTestReceiptStore(&now)
 	ref := ConversationRef{ScopeID: "g", Provider: "slack", AccountID: "a", ConversationID: "C1", Kind: ConversationRoom}
-	key := InboundMessageKey(ref, "1785354286.000100")
+	key := InboundMessageKey(ref, "1711111111.000100")
 	if key == "" {
 		t.Fatal("message with a provider id produced no key")
 	}
@@ -263,7 +263,7 @@ func TestInboundReceiptStoreLatestForFollowsMessageIndex(t *testing.T) {
 	if !sameConversationRef(ref, shouty) {
 		t.Fatal("test premise: the transcript dedup does not normalize the perturbed ref back to ref")
 	}
-	if InboundMessageKey(shouty, " 1785354286.000100 ") != key {
+	if InboundMessageKey(shouty, " 1711111111.000100 ") != key {
 		t.Fatal("key is not normalized the way the transcript dedup normalizes the conversation")
 	}
 
@@ -326,7 +326,7 @@ func TestInboundReceiptStoreLatestForFollowsMessageIndex(t *testing.T) {
 func TestInboundMessageKeyCoversWholeConversationIdentity(t *testing.T) {
 	now := time.Date(2026, 9, 11, 8, 24, 0, 0, time.UTC)
 	s := newTestReceiptStore(&now)
-	const id = "1785354286.000100"
+	const id = "1711111111.000100"
 	base := ConversationRef{ScopeID: "g", Provider: "slack", AccountID: "a", ConversationID: "C1", Kind: ConversationRoom}
 	baseKey := InboundMessageKey(base, id)
 
@@ -392,7 +392,7 @@ func TestInboundReceiptStoreClaimForIsAtomicPerMessage(t *testing.T) {
 	now := time.Date(2026, 9, 11, 8, 24, 0, 0, time.UTC)
 	s := newTestReceiptStore(&now)
 	ref := ConversationRef{ScopeID: "g", Provider: "slack", AccountID: "a", ConversationID: "C1", Kind: ConversationRoom}
-	key := InboundMessageKey(ref, "1785354286.000100")
+	key := InboundMessageKey(ref, "1711111111.000100")
 	whole := func(id string) InboundDelivery {
 		return SummarizeInboundDelivery(id, []InboundDeliveryMember{{SessionID: "s1", Status: InboundDeliveryDelivered, DeliveredBytes: 5, ExpectedBytes: 5}})
 	}
@@ -471,7 +471,7 @@ func TestInboundReceiptStoreClaimForIsAtomicPerMessage(t *testing.T) {
 
 	// The property itself, under contention: many claims for one message
 	// with no evidence, exactly one wins, every loser reads the winner.
-	fresh := InboundMessageKey(ref, "1785354286.000200")
+	fresh := InboundMessageKey(ref, "1711111111.000200")
 	var wg sync.WaitGroup
 	winners := make(chan string, 64)
 	losersSaw := make(chan string, 64)

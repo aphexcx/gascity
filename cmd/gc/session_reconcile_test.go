@@ -1330,6 +1330,49 @@ func TestHealExpiredTimers_ExpiredHoldThenExpiredQuarantineSameCall(t *testing.T
 	}
 }
 
+// Exercise the stability and churn lanes separately, using the same
+// pre-heal screen check and post-heal exit decision as the reconciler.
+func checkStability(info sessionpkg.Info, cfg *config.City, alive bool, dt *drainTracker, sessFront *sessionpkg.Store, clk clock.Clock, peek func(int) (string, error)) (sessionpkg.Info, bool) {
+	if next, handled, err := checkRateLimitStability(info, cfg, alive, dt, sessFront, clk, peek); handled || err != nil {
+		return next, true
+	}
+	facts := sessionExitFactsInfo(info, cfg, alive, dt, clk, time.Time{})
+	next, exit := checkSessionExit(info, cfg, facts, sessFront, clk)
+	return next, exit == sessionpkg.ExitRapidCrash
+}
+
+func checkChurn(info sessionpkg.Info, cfg *config.City, alive bool, dt *drainTracker, sessFront *sessionpkg.Store, clk clock.Clock) (sessionpkg.Info, bool) {
+	facts := sessionExitFactsInfo(info, cfg, alive, dt, clk, time.Time{})
+	next, exit := checkSessionExit(info, cfg, facts, sessFront, clk)
+	return next, exit == sessionpkg.ExitChurn
+}
+
+func TestCheckSessionExit_PreviousWake(t *testing.T) {
+	clk := &clock.Fake{Time: time.Date(2026, 3, 8, 12, 0, 0, 0, time.UTC)}
+	wake := clk.Now().Add(-10 * time.Second).Format(time.RFC3339)
+	for _, tc := range []struct {
+		state      string
+		wantWake   string
+		wantWrites map[string]string
+	}{
+		{"active", "", map[string]string{"last_woke_at": ""}},
+		{"creating", wake, nil}, // A start in flight still needs its lease anchor.
+	} {
+		t.Run(tc.state, func(t *testing.T) {
+			store := newTestStore()
+			info := seedSessionInfo(makeBead("b1", map[string]string{"state": tc.state, "last_woke_at": wake}))
+			facts := sessionExitFactsInfo(info, nil, false, nil, clk, clk.Now())
+			next, exit := checkSessionExit(info, nil, facts, sessionFrontDoor(store), clk)
+			if exit != sessionpkg.ExitNone || next.LastWokeAt != tc.wantWake {
+				t.Fatalf("exit=%v wake=%q, want no exit and wake=%q", exit, next.LastWokeAt, tc.wantWake)
+			}
+			if writes := store.metadata[info.ID]; !reflect.DeepEqual(writes, tc.wantWrites) {
+				t.Fatalf("writes=%v, want %v", writes, tc.wantWrites)
+			}
+		})
+	}
+}
+
 func TestCheckStability_AliveReturnsFalse(t *testing.T) {
 	clk := &clock.Fake{Time: time.Now()}
 	store := newTestStore()
@@ -1355,10 +1398,13 @@ func TestCheckStability_RapidExit(t *testing.T) {
 		"wake_attempts": "0",
 	})
 
-	_, stab := checkStability(seedSessionInfo(session), nil, false, dt, sessionFrontDoor(store), clk, nil)
+	next, stab := checkStability(seedSessionInfo(session), nil, false, dt, sessionFrontDoor(store), clk, nil)
 	syncBeadFromStore(&session, store)
 	if !stab {
 		t.Error("rapid exit should report stability failure")
+	}
+	if next.LastWokeAt != "" {
+		t.Errorf("rapid exit left wake %q on the tick snapshot", next.LastWokeAt)
 	}
 
 	// wake_attempts should be incremented.
@@ -3005,10 +3051,13 @@ func TestCheckChurn_NonProductiveDeath(t *testing.T) {
 		"churn_count":  "0",
 	})
 
-	_, churn := checkChurn(seedSessionInfo(session), nil, false, dt, sessionFrontDoor(store), clk)
+	next, churn := checkChurn(seedSessionInfo(session), nil, false, dt, sessionFrontDoor(store), clk)
 	syncBeadFromStore(&session, store)
 	if !churn {
 		t.Error("non-productive death should trigger churn")
+	}
+	if next.LastWokeAt != "" {
+		t.Errorf("churn left wake %q on the tick snapshot", next.LastWokeAt)
 	}
 	if session.Metadata["churn_count"] != "1" {
 		t.Errorf("churn_count = %q, want 1", session.Metadata["churn_count"])

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -110,6 +111,14 @@ unless the compiled root is Ready-visible — a v2 workflow root or a
 root-only wisp. See docs/reference/specs/formula-spec-v2.md for the formula
 format and contract details.
 
+A routed bead no worker will claim (blocked by another bead, open with a
+shipped gc.work_outcome, assigned to somebody the target does not serve, or
+routed to a lane whose starts keep failing) prints NOT CLAIMABLE with the
+cause and exits 4. --reassign releases the bead before routing it: it clears
+the assignee, a park, and the record an ended run left on it. The old assignee
+and the old values of that record stay in gc.reassign_log on the bead. It
+refuses a bead in progress, which its holder has to release first.
+
 Examples:
   gc sling my-rig/worker BL-42              # route existing bead
   gc sling my-rig/worker "write a README"   # create bead from text, then route
@@ -165,7 +174,7 @@ Examples:
 	cmd.Flags().StringVar(&merge, "merge", "", "merge strategy: direct, mr, or local")
 	cmd.Flags().BoolVar(&noConvoy, "no-convoy", false, "skip auto-convoy creation")
 	cmd.Flags().BoolVar(&owned, "owned", false, "mark auto-convoy as owned (skip auto-close)")
-	cmd.Flags().BoolVar(&reassign, "reassign", false, "clear any existing human assignee before routing (for human→pool handoff)")
+	cmd.Flags().BoolVar(&reassign, "reassign", false, "release the bead before routing: clear its assignee, a park, and an ended run's record; the old assignee and the record's old values stay in gc.reassign_log")
 	cmd.Flags().StringVar(&onFormula, "on", "", "attach wisp from formula to bead before routing")
 	cmd.Flags().BoolVarP(&dryRun, "dry-run", "n", false, "show what would be done without executing")
 	cmd.Flags().BoolVar(&noFormula, "no-formula", false, "suppress default formula (route raw bead)")
@@ -469,6 +478,13 @@ func cmdSlingWithImplicitPolicy(args []string, isFormula, doNudge, force bool, t
 
 	a, ok := resolveAgentIdentity(cfg, target, currentRigContext(cfg))
 	if !ok {
+		var groupCode int
+		if a, ok, groupCode = resolveSlingLaneGroupTarget(cfg, cityPath, cityName, target, beadOrFormula, sourceBead, isFormula, dryRun, jsonOutput, stdout, stderr); groupCode != 0 {
+			return groupCode
+		}
+		defer clearSlingGroupResolution()
+	}
+	if !ok {
 		if jsonOutput {
 			return writeJSONError(stdout, stderr, "target_resolve_failed", agentNotFoundMsg("gc sling", target, cfg), 1)
 		}
@@ -555,6 +571,7 @@ func cmdSlingWithImplicitPolicy(args []string, isFormula, doNudge, force bool, t
 		Store:              store,
 		GraphStore:         resolveGraphStore(cliStorageRoutes(cityPath), store, cfg, cityPath, eventRecorder),
 		Events:             eventRecorder,
+		Actor:              slingDispatchActor(),
 		ExecutionWorkStore: executionEmitStore(store, cityPath),
 		StoreRef:           storeRef,
 		SourceWorkflowStores: func() ([]sling.SourceWorkflowStore, error) {
@@ -589,8 +606,10 @@ func cmdSlingWithImplicitPolicy(args []string, isFormula, doNudge, force bool, t
 		},
 	}
 
+	deps.StartRecords = func() (sling.StartRecords, error) { return readSlingStartRecords(deps) }
+
 	code := doSlingBatchWithJSON(opts, deps, store, jsonOutput, humanStdout, stdout, stderr)
-	if code == 0 && !opts.DryRun {
+	if (code == 0 || code == slingExitNotClaimable) && !opts.DryRun {
 		printClosedPoolSessionNameWarnings(opts, deps, stderr)
 	}
 	return code
@@ -875,6 +894,9 @@ func printSlingWarnings(result sling.SlingResult, stderr io.Writer) {
 	for _, e := range result.MetadataErrors {
 		fmt.Fprintf(stderr, "gc sling: %s\n", e) //nolint:errcheck
 	}
+	for _, id := range result.Released {
+		fmt.Fprintln(stderr, sling.ReleasedLine(id)) //nolint:errcheck
+	}
 }
 
 // printSlingResult formats a SlingResult for CLI display.
@@ -1040,6 +1062,11 @@ func doSling(opts slingOpts, deps slingDeps, querier BeadQuerier, stdout, stderr
 	if result.NudgeAgent != nil {
 		doSlingNudge(result.NudgeAgent, deps.CityName, deps.CityPath, deps.Cfg, deps.SP, deps.Store, stdout, stderr)
 	}
+	if line, notClaimable := slingNotClaimableLine(opts, deps, result, stderr); notClaimable {
+		stampNotClaimableDispatch(deps, result, confirmPre)
+		fmt.Fprintln(stdout, line) //nolint:errcheck // best-effort stdout
+		return slingExitNotClaimable
+	}
 	if code, handled := slingConfirmAfterRoute(opts, deps, result, confirmPre, false, "", stdout, stdout, stderr); handled {
 		return code
 	}
@@ -1135,10 +1162,23 @@ func doSlingBatchWithJSON(opts slingOpts, deps slingDeps, querier BeadChildQueri
 	// Success only (never dry-run or error): surface a dashboard deep link
 	// when one resolves. Resolution failure degrades silently to no link.
 	dashboardURL, dashboardRunsList := slingDashboardURLHook(deps.CityPath, result)
-	if code, handled := slingConfirmAfterRoute(opts, deps, result, confirmPre, jsonOutput, dashboardURL, humanStdout, jsonStdout, stderr); handled {
-		return code
+	// A ticket the ready query leaves out is never claimed, so waiting for a
+	// claim would only delay the one line that says why.
+	notClaimableLine, notClaimable := slingNotClaimableLine(opts, deps, result, stderr)
+	if notClaimable {
+		stampNotClaimableDispatch(deps, result, confirmPre)
+	} else {
+		if code, handled := slingConfirmAfterRoute(opts, deps, result, confirmPre, jsonOutput, dashboardURL, humanStdout, jsonStdout, stderr); handled {
+			return code
+		}
 	}
 	if jsonOutput {
+		if notClaimable {
+			if code := writeSlingJSONResult(result, dashboardURL, jsonStdout, stderr, notClaimableLine); code != 0 {
+				return code
+			}
+			return slingExitNotClaimable
+		}
 		return writeSlingJSONResult(result, dashboardURL, jsonStdout, stderr)
 	}
 	if dashboardURL != "" {
@@ -1150,6 +1190,10 @@ func doSlingBatchWithJSON(opts slingOpts, deps slingDeps, querier BeadChildQueri
 			suffix = " (new work can take a minute or two to appear)"
 		}
 		fmt.Fprintf(humanStdout, "Dashboard: %s%s\n", dashboardURL, suffix) //nolint:errcheck // best-effort stdout
+	}
+	if notClaimable {
+		fmt.Fprintln(humanStdout, notClaimableLine) //nolint:errcheck // best-effort stdout
+		return slingExitNotClaimable
 	}
 	return 0
 }
@@ -1191,9 +1235,10 @@ type slingJSONBatchSummary struct {
 	Idempotent    int    `json:"idempotent"`
 }
 
-func writeSlingJSONResult(result sling.SlingResult, dashboardURL string, stdout, stderr io.Writer) int {
+func writeSlingJSONResult(result sling.SlingResult, dashboardURL string, stdout, stderr io.Writer, extraWarnings ...string) int {
 	payload := slingJSONFromResult(result)
 	payload.DashboardURL = dashboardURL
+	payload.Warnings = append(payload.Warnings, extraWarnings...)
 	if err := writeCLIJSONLine(stdout, payload); err != nil {
 		fmt.Fprintf(stderr, "gc sling: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
@@ -1877,10 +1922,30 @@ func dryRunSingle(opts slingOpts, deps slingDeps, querier BeadQuerier, stdout, s
 			printBeadInfo(w, querier, opts.BeadOrFormula)
 			printCrossRigSection(w, opts.BeadOrFormula, a, deps.Cfg)
 
-			check := sling.CheckBeadStateWithOptions(querier, opts.BeadOrFormula, a, deps, sling.BeadCheckOptions{
-				NoConvoy: opts.NoConvoy,
-			})
-			if check.Idempotent {
+			check := sling.RouteState(querier, opts.BeadOrFormula, deps, opts)
+			switch {
+			case opts.Reassign:
+				next := "attach the formula"
+				kept := false
+				if sling.ReassignsPlainRoute(opts) {
+					next = "route it"
+				} else if check.Idempotent && !opts.Force {
+					next, kept = "wake the controller", true
+				}
+				w("Reassign:")
+				w("  --reassign would release " + opts.BeadOrFormula + " and clear the ended run's record, then " + next + ".")
+				if kept {
+					w("  It stays routed to " + a.QualifiedName() + " and keeps its molecule.")
+				}
+				w("")
+				if kept { // the real run ends here
+					if opts.Nudge {
+						printNudgePreview(w, a, deps.CityName, deps.CityPath, deps.SP, deps.Store, deps.Cfg)
+					}
+					w("No side effects executed (--dry-run).")
+					return 0
+				}
+			case check.Idempotent:
 				w("Idempotency:")
 				w("  Bead " + opts.BeadOrFormula + " is already routed to " + a.QualifiedName() + ".")
 				w("  Without --force, sling would skip routing (exit 0).")
@@ -1920,7 +1985,9 @@ func dryRunSingle(opts slingOpts, deps slingDeps, querier BeadQuerier, stdout, s
 				cookCmd += fmt.Sprintf(" --title=%s", opts.Title)
 			}
 			w("  Would run: " + cookCmd)
-			if preCheck && preCheckConclusive {
+			if id := moleculeClosedByReassign(opts, deps, querier); preCheck && id != "" {
+				w(moleculeClosedFirstLine(opts.BeadOrFormula, id))
+			} else if preCheck && preCheckConclusive {
 				w("  Pre-check: " + opts.BeadOrFormula + preCheckClaim(opts, opts.OnFormula))
 			}
 			w("")
@@ -1955,7 +2022,9 @@ func dryRunSingle(opts slingOpts, deps slingDeps, querier BeadQuerier, stdout, s
 			}
 			w("  Would run: " + cookCmd)
 			if preCheck {
-				if blockingLabel != "" {
+				if id := moleculeClosedByReassign(opts, deps, querier); id != "" {
+					w(moleculeClosedFirstLine(opts.BeadOrFormula, id))
+				} else if blockingLabel != "" {
 					w(fmt.Sprintf("  Pre-check: %s already has attached %s %s — the default formula will be skipped and the bead routed plainly.", opts.BeadOrFormula, blockingLabel, blockingID))
 				} else if preCheckConclusive {
 					w("  Pre-check: " + opts.BeadOrFormula + preCheckClaim(opts, defaultFormula))
@@ -2049,15 +2118,18 @@ func dryRunBatch(opts slingOpts, deps slingDeps, stdout, _ io.Writer,
 
 	// Children list.
 	w(fmt.Sprintf("  Children (%d total, %d open):", len(children), len(open)))
+	released := make(map[string]bool) // children that are only released, so no command runs for them
 	for _, c := range children {
 		clabel := sling.FormatBeadLabel(c.ID, c.Title)
 		if c.Status == "open" {
-			check := sling.CheckBeadStateWithOptions(querier, c.ID, a, deps, sling.BeadCheckOptions{
-				NoConvoy: opts.NoConvoy,
-			})
-			if check.Idempotent {
+			check := sling.RouteState(querier, c.ID, deps, opts)
+			switch {
+			case check.Idempotent && !opts.Reassign:
 				w("    " + clabel + " (open) → already routed (skip)")
-			} else {
+			case check.Idempotent && !sling.ReassignsPlainRoute(opts) && !opts.Force:
+				w("    " + clabel + " (open) → would release (its route and molecule stay)")
+				released[c.ID] = true
+			default:
 				suffix := " → would route"
 				if opts.OnFormula != "" || (!opts.NoFormula && a.EffectiveDefaultSlingFormula() != "") {
 					suffix = " → would route + attach wisp"
@@ -2069,6 +2141,8 @@ func dryRunBatch(opts slingOpts, deps slingDeps, stdout, _ io.Writer,
 		}
 	}
 	w("")
+
+	open = slices.DeleteFunc(slices.Clone(open), func(c beads.Bead) bool { return released[c.ID] })
 
 	// Attach formula section (per open child).
 	if opts.OnFormula != "" {
@@ -2176,11 +2250,29 @@ func printBeadInfo(w func(string), q BeadQuerier, beadID string) {
 // children" pass even when a live convoy-first workflow from the same
 // formula would have blocked the real launch.
 func dryRunReportBlockingMolecule(opts slingOpts, deps slingDeps, querier BeadQuerier, formulaName string, stderr io.Writer) (int, bool) {
-	if label, id := sling.FindBlockingMolecule(querier, opts.BeadOrFormula, deps.Store); label != "" {
+	if label, id := sling.FindBlockingMolecule(querier, opts.BeadOrFormula, deps.Store); label != "" && moleculeClosedByReassign(opts, deps, querier) == "" {
 		fmt.Fprintf(stderr, "gc sling: bead %s already has attached %s %s\n", opts.BeadOrFormula, label, id) //nolint:errcheck // best-effort stderr
 		return 1, true
 	}
 	return dryRunReportBlockingWorkflow(opts, deps, formulaName, stderr)
+}
+
+// moleculeClosedByReassign returns the molecule a --reassign closes before it
+// attaches the formula, or "". The release leaves the bead unassigned, and the
+// attach closes such a bead's molecule as stale; a live workflow still refuses it.
+func moleculeClosedByReassign(opts slingOpts, deps slingDeps, querier BeadQuerier) string {
+	if !opts.Reassign {
+		return ""
+	}
+	label, id := sling.FindBlockingMolecule(querier, opts.BeadOrFormula, deps.Store)
+	if label != "molecule" {
+		return ""
+	}
+	return id
+}
+
+func moleculeClosedFirstLine(beadID, moleculeID string) string {
+	return fmt.Sprintf("  Pre-check: %s's attached molecule %s will be closed first.", beadID, moleculeID)
 }
 
 // preCheckClaim returns the tail of the dry-run "Pre-check:" line, claiming

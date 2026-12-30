@@ -1,0 +1,659 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/gastownhall/gascity/internal/beadmeta"
+	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
+	sessionpkg "github.com/gastownhall/gascity/internal/session"
+	"github.com/gastownhall/gascity/internal/storeref"
+)
+
+// The scopes of a city's own stores, as readyLegLabel names them; a rig's is
+// "rig NAME".
+const (
+	dispatchCityScope  = "city"
+	dispatchGraphScope = "graph"
+)
+
+// dispatchWorkLeg is one store of tickets the dispatch check read.
+type dispatchWorkLeg struct {
+	scope string
+	store beads.Store
+	rows  map[string]beads.Bead // its open and in-progress rows by id
+	ready *dispatchReadyReader
+}
+
+// dispatchSession is a session with the store that holds its record. Two stores
+// can give one id, so a session is its id in its own store.
+type dispatchSession struct {
+	sessionpkg.Info
+	scope string // empty where the caller read one store of sessions alone
+	store beads.Store
+}
+
+// dispatchScan is what one dispatch check read of the city.
+type dispatchScan struct {
+	work     []dispatchWorkLeg
+	sessions []dispatchSession // the open ones, in the order of their stores
+	front    beads.Store       // the store the city's sessions live in
+	skipped  []string          // the rigs whose store failed a read
+}
+
+// readDispatchScan reads the tickets of every store gc ready reads and the
+// sessions of every store the session census reads. A rig that fails a read is
+// skipped as a whole and named; a failure of any other store is an error.
+func readDispatchScan(opts dispatchScanOptions) (dispatchScan, error) {
+	scan := dispatchScan{sessions: []dispatchSession{}}
+	skips := func(leg classStoreCandidate) bool {
+		if leg.onError != storeref.PolicyPartialDegrade {
+			return false
+		}
+		if scope := dispatchScope(leg.ref); !slices.Contains(scan.skipped, scope) {
+			scan.skipped = append(scan.skipped, scope)
+		}
+		return true
+	}
+
+	sessionStores, front, err := dispatchSessionStoreCandidates(opts)
+	scan.front = front
+	if err != nil {
+		return scan, fmt.Errorf("listing sessions: %w", err)
+	}
+	for _, leg := range sessionStores {
+		infos, err := sessionFrontDoor(leg.store).List("", "")
+		if err != nil {
+			if skips(leg) {
+				continue
+			}
+			return scan, fmt.Errorf("listing sessions: %w", err)
+		}
+		for _, info := range infos {
+			scan.sessions = append(scan.sessions, dispatchSession{Info: info, scope: dispatchScope(leg.ref), store: leg.store})
+		}
+	}
+
+	workStores, err := dispatchWorkStoreCandidates(opts.CityPath, opts.Cfg, opts.CityStore, opts.RigStores)
+	if err != nil {
+		return scan, fmt.Errorf("listing work: %w", err)
+	}
+	for _, leg := range workStores {
+		scope := dispatchScope(leg.ref)
+		if slices.Contains(scan.skipped, scope) {
+			continue
+		}
+		rows, err := listDispatchWork(leg.store)
+		if err != nil {
+			if skips(leg) {
+				continue
+			}
+			return scan, err
+		}
+		read := dispatchWorkLeg{scope: scope, store: leg.store, rows: make(map[string]beads.Bead, len(rows))}
+		for _, b := range rows {
+			if opts.VisitWork != nil && scope != dispatchGraphScope {
+				opts.VisitWork(leg.store, b)
+			}
+			read.rows[b.ID] = b
+		}
+		read.ready = newDispatchReadyReader(leg.store, read.rows)
+		scan.work = append(scan.work, read)
+	}
+
+	seen := make(map[string][]dispatchSession, len(scan.sessions))
+	scan.sessions = slices.DeleteFunc(scan.sessions, func(s dispatchSession) bool {
+		if slices.Contains(scan.skipped, s.scope) || slices.ContainsFunc(seen[s.ID], func(have dispatchSession) bool {
+			return dispatchIsCopy(have.scope, have.CreatedAt, s.scope, s.CreatedAt)
+		}) {
+			return true
+		}
+		seen[s.ID] = append(seen[s.ID], s)
+		return false
+	})
+	return scan, nil
+}
+
+func listDispatchWork(store beads.Store) ([]beads.Bead, error) {
+	var rows []beads.Bead
+	for _, status := range []string{"open", "in_progress"} {
+		items, err := beads.HandlesFor(store).Live.List(beads.ListQuery{Status: status, TierMode: beads.FederatedReadTier})
+		if err != nil {
+			return nil, fmt.Errorf("listing %s work: %w", status, err)
+		}
+		rows = append(rows, items...)
+	}
+	return rows, nil
+}
+
+// dispatchSessionStoreCandidates is the session census's store plan, behind the
+// session store the caller resolved, front.
+func dispatchSessionStoreCandidates(opts dispatchScanOptions) (stores []classStoreCandidate, front beads.Store, err error) {
+	sessions := opts.SessionStore
+	if sessions == nil && opts.CityStore != nil {
+		sessions = cliSessionStore(opts.CityStore, opts.Cfg, opts.CityPath)
+	}
+	stores, err = sessionCensusStoreCandidates(opts.CityPath, opts.Cfg, opts.CityStore, opts.RigStores, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	if sessions != nil && !slices.ContainsFunc(stores, func(leg classStoreCandidate) bool { return leg.store == sessions }) {
+		stores = append([]classStoreCandidate{{store: sessions}}, stores...)
+	}
+	return stores, sessions, nil
+}
+
+// dispatchScope names the store of a census ref as a skipped scope is named.
+func dispatchScope(ref string) string {
+	return readyLegLabel(storeref.StoreRef(dispatchPlanRef(ref)))
+}
+
+// dispatchPlanRef is the plan's ref of a scoped census ref, whose city store
+// carries the city's name.
+func dispatchPlanRef(ref string) string {
+	if strings.HasPrefix(ref, "city:") {
+		return string(storeref.WorkRef)
+	}
+	return ref
+}
+
+// dispatchIsCopy reports whether the rows two stores hold under one id are one
+// row read twice. A storage migration leaves the city's copy behind, and a
+// second handle on a store shows its rows again; the ids of two independent
+// stores can meet.
+func dispatchIsCopy(scopeA string, createdA time.Time, scopeB string, createdB time.Time) bool {
+	if !strings.HasPrefix(scopeA, "rig ") && !strings.HasPrefix(scopeB, "rig ") {
+		return true
+	}
+	return !createdA.IsZero() && createdA.Equal(createdB)
+}
+
+// dispatchTicket is a routed ticket and the store it was read from.
+type dispatchTicket struct {
+	beads.Bead
+	leg       dispatchWorkLeg
+	ambiguous bool // another store's ticket has the same id
+}
+
+// tickets returns the routed tickets in the order of their ids. The copies of
+// one ticket count once, from the store gc ready reads it from.
+func (s dispatchScan) tickets() []dispatchTicket {
+	var out []dispatchTicket
+	for i, leg := range s.work {
+		for _, b := range leg.rows {
+			if b.Type == "session" || b.Type == "message" || dispatchRouteOf(b) == "" {
+				continue
+			}
+			copied := slices.ContainsFunc(s.work[:i], func(earlier dispatchWorkLeg) bool {
+				have, ok := earlier.rows[b.ID]
+				return ok && dispatchIsCopy(earlier.scope, have.CreatedAt, leg.scope, b.CreatedAt)
+			})
+			if !copied {
+				out = append(out, dispatchTicket{Bead: b, leg: leg})
+			}
+		}
+	}
+	slices.SortStableFunc(out, func(a, b dispatchTicket) int { return strings.Compare(a.ID, b.ID) })
+	for i := range out {
+		out[i].ambiguous = i > 0 && out[i-1].ID == out[i].ID || i+1 < len(out) && out[i+1].ID == out[i].ID
+	}
+	return out
+}
+
+// readers are the sessions a mail can have for its reader: those of the store that
+// gc mail status judges it by.
+func (s dispatchScan) readers() []sessionpkg.Info {
+	var infos []sessionpkg.Info
+	for _, sess := range s.sessions {
+		if sess.store == s.front {
+			infos = append(infos, sess.Info)
+		}
+	}
+	return infos
+}
+
+// dispatchHome is the scope whose sessions and tickets a scope's records mean by
+// an id. The stores of the city are one: a split moves rows between them and
+// keeps their ids.
+func dispatchHome(scope string) string {
+	if strings.HasPrefix(scope, "rig ") {
+		return scope
+	}
+	return dispatchCityScope
+}
+
+// dispatchHomeOfRef is the home a session's record names for the ticket it was
+// started for, empty when it names none.
+func dispatchHomeOfRef(ref string) string {
+	if strings.TrimSpace(ref) == "" {
+		return ""
+	}
+	ref = normalizeIdleClaimStoreRef(ref)
+	if rig, ok := strings.CutPrefix(ref, "rig:"); ok {
+		return "rig " + rig
+	}
+	if ref == "city" {
+		return dispatchCityScope
+	}
+	return ""
+}
+
+// dispatchLookup is the answer to "which ticket has this id": found, missing
+// from every store that can hold it, or unread, when a store that may hold it
+// was not read.
+type dispatchLookup struct {
+	work   beads.Bead
+	home   string // the home of the store that gave the ticket
+	found  bool
+	unread []string // the scopes not read, when the ticket was not found
+	failed bool     // some store could not be read
+}
+
+func (l dispatchLookup) isUnread() bool { return !l.found && l.failed }
+
+// absence says why a ticket is not at hand.
+func (l dispatchLookup) absence() string {
+	if !l.failed {
+		return "not found"
+	}
+	if len(l.unread) == 0 {
+		return "could not be read"
+	}
+	return "could not be read: " + strings.Join(l.unread, ", ")
+}
+
+// workLegs are the stores a ticket's id is looked up in, the store of the ticket
+// being explained first: an id in one of its fields means that store's row.
+func (in dispatchExplainInput) workLegs() []dispatchWorkLeg {
+	if in.Work == nil {
+		// gc sling opens the store of its own ticket alone.
+		own := dispatchWorkLeg{scope: dispatchCityScope, store: in.WorkStore}
+		var legs []dispatchWorkLeg
+		for name, rs := range in.RigStores {
+			if rs == in.WorkStore {
+				own.scope = "rig " + name
+				continue
+			}
+			legs = append(legs, dispatchWorkLeg{scope: "rig " + name, store: rs})
+		}
+		return slices.DeleteFunc(append([]dispatchWorkLeg{own}, legs...), func(leg dispatchWorkLeg) bool { return leg.store == nil })
+	}
+	legs := make([]dispatchWorkLeg, 0, len(in.Work))
+	for _, own := range []bool{true, false} {
+		for _, leg := range in.Work {
+			if (leg.store == in.WorkStore) == own {
+				legs = append(legs, leg)
+			}
+		}
+	}
+	return legs
+}
+
+// home is the home of the ticket being explained.
+func (in dispatchExplainInput) home() string {
+	for _, leg := range in.workLegs() {
+		if leg.store == in.WorkStore {
+			return dispatchHome(leg.scope)
+		}
+	}
+	return ""
+}
+
+// lookupDispatchWork finds the ticket of an id: in the stores of home alone when
+// the record that has the id says so, and else in every store.
+func lookupDispatchWork(in dispatchExplainInput, id, home string) dispatchLookup {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return dispatchLookup{}
+	}
+	elsewhere := func(scope string) bool { return home != "" && dispatchHome(scope) != home }
+	if b, ok := in.WorkByID[id]; ok && (home == "" || home == in.home()) {
+		return dispatchLookup{work: b, home: in.home(), found: true}
+	}
+	var out dispatchLookup
+	var read bool
+	for _, leg := range in.workLegs() {
+		if elsewhere(leg.scope) {
+			continue
+		}
+		read = true
+		if b, ok := leg.rows[id]; ok {
+			return dispatchLookup{work: b, home: dispatchHome(leg.scope), found: true}
+		}
+		b, err := readDispatchBead(leg.store, id)
+		if err == nil {
+			return dispatchLookup{work: b, home: dispatchHome(leg.scope), found: true}
+		}
+		if !errors.Is(err, beads.ErrNotFound) {
+			out.failed = true
+			if in.Work != nil {
+				out.unread = append(out.unread, leg.scope)
+			}
+		}
+	}
+	if home != "" {
+		if !read {
+			return dispatchLookup{failed: true, unread: []string{home}}
+		}
+		out.failed = out.failed || in.Work == nil
+		return out
+	}
+	missing := in.missing(id)
+	return dispatchLookup{failed: out.failed || missing.failed, unread: append(out.unread, missing.unread...)}
+}
+
+// missing is the answer for an id that no store the check has read gives.
+func (in dispatchExplainInput) missing(id string) dispatchLookup {
+	// Only a scan reads every store that can hold a ticket.
+	out := dispatchLookup{failed: in.Work == nil}
+	for _, scope := range in.Unread {
+		if dispatchScopeMayHold(in.Cfg, scope, id) {
+			out.failed = true
+			out.unread = append(out.unread, scope)
+		}
+	}
+	return out
+}
+
+// readDispatchBead reads one row live and by its exact id. Get is bd show on a
+// bd store, and before bd 1.4.0 that made the row the target of the next bd
+// update without an id.
+func readDispatchBead(store beads.Store, id string) (beads.Bead, error) {
+	return beads.ReadExactID(liveBeadReader(store), id)
+}
+
+// dispatchScopeMayHold reports whether a rig, or the city, may hold a ticket of an
+// id: any may be there but one of another store's own prefix.
+//
+// residency:allow — it judges an absence by the configured prefixes; it opens,
+// reads and chooses no store.
+func dispatchScopeMayHold(cfg *config.City, scope, id string) bool {
+	if cfg == nil {
+		return true
+	}
+	var elsewhere bool
+	for _, rig := range cfg.Rigs {
+		covers := storeref.IDInNamespace(id, rig.EffectivePrefix()) // residency:allow — see above
+		if covers && scope == "rig "+rig.Name {
+			return true
+		}
+		elsewhere = elsewhere || covers
+	}
+	citys := storeref.IDInNamespace(id, config.EffectiveHQPrefix(cfg)) || bdIDIsClassReserved(id) // residency:allow — see above
+	if scope == dispatchCityScope {
+		return citys || !elsewhere
+	}
+	return !elsewhere && !citys
+}
+
+// dispatchClaimState says what became of the ticket a session's record names.
+type dispatchClaimState int
+
+const (
+	dispatchClaimNone      dispatchClaimState = iota // the record names no ticket
+	dispatchClaimHeld                                // the session holds it
+	dispatchClaimGivenUp                             // the ticket says the session does not hold it
+	dispatchClaimLost                                // no store gave the ticket: see lookup
+	dispatchClaimUnsettled                           // more than one store has a ticket of that id that names the session
+)
+
+// dispatchClaim is the ticket a session's record names, by its last claim or
+// else by the ticket it was started for.
+type dispatchClaim struct {
+	state  dispatchClaimState
+	id     string
+	lookup dispatchLookup
+}
+
+func (c dispatchClaim) unread() bool { return c.state == dispatchClaimLost && c.lookup.isUnread() }
+
+// doubt says why the ticket that keeps a session busy is not at hand, empty when it is.
+func (c dispatchClaim) doubt() string {
+	switch {
+	case c.unread():
+		return c.lookup.absence()
+	case c.state == dispatchClaimUnsettled:
+		return "in more than one store"
+	default:
+		return ""
+	}
+}
+
+// holds reports whether the claim is the very ticket being explained, also where it
+// was read through a second handle on its store, and not one of the same id in
+// another store.
+func (c dispatchClaim) holds(in dispatchExplainInput) bool {
+	return c.state == dispatchClaimHeld && c.id == in.Bead.ID &&
+		(c.lookup.home == in.home() || dispatchIsCopy(c.lookup.home, c.lookup.work.CreatedAt, in.home(), in.Bead.CreatedAt))
+}
+
+// keepsBusy reports whether a session's claim keeps it from another ticket: it
+// holds one, also where the stores do not settle which, or may hold the one that
+// could not be read. gc sling reads the store of its own ticket alone, so there only
+// the ticket a session was started for counts; the note of its last claim outlives
+// the work.
+func (in dispatchExplainInput) keepsBusy(info sessionpkg.Info, claim dispatchClaim) bool {
+	if claim.state == dispatchClaimHeld || claim.state == dispatchClaimUnsettled {
+		return true
+	}
+	return claim.unread() && (in.Work != nil || strings.TrimSpace(info.TriggerBeadID) != "")
+}
+
+// dispatchSessionLiveClaim says which ticket a session's record names and whether
+// the session holds it, judged by the ticket (claimedWorkStillHeldBy).
+func dispatchSessionLiveClaim(in dispatchExplainInput, s dispatchSession) dispatchClaim {
+	trigger, triggerHome := strings.TrimSpace(s.TriggerBeadID), dispatchHomeOfRef(s.TriggerBeadStoreRef)
+	var noted dispatchClaim
+	if id := in.stampedClaim(s); id != "" {
+		var home string
+		if id == trigger {
+			home = triggerHome
+		}
+		if noted = in.notedClaim(s, id, home); noted.state != dispatchClaimLost {
+			return noted
+		}
+	}
+	if trigger != "" {
+		if started := in.startedClaim(s, trigger, triggerHome); started.state != dispatchClaimLost || noted.state == dispatchClaimNone {
+			return started
+		}
+	}
+	return noted
+}
+
+func claimOf(s dispatchSession, id string, got dispatchLookup) dispatchClaim {
+	claim := dispatchClaim{state: dispatchClaimLost, id: id, lookup: got}
+	if got.found {
+		claim.state = dispatchClaimGivenUp
+		if claimedWorkStillHeldBy(got.work, s.ID) {
+			claim.state = dispatchClaimHeld
+		}
+	}
+	return claim
+}
+
+// stampedClaim is the ticket gc hook --claim last wrote on the session's record,
+// read live: the note is written while the check runs.
+func (in dispatchExplainInput) stampedClaim(s dispatchSession) string {
+	if s.store == nil || strings.TrimSpace(s.ID) == "" {
+		return ""
+	}
+	b, err := readDispatchBead(s.store, s.ID)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(b.Metadata[beadmeta.CurrentClaimBeadIDMetadataKey])
+}
+
+// notedClaim judges the ticket that the note of a session's last claim means. The
+// note is an id alone, unless home says whose, and it outlives the work.
+func (in dispatchExplainInput) notedClaim(s dispatchSession, id, home string) dispatchClaim {
+	return in.claimByID(s, id, home, true)
+}
+
+// startedClaim judges the ticket a session was started for. When its record names no
+// store, a session of the city can mean the ticket of another store, for gc keeps the
+// sessions it starts for a rig there, and one of a rig only an id that by its prefix
+// is not the rig's own.
+func (in dispatchExplainInput) startedClaim(s dispatchSession, id, home string) dispatchClaim {
+	if own := dispatchHome(s.scope); home == "" && own != dispatchCityScope && dispatchScopeMayHold(in.Cfg, own, id) {
+		home = own
+	}
+	if home != "" {
+		return claimOf(s, id, lookupDispatchWork(in, id, home))
+	}
+	return in.claimByID(s, id, "", false)
+}
+
+// dispatchNamedTicket is a ticket of the id that a session's record names.
+type dispatchNamedTicket struct {
+	claim   dispatchClaim
+	key     string // the session the ticket names
+	holder  bool   // the ticket is held, and under this session
+	scope   string
+	created time.Time
+}
+
+// claimByID judges the ticket that a session means by an id which two stores can
+// give. The tickets settle it, and never the order of the stores: the one of the
+// session's own home that it holds by the ticket's own word, else the one of another
+// home that is held under its id where that home has no session of the id itself,
+// else the one of its own home, else the only other one there is.
+//
+// noted says that the session wrote the id when it claimed. Then a ticket held under
+// its id is its own also beside another session of the id, if no other ticket can be
+// meant.
+func (in dispatchExplainInput) claimByID(s dispatchSession, id, home string, noted bool) dispatchClaim {
+	own, others, extra := in.ticketsOfID(s, id, home, noted)
+	if len(own) > 0 && own[0].holder {
+		return own[0].claim
+	}
+	held := slices.DeleteFunc(slices.Clone(others), func(t dispatchNamedTicket) bool { return !t.holder })
+	mine := held
+	if !noted || len(own) > 0 || len(held) > 1 {
+		mine = slices.DeleteFunc(slices.Clone(held), func(t dispatchNamedTicket) bool {
+			return in.homeHasSession(t.claim.lookup.home, t.key)
+		})
+	}
+	if len(mine) == 0 && len(own) == 0 && noted {
+		mine = held
+	}
+	switch {
+	case len(mine) == 1:
+		return mine[0].claim
+	case len(mine) > 1:
+		return dispatchClaim{state: dispatchClaimUnsettled, id: id}
+	case len(own) > 0 && (!extra || home != "" || len(others) > 0 || own[0].claim.state == dispatchClaimHeld):
+		return own[0].claim
+	case len(own) > 0 || len(others) == 0:
+		return claimOf(s, id, lookupDispatchWork(in, id, home))
+	}
+	rest := slices.DeleteFunc(others, func(t dispatchNamedTicket) bool { return t.holder })
+	switch len(rest) {
+	case 0: // each is held under another session
+		return dispatchClaim{state: dispatchClaimLost, id: id, lookup: in.missing(id)}
+	case 1:
+		return rest[0].claim
+	default: // none names this session
+		claim := rest[max(0, slices.IndexFunc(rest, func(t dispatchNamedTicket) bool { return t.claim.lookup.work.Status != "closed" }))].claim
+		claim.state = dispatchClaimGivenUp
+		return claim
+	}
+}
+
+// ticketsOfID reads the tickets of an id from the stores a session's record can mean:
+// those of the session's own home, the one it holds first, and one for each other
+// home. extra says that a store of the session's was read beside the ones at hand.
+func (in dispatchExplainInput) ticketsOfID(s dispatchSession, id, home string, noted bool) (own, others []dispatchNamedTicket, extra bool) {
+	legs := in.workLegs()
+	if in.Work == nil && s.store != nil && !slices.ContainsFunc(legs, func(leg dispatchWorkLeg) bool { return leg.store == s.store }) {
+		// gc sling reads the sessions from a store that can hold their tickets too.
+		legs, extra = append(legs, dispatchWorkLeg{scope: dispatchCityScope, store: s.store}), true
+	}
+	for _, leg := range legs {
+		at := dispatchHome(leg.scope)
+		mine := at == dispatchHome(s.scope)
+		if home != "" && at != home {
+			continue
+		}
+		b, atHand := leg.rows[id]
+		if !atHand && leg.store == in.WorkStore {
+			b, atHand = in.WorkByID[id]
+		}
+		// A scan has every ticket at hand that another store's session can hold.
+		if !atHand && (in.Work != nil && !mine || !dispatchScopeMayHold(in.Cfg, at, id)) {
+			continue
+		}
+		if !atHand || noted && !dispatchSessionAnswersTo(s.Info, dispatchHolderKey(b)) {
+			// The session can have claimed it since the rows were read.
+			if live, err := readDispatchBead(leg.store, id); err == nil {
+				b = live
+			} else if !atHand {
+				continue
+			}
+		}
+		t := dispatchNamedTicket{claim: claimOf(s, id, dispatchLookup{work: b, home: at, found: true}), key: dispatchHolderKey(b), scope: leg.scope, created: b.CreatedAt}
+		t.holder = t.claim.state == dispatchClaimHeld && dispatchSessionAnswersTo(s.Info, t.key)
+		if mine {
+			own = append(own, t)
+			continue
+		}
+		copied := slices.IndexFunc(others, func(have dispatchNamedTicket) bool {
+			return dispatchIsCopy(have.scope, have.created, t.scope, t.created)
+		})
+		switch {
+		case copied < 0:
+			others = append(others, t)
+		case t.rank() < others[copied].rank():
+			others[copied] = t
+		}
+	}
+	// The one that is held stands before a copy that a migration left.
+	slices.SortStableFunc(own, func(a, b dispatchNamedTicket) int { return a.rank() - b.rank() })
+	return own, others, extra
+}
+
+func (t dispatchNamedTicket) rank() int {
+	switch {
+	case t.holder:
+		return 0
+	case t.claim.state == dispatchClaimHeld:
+		return 1
+	default:
+		return 2
+	}
+}
+
+// dispatchHolderKey is the session a ticket names for its holder: the id that gc hook
+// --claim writes, or else the assignee.
+func dispatchHolderKey(b beads.Bead) string {
+	if id := strings.TrimSpace(b.Metadata[beadmeta.SessionIDMetadataKey]); id != "" {
+		return id
+	}
+	return strings.TrimSpace(b.Assignee)
+}
+
+// homeHasSession reports whether a home has a session of its own that a ticket there
+// names by key, or had the one of that id.
+func (in dispatchExplainInput) homeHasSession(home, key string) bool {
+	if slices.ContainsFunc(in.Scanned, func(s dispatchSession) bool {
+		return dispatchHome(s.scope) == home && dispatchSessionAnswersTo(s.Info, key)
+	}) {
+		return true
+	}
+	if home == dispatchCityScope && in.SessionStore != nil && dispatchStoreHasSession(in.SessionStore, key) {
+		return true
+	}
+	return slices.ContainsFunc(in.workLegs(), func(leg dispatchWorkLeg) bool {
+		return dispatchHome(leg.scope) == home && leg.store != in.SessionStore && dispatchStoreHasSession(leg.store, key)
+	})
+}
+
+func dispatchStoreHasSession(store beads.Store, id string) bool {
+	b, err := readDispatchBead(store, id)
+	return err == nil && sessionpkg.IsSessionBeadOrRepairable(b)
+}

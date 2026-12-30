@@ -313,9 +313,8 @@ func TestInputOpsTargetExactPane(t *testing.T) {
 		},
 		{
 			"DismissModelSwitchModalIfPresent",
-			scriptedTargetExecutor{captures: []string{"Approaching rate limits\n" +
-				"Switch to gpt-5.4-mini for lower credit usage?\n  2. Keep current model\nPress enter to confirm or esc to go back"}},
-			func(tm *Tmux) { tm.DismissModelSwitchModalIfPresent("worker-1") },
+			scriptedTargetExecutor{captures: []string{codexModelSwitchDialog(switchRow), codexModelSwitchDialog(switchRow)}},
+			func(tm *Tmux) { _ = tm.DismissModelSwitchModalIfPresent("worker-1") },
 			[]string{"capture-pane", "send-keys"},
 		},
 		{

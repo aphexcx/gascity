@@ -58,7 +58,7 @@ func TestHTTPAdapterDeliversToGCsOwnServicePathInProcess(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Publish: %v", err)
 			}
-			if !receipt.Delivered || receipt.MessageID != "m1" {
+			if !receipt.Accepted() || receipt.MessageID != "m1" {
 				t.Fatalf("receipt = %+v, want delivered m1 through the in-process transport", receipt)
 			}
 			seen := local.seen()
@@ -146,7 +146,7 @@ func TestHTTPAdapterKeepsOtherCallbacksOnTheNetwork(t *testing.T) {
 	if seen := local.seen(); len(seen) != 0 {
 		t.Fatalf("a callback outside gc's service path went in-process (%d requests)", len(seen))
 	}
-	if receipt.Delivered || receipt.FailureKind != PublishFailureTransient {
+	if receipt.Delivered == nil || receipt.Accepted() || receipt.FailureKind != PublishFailureTransient {
 		t.Fatalf("receipt = %+v, want the transient failure of a network attempt on a closed port", receipt)
 	}
 }
@@ -157,7 +157,7 @@ func TestHTTPAdapterWithoutALocalTransportUsesTheNetwork(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Publish: %v", err)
 	}
-	if receipt.Delivered || receipt.FailureKind != PublishFailureTransient {
+	if receipt.Delivered == nil || receipt.Accepted() || receipt.FailureKind != PublishFailureTransient {
 		t.Fatalf("receipt = %+v, want the transient failure of a network attempt on a closed port", receipt)
 	}
 }

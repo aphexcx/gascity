@@ -293,7 +293,7 @@ describe('waiting-on-human detection (gp-6xd)', () => {
       status: 'in_progress',
       assignee: 'worker-ci-1',
       updated_at: '2026-06-07T11:30:00.000Z',
-      metadata: { 'gc.checkpoint_hold': 'founder design review (Taylor+Afik)' },
+      metadata: { 'gc.checkpoint_hold': 'founder design review (Bob+Alice)' },
       ...overrides,
     });
 
@@ -304,7 +304,7 @@ describe('waiting-on-human detection (gp-6xd)', () => {
         beadId: 'B-held',
         reason: 'waiting-human',
         severity: 'watch',
-        summary: expect.stringContaining('waiting on Taylor+Afik'),
+        summary: expect.stringContaining('waiting on Bob+Alice'),
       }),
     ]);
   });
@@ -319,13 +319,13 @@ describe('waiting-on-human detection (gp-6xd)', () => {
       beads: [
         held({
           metadata: {
-            'gc.checkpoint_hold': 'review (Taylor+Afik)',
-            'gc.waiting_on': 'Afik',
+            'gc.checkpoint_hold': 'review (Bob+Alice)',
+            'gc.waiting_on': 'Alice',
           },
         }),
       ],
     });
-    expect(rows[0]?.summary).toContain('waiting on Afik');
+    expect(rows[0]?.summary).toContain('waiting on Alice');
   });
 
   it('falls back to "human" when the hold names nobody', () => {
@@ -343,14 +343,14 @@ describe('waiting-on-human detection (gp-6xd)', () => {
           status: 'in_progress',
           assignee: 'worker-ci-1',
           updated_at: '2026-06-07T11:30:00.000Z',
-          labels: ['hold:founder (Taylor)'],
+          labels: ['hold:founder (Bob)'],
         }),
       ],
     });
     expect(rows[0]).toEqual(
       expect.objectContaining({
         reason: 'waiting-human',
-        summary: expect.stringContaining('waiting on Taylor'),
+        summary: expect.stringContaining('waiting on Bob'),
       }),
     );
   });
@@ -414,7 +414,7 @@ describe('waiting-on-human detection (gp-6xd)', () => {
           status: 'open',
           created_at: '2026-06-01T11:00:00.000Z',
           updated_at: '2026-06-07T11:30:00.000Z',
-          metadata: { 'gc.founder_gate': 'design signoff (Taylor)' },
+          metadata: { 'gc.founder_gate': 'design signoff (Bob)' },
         }),
       ],
     });
@@ -422,7 +422,7 @@ describe('waiting-on-human detection (gp-6xd)', () => {
       expect.objectContaining({
         beadId: 'B-gate',
         reason: 'waiting-human',
-        summary: expect.stringContaining('waiting on Taylor'),
+        summary: expect.stringContaining('waiting on Bob'),
       }),
     ]);
   });
@@ -458,12 +458,12 @@ describe('inProgressCardNote (gp-6xd)', () => {
         status: 'in_progress',
         assignee: 'worker-ci-1',
         updated_at: '2026-06-07T11:30:00.000Z',
-        metadata: { 'gc.checkpoint_hold': 'gate (Afik)' },
+        metadata: { 'gc.checkpoint_hold': 'gate (Alice)' },
       }),
       [session({})],
       NOW,
     );
-    expect(note).toContain('waiting on Afik');
+    expect(note).toContain('waiting on Alice');
   });
 
   it('returns null for beads that are not in progress', () => {

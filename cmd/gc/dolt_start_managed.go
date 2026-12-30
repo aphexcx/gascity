@@ -1085,6 +1085,7 @@ func terminateManagedDoltPIDGuarded(cityPath string, pid int, identityMatches fu
 	if err != nil {
 		return err
 	}
+	startTicks := readProcStartTimeTicks(pid)
 	_ = process.Signal(syscall.SIGTERM)
 	gracePeriod := resolveManagedDoltStopTimeout(cityPath)
 	deadline := time.Now().Add(gracePeriod)
@@ -1095,8 +1096,12 @@ func terminateManagedDoltPIDGuarded(cityPath string, pid int, identityMatches fu
 		}
 		time.Sleep(pollInterval)
 	}
-	if dataDir := terminateManagedDoltDataDir(cityPath); dataDir != "" {
-		if err := waitManagedDoltSIGKILLLockGate(pid, dataDir, pidAlive, gracePeriod, managedDoltLockReleaseTimeoutFn(cityPath), pollInterval); err != nil {
+	layout := terminateManagedDoltLayout(cityPath)
+	basis := ""
+	if layout.DataDir != "" {
+		var err error
+		basis, err = waitManagedDoltSIGKILLLockGate(pid, startTicks, layout.DataDir, pidAlive, gracePeriod, managedDoltLockReleaseTimeoutFn(cityPath), pollInterval)
+		if err != nil {
 			return err
 		}
 		if !pidAlive(pid) {
@@ -1111,23 +1116,26 @@ func terminateManagedDoltPIDGuarded(cityPath string, pid int, identityMatches fu
 		managedDoltCleanupLogf("skipping SIGKILL of pid %d: start identity changed (PID reused)", pid)
 		return nil
 	}
+	if basis != "" {
+		appendManagedDoltLog(layout.LogFile, fmt.Sprintf("SIGKILL of dolt pid %d: %s", pid, basis))
+	}
 	_ = process.Signal(syscall.SIGKILL)
 	waitForManagedDoltProcessExit(pid, 250*time.Millisecond, pidAlive)
 	return nil
 }
 
-// terminateManagedDoltDataDir resolves the managed data dir for the SIGKILL
-// lock gate in terminateManagedDoltPID. Returns "" when no city is known so
-// callers without a layout keep the legacy unconditional SIGKILL.
-func terminateManagedDoltDataDir(cityPath string) string {
+// terminateManagedDoltLayout resolves the managed layout for the SIGKILL lock
+// gate in terminateManagedDoltPID. Returns an empty layout when no city is
+// known so callers without one keep the legacy unconditional SIGKILL.
+func terminateManagedDoltLayout(cityPath string) managedDoltRuntimeLayout {
 	if strings.TrimSpace(cityPath) == "" {
-		return ""
+		return managedDoltRuntimeLayout{}
 	}
 	layout, err := resolveManagedDoltRuntimeLayout(cityPath)
 	if err != nil {
-		return ""
+		return managedDoltRuntimeLayout{}
 	}
-	return layout.DataDir
+	return layout
 }
 
 func runManagedDoltTestWatchdog(args []string, stdout, stderr *os.File) int {

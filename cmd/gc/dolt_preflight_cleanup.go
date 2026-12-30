@@ -12,6 +12,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/gastownhall/gascity/internal/processgroup"
 )
 
 var managedDoltPreflightCleanupFn = preflightManagedDoltCleanup
@@ -112,7 +114,7 @@ func fileOpenedByAnyProcess(path string) (bool, error) {
 		}
 		return nil
 	}
-	out, err := cmd.CombinedOutput()
+	out, err := processgroup.CombinedOutputCommand(lsofCtx, cmd)
 	if lsofCtx.Err() != nil {
 		return false, fmt.Errorf("%w: lsof probe timed out", errManagedDoltOpenStateUnknown)
 	}

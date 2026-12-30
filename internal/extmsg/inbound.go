@@ -112,6 +112,13 @@ func applyDefaultRoute(ctx context.Context, deps InboundDeps, result *InboundRes
 	return nil
 }
 
+// EmitInboundDuplicate reports a redelivery answered from a durable receipt
+// without repeating the transcript write.
+func EmitInboundDuplicate(deps InboundDeps, result InboundResult) {
+	result.Duplicate = true
+	emitInboundEvent(deps, &result, result.Message)
+}
+
 // emitInboundEvent records the inbound outcome on the event bus: the regular
 // extmsg.inbound event for a newly-transcribed message, or
 // extmsg.inbound_duplicate when the transcript append deduplicated an adapter

@@ -19,9 +19,11 @@ import (
 // Once-per-step injection of the active formula step.
 //
 // The full step description is injected at SessionStart (gc prime --hook,
-// unconditionally) and by the UserPromptSubmit hook the first time it sees a
-// step; every UserPromptSubmit after that carries a one-line pointer instead,
-// until the active step or the provider conversation changes. Before this the whole step (≈1–1.5k tokens for mol-do-work) was
+// whatever was sent before; startup mail can take its room, see
+// primeHookContextInjection) and by the UserPromptSubmit hook the first time it
+// sees a step; every UserPromptSubmit after that carries a one-line pointer
+// instead, until the active step or the provider conversation changes. Before
+// this the whole step (≈1–1.5k tokens for mol-do-work) was
 // re-injected on every prompt with no change detection (Fable 5.1 prompt
 // audit, jadegate scan G-3, 2026-09-01): the model retains a once-stated
 // assignment, so the repeats were per-turn cost and transcript noise.

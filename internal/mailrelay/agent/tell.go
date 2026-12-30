@@ -11,9 +11,6 @@ import (
 	"time"
 )
 
-// gcTimeout bounds each gc command the agent runs.
-const gcTimeout = 45 * time.Second
-
 // maxTellText bounds the gc failure quoted in the agent's log.
 const maxTellText = 200
 
@@ -30,15 +27,13 @@ type Runner interface {
 	Run(ctx context.Context, args ...string) ([]byte, error)
 }
 
-// execRunner runs gc as a bounded child process, in the agent's working
-// folder and environment, so gc finds the city as it does for any command
-// run there. Its standard output, read up to maxGCAnswer bytes, is the
-// command's answer; its standard error is not kept.
+// execRunner runs gc as a child process that is killed when its context ends,
+// in the agent's working folder and environment, so gc finds the city as it
+// does for any command run there. Its standard output, read up to maxGCAnswer
+// bytes, is the command's answer; its standard error is not kept.
 type execRunner struct{ path string }
 
 func (r execRunner) Run(ctx context.Context, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, gcTimeout)
-	defer cancel()
 	var out bytes.Buffer
 	cmd := exec.CommandContext(ctx, r.path, args...)
 	cmd.Stdout = &limitedWriter{w: &out, left: maxGCAnswer}
@@ -104,8 +99,8 @@ type notifyAnswer struct {
 
 // tell asks gc for the recipient's turn by the receiving city's own wake
 // policy, with the peer city that signed the mail as the sender, never human
-// and never the sender the mail writes: a recipient with a mail_wake_from
-// list is woken only when the list names city:<peer>. It returns gc's typed
+// and never the sender the mail writes. The recipient's mail_wake_from must
+// name city:<peer>. An empty list declines the request. It returns gc's typed
 // answer: asked, or declined with the policy's reason. A decline is not a
 // failure; the mail stays filed either way. The command carries no subject
 // and no sender name.
@@ -116,7 +111,7 @@ func tell(ctx context.Context, gc Runner, n notice) (outcome, reason string, err
 	if n.mailID == "" {
 		return "", "", errNoMailID
 	}
-	out, err := gc.Run(ctx, "mail", "notify", "--json", "--peer="+n.peer, "--", n.mailID)
+	out, err := gc.Run(ctx, "mail", "notify", "--json", "--require-listed", "--peer="+n.peer, "--", n.mailID)
 	var answer notifyAnswer
 	parsed := json.Unmarshal(bytes.TrimSpace(out), &answer) == nil
 	if err != nil {

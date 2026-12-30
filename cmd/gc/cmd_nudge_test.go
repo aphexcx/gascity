@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1638,7 +1639,7 @@ template = "worker"
 					"alias": "worker", "command": "echo", "configured_named_identity": "worker",
 					"configured_named_mode": "on_demand", "configured_named_session": "true",
 					"continuation_epoch": "1", "generation": "1", "instance_token": token,
-					"pending_create_claim": "true", "pending_create_started_at": stamp,
+					"pending_create_claim": "true", "pending_create_started_at": stamp, "start_queued_at": stamp,
 					"provider": "codex", "resume_command": "", "resume_flag": "", "resume_style": "",
 					"session_id_flag": "", "session_name": "worker", "session_name_explicit": "true",
 					"session_origin": "named", "state": "start-pending", "template": "worker", "work_dir": dir,
@@ -3153,6 +3154,14 @@ func (s *failingTerminalNudgeStore) SetMetadataBatch(id string, kvs map[string]s
 	return s.MemStore.SetMetadataBatch(id, kvs)
 }
 
+func (s *failingTerminalNudgeStore) CloseAll(ids []string, metadata map[string]string) (int, error) {
+	if slices.Contains(ids, s.failID) && (!s.terminalOnly || metadata["state"] == "failed") {
+		s.terminalFailures++
+		return 0, fmt.Errorf("closing %d beads: dolt connection refused", len(ids))
+	}
+	return s.MemStore.CloseAll(ids, metadata)
+}
+
 func (s *failingTerminalNudgeStore) Close(id string) error {
 	if id != "" && id == s.failID && s.failClose {
 		s.terminalFailures++
@@ -3505,6 +3514,9 @@ func TestCmdNudgePollRecordsDispatchSkipForBusyTarget(t *testing.T) {
 	}
 	if observeCalls <= busyTicks {
 		t.Fatalf("observe calls = %d, want more than %d busy ticks", observeCalls, busyTicks)
+	}
+	if strings.Contains(stderr.String(), errNudgeSessionAtWork.Error()) {
+		t.Fatalf("the poller reports a session at work as an error: %s", stderr.String())
 	}
 
 	var jsonOut, jsonErr bytes.Buffer
@@ -5085,7 +5097,7 @@ func checkQueuedDraftHold(t *testing.T, cause error, interval time.Duration) {
 			t.Fatalf("hold changed item expiry: %s", item.ExpiresAt)
 		}
 	}
-	if err := ackQueuedNudgesWithOutcome(dir, ids[:1], "injected_unobserved", "", "provider-nudge-return"); err != nil {
+	if err := recordNudgeDelivery(dir, ids[:1], "injected_unobserved", "provider-nudge-return", ""); err != nil {
 		t.Fatal(err)
 	}
 	state, err := nudgequeue.LoadState(dir)
@@ -5386,7 +5398,7 @@ func TestDraftHoldOutlivesItsHeldBatch(t *testing.T) {
 		t.Fatalf("notices after the delay = %d, want 1", got)
 	}
 	// The held item is withdrawn. The other item was never attempted.
-	if err := ackQueuedNudgesWithOutcome(dir, []string{held}, "failed", "withdrawn", "delivery-withdrawn"); err != nil {
+	if err := withdrawQueuedNudges(dir, []string{held}, "withdrawn"); err != nil {
 		t.Fatal(err)
 	}
 	state, err := nudgequeue.LoadState(dir)
@@ -5480,7 +5492,7 @@ func TestDraftHoldOutlivesItsHeldBatchForUnnamedItems(t *testing.T) {
 	}
 	claim(time.Minute + time.Second)
 	// The held item is withdrawn. No claim ever returned the other item.
-	if err := ackQueuedNudgesWithOutcome(dir, []string{held}, "failed", "withdrawn", "delivery-withdrawn"); err != nil {
+	if err := withdrawQueuedNudges(dir, []string{held}, "withdrawn"); err != nil {
 		t.Fatal(err)
 	}
 	state, err := nudgequeue.LoadState(dir)
@@ -5503,6 +5515,121 @@ func TestDraftHoldOutlivesItsHeldBatchForUnnamedItems(t *testing.T) {
 	}
 	if got := notices(); got != 1 {
 		t.Errorf("one draft, one session, never emptied: notices = %d, want 1", got)
+	}
+}
+
+func TestNudgeBacklogNoticeBeforeFirstAttempt(t *testing.T) {
+	clearGCEnv(t)
+	dir, store, target := newDraftHoldNoticeCity(t, "")
+	cfg := supervisorCfg()
+	cfg.Session.ParkAlertTo = "operator"
+	clk := newSyncFakeClock(time.Now().UTC())
+	previous := nudgePollClock
+	nudgePollClock = clk
+	t.Cleanup(func() { nudgePollClock = previous })
+
+	fake := runtime.NewFake()
+	if err := fake.Start(context.Background(), target.sessionName, runtime.Config{}); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := loadSessionBeadSnapshot(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := newQueuedNudgeWithOptions("worker", "private message", "session", clk.Now(), queuedNudgeOptions{SessionID: target.sessionID, SessionName: target.sessionName})
+	if err := enqueueQueuedNudge(dir, item); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		advance time.Duration
+		want    int
+	}{{time.Hour - time.Second, 0}, {time.Second, 1}, {time.Hour, 1}} {
+		clk.Advance(step.advance)
+		fake.SetActivity(target.sessionName, clk.Now())
+		if delivered, err := dispatchAllQueuedNudges(dir, cfg, store, store, fake, snapshot, nil); err != nil || delivered != 0 {
+			t.Fatalf("busy dispatch delivered=%d err=%v", delivered, err)
+		}
+		letters, err := beadmail.New(store).Inbox("operator")
+		if err != nil || len(letters) != step.want {
+			t.Fatalf("after %v of due work got %d notices, want %d, err=%v", clk.Now().Sub(item.CreatedAt), len(letters), step.want, err)
+		}
+		if len(letters) > 0 && (!strings.Contains(letters[0].Subject, target.sessionName) || !strings.Contains(letters[0].Body, item.ID) || strings.Contains(letters[0].Body, item.Message)) {
+			t.Fatal("notice must identify the session and queued item without disclosing its text")
+		}
+	}
+	state, err := nudgequeue.LoadState(dir)
+	if err != nil || len(state.Pending) != 1 || !state.Pending[0].FirstAttemptAt.IsZero() || len(state.InFlight) != 0 {
+		t.Fatalf("busy dispatch changed delivery state: %+v, %v", state.Pending, err)
+	}
+	if err := ackQueuedNudges(dir, []string{item.ID}); err != nil {
+		t.Fatal(err)
+	}
+	state, err = nudgequeue.LoadState(dir)
+	if err != nil || len(state.BacklogNotices) != 0 {
+		t.Fatalf("drained queue retained its notice: %+v, %v", state.BacklogNotices, err)
+	}
+}
+
+func TestNudgeBacklogNoticeEligibility(t *testing.T) {
+	now := time.Now().UTC()
+	target := nudgeTarget{sessionName: "worker", sessionID: "active", cfg: supervisorCfg()}
+	target.cfg.Session.ParkAlertTo = "operator"
+	item := newQueuedNudgeWithOptions("worker", "message", "session", now.Add(-2*time.Hour), queuedNudgeOptions{SessionID: target.sessionID})
+	state := nudgeQueueState{Pending: []queuedNudge{item}}
+	state.Pending[0].SessionID = "sibling"
+	if reserveBacklogNotice(&state, target, now) != nil {
+		t.Fatal("a different session owns the item")
+	}
+	state.Pending[0] = item
+	state.Pending[0].DeliverAfter = now.Add(-time.Minute)
+	if reserveBacklogNotice(&state, target, now) != nil {
+		t.Fatal("scheduled time counts from when work became due")
+	}
+	state.Pending[0] = item
+	state.SessionHolds = map[string]*nudgequeue.SessionHold{target.sessionID: {}}
+	if reserveBacklogNotice(&state, target, now) != nil {
+		t.Fatal("explicit session hold triggered a backlog alert")
+	}
+	state.SessionHolds = nil
+	first := reserveBacklogNotice(&state, target, now)
+	if first == nil || reserveBacklogNotice(&state, target, now) != nil {
+		t.Fatal("only one dispatcher can reserve the notice")
+	}
+	retry := reserveBacklogNotice(&state, target, now.Add(draftHoldNoticeRetryDelay))
+	if retry == nil || retry.receipt.ItemID != first.receipt.ItemID {
+		t.Fatal("abandoned reservation did not retry with the original filing key")
+	}
+}
+
+func TestNudgeBacklogNoticePreservesDraft(t *testing.T) {
+	clearGCEnv(t)
+	dir, store, target := newDraftHoldNoticeCity(t, "")
+	cfg := supervisorCfg()
+	cfg.Session.ParkAlertTo = "operator"
+	const draft = "unsent words"
+	fake := &preservedBatchFake{Fake: runtime.NewFake(), draft: draft, invalidated: true}
+	if err := fake.Start(context.Background(), target.sessionName, runtime.Config{}); err != nil {
+		t.Fatal(err)
+	}
+	fake.SetActivity(target.sessionName, time.Now().Add(-time.Minute))
+	snapshot, err := loadSessionBeadSnapshot(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := newQueuedNudgeWithOptions("worker", "reminder", "session", time.Now().Add(-2*time.Hour), queuedNudgeOptions{SessionID: target.sessionID, SessionName: target.sessionName})
+	item.FirstAttemptAt = item.CreatedAt
+	item.LastAttemptAt = item.CreatedAt
+	item.DeliverAfter = time.Now().Add(-time.Second)
+	if err := enqueueQueuedNudge(dir, item); err != nil {
+		t.Fatal(err)
+	}
+	delivered, err := dispatchAllQueuedNudges(dir, cfg, store, store, fake, snapshot, nil)
+	if delivered != 0 || !errors.Is(err, runtime.ErrNudgeDraftUnowned) || fake.draft != draft || len(fake.submitted) != 0 {
+		t.Fatalf("delivered=%d err=%v draft=%q submitted=%q", delivered, err, fake.draft, fake.submitted)
+	}
+	letters, err := beadmail.New(store).Inbox("operator")
+	if err != nil || len(letters) != 1 || !strings.Contains(letters[0].Body, item.ID) {
+		t.Fatalf("expected one overdue queue notice on refused retry, got %d, err=%v", len(letters), err)
 	}
 }
 
@@ -6135,16 +6262,40 @@ func TestReapStaleNudgePollersKeepsLivePID(t *testing.T) {
 func TestReapStaleNudgePollersLeavesLock(t *testing.T) {
 	cityPath := t.TempDir()
 	pidPath := nudgePollerPIDPath(cityPath, "sess-worker", "session-id")
-	lockPath := pidPath + ".lock"
-	if err := os.MkdirAll(filepath.Dir(pidPath), 0o755); err != nil {
+	pollersDir := filepath.Dir(pidPath)
+	sharedLockPath := nudgepoller.LockPath(pollersDir)
+	legacyLockPath := pidPath + ".lock"
+	if err := os.MkdirAll(pollersDir, 0o755); err != nil {
 		t.Fatalf("MkdirAll: %v", err)
+	}
+	// Establish the shared directory-level flock inode before reaping so we
+	// verify the reaper keeps the exact same inode across sweeps.
+	if err := nudgepoller.WithDirLock(pollersDir, func() error { return nil }); err != nil {
+		t.Fatalf("WithDirLock(seed): %v", err)
+	}
+	sharedBefore, err := os.Stat(sharedLockPath)
+	if err != nil {
+		t.Fatalf("Stat(shared lock before reap): %v", err)
 	}
 	if err := os.WriteFile(pidPath, []byte(fmt.Sprintf("%d\n", deadPID(t))), 0o644); err != nil {
 		t.Fatalf("WriteFile(pid): %v", err)
 	}
-	if err := os.WriteFile(lockPath, nil, 0o600); err != nil {
+	if err := os.WriteFile(legacyLockPath, nil, 0o600); err != nil {
 		t.Fatalf("WriteFile(lock): %v", err)
 	}
+
+	// An actively flocked legacy .pid.lock (e.g. held by an older binary) must
+	// not be unlinked while locked.
+	heldLegacyLock := nudgePollerPIDPath(cityPath, "sess-held", "held-id") + ".lock"
+	heldFile, err := os.OpenFile(heldLegacyLock, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatalf("OpenFile(held lock): %v", err)
+	}
+	defer heldFile.Close() //nolint:errcheck
+	if err := syscall.Flock(int(heldFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("Flock(held lock): %v", err)
+	}
+	defer syscall.Flock(int(heldFile.Fd()), syscall.LOCK_UN) //nolint:errcheck
 
 	if err := reapStaleNudgePollers(cityPath); err != nil {
 		t.Fatalf("reapStaleNudgePollers: %v", err)
@@ -6153,11 +6304,22 @@ func TestReapStaleNudgePollersLeavesLock(t *testing.T) {
 	if _, err := os.Stat(pidPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("dead pid file still exists after reap: %v", err)
 	}
-	// The .pid.lock is the stable per-key flock mutex inode. The reaper must
-	// leave it in place: removing it under flock races concurrent acquirers
-	// and can break mutual exclusion (double-spawn). Assert it survives.
-	if _, err := os.Stat(lockPath); err != nil {
-		t.Fatalf("lock file was removed by reap (must remain stable): %v", err)
+	// The shared pollers.lock is the stable flock mutex inode used across
+	// packages. The reaper must leave that inode in place: removing it under
+	// flock races concurrent acquirers and can break mutual exclusion.
+	sharedAfter, err := os.Stat(sharedLockPath)
+	if err != nil {
+		t.Fatalf("shared lock file was removed by reap (must remain stable): %v", err)
+	}
+	if !os.SameFile(sharedBefore, sharedAfter) {
+		t.Fatal("shared lock file inode changed across reap (must remain stable)")
+	}
+	// An unlocked legacy file can still have a waiter between open and flock.
+	if _, err := os.Stat(legacyLockPath); err != nil {
+		t.Fatalf("legacy .pid.lock removed during reap: %v", err)
+	}
+	if _, err := os.Stat(heldLegacyLock); err != nil {
+		t.Fatalf("actively flocked legacy .pid.lock was removed by reap: %v", err)
 	}
 }
 
@@ -6170,7 +6332,11 @@ func TestReapStaleNudgePollersMissingDirNoOp(t *testing.T) {
 
 func startPollerLikeProcess(t *testing.T, cityPath, agentName string) *exec.Cmd {
 	t.Helper()
-	const sessionName = "sess-worker"
+	return startPollerLikeProcessForSession(t, cityPath, "sess-worker", agentName)
+}
+
+func startPollerLikeProcessForSession(t *testing.T, cityPath, sessionName, agentName string) *exec.Cmd {
+	t.Helper()
 	scriptPath := filepath.Join(t.TempDir(), "gc-fake")
 	if err := os.WriteFile(scriptPath, []byte("#!/bin/bash\nread _hold\n"), 0o755); err != nil {
 		t.Fatalf("WriteFile(fake poller): %v", err)
@@ -6235,7 +6401,7 @@ func TestSplitQueuedNudgesForDelivery_BlocksCanceledWaitNudge(t *testing.T) {
 		t.Fatalf("create wait bead: %v", err)
 	}
 
-	deliverable, blocked, err := splitQueuedNudgesForDelivery(sessionFrontDoor(store), nil, []queuedNudge{{
+	deliverable, blocked, err := splitQueuedNudgesForDelivery(nudgeTarget{}, sessionFrontDoor(store), nil, []queuedNudge{{
 		ID:        "n1",
 		Agent:     "worker",
 		Source:    "wait",
@@ -6266,7 +6432,7 @@ func TestSplitQueuedNudgesForDelivery_AllowsReadyLegacyWaitNudge(t *testing.T) {
 		t.Fatalf("create legacy wait bead: %v", err)
 	}
 
-	deliverable, blocked, err := splitQueuedNudgesForDelivery(sessionFrontDoor(store), nil, []queuedNudge{{
+	deliverable, blocked, err := splitQueuedNudgesForDelivery(nudgeTarget{}, sessionFrontDoor(store), nil, []queuedNudge{{
 		ID:        "n1",
 		Agent:     "worker",
 		Source:    "wait",
@@ -7181,13 +7347,14 @@ func TestNudgeCanonicalCloseReasonMeetsValidatorThreshold(t *testing.T) {
 	// All states that markQueuedNudgeTerminal is invoked with across the
 	// nudge codepaths (recordQueuedNudgeFailureDetailed,
 	// pruneExpiredQueuedNudges, recoverExpiredInFlightNudges,
-	// ackQueuedNudgesWithOutcome, supersession in enqueueQueuedNudgeWithStore,
-	// terminalizeBlockedQueuedNudges → ackQueuedNudgesWithOutcome).
+	// recordNudgeDelivery, supersession in enqueueQueuedNudgeWithStore,
+	// terminalizeBlockedQueuedNudges → withdrawQueuedNudges).
 	knownStates := []string{
 		"failed",
 		"expired",
 		"superseded",
 		"injected",
+		"injected_unobserved",
 		"accepted_for_injection",
 	}
 	for _, s := range knownStates {
@@ -7377,7 +7544,7 @@ func installCountingNudgeStoreSeam(t *testing.T) (opens, closes *int) {
 // TestNudgePollHelpersCloseEveryStoreTheyOpen pins the connection-leak fix: the
 // per-tick poll helpers that unconditionally open a bead store
 // (claimDueQueuedNudgesMatching, listQueuedNudges, listQueuedNudgesForTarget,
-// ackQueuedNudgesWithOutcome, releaseQueuedNudgeClaims) must release it via
+// recordNudgeDelivery, releaseQueuedNudgeClaims) must release it via
 // closeBeadStoreHandle so connections do not accumulate across poll iterations.
 func TestNudgePollHelpersCloseEveryStoreTheyOpen(t *testing.T) {
 	opens, closes := installCountingNudgeStoreSeam(t)
@@ -7404,8 +7571,8 @@ func TestNudgePollHelpersCloseEveryStoreTheyOpen(t *testing.T) {
 		if err := releaseQueuedNudgeClaims(dir, []string{"n-leak"}); err != nil {
 			t.Fatalf("releaseQueuedNudgeClaims: %v", err)
 		}
-		if err := ackQueuedNudgesWithOutcome(dir, []string{"absent"}, "injected", "", "test"); err != nil {
-			t.Fatalf("ackQueuedNudgesWithOutcome: %v", err)
+		if err := recordNudgeDelivery(dir, []string{"absent"}, "injected", "test", ""); err != nil {
+			t.Fatalf("recordNudgeDelivery: %v", err)
 		}
 	}
 
@@ -7445,8 +7612,8 @@ func TestNudgePollHelpersSkipDoltOpenOnEmptyQueue(t *testing.T) {
 		if err := releaseQueuedNudgeClaims(dir, []string{"absent"}); err != nil {
 			t.Fatalf("releaseQueuedNudgeClaims: %v", err)
 		}
-		if err := ackQueuedNudgesWithOutcome(dir, []string{"absent"}, "injected", "", "test"); err != nil {
-			t.Fatalf("ackQueuedNudgesWithOutcome: %v", err)
+		if err := recordNudgeDelivery(dir, []string{"absent"}, "injected", "test", ""); err != nil {
+			t.Fatalf("recordNudgeDelivery: %v", err)
 		}
 	}
 
@@ -7458,10 +7625,69 @@ func TestNudgePollHelpersSkipDoltOpenOnEmptyQueue(t *testing.T) {
 	}
 }
 
+// TestNudgePollHelpersSkipDoltOpenWithoutBeadWork pins that waiting nudges and
+// settled dead letters alone open no store: every seat with a nudge it cannot
+// deliver yet would otherwise dial it on each pass.
+func TestNudgePollHelpersSkipDoltOpenWithoutBeadWork(t *testing.T) {
+	now := time.Now()
+	waiting := newQueuedNudgeWithOptions("worker", "wait", "session", now, queuedNudgeOptions{ID: "n-wait"})
+	expired := waiting
+	expired.ID, expired.ExpiresAt = "n-expired", now.Add(-time.Minute)
+	recorded, waits := expired, expired
+	recorded.BeadID, waits.Source = "gc-2", "wait"
+	held := recorded
+	held.SessionID = "gc-held"
+	settled := queuedNudge{ID: "n-settled", BeadID: "gc-1", DeadAt: now, ShadowSettled: true}
+	unsettled := settled
+	unsettled.ShadowSettled = false
+	for _, tt := range []struct {
+		name  string
+		state nudgeQueueState
+		opens int
+	}{
+		{"waiting", nudgeQueueState{Pending: []queuedNudge{waiting}}, 0},
+		{"settled dead letter", nudgeQueueState{Dead: []queuedNudge{settled}}, 0},
+		{"dead letter with no shadow", nudgeQueueState{Dead: []queuedNudge{{ID: "n-bare", DeadAt: now}}}, 0},
+		{"repaired tombstone", nudgeQueueState{Tombstones: []nudgequeue.Tombstone{{ID: "n-gone", RepairedAt: now}}}, 0},
+		{"expired with no shadow", nudgeQueueState{Pending: []queuedNudge{expired}}, 0},
+		{"a wait's, expired with no bead id", nudgeQueueState{Pending: []queuedNudge{waits}}, 1},
+		{"expired", nudgeQueueState{Pending: []queuedNudge{recorded}}, 1},
+		{"expired in flight", nudgeQueueState{InFlight: []queuedNudge{recorded}}, 1},
+		{"unsettled dead letter", nudgeQueueState{Dead: []queuedNudge{unsettled}}, 1},
+		{"tombstone to repair", nudgeQueueState{Tombstones: []nudgequeue.Tombstone{{ID: "n-gone", RepairPending: true}}}, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			opens, closes := installCountingNudgeStoreSeam(t)
+			dir := t.TempDir()
+			if err := nudgequeue.WithState(dir, func(state *nudgeQueueState) error { *state = tt.state; return nil }); err != nil {
+				t.Fatal(err)
+			}
+			// The queue's upkeep has two seconds from the time a call is given.
+			if _, err := claimDueQueuedNudgesMatching(dir, time.Now(), func(queuedNudge) bool { return false }); err != nil {
+				t.Fatal(err)
+			}
+			if *opens != tt.opens || *closes != tt.opens {
+				t.Fatalf("opens=%d closes=%d, want %d of each", *opens, *closes, tt.opens)
+			}
+		})
+	}
+	t.Run("expired behind a session hold", func(t *testing.T) {
+		state := nudgeQueueState{Pending: []queuedNudge{held}}
+		state.SessionHolds = map[string]*nudgequeue.SessionHold{"gc-held": {}}
+		if err := tidyNudgeQueue(t.TempDir(), &state, now, now.Add(time.Hour), clock.Real{}); err != nil {
+			t.Fatal(err)
+		}
+		if len(state.Pending) != 1 || nudgeShadowsOwed(&state) {
+			t.Fatal("a held nudge does not expire, so it needs no store")
+		}
+	})
+}
+
 // TestNudgePollHelpersOpenOnceWhenQueueHasWork pins the no-regression edge: when
-// the queue is non-empty the maintenance passes (recover/prune/terminalize) must
-// still run against Dolt, so each helper opens the front-door store exactly once
-// per call and releases it (open == close, no leak, no double-open).
+// the queue holds an item whose shadow bead must be closed, the maintenance
+// passes (recover/prune/terminalize) must still run against Dolt, so each helper
+// opens the front-door store exactly once per call and releases it (open ==
+// close, no leak, no double-open).
 func TestNudgePollHelpersOpenOnceWhenQueueHasWork(t *testing.T) {
 	now := time.Now()
 
@@ -7473,29 +7699,35 @@ func TestNudgePollHelpersOpenOnceWhenQueueHasWork(t *testing.T) {
 		if err := enqueueQueuedNudge(dir, item); err != nil {
 			t.Fatalf("%s: enqueueQueuedNudge: %v", name, err)
 		}
+		expired := newQueuedNudgeWithOptions("worker", "too late", "session", now, queuedNudgeOptions{ID: "n-expired"})
+		expired.ExpiresAt = now.Add(-time.Minute)
+		if err := enqueueQueuedNudge(dir, expired); err != nil {
+			t.Fatalf("%s: enqueueQueuedNudge: %v", name, err)
+		}
 		// enqueue opened+closed its own store; measure deltas around the helper.
 		opensBefore, closesBefore := *opens, *closes
 		run(dir)
 		if got := *opens - opensBefore; got != 1 {
-			t.Fatalf("%s: opens delta=%d, want 1 (non-empty queue must open the front door exactly once)", name, got)
+			t.Fatalf("%s: opens delta=%d, want 1 (an expired nudge must open the front door exactly once)", name, got)
 		}
 		if got := *closes - closesBefore; got != 1 {
 			t.Fatalf("%s: closes delta=%d, want 1 (the opened store must be released)", name, got)
 		}
 	}
 
+	// The queue's upkeep has two seconds from the time a call is given.
 	assertOneOpenOneClose(t, "claim", func(dir string) {
-		if _, err := claimDueQueuedNudgesMatching(dir, now, func(queuedNudge) bool { return false }); err != nil {
+		if _, err := claimDueQueuedNudgesMatching(dir, time.Now(), func(queuedNudge) bool { return false }); err != nil {
 			t.Fatalf("claimDueQueuedNudgesMatching: %v", err)
 		}
 	})
 	assertOneOpenOneClose(t, "list", func(dir string) {
-		if _, _, _, err := listQueuedNudges(dir, "worker", now); err != nil {
+		if _, _, _, err := listQueuedNudges(dir, "worker", time.Now()); err != nil {
 			t.Fatalf("listQueuedNudges: %v", err)
 		}
 	})
 	assertOneOpenOneClose(t, "listForTarget", func(dir string) {
-		if _, _, _, err := listQueuedNudgesForTarget(dir, nudgeTarget{cityPath: dir}, now); err != nil {
+		if _, _, _, err := listQueuedNudgesForTarget(dir, nudgeTarget{cityPath: dir}, time.Now()); err != nil {
 			t.Fatalf("listQueuedNudgesForTarget: %v", err)
 		}
 	})
@@ -7505,8 +7737,8 @@ func TestNudgePollHelpersOpenOnceWhenQueueHasWork(t *testing.T) {
 		}
 	})
 	assertOneOpenOneClose(t, "ack", func(dir string) {
-		if err := ackQueuedNudgesWithOutcome(dir, []string{"n-work"}, "injected", "", "test-boundary"); err != nil {
-			t.Fatalf("ackQueuedNudgesWithOutcome: %v", err)
+		if err := recordNudgeDelivery(dir, []string{"n-work"}, "injected", "test-boundary", ""); err != nil {
+			t.Fatalf("recordNudgeDelivery: %v", err)
 		}
 	})
 }
@@ -7831,7 +8063,7 @@ func TestSplitQueuedNudgesForDelivery_MailNudges(t *testing.T) {
 		{ID: "n-missing", Agent: "worker", Source: "mail", Reference: &nudgeReference{Kind: "mail", ID: "gc-nope"}},
 	}
 
-	deliverable, blocked, err := splitQueuedNudgesForDelivery(nil, mp, items)
+	deliverable, blocked, err := splitQueuedNudgesForDelivery(nudgeTarget{}, nil, mp, items)
 	if err != nil {
 		t.Fatalf("splitQueuedNudgesForDelivery: %v", err)
 	}
