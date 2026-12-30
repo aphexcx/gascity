@@ -74,10 +74,10 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   live list brings one in. Inbox, count, thread and one mail by id, the sweep of
   read mail and the mail routes of the API are answered by the store, so they
   also show at once what another process did. `GET /v0/city/{city}/beads`
-  without `type` still lists the mail and reads it from the store, which takes
-  longer in a city with much open mail. A mail that another process sent, changed
-  or closed no longer gives a `bead.*` event of its own from a pass. No mail is
-  changed, closed or deleted by this.
+  without `type` still lists the mail and asks the store for the mail of the page
+  it shows; over the `bd` command, which cannot count, for all of it. A mail that
+  another process sent, changed or closed no longer gives a `bead.*` event of its
+  own from a pass. No mail is changed, closed or deleted by this.
 - **`pool-worker.md` (the bundled default worker prompt when `formula_v2`
   is off) drops the shouting register.** `YOU RUN IT`, `THE RULE`,
   `CRITICAL`, `MANDATORY`/`MUST`/"not optional" and the nine `Do NOT`s are

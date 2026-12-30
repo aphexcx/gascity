@@ -282,15 +282,16 @@ func TestBdStoreTellsBdWhichTypesToLeaveOut(t *testing.T) {
 		{ID: "wisp", Status: "open", Type: "chore", Ephemeral: true},
 		{ID: "mail", Status: "open", Type: "message", Ephemeral: true},
 		{ID: "note", Status: "open", Type: "message"},
-		{ID: "odd", Status: "open", Type: "a,b"},
+		{ID: "a-odd", Status: "open", Type: "a,b"},
+		{ID: "a-wisp", Status: "open", Type: "a,b", Ephemeral: true},
 	}
 	for _, tc := range []struct {
 		exclude, want []string
 		sent          int
 	}{
-		{[]string{"message"}, []string{"odd", "wisp", "work"}, 4}, // the wisp comes from both questions
-		{[]string{"a,b"}, []string{"mail", "note", "wisp", "work"}, 7},
-		{[]string{"message", "chore"}, []string{"odd", "work"}, 2},
+		{[]string{"message"}, []string{"a-odd", "a-wisp", "wisp", "work"}, 6}, // a wisp comes from both questions
+		{[]string{"a,b"}, []string{"mail", "note", "wisp", "work"}, 9},
+		{[]string{"message", "chore"}, []string{"a-odd", "a-wisp", "work"}, 4},
 	} {
 		bd := beadstest.NewBDStandIn(rows)
 		got, err := beads.NewBdStore(t.TempDir(), bd.Run).List(beads.ListQuery{AllowScan: true, TierMode: beads.TierBoth, ExcludeTypes: tc.exclude})
@@ -304,9 +305,25 @@ func TestBdStoreTellsBdWhichTypesToLeaveOut(t *testing.T) {
 			t.Errorf("without %v: bd sent %d rows, want %d", tc.exclude, sent, tc.sent)
 		}
 		// bd may cut only an answer that is already without them.
-		first, err := beads.NewBdStore(t.TempDir(), bd.Run).List(beads.ListQuery{Status: "open", ExcludeTypes: tc.exclude, Limit: 1, TierMode: beads.TierBoth, BDListOnly: true})
-		if err != nil || len(first) != 1 {
-			t.Errorf("without %v: one row = %v, %v", tc.exclude, beadIDs(first), err)
+		for _, query := range []beads.ListQuery{{TierMode: beads.TierBoth, BDListOnly: true}, {TierMode: beads.TierWisps}} {
+			query.Status, query.ExcludeTypes, query.Limit = "open", tc.exclude, 1
+			first, err := beads.NewBdStore(t.TempDir(), bd.Run).List(query)
+			if err != nil || len(first) != 1 {
+				t.Errorf("without %v, %+v: one row = %v, %v", tc.exclude, query, beadIDs(first), err)
+			}
+		}
+		// The question for wisps has to hold by itself: the list beside it can fail.
+		if slices.Contains(tc.exclude, "chore") {
+			continue // which leaves no wisp bd can name
+		}
+		alone, err := beads.NewBdStore(t.TempDir(), func(dir, name string, args ...string) ([]byte, error) {
+			if args[0] == "list" {
+				return nil, errors.New("exit status 1: Error: unexpected end of data")
+			}
+			return bd.Run(dir, name, args...)
+		}).List(beads.ListQuery{Status: "open", ExcludeTypes: tc.exclude, Limit: 1, TierMode: beads.TierWisps})
+		if !beads.IsPartialResult(err) || len(alone) != 1 {
+			t.Errorf("without %v, wisps alone: %v, %v; want one row of a partial result", tc.exclude, beadIDs(alone), err)
 		}
 	}
 }

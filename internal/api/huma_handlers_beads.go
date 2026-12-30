@@ -49,8 +49,9 @@ func (s *Server) humaHandleBeadList(ctx context.Context, input *BeadListInput) (
 	// a TTL window reuse the first completed rebuild instead of each
 	// rebuilding (#3208, same lever as /status in gascity#3186; there is no
 	// single-flight, so simultaneous misses on a cold bucket still rebuild
-	// independently). Open-only reads are served from the in-memory cache
-	// and stay uncached here; blocking callers bypass so the body reflects
+	// independently). Open-only reads are served from the in-memory cache,
+	// their mail from the store a page at a time (beads.ListPageWithMail), and
+	// stay uncached here; blocking callers bypass so the body reflects
 	// the event they waited for.
 	cacheKey := ""
 	var bucket uint64
@@ -116,6 +117,7 @@ func (s *Server) humaHandleBeadList(ctx context.Context, input *BeadListInput) (
 	// the one served — byte-identical to the rule humaHandleBeadReady applies.
 	seen := map[string]bool{}
 	var pa partialAggregator
+	unreadMail := 0 // counted, and not on this page
 	for i, leg := range legs {
 		for _, assignee := range assigneeTerms {
 			query := beads.ListQuery{
@@ -155,9 +157,10 @@ func (s *Server) humaHandleBeadList(ctx context.Context, input *BeadListInput) (
 				query.SeekAfter = seek
 			}
 			pa.attempt()
-			// The controller's cache holds no mail, and this list has always
-			// shown it: a list that names no type asks the store for the mail.
-			list, err := beads.ListWithMail(leg.store.List, query)
+			// The controller's cache holds no mail, and a list that names no type
+			// shows it: the store is asked for this page's share of it.
+			list, left, err := beads.ListPageWithMail(leg.store, query, seek, limit)
+			unreadMail += left
 			if err != nil {
 				if leg.graph {
 					// The graph leg is the execution DAG, not a rig: any degraded
@@ -240,6 +243,7 @@ func (s *Server) humaHandleBeadList(ctx context.Context, input *BeadListInput) (
 	// limit-bounded read is unfetchable by design (#3208). next_cursor is the
 	// keyset boundary of the last row served.
 	page, total, hasMore := resolveBeadListPage(all, seek, limit, boundedMode, boundedCounts, pa.partial())
+	total += unreadMail
 	nextCursor := mintNextCursor(page, hasMore)
 	if page == nil {
 		page = []beads.Bead{}

@@ -22,6 +22,7 @@ type mailReadLog struct {
 	hide  bool // deny every row by id, as a store that lost it would
 
 	loaded atomic.Int64 // mail that lists which name no type brought back
+	mails  atomic.Int64 // mail that lists of mail brought back
 }
 
 func (s *mailReadLog) note(read string) {
@@ -41,6 +42,9 @@ func (s *mailReadLog) Get(id string) (Bead, error) {
 func (s *mailReadLog) List(query ListQuery) ([]Bead, error) {
 	s.note("list " + query.Type)
 	rows, err := s.MemStore.List(query)
+	if query.Type == "message" {
+		s.mails.Add(int64(len(rows)))
+	}
 	if query.Type == "" {
 		for _, b := range rows {
 			if b.Type == "message" {
@@ -546,6 +550,80 @@ func TestListWithMailAddsWhatTheCacheLeavesOut(t *testing.T) {
 	if len(rows) != 1 || !IsPartialResult(err) || !errors.Is(err, broken) {
 		t.Errorf("with unreadable mail = %v, %v; want the ticket and a partial result", rows, err)
 	}
+}
+
+// A reader that walks the general list page by page sees every open row once, in
+// order, and the total on each page, and reads of the mail what the pages show.
+func TestListPageWithMailReadsThePagesShareOfTheMail(t *testing.T) {
+	var ledger []Bead
+	for i := range 300 {
+		b := Bead{ID: fmt.Sprintf("gc-%03d", (i*7)%300), Title: "mail", Status: "open", Type: "message", Ephemeral: true}
+		b.CreatedAt = mailTestBorn.Add(-time.Duration(i/5) * time.Second) // five of one instant
+		if i%10 == 3 {
+			b.Type, b.Ephemeral = "task", false
+		}
+		ledger = append(ledger, b)
+	}
+	backing := &mailReadLog{MemStore: NewMemStoreFrom(1000, ledger, nil)}
+	cache := NewCachingStoreForTest(backing, nil)
+	if err := cache.Prime(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	everything := ListQuery{AllowScan: true, Sort: SortCreatedDesc, TierMode: TierBoth}
+	want, err := backing.MemStore.List(everything)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const tickets = 30
+	for _, limit := range []int{1, 4, 5, 7, 299, 300, 1000} {
+		for name, store := range map[string]Store{"cache": cache, "store": backing} {
+			var walked []Bead
+			var seek *SeekBoundary
+			for {
+				backing.mails.Store(0)
+				rows, left, err := ListPageWithMail(store, everything, seek, limit)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if read := backing.mails.Load(); read > int64(3*(limit+1)+10) {
+					t.Fatalf("a page of %d read %d mails", limit, read)
+				} else if name == "store" && read != 0 {
+					t.Fatalf("a store that answered with its mail was asked for %d mails again", read)
+				}
+				if len(rows)+left != len(want) {
+					t.Fatalf("a page of %d over the %s: %d rows and %d left, want %d in all", limit, name, len(rows), left, len(want))
+				}
+				page := slices.DeleteFunc(rows, func(b Bead) bool { return seek != nil && !seek.After(b, SortCreatedDesc) })
+				page = page[:min(len(page), limit)]
+				if len(page) == 0 {
+					break
+				}
+				walked = append(walked, page...)
+				seek = &SeekBoundary{CreatedAt: page[len(page)-1].CreatedAt, ID: page[len(page)-1].ID}
+			}
+			if !slices.EqualFunc(walked, want, func(a, b Bead) bool { return a.ID == b.ID }) {
+				t.Errorf("pages of %d over the %s: walked %d rows, want the %d of the store in its order", limit, name, len(walked), len(want))
+			}
+		}
+	}
+
+	// Mail that the store counted and cannot list is no part of the total.
+	rows, left, err := ListPageWithMail(failingMailList{backing}, everything, nil, 5)
+	if len(rows) != tickets || left != 0 || !IsPartialResult(err) {
+		t.Errorf("with unreadable mail: %d rows, %d left, %v; want the tickets and a partial result", len(rows), left, err)
+	}
+}
+
+// failingMailList is a store whose untyped lists leave mail out, as a cache's do,
+// and which can count its mail but not list it.
+type failingMailList struct{ *mailReadLog }
+
+func (s failingMailList) List(query ListQuery) ([]Bead, error) {
+	if query.Type == "message" {
+		return nil, errors.New("store down")
+	}
+	query.ExcludeTypes = []string{"message"}
+	return s.mailReadLog.List(query)
 }
 
 // What this process does to a mail is announced as before: once, by the write.

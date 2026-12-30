@@ -47,7 +47,7 @@ func TestMailRoutesAnswerThroughTheCacheAsFromTheStore(t *testing.T) {
 		"/beads", "/beads?limit=2", "/beads?assignee=worker", "/beads?status=open", "/beads?label=thread:t1", "/beads?type=message",
 		"/beads?type=task", "/beads?all=true", "/bead/gc-10",
 	}
-	ledger := mailRouteLedger()
+	ledger := &countingLedger{MemStore: mailRouteLedger()}
 	cache := beads.NewCachingStoreForTest(ledger, nil)
 	if err := cache.Prime(context.Background()); err != nil {
 		t.Fatal(err)
@@ -103,6 +103,9 @@ func TestMailRoutesAnswerThroughTheCacheAsFromTheStore(t *testing.T) {
 		}
 	}
 	compare("at first")
+	ledger.cannotCount = true
+	compare("over a store that cannot count")
+	ledger.cannotCount = false
 
 	other := beadmail.New(ledger)
 	if _, err := other.Send("sender", "worker", "new", "body"); err != nil {
@@ -144,6 +147,20 @@ func TestBeadListIsPartialWhenItsMailCannotBeRead(t *testing.T) {
 	if rec.Code != 200 || !body.Partial || len(body.PartialErrors) != 1 || !slices.Equal(ids, []string{"gc-1"}) {
 		t.Errorf("GET /beads = %d, partial %v %v, items %v; want the ticket and a partial answer", rec.Code, body.Partial, body.PartialErrors, ids)
 	}
+}
+
+// countingLedger counts as the native store does.
+type countingLedger struct {
+	*beads.MemStore
+	cannotCount bool
+}
+
+func (s *countingLedger) Count(_ context.Context, query beads.ListQuery, excludeTypes ...string) (int, error) {
+	if s.cannotCount || query.Status == "open" || len(excludeTypes) > 0 {
+		return 0, beads.ErrCountUnsupported
+	}
+	rows, err := s.List(query)
+	return len(rows), err
 }
 
 type unreadableMailStore struct{ *beads.MemStore }

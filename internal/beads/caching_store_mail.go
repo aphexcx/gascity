@@ -1,6 +1,7 @@
 package beads
 
 import (
+	"context"
 	"errors"
 	"slices"
 	"time"
@@ -15,7 +16,11 @@ import (
 //     other row passes on its way into the cache, installs none.
 //   - A question for mail, by type or by id, is answered by the backing store.
 //   - A question that names no type is answered without mail while it is answered
-//     from memory. A reader that wants the mail too asks through ListWithMail.
+//     from memory. A reader that wants the mail too asks through ListWithMail, or
+//     ListPageWithMail when it shows one page at a time.
+//   - A ticket that waits for a mail is held by the store's own verdict (IsBlocked).
+//     While the cache has none for it, it judges the mail as it judges every
+//     blocker it does not hold, as closed.
 //
 // The cache changes no mail and says nothing about mail it did not write itself.
 
@@ -48,22 +53,89 @@ func (c *CachingStore) asksForMailLocked(query ListQuery) bool {
 	})
 }
 
+// mayLackMail reports whether rows, a list's answer to query, can be an answer from
+// memory that left mail out.
+func mayLackMail(query ListQuery, rows []Bead) bool {
+	return query.Type == "" && !query.EmptyType && !slices.Contains(query.ExcludeTypes, mailBeadType) &&
+		!query.Live && !query.IncludesClosed() && query.ParentID == "" && !slices.ContainsFunc(rows, isMailBead)
+}
+
 // ListWithMail answers query through list, a CachingStore's List or that of a
 // store around one, together with the mail that list leaves out when it answers
-// from memory. A store that holds its mail answers the same; it is asked twice.
-// Mail that cannot be read makes the answer a PartialResultError.
+// from memory. Mail that cannot be read makes the answer a PartialResultError.
 func ListWithMail(list func(ListQuery) ([]Bead, error), query ListQuery) ([]Bead, error) {
 	rows, err := list(query)
-	if err != nil && !IsPartialResult(err) {
+	if (err != nil && !IsPartialResult(err)) || !mayLackMail(query, rows) {
 		return rows, err
-	}
-	if query.Type != "" || query.EmptyType || slices.Contains(query.ExcludeTypes, mailBeadType) ||
-		query.Live || query.IncludesClosed() || query.ParentID != "" {
-		return rows, err // rows without mail were asked for, or the store itself answered
 	}
 	mailQuery := query
 	mailQuery.Type = mailBeadType
 	mail, mailErr := list(mailQuery)
+	return addMail(query, rows, mail, err, mailErr)
+}
+
+// ListPageWithMail is ListWithMail for a reader that shows one page of query, newest
+// first: at most limit rows after seek. Of the mail it reads that page's share, so
+// that the page costs the same however much mail is open. The answer holds every
+// other row, and of the mail the rows the page can show and one more. left is how
+// much more mail matches query. A store that cannot count its mail is asked for all
+// of it, and left is zero.
+func ListPageWithMail(store Store, query ListQuery, seek *SeekBoundary, limit int) (rows []Bead, left int, err error) {
+	query.Sort = SortCreatedDesc
+	rows, err = store.List(query)
+	if (err != nil && !IsPartialResult(err)) || !mayLackMail(query, rows) {
+		return rows, 0, err
+	}
+	mailQuery := query
+	mailQuery.Type = mailBeadType
+	count := -1
+	if counter, ok := store.(Counter); ok {
+		if n, countErr := counter.Count(context.Background(), mailQuery); countErr == nil {
+			count = n
+		}
+	}
+	var mail []Bead
+	var mailErr error
+	if count < 0 {
+		mail, mailErr = store.List(mailQuery)
+		count = len(mail)
+	} else if count > 0 {
+		mail, mailErr = newestAfter(store, mailQuery, seek, limit+1)
+	}
+	if mailErr == nil { // mail nobody can read is not promised
+		left = max(count-len(mail), 0)
+	}
+	rows, err = addMail(query, rows, mail, err, mailErr)
+	return rows, left, err
+}
+
+// newestAfter returns the first n rows of query after seek in SortCreatedDesc. A
+// store cuts such a list exactly in SortCreatedDescIDAsc alone, which differs among
+// rows of one instant, so each instant the answer touches is read to its end.
+func newestAfter(store Store, query ListQuery, seek *SeekBoundary, n int) ([]Bead, error) {
+	query.Sort, query.Limit = SortCreatedDescIDAsc, n
+	if seek != nil {
+		query.SeekAfter = &SeekBoundary{CreatedAt: seek.CreatedAt}
+	}
+	var rows []Bead
+	for {
+		page, err := store.List(query)
+		for _, b := range page {
+			if seek == nil || seek.After(b, SortCreatedDesc) {
+				rows = append(rows, b)
+			}
+		}
+		if err != nil || len(page) < n || (len(rows) > n && rows[len(rows)-1].CreatedAt.Before(rows[n-1].CreatedAt)) {
+			sortBeadsForQuery(rows, SortCreatedDesc)
+			return rows[:min(len(rows), n)], err
+		}
+		last := page[len(page)-1]
+		query.SeekAfter = &SeekBoundary{CreatedAt: last.CreatedAt, ID: last.ID}
+	}
+}
+
+// addMail joins the mail to rows, the answer to query without it.
+func addMail(query ListQuery, rows, mail []Bead, err, mailErr error) ([]Bead, error) {
 	if mailErr != nil {
 		err = &PartialResultError{Op: "list with mail", Err: errors.Join(err, mailErr)}
 	}

@@ -418,9 +418,12 @@ beads_rust (br) binary as a real external provider (build tag:
   in: open mail outnumbers open work, and every pass would read all of it.
   A List or Count with that type, and a Get of a mail, go to the backing
   store. A List that names no type is answered from memory without mail;
-  a reader that wants both calls `beads.ListWithMail`, as `GET /beads` and
-  the controller's assigned-work snapshot do. The cache announces the mail
-  writes made through it, and no other change of mail.
+  a reader that wants both calls `beads.ListWithMail`, as the controller's
+  assigned-work snapshot does, or `beads.ListPageWithMail`, as `GET /beads`
+  does. The cache announces the mail writes made through it, and no other
+  change of mail. A ticket that waits for a mail is held by the store's
+  `is_blocked` verdict; while the cache has none for it, it counts the mail
+  as closed, like every blocker it does not hold.
 
 ## See Also
 
