@@ -66,6 +66,12 @@ func (s *sessionListingStore) List(query beads.ListQuery) ([]beads.Bead, error) 
 	return beads.ApplyListQuery(rows, named), err
 }
 
+// ListsWhole implements beads.WholeLister by asking the store: an answer that was
+// kept is the store's own.
+func (s *sessionListingStore) ListsWhole(query beads.ListQuery) bool {
+	return beads.ListsWhole(s.Store, query)
+}
+
 // listOnce returns the kept answer to this very question, or asks for one.
 func (s *sessionListingStore) listOnce(query beads.ListQuery, live bool, ask func(beads.ListQuery) ([]beads.Bead, error)) ([]beads.Bead, error) {
 	for _, kept := range s.lists {

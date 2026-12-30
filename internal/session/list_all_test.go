@@ -439,6 +439,8 @@ type handOverStore struct {
 	afterList  func()
 }
 
+func (s *handOverStore) ListsWhole(q beads.ListQuery) bool { return beads.ListsWhole(s.Store, q) }
+
 func (s *handOverStore) List(q beads.ListQuery) ([]beads.Bead, error) {
 	rows, err := s.Store.List(q)
 	s.queries = append(s.queries, q)

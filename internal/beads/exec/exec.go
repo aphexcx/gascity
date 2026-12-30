@@ -400,6 +400,11 @@ func (s *Store) List(query beads.ListQuery) ([]beads.Bead, error) {
 	return beads.ApplyListQuery(list, query), nil
 }
 
+// ListsWhole implements [beads.WholeLister]. A script may leave closed beads out
+// of one operation and have them in another: `list` of gc's own bridge to bd does,
+// and its `list-by-label` has them.
+func (s *Store) ListsWhole(query beads.ListQuery) bool { return !query.IncludesClosed() }
+
 // ListOpen returns non-closed beads by default. The exec protocol's `list`
 // command may return all beads, so the store enforces the status filter
 // client-side.

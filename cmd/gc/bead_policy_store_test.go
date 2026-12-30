@@ -10,7 +10,9 @@ import (
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
+	beadsexec "github.com/gastownhall/gascity/internal/beads/exec"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/coordclass"
 	"github.com/gastownhall/gascity/internal/session"
 )
 
@@ -767,5 +769,43 @@ func TestBeadPolicyStoreReportsNoEvidenceWithoutInnerWitness(t *testing.T) {
 	}
 	if witness.SawRows() {
 		t.Fatal("SawRows() = true over a store that cannot witness itself")
+	}
+}
+
+// Every wrapper a session listing goes through says what the store below it says
+// of its lists. One that says nothing costs a second read of the closed sessions,
+// and a cache that says yes hides the sessions it lacks.
+func TestStoreWrappersSayWhichListsAreWhole(t *testing.T) {
+	closedToo := beads.ListQuery{Type: session.BeadType, IncludeClosed: true}
+	live := beads.ListQuery{Type: session.BeadType}
+	fromRecords := beads.ListQuery{Type: session.BeadType, Live: true}
+	for _, below := range []struct {
+		name      string
+		store     beads.Store
+		closedToo bool
+	}{
+		{"a store of records", beads.NewMemStore(), true},
+		{"a script", beadsexec.NewStore("no-such-script"), false},
+	} {
+		policy := wrapStoreWithBeadPolicies(below.store, nil)
+		for _, tc := range []struct {
+			name  string
+			store beads.Store
+			live  bool
+		}{
+			{"the city's policies", policy, true},
+			{"a store of its own for a class", splitClassRoutes(below.store).withCLIEmission(t.TempDir()).stores[coordclass.ClassSessions], true},
+			{"a mail command", &sessionListingStore{Store: policy}, true},
+			{"the controller's cache", wrapStoreWithBeadPolicies(beads.NewCachingStoreForTest(below.store, nil), nil), false},
+		} {
+			for _, ask := range []struct {
+				query beads.ListQuery
+				want  bool
+			}{{closedToo, below.closedToo}, {live, tc.live}, {fromRecords, true}} {
+				if got := beads.ListsWhole(tc.store, ask.query); got != ask.want {
+					t.Errorf("%s over %s: ListsWhole(%+v) = %v, want %v", tc.name, below.name, ask.query, got, ask.want)
+				}
+			}
+		}
 	}
 }

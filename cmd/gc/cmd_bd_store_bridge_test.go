@@ -2,11 +2,19 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/gastownhall/gascity/internal/beads"
+	beadsexec "github.com/gastownhall/gascity/internal/beads/exec"
+	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/doctor"
+	"github.com/gastownhall/gascity/internal/session"
 )
 
 func withTestStdin(t *testing.T, input string, fn func()) {
@@ -396,5 +404,74 @@ func TestBdStoreBridgeListCommandForwardsFilters(t *testing.T) {
 		if !strings.Contains(string(argsText), want) {
 			t.Fatalf("list args missing %q: %s", want, string(argsText))
 		}
+	}
+}
+
+// bridgeExecStore is the store of a city that selects gc-beads-bd as a script: a
+// script that hands each operation to the bridge, as gc-beads-bd.sh does, over a
+// bd that holds one closed session and two open tickets. writes returns the
+// updates that bd was asked for.
+func bridgeExecStore(t *testing.T) (store beads.Store, writes func() []string) {
+	t.Helper()
+	clearGCEnv(t)
+	scopeDir, binDir := t.TempDir(), t.TempDir()
+	updates := filepath.Join(t.TempDir(), "updates")
+	if err := os.MkdirAll(filepath.Join(scopeDir, ".beads"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const closed = `{"id":"BD-1","title":"slot 7","status":"closed","issue_type":"session","labels":["gc:session"],"created_at":"2026-02-27T10:00:00Z","metadata":{"template":"pool","session_name":"slot-7"}}`
+	const own = `{"id":"BD-2","title":"stamped by slot 7","status":"open","issue_type":"task","created_at":"2026-02-27T10:00:00Z","metadata":{"gc.routed_to":"pool","gc.session_name":"slot-7"}}`
+	const stale = `{"id":"BD-3","title":"stamped by nobody","status":"open","issue_type":"task","created_at":"2026-02-27T10:00:00Z","metadata":{"gc.routed_to":"pool","gc.session_name":"slot-8"}}`
+	for name, script := range map[string]string{
+		"bd": `#!/bin/sh
+case "$*" in
+  *update*) printf '%s\n' "$*" >> '` + updates + `' ;;
+  *show*BD-2*) echo '[` + own + `]' ;;
+  *show*BD-3*) echo '[` + stale + `]' ;;
+  *list*--all*) echo '[` + closed + `,` + own + `,` + stale + `]' ;;
+  *) echo '[` + own + `,` + stale + `]' ;;
+esac
+`,
+		"gc-beads-bd": "#!/bin/sh\nexec gc bd-store-bridge --dir '" + scopeDir + "' --host db.example.internal --port 3317 \"$@\"\n",
+	} {
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return beadsexec.NewStoreForCity(filepath.Join(binDir, "gc-beads-bd"), scopeDir), func() []string {
+		text, err := os.ReadFile(updates)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		return strings.Split(strings.TrimSpace(string(text)), "\n")
+	}
+}
+
+// The bridge's list leaves the closed records out, and only its list-by-label has
+// them. A listing of all sessions keeps the closed one, and gc doctor --fix the
+// session name that it left on its work.
+func TestBdStoreBridgeKeepsAClosedSessionAndTheStampOfItsWork(t *testing.T) {
+	store, writes := bridgeExecStore(t)
+	cfg := &config.City{}
+	command := wrapStoreWithBeadPolicies(store, cfg)
+	for name, store := range map[string]beads.Store{
+		"a command":      command,
+		"the controller": wrapWithCachingStore(context.Background(), command, nil, false),
+	} {
+		all, err := session.ListAllSessionBeads(store, beads.ListQuery{IncludeClosed: true})
+		if err != nil || len(all) != 1 || all[0].ID != "BD-1" {
+			t.Errorf("%s lists the sessions %+v, %v; want the closed BD-1", name, all, err)
+		}
+	}
+
+	cityDir := t.TempDir()
+	check := newExecutorIdentityResidueCheck(cfg, cityDir, func(string) (beads.Store, error) { return command, nil })
+	if err := check.Fix(&doctor.CheckContext{}); err != nil {
+		t.Fatal(err)
+	}
+	// BD-3 has the name of no session. That is what the check clears.
+	if got := writes(); len(got) != 1 || !strings.Contains(got[0], "BD-3") {
+		t.Errorf("gc doctor --fix wrote %q, want one update, of BD-3", got)
 	}
 }

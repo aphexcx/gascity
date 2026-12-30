@@ -128,11 +128,15 @@ func ListAllSessionBeads(store beads.Store, base beads.ListQuery) ([]beads.Bead,
 // lost their type. A store that can look for an empty type (Dolt, SQLite) then
 // reads no bead twice.
 //
-// whole is false when either read has any error. The two halves share no bead, so
+// whole is false when either read has any error, or when the store is not sure to
+// answer both in full; it is then asked neither. The two halves share no bead, so
 // one cannot make up for what the other lacks, as two overlapping lists do.
 func listSessionHalves(store beads.Store, base beads.ListQuery) (typed, withoutType []beads.Bead, whole bool) {
 	base.Limit = 0
 	withoutTypeQuery, typedQuery := sessionHalves(base)
+	if !beads.ListsWhole(store, withoutTypeQuery) || !beads.ListsWhole(store, typedQuery) {
+		return nil, nil, false
+	}
 	withoutType, err := store.List(withoutTypeQuery)
 	if err != nil {
 		return nil, nil, false
