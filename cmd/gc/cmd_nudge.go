@@ -2241,6 +2241,7 @@ func (cs *controllerState) NotifyListedMail(message mail.Message, originKid stri
 		provider: sp,
 		nudges:   beads.NudgesStore{Store: resolveNudgesStore(cs.storageRoutes, cs.cityBeadStore, cfg, cityPath, cs.eventProv)},
 		reserve:  &cs.mailWakeReserve,
+		patience: &nudgeLockPatience{},
 	}
 	cs.mu.RUnlock()
 	if message.To == "human" || cfg == nil || !slices.ContainsFunc(cfg.Agents, func(a config.Agent) bool { return len(a.MailWakeFrom) > 0 }) {
@@ -2323,8 +2324,9 @@ func (d mailNotifyDelivery) deliver(target nudgeTarget, msg, messageID string) e
 			return nil
 		}
 	}
+	once := &nudgeLockPatience{} // the mail's sender is told nothing that would make it ask again
 	if !obs.Running && canRequestManagedNudgeWake(target, d.nudges.Store) {
-		if err := enqueueManagedNudgeWithStores(target, d.nudges, item, nil, func() error {
+		if err := enqueueManagedNudgeWithStores(target, d.nudges, item, once, func() error {
 			return requestManagedNudgeWakeWithWithdrawal(target, sessionFrontDoor(d.sessions), d.withdraw)
 		}); err != nil {
 			return err
@@ -2336,7 +2338,7 @@ func (d mailNotifyDelivery) deliver(target nudgeTarget, msg, messageID string) e
 		}
 		return nil
 	}
-	if err := enqueueQueuedNudgeWithStore(target.cityPath, d.nudges, item); err != nil {
+	if err := enqueueQueuedNudgePatiently(target.cityPath, d.nudges, item, clock.Real{}, once); err != nil {
 		return errors.Join(err, releaseLiveNudgeReservation(target, d.provider, item.ID))
 	}
 	if obs.Running {
@@ -3752,6 +3754,19 @@ func enqueueQueuedNudgePatiently(cityPath string, store beads.NudgesStore, item 
 		sortQueuedNudges(state)
 		return nil
 	})
+	if patience != nil && errors.Is(err, nudgequeue.ErrLockTimeout) {
+		// The reminder waits beside the queue until the queue is free. It may come
+		// late, because it is checked against its mail before it is delivered.
+		asideErr := nudgequeue.SetAside(cityPath, item)
+		if asideErr == nil {
+			// No wake of the dispatcher: it would wait for the same lock.
+			if patience.aside != nil {
+				patience.aside()
+			}
+			return nil
+		}
+		err = errors.Join(err, asideErr)
+	}
 	if err != nil && created && store.Store != nil && beadID != "" {
 		// Roll back the leaked shadow bead through the nudge front door, which
 		// stamps the canonical close_reason before Close so BdStore.Close can

@@ -16,6 +16,7 @@ import (
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/mail"
 	"github.com/gastownhall/gascity/internal/mail/beadmail"
+	"github.com/gastownhall/gascity/internal/nudgequeue"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 )
@@ -544,6 +545,46 @@ func TestMailNotifyRequiresListedPeer(t *testing.T) {
 			result.Outcome != tc.outcome || result.Reason != tc.reason {
 			t.Fatalf("%s: code=%d stdout=%q stderr=%q err=%v", tc.to, code, out, stderr, err)
 		}
+	}
+}
+
+// TestMailNotifyFailsOnABusyNudgeQueue pins what the mail relay is answered while
+// another process holds the nudge queue's lock: a failure, and nothing is laid
+// beside the queue. The relay keeps the request in its own list and asks again,
+// so a request that waited beside the queue too would be made twice.
+func TestMailNotifyFailsOnABusyNudgeQueue(t *testing.T) {
+	dir, _, mp, notify := newMailNotifyCLICity(t)
+	wait := nudgeQueueLockWait
+	nudgeQueueLockWait = 10 * time.Millisecond
+	t.Cleanup(func() { nudgeQueueLockWait = wait })
+	holdNudgeQueueLock(t, dir)
+	const busy = "locking nudge queue: timed out waiting 10ms for lock"
+	for _, tt := range []struct {
+		name, to, want string
+		args           []string
+	}{
+		{"as the relay asks", "listener", "gc mail notify: listener: asking for the turn failed: queue: " + busy + " (a turn was requested in part)", []string{"--json", "--require-listed"}},
+		{"a recipient without a list", "quiet", "gc mail notify: quiet: " + busy, []string{"--json"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			m, err := mp.Send("hub/writer", tt.to, "update", "body")
+			if err != nil {
+				t.Fatal(err)
+			}
+			code, out, stderr := notify(append(tt.args, "--peer=hub", "--", m.ID)...)
+			var answer struct {
+				OK    bool
+				Error struct{ Code, Message string }
+			}
+			if err := json.Unmarshal([]byte(out), &answer); err != nil || code != 1 || answer.OK ||
+				answer.Error.Code != mailNotifyFailedCode || answer.Error.Message != tt.want {
+				t.Errorf("code=%d answer=%+v err=%v stderr=%q; want 1 and %q", code, answer, err, stderr, tt.want)
+			}
+			entries, err := os.ReadDir(filepath.Dir(nudgequeue.StatePath(dir)))
+			if err != nil || len(entries) != 1 || entries[0].Name() != filepath.Base(nudgequeue.LockPath(dir)) {
+				t.Errorf("files of the queue = %v, %v; want its lock alone", entries, err)
+			}
+		})
 	}
 }
 
