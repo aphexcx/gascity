@@ -69,7 +69,7 @@ func (r *inputRests) wait(target nudgeTarget, sp runtime.Provider, quiescence ti
 		return atWork(nudgequeue.RefusedActive)
 	}
 	state, err := looker.InputState(target.sessionName)
-	rest := err == nil && state == runtime.InputAtRest
+	rest := err == nil && (state == runtime.InputAtRest || state == runtime.InputHoldsOwnPaste)
 	now := nudgePollNow()
 	key := inputRestKey{target.cityPath, target.sessionName}
 	r.mu.Lock()
