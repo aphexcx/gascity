@@ -384,6 +384,12 @@ func (c *CachingStore) runReconciliation() {
 	if emit {
 		log.Print(logLine)
 	}
+	if res.depsUnknown > 0 {
+		// The next close or delete blanks every blocked verdict, and the pass
+		// after it announces every row.
+		log.Printf("beads cache: dependency list incomplete after a pass: records=%d first=%s",
+			res.depsUnknown, res.firstDepsUnknown)
+	}
 	c.notifyChanges(res.notifications)
 	// The pass may have evicted a row some read had already installed as
 	// closed; its close is still queued, and a pass with no other change has
@@ -444,6 +450,11 @@ type mergeDecision struct {
 	// skip-arm degradations; the second closes the D4 contract gap where a
 	// recency-keep could serve stale cached deps under depsComplete=true.
 	degradeDepsComplete bool
+	// takeFreshDeps reports that this skip fills a coverage hole with the edges
+	// of the scan instead: the row is closed in the cache, so no readiness turns
+	// on them before a reopen, and the list was complete until now, so the entry
+	// is missing because nobody read it and not because the edges changed.
+	takeFreshDeps bool
 }
 
 // mergeRowInput is the complete per-id state the decision depends on.
@@ -460,6 +471,7 @@ type mergeRowInput struct {
 	cached        Bead
 	cachedDeps    []Dep // c.deps[id] value (nil when absent)
 	hasCachedDeps bool  // c.deps[id] presence — distinct from nil/empty value
+	depsComplete  bool  // c.depsComplete before the pass, and the scan brought all edges
 	deletedAtSeq  uint64
 	beadAtSeq     uint64
 	startSeq      uint64
@@ -478,9 +490,12 @@ func reconcileMergeDecision(in mergeRowInput) mergeDecision {
 	switch {
 	case in.freshExists: // absorb-loop cell
 		if in.deletedAtSeq > in.startSeq || in.beadAtSeq > in.startSeq {
+			hole := in.cachedExists && !in.hasCachedDeps
+			fill := hole && in.depsComplete && in.cached.Status == "closed"
 			return mergeDecision{
 				action:              mergeSkipFenced,
-				degradeDepsComplete: in.cachedExists && !in.hasCachedDeps,
+				degradeDepsComplete: hole && !fill,
+				takeFreshDeps:       fill,
 			}
 		}
 		if in.unread {
@@ -536,13 +551,16 @@ func reconcileMergeDecision(in mergeRowInput) mergeDecision {
 }
 
 // mergeSectionResult carries the deterministic outputs of mergeSnapshotLocked
-// back to runReconciliation: the notifications to emit after unlock and the
-// per-pass add/remove/update counts.
+// back to runReconciliation: the notifications to emit after unlock, the
+// per-pass add/remove/update counts, and the rows whose edges stayed unknown
+// although the scan brought all edges.
 type mergeSectionResult struct {
-	notifications []cacheNotification
-	adds          int64
-	removes       int64
-	updates       int64
+	notifications    []cacheNotification
+	adds             int64
+	removes          int64
+	updates          int64
+	depsUnknown      int
+	firstDepsUnknown string // the lowest id of them
 }
 
 // mergeSnapshotLocked applies a full-scan snapshot to the cache under c.mu.
@@ -573,6 +591,7 @@ func (c *CachingStore) mergeSnapshotLocked(
 
 	res := mergeSectionResult{notifications: make([]cacheNotification, 0, len(freshByID))}
 	nextDepsComplete := useFreshDeps
+	depsWereComplete := useFreshDeps && c.depsComplete
 
 	// 1. Absorb loop — over freshByID. Classification reads pre-absorb state.
 	for id, freshBead := range freshByID {
@@ -589,6 +608,7 @@ func (c *CachingStore) mergeSnapshotLocked(
 			cached:        cached,
 			cachedDeps:    cachedDeps,
 			hasCachedDeps: hasCachedDeps,
+			depsComplete:  depsWereComplete,
 			deletedAtSeq:  c.deletedSeq[id],
 			beadAtSeq:     c.beadSeq[id],
 			startSeq:      startSeq,
@@ -598,6 +618,15 @@ func (c *CachingStore) mergeSnapshotLocked(
 		})
 		if d.degradeDepsComplete {
 			nextDepsComplete = false
+			if useFreshDeps {
+				if res.depsUnknown == 0 || id < res.firstDepsUnknown {
+					res.firstDepsUnknown = id
+				}
+				res.depsUnknown++
+			}
+		}
+		if d.takeFreshDeps {
+			c.deps[id] = cloneDeps(freshDeps)
 		}
 		if d.action != mergeAbsorb {
 			continue

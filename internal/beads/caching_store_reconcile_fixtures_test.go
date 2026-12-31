@@ -439,6 +439,23 @@ func mergeFixtures() []mergeFixture {
 		})
 	}
 
+	// --- a close during the scan of a row without a deps entry: the scan's edges fill it ---
+	{
+		in := mutIn()
+		in.freshByID = map[string]Bead{"a": bead("a", "open")}
+		in.depMap = map[string][]Dep{"a": {dep("a", "fresh")}}
+		fx = append(fx, mergeFixture{
+			name: "filled_hole_closed_during_scan",
+			st: storeState{
+				beads:        map[string]Bead{"a": bead("a", "closed")},
+				depsComplete: true,
+				beadSeq:      map[string]uint64{"a": 150},
+				mutationSeq:  mseq,
+			},
+			in: in,
+		})
+	}
+
 	return fx
 }
 

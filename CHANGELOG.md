@@ -423,6 +423,17 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   answered "updated" for a ticket that bd held as blocked or hooked, and never
   reached bd: gc's cache shows such a ticket as open already.
 
+- **A batch close no longer makes gc announce every open bead as updated.** When
+  gc closed several beads in one call (read mail, finished order records) while
+  the controller's cache was refreshing, the cache took its list of dependencies
+  for incomplete. The next close or delete then dropped the blocked verdict of
+  every cached bead, and the refresh after that recorded one `bead.updated` for
+  each, tens of megabytes of event log on a large store though nothing had
+  changed. The same close also made a bead that waits on another look ready when
+  it was reopened before the next refresh. When dependencies do stay unknown
+  after a refresh, the supervisor log now says so: `beads cache: dependency list
+  incomplete after a pass: records=N first=<id>`.
+
 ## [Unreleased]
 
 ## [1.5.2] - 2026-12-10

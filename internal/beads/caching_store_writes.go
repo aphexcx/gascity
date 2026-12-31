@@ -413,13 +413,13 @@ func (c *CachingStore) CloseAll(ids []string, metadata map[string]string) (int, 
 		// announces the row's queued close; the absorb below cancels that
 		// entry, so this CloseAll owns the announcement even with no row.
 		_, queued := c.unannouncedCloses[item.id]
-		opts := absorbOpts{depsMode: depsKeepCached, seqMode: seqKeep, clearDirty: true}
-		if item.bead.Status == "closed" {
-			opts.depsMode = depsDrop
+		announce := c.absorbFreshLocked(item.id, item.bead, time.Now(), absorbOpts{
+			depsMode:   depsKeepCached,
+			seqMode:    seqKeep,
+			clearDirty: true,
 			// Announced below whenever this absorb owns the close.
-			opts.closeAnnounced = true
-		}
-		announce := c.absorbFreshLocked(item.id, item.bead, time.Now(), opts)
+			closeAnnounced: item.bead.Status == "closed",
+		})
 		if item.bead.Status == "closed" {
 			c.clearDependentReadyProjectionsLocked(item.id)
 		}

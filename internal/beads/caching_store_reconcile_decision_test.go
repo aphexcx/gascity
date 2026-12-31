@@ -24,7 +24,9 @@ func expectedDecision(in mergeRowInput) mergeDecision {
 	switch {
 	case in.freshExists:
 		if in.deletedAtSeq > in.startSeq || in.beadAtSeq > in.startSeq {
-			return mergeDecision{action: mergeSkipFenced, degradeDepsComplete: in.cachedExists && !in.hasCachedDeps}
+			hole := in.cachedExists && !in.hasCachedDeps
+			fill := hole && in.cached.Status == "closed" && in.depsComplete
+			return mergeDecision{action: mergeSkipFenced, degradeDepsComplete: hole && !fill, takeFreshDeps: fill}
 		}
 		if in.unread {
 			return mergeDecision{action: mergeSkipUnread, degradeDepsComplete: in.cachedExists && (!in.hasCachedDeps || depsChanged(in.cachedDeps, in.freshDeps))}
@@ -90,7 +92,8 @@ func TestReconcileMergeDecision_Exhaustive(t *testing.T) {
 									for _, bs := range seqVals {
 										for _, rec := range recVals {
 											for _, skip := range []bool{true, false} {
-												for _, read := range []bool{true, false} {
+												for i := range 4 {
+													read, listComplete := i&1 != 0, i&2 != 0
 													in := mergeRowInput{
 														freshExists:   fe,
 														unread:        fe && !read,
@@ -101,6 +104,7 @@ func TestReconcileMergeDecision_Exhaustive(t *testing.T) {
 														cached:        cached,
 														cachedDeps:    cdeps,
 														hasCachedDeps: hcd,
+														depsComplete:  listComplete,
 														deletedAtSeq:  del,
 														beadAtSeq:     bs,
 														startSeq:      startSeq,
@@ -153,6 +157,13 @@ func assertDecisionInvariants(t *testing.T, in mergeRowInput, d mergeDecision) {
 	// INV-D: eviction-cell never degrades depsComplete.
 	if !in.freshExists && in.cachedExists && d.degradeDepsComplete {
 		t.Fatalf("eviction cell degraded depsComplete: %+v", in)
+	}
+	// INV-G: the scan's edges fill a hole only for a fenced row that is closed
+	// in the cache and has no entry, and never while the list is marked: a row
+	// that is open keeps the mark, whatever the scan says.
+	if d.takeFreshDeps && (d.action != mergeSkipFenced || d.degradeDepsComplete || !in.freshExists ||
+		!in.cachedExists || in.hasCachedDeps || in.cached.Status != "closed" || !in.depsComplete) {
+		t.Fatalf("takeFreshDeps outside its cell: in=%+v d=%+v", in, d)
 	}
 	// INV-E: notifications only accompany their action.
 	switch d.action {
