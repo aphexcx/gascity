@@ -20,7 +20,9 @@ import (
 
 const messageNotFoundMarker = "gc-mail-error:not-found"
 
-// ErrGetUnsupported indicates that the script returned no message for the optional get operation.
+// ErrGetUnsupported indicates that the script does not have the optional get
+// operation: it ended with status 2, or with 0 and no answer, and said nothing
+// on stderr.
 var ErrGetUnsupported = errors.New("exec mail provider does not support get")
 
 // Provider implements [mail.Provider] by delegating to a user-supplied script.
@@ -76,7 +78,11 @@ func (p *Provider) Inbox(recipient string) ([]mail.Message, error) {
 // Get delegates to: script get <id>
 func (p *Provider) Get(id string) (mail.Message, error) {
 	p.ensureRunning()
-	out, err := p.run(nil, "get", id)
+	out, said, err := p.runWithStderr(nil, "get", id)
+	if err == nil && out == "" && said != "" {
+		// A command inside the script can fail with status 2 as well.
+		err = fmt.Errorf("%w (a script without get must write nothing to stderr)", p.scriptError(said, "get", id))
+	}
 	if err != nil {
 		return mail.Message{}, normalizeMessageError("get", err)
 	}
@@ -251,6 +257,13 @@ func (p *Provider) ensureRunning() {
 // Stdin is always explicitly set so the script never inherits the caller's
 // stdin (which would break shell loops over gc mail archive / delete).
 func (p *Provider) run(stdinData []byte, args ...string) (string, error) {
+	out, _, err := p.runWithStderr(stdinData, args...)
+	return out, err
+}
+
+// runWithStderr is run for a caller that also has to know what a script said on
+// stderr when it did not fail.
+func (p *Provider) runWithStderr(stdinData []byte, args ...string) (out, said string, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), p.timeout)
 	defer cancel()
 
@@ -263,22 +276,27 @@ func (p *Provider) run(stdinData []byte, args ...string) (string, error) {
 	cmd.Stdin = bytes.NewReader(stdinData) // nil → empty reader → script reads EOF
 
 	cacheexec.GuardConfiguredExecCommand(cacheexec.WithCityOrWithoutCity(ctx, p.cityPath, "standalone exec mail provider without loaded city configuration"), cmd)
-	err := cmd.Run()
+	err = cmd.Run()
+	said = strings.TrimSpace(stderr.String())
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
 			if exitErr.ExitCode() == 2 {
-				return "", nil
+				return "", said, nil
 			}
 		}
-		errMsg := strings.TrimSpace(stderr.String())
-		if errMsg == "" {
-			errMsg = err.Error()
+		reason := said
+		if reason == "" {
+			reason = err.Error()
 		}
-		return "", fmt.Errorf("exec mail provider %s %s: %s", p.script, strings.Join(args, " "), errMsg)
+		return "", said, p.scriptError(reason, args...)
 	}
 
-	return strings.TrimRight(stdout.String(), "\n"), nil
+	return strings.TrimRight(stdout.String(), "\n"), said, nil
+}
+
+func (p *Provider) scriptError(said string, args ...string) error {
+	return fmt.Errorf("exec mail provider %s %s: %s", p.script, strings.Join(args, " "), said)
 }
 
 // Compile-time interface check.

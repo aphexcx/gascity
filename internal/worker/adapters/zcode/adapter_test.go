@@ -383,7 +383,17 @@ const adapterWaitBudget = 60 * time.Second
 func (s *session) waitForTurns(n int) {
 	s.t.Helper()
 	deadline := time.Now().Add(adapterWaitBudget)
+	exited := false
 	for strings.Count(s.output(), "zcode-repl ready") < n+1 {
+		if exited {
+			s.t.Fatalf("adapter exited before %d turns completed:\n%s", n, s.output())
+		}
+		select {
+		case <-s.done: // its output is complete now: count once more
+			exited = true
+			continue
+		default:
+		}
 		if time.Now().After(deadline) {
 			s.t.Fatalf("only %d/%d turns completed within %s:\n%s",
 				strings.Count(s.output(), "zcode-repl ready")-1, n, adapterWaitBudget, s.output())
@@ -731,7 +741,7 @@ func TestDrainKeepsPartialTrailingLine(t *testing.T) {
 	// Surviving the drain is the assertion that must hold on every platform: an
 	// unbound drain variable here killed the adapter under `set -u` on bash
 	// 3.2, which is exactly the regression this test's own shape provokes. The
-	// drain still clears its variables before every read for that reason.
+	// adapter still clears REPLY before every read for that reason.
 	if _, code := s.closeAndWait(); code != 0 {
 		t.Fatalf("exit code = %d, want 0", code)
 	}
@@ -1173,13 +1183,8 @@ func TestInterruptWhileIdleDoesNotExit(t *testing.T) {
 
 	h := newHarness(t, nil)
 	s := h.start()
-	time.Sleep(2 * time.Second) // idle, blocked in read
+	s.waitForOutput("zcode-repl ready", adapterWaitBudget)
 	s.signal(syscall.SIGINT)
-	time.Sleep(2 * time.Second)
-
-	if !s.alive() {
-		t.Fatalf("adapter exited on an idle SIGINT:\n%s", s.output())
-	}
 	s.send("still working")
 	s.waitForTurns(1)
 	if _, code := s.closeAndWait(); code != 0 {
@@ -1188,6 +1193,56 @@ func TestInterruptWhileIdleDoesNotExit(t *testing.T) {
 
 	if got := h.prompts(); !equalStrings(got, []string{"still working"}) {
 		t.Fatalf("prompts = %q, want [still working]", got)
+	}
+}
+
+// An INT that lands while the adapter waits for a line must not cost that line
+// a byte. bash 3.2 can drop its last one when a trap interrupts a "read" that
+// names a variable. Which bytes it drops changes from read to read, so every
+// line here is interrupted once and the lines end in every printable byte.
+func TestInterruptedLinesLoseNoByte(t *testing.T) {
+	t.Parallel()
+
+	h := newHarness(t, nil)
+	// The system's own shell first: on macOS that is bash 3.2, also where the
+	// PATH offers a newer one.
+	shells := t.TempDir()
+	if err := os.Symlink("/bin/bash", filepath.Join(shells, "bash")); err != nil {
+		t.Fatalf("put /bin/bash first: %v", err)
+	}
+	h.env["PATH"] = shells + string(os.PathListSeparator) + h.env["PATH"]
+
+	s := h.start()
+	s.waitForOutput("zcode-repl ready", adapterWaitBudget)
+	var lines []string
+	for round := 0; round < 4; round++ {
+		for end := '!'; end <= '~'; end++ {
+			lines = append(lines, fmt.Sprintf("%d %c", round, end))
+		}
+	}
+	s.sendRaw(lines[0][:1])
+	for i, line := range lines {
+		// Nothing tells that the adapter waits. A gap that is too short only
+		// means that this INT comes early and proves nothing.
+		time.Sleep(3 * time.Millisecond)
+		s.signal(syscall.SIGINT)
+		// One write ends this line and begins the next. The adapter then always
+		// waits inside a line, where it has no time limit, so no delay here can
+		// split the prompt.
+		rest := line[1:] + "\n"
+		if i+1 < len(lines) {
+			rest += lines[i+1][:1]
+		}
+		s.sendRaw(rest)
+	}
+	s.waitForTurns(1)
+	if _, code := s.closeAndWait(); code != 0 {
+		t.Fatalf("exit code = %d, want 0", code)
+	}
+
+	want := strings.Join(lines, "\n")
+	if got := h.prompts(); !equalStrings(got, []string{want}) {
+		t.Fatalf("prompts = %q, want one prompt, whole: %q", got, want)
 	}
 }
 

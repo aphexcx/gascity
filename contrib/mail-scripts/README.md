@@ -50,7 +50,7 @@ open http://127.0.0.1:8765/mail
 | `send <to>` | `send_message` | Auto-registers agents; stdin includes subject |
 | `inbox <recipient>` | `fetch_inbox` | Unread messages only (local filtering) |
 | `check <recipient>` | `fetch_inbox` | Same as inbox (no mark-read) |
-| `get <id>` | `fetch_inbox` | View without marking read. In a session, `gc mail read` asks this first and goes by its `to` |
+| `get <id>` | `fetch_inbox` | View without marking read. In a session, `gc mail read` asks this first and goes by its `to`. Its `read` is what this machine knows: a mail read on another one counts as unread |
 | `read <id>` | `acknowledge_message` + `fetch_inbox` | Ack + return message |
 | `mark-read <id>` | `acknowledge_message` | Local + server ack |
 | `mark-unread <id>` | (local only) | Remove local read state |
