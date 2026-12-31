@@ -26,6 +26,37 @@ func fakeGCBin(t *testing.T, body string) (binDir, logPath string) {
 	return binDir, logPath
 }
 
+// fakeHangingGCBin is fakeGCBin with a gc that reports its mail sent and can
+// overrun the script's bound. FAKE_GC_HANGS=after-report in a run's environment
+// makes that send hang once it has reported, FAKE_GC_HANGS=before-report makes
+// it hang without a report. A send without the setting reports and exits.
+//
+// Starting a process can take a second on a loaded machine, so a short bound
+// over the whole call can trip before gc has come to its report. The timeout in
+// front of the real one therefore runs gc up to its hang first, and then has
+// the real timeout(1) put the script's bound on the hang alone.
+func fakeHangingGCBin(t *testing.T) (binDir, logPath string) {
+	t.Helper()
+	timeout, err := exec.LookPath("timeout")
+	if err != nil {
+		t.Skipf("timeout(1) not available: %v", err)
+	}
+	binDir, logPath = fakeGCBin(t, `[ "$FAKE_GC_HANGS" = before-report ] || printf 'Sent message gc-1 to %s\n' "$3"
+exit 0
+`)
+	script := `#!/bin/sh
+[ -n "$FAKE_GC_HANGS" ] || exec "` + timeout + `" "$@"
+bound=$1
+shift
+"$@"
+exec "` + timeout + `" "$bound" sleep 30
+`
+	if err := os.WriteFile(filepath.Join(binDir, "timeout"), []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake timeout: %v", err)
+	}
+	return binDir, logPath
+}
+
 // runPackScript runs one of this package's scripts under bash and returns its
 // combined output. It drops the inherited settings named in skipEnv, which
 // each test supplies itself, puts binDir first on PATH so the script reaches
@@ -144,15 +175,10 @@ func TestEscalateDoesNotNotifyTheOperatorInbox(t *testing.T) {
 // wake and not the message, and reporting failure would make a caller retry a
 // message that landed.
 func TestEscalateSurvivesAHangingWake(t *testing.T) {
-	if _, err := exec.LookPath("timeout"); err != nil {
-		t.Skipf("timeout(1) not available: %v", err)
-	}
-	binDir, logPath := fakeGCBin(t, `printf 'Sent message gc-1 to %s\n' "$3"
-sleep 30
-exit 0
-`)
+	binDir, logPath := fakeHangingGCBin(t)
 
 	out, err := runEscalate(t, binDir,
+		"FAKE_GC_HANGS=after-report",
 		"GC_ESCALATION_RECIPIENT=local-core.manager",
 		"GC_ESCALATE_SEND_TIMEOUT_SECS=1")
 	if err != nil {
@@ -343,22 +369,6 @@ func TestEscalateSendsWhenIncidentStateIsUnusable(t *testing.T) {
 // suppressing the incident for a whole reminder interval. Whether a wake was
 // requested decides neither.
 func TestEscalateJudgesAnOverrunSendByGCsReport(t *testing.T) {
-	if _, err := exec.LookPath("timeout"); err != nil {
-		t.Skipf("timeout(1) not available: %v", err)
-	}
-	// The first send hangs past the bound, after the report when
-	// GC_REPORT_FIRST is set; every later send reports and exits at once.
-	const hangOnce = `
-if [ ! -f "$GC_HANG_MARK" ]; then
-    : >"$GC_HANG_MARK"
-    if [ -n "$GC_REPORT_FIRST" ]; then
-        printf 'Sent message gc-1 to %s\n' "$3"
-    fi
-    sleep 30
-fi
-printf 'Sent message gc-2 to %s\n' "$3"
-exit 0
-`
 	cases := []struct {
 		name        string
 		recipient   string
@@ -371,18 +381,17 @@ exit 0
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			binDir, logPath := fakeGCBin(t, hangOnce)
+			binDir, logPath := fakeHangingGCBin(t)
 			incidentDir := t.TempDir()
-			env := []string{
-				"GC_HANG_MARK=" + filepath.Join(t.TempDir(), "hung-once"),
-				"GC_ESCALATE_SEND_TIMEOUT_SECS=1",
-				"GC_ESCALATION_RECIPIENT=" + tc.recipient,
-			}
+			recipient := "GC_ESCALATION_RECIPIENT=" + tc.recipient
+			hangs := "FAKE_GC_HANGS=before-report"
 			if tc.reportFirst {
-				env = append(env, "GC_REPORT_FIRST=1")
+				hangs = "FAKE_GC_HANGS=after-report"
 			}
 
-			out, err := runIncidentEscalate(t, binDir, incidentDir, "1000", "hq:timeout", "first observation", env...)
+			// Only the first send hangs, so only it gets a short bound.
+			out, err := runIncidentEscalate(t, binDir, incidentDir, "1000", "hq:timeout", "first observation",
+				recipient, hangs, "GC_ESCALATE_SEND_TIMEOUT_SECS=1")
 			if tc.reportFirst {
 				if err != nil {
 					t.Fatalf("a send gc reported before it overran must succeed: %v\n%s", err, out)
@@ -402,7 +411,7 @@ exit 0
 				}
 			}
 			for _, now := range []string{"1001", "1002"} {
-				if out, err := runIncidentEscalate(t, binDir, incidentDir, now, "hq:timeout", "first observation", env...); err != nil {
+				if out, err := runIncidentEscalate(t, binDir, incidentDir, now, "hq:timeout", "first observation", recipient); err != nil {
 					t.Fatalf("escalation at %s failed: %v\n%s", now, err, out)
 				}
 			}
