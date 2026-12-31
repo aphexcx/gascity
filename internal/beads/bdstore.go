@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
@@ -469,6 +470,10 @@ type BdStore struct {
 	condReleaseMu                 sync.Mutex
 	condReleaseLatchedUnsupported bool
 
+	// leaseUpdateJudged records that an update of the lease table was found to commit
+	// nothing else since the leases were last listed (claim_lease.go).
+	leaseUpdateJudged atomic.Bool
+
 	// Conditional-write (ConditionalWriter) capability state, populated lazily on
 	// the first conditional write (bdstore_conditional.go). condWriteProbed/
 	// condWriteCapable memoize the four-verb --if-revision probe; condWriteLatched
@@ -814,9 +819,10 @@ func execEnvFor(name string, baseEnv []string, overrides map[string]string, args
 		baseEnv = append(envWithout(baseEnv, bdAutoBackupOptOutEnvKey), bdAutoBackupOptOutEnvKey+"=false")
 	}
 	env := mergeEnv(baseEnv, overrides)
-	if name == "bd" && bdListHasIDFlag(args) {
-		// bd applies directory.labels even to --id. Clear just that config
-		// map for this child. --skip-labels would also strip returned labels.
+	if name == "bd" && (bdListHasIDFlag(args) || slices.Equal(args, bdClaimLeaseListArgs)) {
+		// bd applies directory.labels even to --id, and to the listing that has to
+		// name every claim lease. Clear just that config map for this child.
+		// --skip-labels would also strip returned labels.
 		env = append(envWithout(env, "BD_DIRECTORY_LABELS"), "BD_DIRECTORY_LABELS={}")
 	}
 	return env

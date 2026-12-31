@@ -161,9 +161,9 @@ type CityRuntime struct {
 	detachedOrphan     *detachedOrphanLane
 	detachedOrphanOnce sync.Once
 
-	// tickDeltaLanes is the lifecycle of the three lanes' background loops
-	// (tick_delta_lanes_lifecycle.go): run() cancels them, shutdown() waits
-	// for them.
+	// tickDeltaLanes is the lifecycle of the background loops of these three
+	// lanes and of the claim lease renewal (tick_delta_lanes_lifecycle.go): run()
+	// cancels them, shutdown() waits for them.
 	tickDeltaLanes tickDeltaLanesRun
 
 	// orderTrackingRetention is the closed order-tracking retention lane: the
@@ -209,6 +209,7 @@ type CityRuntime struct {
 	asyncStarts        asyncStartTracker
 	asyncStops         asyncStartTracker
 	dependencyMisses   dependencyMisses
+	claimLeases        claimLeaseLane
 	demandSnapshot     *runtimeDemandSnapshot
 	// workStartGuards carries the pool start-failure policy's shared guards
 	// (the once-per-bead miss log and the per-bead write mutex,

@@ -6,8 +6,9 @@ import (
 )
 
 // tickDeltaLanesRun is the lifecycle of the background backstop loops
-// startTickDeltaLanes runs: route recovery, the completions sweep and the
-// detached-orphan sweep. Each reads and writes the city's stores off the tick.
+// startTickDeltaLanes runs: route recovery, the completions sweep, the
+// detached-orphan sweep and the claim lease renewal. Each reads and writes the
+// city's stores off the tick.
 //
 // A city stop has to outlast them. The supervisor stops a city's bead provider
 // once run() has returned (stopManagedCity), and a loop still reading after that

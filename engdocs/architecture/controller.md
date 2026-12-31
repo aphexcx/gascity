@@ -116,6 +116,29 @@ Each tick of `controllerLoop()` (`cmd/gc/controller.go:268-320`) performs:
    [Health Patrol](health-patrol.md) for the reconciliation state machine,
    crash loop quarantine, and idle tracking details.
 
+   The claim lease renewal (`runClaimLeaseLoop()`) runs beside the ticks, on a
+   timer of its own, because a tick can take longer than a lease lasts. Every
+   minute it renews the leases that run low and whose holder is a live session of
+   this city, so workers need not. It finds the holder as dispatch does
+   (`claimLeaseHolder()`): in the stores of the session census, by the session
+   that the hook wrote on the ticket. A name alone is no proof, for a shared store
+   can hold the claim of another city's session of that name. A release leaves
+   what the hook wrote, so under a name the lease is renewed only if it was
+   granted no later than the time beside that session (`gc.claimed_at`). The hook
+   writes that time only on a ticket that has none, so a ticket that was released
+   and claimed again under a name is not renewed, unless `gc sling --reassign`
+   released it, which clears the time. Neither is one whose lease a `bd heartbeat`
+   granted anew. The holder has to be alive (`claimLeaseHolderLives()`): its agent
+   process runs, the runtime is its own, and it is not stuck (`sessionStuck()`),
+   which is to say that its context window is not full and that it has not been
+   quiet longer than `[session] claim_holder_stall_timeout` (3h when unset),
+   unless it is pinned, held, attached or waiting for an answer. Otherwise the
+   lease runs out; what that means for the claim is up to `bd reclaim`. A renewal
+   writes the lease row and nothing else. bd before 1.3.1 cannot do that through
+   its proxy: there `bd sql` ends a write with a version commit that takes in what
+   others have left uncommitted. So on such a ledger no lease is renewed, and
+   every worker has to run `gc bd heartbeat`, which makes no version.
+
 4. **Wisp GC** (`wg.runGC()`): If enabled (`wisp_gc_interval` and
    `wisp_ttl` both set), queries closed molecules via `bd list` and
    deletes those older than the TTL cutoff.
@@ -265,6 +288,9 @@ All controller implementation lives in `cmd/gc/`:
 | `cmd/gc/order_dispatch.go` | `orderDispatcher` interface, `memoryOrderDispatcher`, `buildOrderDispatcher()` |
 | `cmd/gc/crash_tracker.go` | `crashTracker` interface, `memoryCrashTracker` |
 | `cmd/gc/idle_tracker.go` | `idleTracker` interface, `memoryIdleTracker` |
+| `cmd/gc/claim_lease_renewal.go` | `claimLeaseLane` (renews the claim leases of live holders, off the tick) |
+| `cmd/gc/claim_lease_holder.go` | `claimLeaseHolder()`, `claimLeaseHolderLives()` (whose claim it is, and whether that session's agent is at work) |
+| `cmd/gc/session_stuck.go` | `sessionStuck()` (whether a running session can still work) |
 | `cmd/gc/cmd_agent_drain.go` | `drainOps` interface, `providerDrainOps` (session metadata-backed drain signals) |
 
 Supporting packages:

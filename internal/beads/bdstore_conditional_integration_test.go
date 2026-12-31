@@ -3,6 +3,9 @@
 package beads_test
 
 import (
+	"context"
+	"maps"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -113,7 +116,7 @@ func TestBdStoreConditionalWriterConformance(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Create: %v", err)
 		}
-		runner := newConditionalIntegrationRunner(dir)
+		runner := newConditionalIntegrationRunner(t, dir)
 		out, runErr := runner(dir, "bd", "update", created.ID,
 			"--if-revision", "1", "--gc-integration-bogus-flag", "--json")
 		if runErr == nil {
@@ -155,7 +158,7 @@ func newConditionalIntegrationBdStore(t *testing.T) (*beads.BdStore, string) {
 	if out, err := git.CombinedOutput(); err != nil {
 		t.Fatalf("git init: %v\n%s", err, out)
 	}
-	runner := newConditionalIntegrationRunner(dir)
+	runner := newConditionalIntegrationRunner(t, dir)
 	if out, err := runner(dir, "bd", "init", "-p", "tst", "--skip-hooks", "--skip-agents"); err != nil {
 		t.Fatalf("bd init: %v\n%s", err, out)
 	}
@@ -163,17 +166,30 @@ func newConditionalIntegrationBdStore(t *testing.T) (*beads.BdStore, string) {
 }
 
 // newConditionalIntegrationRunner pins BEADS_DIR to the scope so every bd
-// invocation resolves the scope-local embedded database, and force-clears the
-// dolt-server env knobs: a dev shell with BEADS_DOLT_SERVER_HOST/PORT (a live
-// deployment's dolt server) or BEADS_DOLT_AUTO_START=1 exported must never make
-// this row write a tst database into a live server or leave a dolt sql-server
-// running in the TempDir. (CI's packages shard runs under env -i and is safe
-// either way; this guards local runs.)
-func newConditionalIntegrationRunner(scopeDir string) beads.CommandRunner {
-	return beads.ExecCommandRunnerWithEnv(map[string]string{
-		"BEADS_DIR":              filepath.Join(scopeDir, ".beads"),
-		"BEADS_DOLT_AUTO_START":  "0",
-		"BEADS_DOLT_SERVER_HOST": "",
-		"BEADS_DOLT_SERVER_PORT": "",
-	})
+// invocation resolves the scope-local database, and gives bd nothing else of
+// the invoking shell: a dev shell can name a live deployment's dolt server, its
+// proxy's folder or a command to sign in with, in more variables than a list
+// here would keep up with, and none of them may make this row write a tst
+// database there. (CI's packages shard runs under env -i and is safe either
+// way; this guards local runs.)
+func newConditionalIntegrationRunner(t *testing.T, scopeDir string) beads.CommandRunner {
+	t.Helper()
+	return newConditionalIntegrationRunnerWith(t, scopeDir, nil)
+}
+
+// newConditionalIntegrationRunnerWith adds extra to the environment of bd.
+func newConditionalIntegrationRunnerWith(t *testing.T, scopeDir string, extra map[string]string) beads.CommandRunner {
+	t.Helper()
+	env := map[string]string{
+		"PATH":                     os.Getenv("PATH"),
+		"TMPDIR":                   os.TempDir(),
+		"HOME":                     t.TempDir(),
+		"BEADS_DIR":                filepath.Join(scopeDir, ".beads"),
+		"BEADS_DOLT_AUTO_START":    "0",
+		"BD_BIN":                   os.Getenv("BD_BIN"), // which bd to hold to this is the caller's choice
+		"DO_NOT_TRACK":             "1",                 // a new home has not turned bd's and dolt's reports off
+		"DOLT_DISABLE_EVENT_FLUSH": "1",
+	}
+	maps.Copy(env, extra)
+	return beads.ExecCommandRunnerWithExactEnvContext(context.Background(), env)
 }
