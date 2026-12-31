@@ -606,7 +606,10 @@ func (sm *SupervisorMux) buildMultiplexer() *events.Multiplexer {
 
 // globalEventProviders returns every provider the supervisor-scope event
 // endpoints merge: the per-city providers from EventProviders plus the
-// supervisor-level recorder under "__supervisor__".
+// supervisor-level recorder under "__supervisor__". Those endpoints ask for no
+// read grant, so a list through these providers writes no archive summary.
+// Nobody else lists the supervisor's own log by type, so a list by type reads
+// all its archives each time.
 func (sm *SupervisorMux) globalEventProviders() map[string]events.Provider {
 	out := sm.EventProviders()
 	if supSrc, ok := sm.resolver.(SupervisorEventSource); ok {
@@ -615,6 +618,9 @@ func (sm *SupervisorMux) globalEventProviders() map[string]events.Provider {
 				out["__supervisor__"] = prov
 			}
 		}
+	}
+	for name, ep := range out {
+		out[name] = events.WithoutSummaryWrites(ep)
 	}
 	return out
 }

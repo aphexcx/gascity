@@ -302,6 +302,7 @@ go_test(
         "event_payloads_overhead_test.go",
         "event_payloads_test.go",
         "event_stream_delivery_test.go",
+        "event_summaries_read_test.go",
         "fake_state_test.go",
         "genclient_roundtrip_test.go",
         "global_stream_dynamic_test.go",

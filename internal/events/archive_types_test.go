@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -93,6 +94,20 @@ func (h history) summaries() []string {
 		h.t.Fatal(err)
 	}
 	return paths
+}
+
+// summaryFiles returns the contents of the summaries by file name.
+func (h history) summaryFiles() map[string]string {
+	h.t.Helper()
+	files := map[string]string{}
+	for _, path := range h.summaries() {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			h.t.Fatal(err)
+		}
+		files[filepath.Base(path)] = string(data)
+	}
+	return files
 }
 
 // opened returns how many archives one more List(filter) opens.
@@ -404,6 +419,61 @@ func TestListByTypeFindsTheEventWhenItsSummaryIsDamagedButValidJSON(t *testing.T
 				t.Errorf("a List for an absent type opened %d of 1 archives after the repair, want 0", n)
 			}
 		})
+	}
+}
+
+func TestListWithoutSummaryWritesUsesTheSummariesAndLeavesThemAlone(t *testing.T) {
+	h := newHistory(t)
+	filter := events.Filter{Type: rareType}
+	h.rotate(created("a"))
+	h.rotate(created("b"))
+	h.rotate(created("c"), rare("behind a damaged summary"))
+	h.mustList(filter)
+	if err := os.Remove(h.archives()[0]); err != nil {
+		t.Fatal(err)
+	}
+	damaged := h.summaries()[2]
+	good, err := os.ReadFile(damaged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(damaged, edited(t, good, `"`+rareType+`"`, `"another.type"`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.rotate(created("d"), rare("without a summary"))
+	before := h.summaryFiles()
+
+	reader := events.WithoutSummaryWrites(h.open(&bytes.Buffer{}))
+	got, err := reader.List(filter)
+	if err != nil || len(got) != 2 {
+		t.Errorf("List = %+v, %v; want both events", got, err)
+	}
+	if now := h.summaryFiles(); !maps.Equal(now, before) {
+		t.Errorf("summaries = %q, want them as they were: %q", now, before)
+	}
+	n := eventstest.CountArchiveReads(t, h.dir, func() bool {
+		_, err := reader.List(filter)
+		return err != nil
+	})
+	if n != 2 {
+		t.Errorf("List opened %d of 3 archives, want all but the one with a whole summary", n)
+	}
+
+	if got := h.mustList(filter); len(got) != 2 {
+		t.Errorf("a List that may write = %+v, want both events", got)
+	}
+	if now := h.summaryFiles(); len(now) != 3 || now[filepath.Base(damaged)] != string(good) {
+		t.Errorf("summaries = %q, want one for each of the 3 archives and %q anew", now, good)
+	}
+}
+
+func TestWithoutSummaryWritesReturnsAnotherProviderAsItIs(t *testing.T) {
+	fake := events.NewFake()
+	if got := events.WithoutSummaryWrites(fake); got != events.Provider(fake) {
+		t.Errorf("WithoutSummaryWrites(fake) = %v, want the fake", got)
+	}
+	if got := events.WithoutSummaryWrites(nil); got != nil {
+		t.Errorf("WithoutSummaryWrites(nil) = %v, want nil", got)
 	}
 }
 

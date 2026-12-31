@@ -99,7 +99,7 @@ List(Filter{Type, Actor, Since, AfterSeq})
       read to its end without an error. A damaged summary is not used: the archive
       is read, and the summary written anew if that is possible. The folder can be
       deleted at any time. A read-only provider and a query with a Limit use no
-      summaries
+      summaries. A List for the HTTP API uses them, but writes and removes none
 
 LatestSeq()
   --> scans file for highest Seq value

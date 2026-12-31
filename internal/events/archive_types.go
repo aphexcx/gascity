@@ -20,8 +20,9 @@ import (
 // closed when its summary rules the type out. The folder is disposable: a
 // summary that is missing, about another file or damaged, which its checksum
 // shows, is never used. The reader that asked for it reads the archive instead
-// and writes the summary anew if it can. A label that only the lost summary
-// knew about costs one more read when it is next asked for.
+// and writes the summary anew if it can and may (see WithoutSummaryWrites). A
+// label that only the lost summary knew about costs one more read when it is
+// next asked for.
 const archiveTypesDir = "events-archive-types"
 
 // archiveTypesVersion is written into every summary. Raise it when a summary's
@@ -106,16 +107,37 @@ func (s archiveTypes) add(e Event) {
 	}
 }
 
+// WithoutSummaryWrites returns p for a caller that may only read. Its List
+// answers from the archive summaries as p's does, but neither writes nor
+// removes one: an archive without a good summary is read on every call, until a
+// caller that may write has listed it. Only a FileRecorder keeps summaries; any
+// other provider is returned as it is.
+func WithoutSummaryWrites(p Provider) Provider {
+	if r, ok := p.(*FileRecorder); ok {
+		return summaryReader{r}
+	}
+	return p
+}
+
+// summaryReader is a FileRecorder whose List leaves the archive summaries alone.
+type summaryReader struct{ *FileRecorder }
+
+// List implements Provider. See WithoutSummaryWrites.
+func (r summaryReader) List(filter Filter) ([]Event, error) {
+	return r.list(filter, false)
+}
+
 // readFilteredByType is ReadFiltered for a filter that names a type. It opens
-// an archive only when no summary rules the type out, and leaves a summary of
-// each archive it had to read. A summary that cannot be written costs the next
-// reader time, never an event, so it is reported to stderr and the read goes on.
-func readFilteredByType(path string, filter Filter, stderr io.Writer) ([]Event, error) {
+// an archive only when no summary rules the type out. With keep, it leaves a
+// summary of each archive it had to read. A summary that cannot be written
+// costs the next reader time, never an event, so it is reported to stderr and
+// the read goes on.
+func readFilteredByType(path string, filter Filter, keep bool, stderr io.Writer) ([]Event, error) {
 	dir := filepath.Join(filepath.Dir(path), archiveTypesDir)
 	var wrote bool
 	var writeErr error
 	result, _, err := readFilteredTracked(path, filter, func(archive string, filter Filter, fn func(Event) bool) error {
-		summary, err := streamArchiveByType(dir, archive, filter, fn)
+		summary, err := streamArchiveByType(dir, archive, filter, keep, fn)
 		if err != nil || summary == nil || writeErr != nil {
 			return err
 		}
@@ -133,9 +155,10 @@ func readFilteredByType(path string, filter Filter, stderr io.Writer) ([]Event, 
 }
 
 // streamArchiveByType is streamArchive for a filter that names a type. It does
-// not open an archive whose summary in dir rules the type out. When there is no
-// summary that answers filter, it reads the whole archive and returns one.
-func streamArchiveByType(dir, archive string, filter Filter, fn func(Event) bool) (*archiveTypes, error) {
+// not open an archive whose summary in dir rules the type out. With keep, when
+// there is no summary that answers filter, it reads the whole archive and
+// returns one.
+func streamArchiveByType(dir, archive string, filter Filter, keep bool, fn func(Event) bool) (*archiveTypes, error) {
 	before, err := os.Stat(archive)
 	if err != nil {
 		return nil, streamArchive(archive, filter, fn)
@@ -144,7 +167,7 @@ func streamArchiveByType(dir, archive string, filter Filter, fn func(Event) bool
 	if ok && known.rulesOut(filter) {
 		return nil, nil
 	}
-	if ok && known.answers(filter) {
+	if !keep || (ok && known.answers(filter)) {
 		return nil, streamArchive(archive, filter, fn)
 	}
 
