@@ -3056,6 +3056,10 @@ func withdrawBlockedQueuedNudges(blocked map[string][]queuedNudge, withdraw func
 var nudgePollerExecutable = os.Executable
 
 func ensureNudgePoller(cityPath, agentName, sessionName string) error {
+	return ensureNudgePollerWithPIDWriter(cityPath, agentName, sessionName, writeNudgePollerPID)
+}
+
+func ensureNudgePollerWithPIDWriter(cityPath, agentName, sessionName string, writePID func(string, int) error) error {
 	pidPath := nudgePollerPIDPath(cityPath, sessionName, agentName)
 	return nudgepoller.WithPIDLock(pidPath, func() error {
 		if running, _ := existingPollerPID(pidPath, cityPath, sessionName, agentName); running {
@@ -3071,17 +3075,9 @@ func ensureNudgePoller(cityPath, agentName, sessionName string) error {
 		cmd.Stderr = io.Discard
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		disableProductMetricsForChild(cmd)
-		// The poller outlives this call. StartDetached still waits on it, so a
-		// long-running caller (the supervisor's mail notify) reaps it when it
-		// exits instead of keeping it as a zombie.
-		if err := processgroup.StartDetached(cmd); err != nil {
-			return err
-		}
-		if err := writeNudgePollerPID(pidPath, cmd.Process.Pid); err != nil {
-			_ = cmd.Process.Kill()
-			return err
-		}
-		return nil
+		return processgroup.StartDetached(cmd, func(pid int) error {
+			return writePID(pidPath, pid)
+		})
 	})
 }
 

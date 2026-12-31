@@ -200,29 +200,27 @@ func CombinedOutputCommand(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
 	return b.Bytes(), err
 }
 
-func startDetachedImpl(cmd *exec.Cmd) error {
+// startDetachedImpl starts cmd and returns the wait that reaps it. The caller
+// starts that wait.
+func startDetachedImpl(cmd *exec.Cmd) (wait func(), err error) {
 	if cmd == nil {
-		return errors.New("processgroup: nil command")
+		return nil, errors.New("processgroup: nil command")
 	}
 	if cmd.Err != nil {
-		return cmd.Err
+		return nil, cmd.Err
 	}
 	if !canUsePosixSpawnDetached(cmd) {
 		if err := cmd.Start(); err != nil {
-			return err
+			return nil, err
 		}
-		go func() { _ = cmd.Wait() }()
-		return nil
+		return func() { _ = cmd.Wait() }, nil
 	}
 	proc, err := startDetachedPosixSpawn(cmd)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	cmd.Process = proc
-	go func() {
-		_, _ = proc.Wait()
-	}()
-	return nil
+	return func() { _, _ = proc.Wait() }, nil
 }
 
 func canUsePosixSpawn(cmd *exec.Cmd) bool {

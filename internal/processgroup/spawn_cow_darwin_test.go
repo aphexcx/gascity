@@ -115,7 +115,7 @@ func TestStartDetachedAvoidsCOWFaults(t *testing.T) {
 		cmd.Stdout = io.Discard
 		cmd.Stderr = io.Discard
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		if err := StartDetached(cmd); err != nil {
+		if err := StartDetached(cmd, nil); err != nil {
 			stop.Store(true)
 			<-done
 			t.Fatalf("StartDetached(%d): %v", i, err)
@@ -148,7 +148,7 @@ func BenchmarkStartDetachedCOWFaults(b *testing.B) {
 		cmd.Stdout = io.Discard
 		cmd.Stderr = io.Discard
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		if err := StartDetached(cmd); err != nil {
+		if err := StartDetached(cmd, nil); err != nil {
 			b.Fatalf("StartDetached: %v", err)
 		}
 		touchResidentPages(buf, byte(i+2))
