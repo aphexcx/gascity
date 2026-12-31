@@ -283,10 +283,7 @@ func (b orderHistoryBounds) cutoff(now time.Time) (time.Time, bool) {
 
 func newOrderSweepTrackingCmd(stdout, stderr io.Writer) *cobra.Command {
 	staleAfter := defaultOrderTrackingSweepStaleAfter
-	includeWisps := false
-	dryRun := false
-	quiet := false
-	confirm := false
+	var opts orderTrackingSweepOptions
 	cmd := &cobra.Command{
 		Use:   "sweep-tracking [order ...]",
 		Short: "Close stale and prune closed order-tracking beads",
@@ -311,7 +308,7 @@ proceed. This guard prevents accidental mass-deletes without an explicit
 operator acknowledgement.`,
 		Args: cobra.ArbitraryArgs,
 		RunE: func(_ *cobra.Command, args []string) error {
-			if cmdOrderSweepTrackingWithOptions(staleAfter, includeWisps, dryRun, quiet, confirm, args, stdout, stderr) != 0 {
+			if cmdOrderSweepTrackingWithOptions(staleAfter, opts, args, stdout, stderr) != 0 {
 				return errExit
 			}
 			return nil
@@ -319,14 +316,15 @@ operator acknowledgement.`,
 		ValidArgsFunction: completeOrderNames,
 	}
 	cmd.Flags().DurationVar(&staleAfter, "stale-after", defaultOrderTrackingSweepStaleAfter, "minimum age for an open tracking bead to be closed")
-	cmd.Flags().BoolVar(&includeWisps, "include-wisps", false, "also close stale order-run wisp subtrees with open descendants")
-	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "report stale order-tracking and order wisp beads without closing them")
-	cmd.Flags().BoolVar(&quiet, "quiet", false, "suppress success output")
+	cmd.Flags().BoolVar(&opts.includeWisps, "include-wisps", false, "also close stale order-run wisp subtrees with open descendants")
+	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "report stale order-tracking and order wisp beads without closing them")
+	cmd.Flags().BoolVar(&opts.quiet, "quiet", false, "suppress success output")
+	cmd.Flags().BoolVar(&opts.staleOnly, "stale-only", false, "close stale runs without reading or pruning closed history")
 	// The help text hardcodes the default threshold rather than calling
 	// bulkDeleteConfirmThreshold(): that reads the environment at command
 	// construction time, which would make docs/reference/cli.md regenerate
 	// differently depending on the generator's environment.
-	cmd.Flags().BoolVar(&confirm, "confirm", false, fmt.Sprintf("confirm bulk deletion when eligible count > GC_BULK_DELETE_CONFIRM_THRESHOLD (default %d)", defaultBulkDeleteConfirmThreshold))
+	cmd.Flags().BoolVar(&opts.confirm, "confirm", false, fmt.Sprintf("confirm bulk deletion when eligible count > GC_BULK_DELETE_CONFIRM_THRESHOLD (default %d)", defaultBulkDeleteConfirmThreshold))
 	return cmd
 }
 
@@ -1831,7 +1829,11 @@ func bulkDeleteConfirmThreshold() int {
 	return defaultBulkDeleteConfirmThreshold
 }
 
-func cmdOrderSweepTrackingWithOptions(staleAfter time.Duration, includeWisps, dryRun, quiet, confirm bool, orderNames []string, stdout, stderr io.Writer) int {
+type orderTrackingSweepOptions struct {
+	includeWisps, dryRun, quiet, confirm, staleOnly bool
+}
+
+func cmdOrderSweepTrackingWithOptions(staleAfter time.Duration, opts orderTrackingSweepOptions, orderNames []string, stdout, stderr io.Writer) int {
 	if staleAfter <= 0 {
 		fmt.Fprintln(stderr, "gc order sweep-tracking: --stale-after must be positive") //nolint:errcheck // best-effort stderr
 		return 1
@@ -1847,7 +1849,7 @@ func cmdOrderSweepTrackingWithOptions(staleAfter time.Duration, includeWisps, dr
 		return 1
 	}
 	onlyOrders := orderNameFilter(orderNames)
-	if includeWisps && len(onlyOrders) == 0 {
+	if opts.includeWisps && len(onlyOrders) == 0 {
 		fmt.Fprintln(stderr, "gc order sweep-tracking: include-wisps requires at least one order name") //nolint:errcheck // best-effort stderr
 		return 1
 	}
@@ -1877,11 +1879,12 @@ func cmdOrderSweepTrackingWithOptions(staleAfter time.Duration, includeWisps, dr
 	// point stale-close has already run, so normal reporting still happens and
 	// the non-zero exit is deferred to the end of the function.
 	confirmGateBlocked := false
-	if dryRun {
-		result, sweepErr = sweepStaleOrderTrackingAcrossStoresDryRun(stores, wispStore, now, staleAfter, onlyOrders, includeWisps)
+	if opts.dryRun {
+		result, sweepErr = sweepStaleOrderTrackingAcrossStoresDryRun(stores, wispStore, now, staleAfter, onlyOrders, opts.includeWisps)
 	} else {
-		result, sweepErr = sweepStaleOrderTrackingAcrossStores(stores, wispStore, now, staleAfter, onlyOrders, includeWisps)
-
+		result, sweepErr = sweepStaleOrderTrackingAcrossStores(stores, wispStore, now, staleAfter, onlyOrders, opts.includeWisps)
+	}
+	if !opts.dryRun && !opts.staleOnly {
 		// Bulk-delete confirm gate: before any retention deletions, count
 		// eligible beads and require --confirm when above
 		// GC_BULK_DELETE_CONFIRM_THRESHOLD. The gate covers only the retention
@@ -1899,7 +1902,7 @@ func cmdOrderSweepTrackingWithOptions(staleAfter time.Duration, includeWisps, dr
 				"gc order sweep-tracking: cannot count eligible beads for confirm gate: %v — aborting to avoid unguarded bulk delete\n",
 				countErr)
 			confirmGateBlocked = true
-		case eligible > threshold && !confirm:
+		case eligible > threshold && !opts.confirm:
 			fmt.Fprintf(stderr, //nolint:errcheck // best-effort stderr
 				"gc order sweep-tracking: %d beads would be deleted — rerun with --confirm to proceed (GC_BULK_DELETE_CONFIRM_THRESHOLD=%d)\n",
 				eligible, threshold)
@@ -1919,14 +1922,17 @@ func cmdOrderSweepTrackingWithOptions(staleAfter time.Duration, includeWisps, dr
 		fmt.Fprintf(stderr, "gc order sweep-tracking: target store was not swept for %s\n", strings.Join(missing, ", ")) //nolint:errcheck // best-effort stderr
 		return 1
 	}
-	if !quiet {
+	if !opts.quiet {
 		verb := "closed"
 		deletedClause := fmt.Sprintf(", deleted %d closed order-tracking bead(s)", result.trackingDeleted)
-		if dryRun {
+		if opts.staleOnly {
+			deletedClause = ""
+		}
+		if opts.dryRun {
 			verb = "would close"
 			deletedClause = ""
 		}
-		if includeWisps {
+		if opts.includeWisps {
 			fmt.Fprintf(stdout, "%s %d stale order-tracking bead(s), %d stale order wisp bead(s)%s\n", verb, result.trackingClosed, result.wispClosed, deletedClause) //nolint:errcheck // best-effort stdout
 		} else {
 			fmt.Fprintf(stdout, "%s %d stale order-tracking bead(s)%s\n", verb, result.trackingClosed, deletedClause) //nolint:errcheck // best-effort stdout

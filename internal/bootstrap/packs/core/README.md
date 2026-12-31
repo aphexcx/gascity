@@ -16,7 +16,7 @@ none requires per-city configuration.
 | `gate-sweep` | cooldown 30s | Evaluate and close pending timer gates in the city store and every non-suspended rig store, and pending GitHub gates in the city store. GitHub gates in rig stores are only counted: the gascity pack's `wait-sweep` order ends the `gh:pr` gates that waiting beads name |
 | `orphan-sweep` | cooldown 5m | Reset beads assigned to dead agents back to the work pool |
 | `cross-rig-deps` | cooldown 5m | Convert satisfied cross-rig `blocks` deps to `related` |
-| `order-tracking-sweep` | cooldown | Close stale order-tracking beads and prune expired tracking history |
+| `order-tracking-sweep` | cooldown | Close stale order-tracking beads |
 | `spawn-storm-detect` | cooldown | Detect beads repeatedly bouncing back to pool |
 | `prune-branches` | cooldown | Clean stale `gc/*` branches from all rigs |
 | **`nudge-on-route`** | **event `bead.updated`** | **Nudge the target session when a bead is routed to it** |

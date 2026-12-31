@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"slices"
@@ -238,6 +239,106 @@ func TestRetentionCorruptRowsKeepRootsAndContinue(t *testing.T) {
 					t.Errorf("warning must count and identify the row once per pass: %s", logs.String())
 				}
 			})
+		}
+	}
+}
+
+// otherRecordStore answers as a bd store does for ids it holds twice. A read
+// filtered by status and a point read give the closed copy; a read by id alone
+// and a delete go to the embedded store's record.
+type otherRecordStore struct {
+	beads.Store
+	copies    []beads.Bead
+	exactErrs map[string]error
+	deleted   []string
+}
+
+func (s *otherRecordStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	rows, err := s.Store.List(q)
+	if err != nil {
+		return nil, err
+	}
+	if len(q.IDs) > 0 {
+		return rows, s.exactErrs[q.IDs[0]]
+	}
+	for _, b := range s.copies {
+		if !slices.ContainsFunc(rows, func(row beads.Bead) bool { return row.ID == b.ID }) {
+			rows = append(rows, b)
+		}
+	}
+	return beads.ApplyListQuery(rows, q), nil
+}
+
+func (s *otherRecordStore) Get(id string) (beads.Bead, error) {
+	for _, b := range s.copies {
+		if b.ID == id {
+			return b, nil
+		}
+	}
+	return s.Store.Get(id)
+}
+
+func (s *otherRecordStore) Delete(id string) error {
+	s.deleted = append(s.deleted, id)
+	return s.Store.Delete(id)
+}
+
+func TestRetentionKeepsTheRecordBehindAClosedCopy(t *testing.T) {
+	now := time.Date(2026, 1, 20, 0, 0, 0, 0, time.UTC)
+	policy := orderTrackingRetentionPolicy{retainLast: minClosedOrderTrackingRetained, deleteAfterClose: 7 * 24 * time.Hour}
+	run := func(id string, age time.Duration) beads.Bead {
+		return beads.Bead{ID: id, Title: "order:sample", Status: "closed", CreatedAt: now.Add(-age), Labels: []string{labelOrderTracking, "order-run:sample"}}
+	}
+	sweeps := map[string]func(beads.Store) (int, error){
+		"lane": func(s beads.Store) (int, error) {
+			return sweepClosedOrderTrackingRetentionBounded(s, now, policy, nil, 100)
+		},
+		"manual": func(s beads.Store) (int, error) { return sweepClosedOrderTrackingRetention(s, now, policy, nil) },
+	}
+	for wrapName, wrap := range retentionProductionWrappers() {
+		for sweepName, sweep := range sweeps {
+			// More than maxRetentionPointReads rows send the manual sweep down its bulk path.
+			for _, expired := range []int{1, maxRetentionPointReads + 1} {
+				t.Run(fmt.Sprintf("%s/%s/%d", wrapName, sweepName, expired), func(t *testing.T) {
+					var rows []beads.Bead
+					var want []string
+					for i := range minClosedOrderTrackingRetained {
+						rows = append(rows, run(fmt.Sprintf("recent-%d", i), time.Hour))
+					}
+					for i := range expired {
+						b := run(fmt.Sprintf("expired-%02d", i), 20*24*time.Hour)
+						rows, want = append(rows, b), append(want, b.ID)
+					}
+					store := &otherRecordStore{exactErrs: map[string]error{
+						"unreadable": &beads.RowDecodeError{ID: "unreadable", Err: errors.New("bad metadata")},
+						"unread":     errors.New("store is down"),
+					}}
+					for _, id := range []string{"live", "unlabeled", "unreadable", "unread"} {
+						store.copies = append(store.copies, run(id, 30*24*time.Hour))
+					}
+					live := run("live", time.Minute)
+					live.Status = "in_progress"
+					unlabeled := run("unlabeled", time.Hour)
+					unlabeled.Labels = nil
+					store.Store = beads.NewMemStoreFrom(len(rows), append(rows, live, unlabeled), nil)
+
+					var logs bytes.Buffer
+					previous := log.Writer()
+					log.SetOutput(&logs)
+					t.Cleanup(func() { log.SetOutput(previous) })
+					deleted, err := sweep(wrap(store))
+					slices.Sort(store.deleted)
+					if deleted != len(want) || !slices.Equal(store.deleted, want) {
+						t.Errorf("deleted %d: %v, want %v", deleted, store.deleted, want)
+					}
+					if err == nil || !strings.Contains(err.Error(), "store is down") || strings.Contains(err.Error(), "bad metadata") {
+						t.Errorf("err = %v, want only the failed read", err)
+					}
+					if !strings.Contains(logs.String(), "2 expired closed copy(ies)") || !strings.Contains(logs.String(), "1 unreadable row(s)") {
+						t.Errorf("the kept ids are not reported: %s", logs.String())
+					}
+				})
+			}
 		}
 	}
 }

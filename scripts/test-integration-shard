@@ -188,6 +188,7 @@ cmd_gc_integration_tests=(
   TestNudgeDeadLetterReplayTmux
   TestOwnPastesRowQueueTmux
   TestPhase2WorkerCoreRealTransportProof
+  TestRetentionKeepsOtherRecordAgainstRealBd
   TestRigAddIncludeResolvesScopedRegistryPackName
   TestStorageGateRefusesACityServedFromARealEmbeddedWorkspace
 )
