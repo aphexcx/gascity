@@ -2,10 +2,15 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/gastownhall/gascity/internal/config"
 )
 
 // frontScopeFixture is two cities that carry the same pack command and one rig
@@ -243,6 +248,7 @@ func TestPackCommandUnknownFrontScopeIsOnePlainError(t *testing.T) {
 func TestPackCommandHelpWithFrontScope(t *testing.T) {
 	f := newFrontScopeFixture(t)
 	f.enterCityA(t)
+	missing := filepath.Join(normalizePathForCompare(t.TempDir()), "missing-city")
 
 	for _, tc := range []struct {
 		name string
@@ -254,11 +260,304 @@ func TestPackCommandHelpWithFrontScope(t *testing.T) {
 		{"behind the pack's name", []string{"--city", f.cityB, "backstage", "--help"}, "Commands from the backstage import"},
 		{"in front of the pack's name", []string{"--help", "--city", f.cityB, "backstage", "hello"}, ""},
 		{"behind the command, unknown rig", []string{"--city", f.cityB, "--rig", "missing-rig", "backstage", "hello", "--help"}, "help-of-b"},
+		{"behind the command, unknown city", []string{"--city", missing, "backstage", "hello", "--help"}, "Usage:"},
+		{"in front, unknown city", []string{"--help", "--city", missing, "backstage", "hello"}, "Usage:"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			eachPackDispatch(t, tc.args, func(t *testing.T, code int, stdout, stderr string) {
 				if code != 0 || stdout == "" || strings.Contains(stdout, "ran=") || !strings.Contains(stdout, tc.want) || stderr != "" {
 					t.Fatalf("code=%d stdout=%q stderr=%q, want help with %q", code, stdout, stderr, tc.want)
+				}
+			})
+		})
+	}
+}
+
+// bindRigs gives city B the rigs it lists, in that order. Each keeps a prefix of
+// its own, since names that differ in case alone would share one.
+func (f frontScopeFixture) bindRigs(t *testing.T, rigs ...config.Rig) {
+	t.Helper()
+	toml := "[workspace]\nname = \"city-b\"\n\n[[agent]]\nname = \"mayor\"\n"
+	for i, rig := range rigs {
+		if err := os.MkdirAll(rig.Path, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		toml += fmt.Sprintf("\n[[rigs]]\nname = %q\npath = %q\nprefix = \"r%d\"\n", rig.Name, rig.Path, i)
+	}
+	writeRigAnywhereCityToml(t, f.cityB, toml)
+	if err := os.WriteFile(filepath.Join(f.cityB, "pack.toml"), []byte("[pack]\nname = \"backstage\"\nschema = 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// expectPackRefusal wants exit 1, no script, and every one of the words on
+// stderr. Nothing may call the command unknown or complain of the script's flags.
+func expectPackRefusal(words ...string) func(*testing.T, int, string, string) {
+	return func(t *testing.T, code int, stdout, stderr string) {
+		t.Helper()
+		if code != 1 || strings.Contains(stdout, "ran=") {
+			t.Fatalf("code=%d stdout=%q stderr=%q, want exit 1 and no script", code, stdout, stderr)
+		}
+		for _, word := range words {
+			if !strings.Contains(stderr, word) {
+				t.Fatalf("stderr=%q, want it to name %q", stderr, word)
+			}
+		}
+		for _, wrong := range []string{"unknown", "was not found"} {
+			if strings.Contains(stdout+stderr, wrong) {
+				t.Fatalf("stdout=%q stderr=%q, want no %q", stdout, stderr, wrong)
+			}
+		}
+	}
+}
+
+// TestPackCommandFrontRigIsTheOneNamed pins that the script gets the rig the
+// caller named, in whatever order the city lists its rigs.
+func TestPackCommandFrontRigIsTheOneNamed(t *testing.T) {
+	f := newFrontScopeFixture(t)
+	f.enterCityA(t)
+	outer := config.Rig{Name: "outer", Path: filepath.Join(f.rigBRoot, "outer")}
+	inner := config.Rig{Name: "inner", Path: filepath.Join(outer.Path, "sub", "inner")}
+	upper := config.Rig{Name: "Service", Path: filepath.Join(f.rigBRoot, "upper")}
+	lower := config.Rig{Name: "service", Path: filepath.Join(f.rigBRoot, "lower")}
+	below := filepath.Join(inner.Path, "src", "deep")
+
+	for _, order := range []struct {
+		name string
+		rigs []config.Rig
+	}{
+		{"outer and upper case first", []config.Rig{outer, inner, upper, lower}},
+		{"inner and lower case first", []config.Rig{lower, upper, inner, outer}},
+	} {
+		t.Run(order.name, func(t *testing.T) {
+			f.bindRigs(t, order.rigs...)
+			if err := os.MkdirAll(below, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for _, tc := range []struct {
+				name  string
+				value string
+				want  config.Rig
+			}{
+				{"inner folder", inner.Path, inner},
+				{"folder below the inner one", below, inner},
+				{"outer folder", outer.Path, outer},
+				{"folder between the two", filepath.Dir(inner.Path), outer},
+				{"exact name, upper case", "Service", upper},
+				{"exact name, lower case", "service", lower},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					want := expectPackRun(f.line("b", tc.want.Name, tc.want.Path, "<x>"))
+					t.Run("rig alone", func(t *testing.T) {
+						eachPackDispatch(t, []string{"--rig", tc.value, "backstage", "hello", "x"}, want)
+					})
+					t.Run("with its city", func(t *testing.T) {
+						eachPackDispatch(t, []string{"--city", f.cityB, "--rig", tc.value, "backstage", "hello", "x"}, want)
+					})
+				})
+			}
+			t.Run("a name in a third case fits both", func(t *testing.T) {
+				eachPackDispatch(t, []string{"--city", f.cityB, "--rig", "SERVICE", "backstage", "hello"},
+					expectPackRefusal(`"SERVICE"`, `"Service"`, `"service"`))
+			})
+		})
+	}
+
+	t.Run("one name in another case", func(t *testing.T) {
+		f.bindRigs(t, upper)
+		eachPackDispatch(t, []string{"--city", f.cityB, "--rig", "service", "backstage", "hello"},
+			expectPackRun(f.line("b", upper.Name, upper.Path, "")))
+	})
+
+	t.Run("two rigs in one folder", func(t *testing.T) {
+		twin := config.Rig{Name: "twin", Path: inner.Path}
+		f.bindRigs(t, outer, inner, twin)
+		refused := expectPackRefusal(inner.Path, `"inner"`, `"twin"`)
+		t.Run("rig alone", func(t *testing.T) {
+			eachPackDispatch(t, []string{"--rig", inner.Path, "backstage", "hello"}, refused)
+		})
+		t.Run("with its city", func(t *testing.T) {
+			eachPackDispatch(t, []string{"--city", f.cityB, "--rig", inner.Path, "backstage", "hello"}, refused)
+		})
+		t.Run("by its name", func(t *testing.T) {
+			eachPackDispatch(t, []string{"--city", f.cityB, "--rig", "twin", "backstage", "hello"},
+				expectPackRun(f.line("b", twin.Name, twin.Path, "")))
+		})
+	})
+}
+
+// TestPackCommandFrontScopeIsNamed pins GC_FRONT_SCOPE, by which a script tells a
+// city or a rig that was named in front from the one it merely stands in.
+func TestPackCommandFrontScopeIsNamed(t *testing.T) {
+	f := newFrontScopeFixture(t)
+	f.enterCityA(t)
+	for _, city := range []string{f.cityA, f.cityB} {
+		if err := os.WriteFile(filepath.Join(city, "commands", "hello", "run.sh"),
+			[]byte("#!/bin/sh\nprintf 'front=<%s>\\n' \"$GC_FRONT_SCOPE\"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	for _, inherited := range []string{"", "city", "rig", "city,rig"} {
+		t.Run("called from a script with "+strconv.Quote(inherited), func(t *testing.T) {
+			for _, tc := range []struct {
+				name string
+				args []string
+				want string
+			}{
+				{"none", []string{"backstage", "hello"}, ""},
+				{"behind the command", []string{"backstage", "hello", "--city", f.cityB, "--rig=rig-b"}, ""},
+				{"city", []string{"--city", f.cityB, "backstage", "hello"}, "city"},
+				{"the caller's own city", []string{"--city=" + f.cityA, "backstage", "hello"}, "city"},
+				{"rig", []string{"--rig", "rig-b", "backstage", "hello"}, "rig"},
+				{"city and rig", []string{"--city", f.cityB, "--rig", "rig-b", "backstage", "hello"}, "city,rig"},
+				{"rig and city", []string{"--rig=rig-b", "--city=" + f.cityB, "backstage", "hello"}, "city,rig"},
+				{"between the pack's name and the command", []string{"backstage", "--city", f.cityB, "hello"}, "city"},
+				{"city in front, rig behind", []string{"--city", f.cityB, "backstage", "hello", "--rig=rig-b"}, "city"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					t.Setenv("GC_FRONT_SCOPE", inherited)
+					eachPackDispatch(t, tc.args, expectPackRun("front=<"+tc.want+">\n"))
+				})
+			}
+		})
+	}
+
+	// What gc starts beside a pack command, an order's script for one, takes its
+	// environment from gc itself.
+	t.Run("a built-in command does not pass it on", func(t *testing.T) {
+		t.Setenv("GC_FRONT_SCOPE", "city")
+		var stdout, stderr bytes.Buffer
+		if code := run([]string{"version"}, &stdout, &stderr); code != 0 {
+			t.Fatalf("code=%d stderr=%q", code, stderr.String())
+		}
+		if got := os.Getenv("GC_FRONT_SCOPE"); got != "" {
+			t.Fatalf("GC_FRONT_SCOPE=%q for the children of a call without a scope, want none", got)
+		}
+	})
+}
+
+// TestPackCommandFrontCityKeepsOnlyItsOwnRig pins that the caller's rig stays
+// with --city alone only where it is shown to be a rig of that city.
+func TestPackCommandFrontCityKeepsOnlyItsOwnRig(t *testing.T) {
+	f := newFrontScopeFixture(t)
+	t.Chdir(t.TempDir())
+
+	for _, tc := range []struct {
+		name                  string
+		callerCity, rig, root string
+		frontCity, label      string
+		wantRig, wantRoot     string
+	}{
+		{"city unknown, other city", "", "rig-a", f.rigARoot, f.cityB, "b", "", ""},
+		{"city unknown, the rig's own city", "", "rig-a", f.rigARoot, f.cityA, "a", "rig-a", f.rigARoot},
+		{"city unknown, same name in another folder", "", "rig-b", f.rigARoot, f.cityB, "b", "", ""},
+		{"city unknown, same folder under another name", "", "rig-a", f.rigBRoot, f.cityB, "b", "", ""},
+		{"city unknown, name alone", "", "rig-b", "", f.cityB, "b", "", ""},
+		{"city no longer there", filepath.Join(f.cityA, "gone"), "rig-a", f.rigARoot, f.cityB, "b", "", ""},
+		{"own city, name alone", f.cityA, "rig-a", "", f.cityA, "a", "rig-a", ""},
+		{"own city, a rig it does not have", f.cityB, "rig-a", f.rigARoot, f.cityB, "b", "", ""},
+		{"other city, that has the rig too", f.cityA, "rig-b", f.rigBRoot, f.cityB, "b", "", ""},
+		{"no rig", "", "", "", f.cityB, "b", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GC_CITY", tc.callerCity)
+			t.Setenv("GC_RIG", tc.rig)
+			t.Setenv("GC_RIG_ROOT", tc.root)
+			eachPackDispatch(t, []string{"--city", tc.frontCity, "backstage", "hello"},
+				expectPackRun(f.line(tc.label, tc.wantRig, tc.wantRoot, "")))
+		})
+	}
+}
+
+// TestPackCommandUnknownFrontScopeWithTheScriptsFlags pins that an unknown city
+// or rig in front is named whatever flags the script gets behind its command.
+func TestPackCommandUnknownFrontScopeWithTheScriptsFlags(t *testing.T) {
+	f := newFrontScopeFixture(t)
+	missing := filepath.Join(normalizePathForCompare(t.TempDir()), "missing-city")
+
+	for _, where := range []struct {
+		name  string
+		enter func(*testing.T)
+	}{
+		{"from city A", f.enterCityA},
+		{"from no city", func(t *testing.T) { t.Chdir(t.TempDir()) }},
+		{"from a rig's folder", func(t *testing.T) { t.Chdir(f.rigARoot) }},
+		// The last place, since it takes the pack out of city A for good.
+		{"from a rig's folder of a city without the pack", func(t *testing.T) {
+			t.Chdir(f.rigARoot)
+			if err := os.RemoveAll(filepath.Join(f.cityA, "commands")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(where.name, func(t *testing.T) {
+			where.enter(t)
+			for _, scope := range []struct {
+				name string
+				args []string
+				want string
+			}{
+				{"city", []string{"--city", missing, "backstage", "hello"}, missing},
+				{"rig", []string{"--rig=missing-rig", "backstage", "hello"}, `rig "missing-rig"`},
+				{"rig of a known city", []string{"--city", f.cityB, "--rig", "missing-rig", "backstage", "hello"}, `rig "missing-rig"`},
+				{"nested command", []string{"--city=" + missing, "backstage", "repo", "sync"}, missing},
+				{"between the pack's name and the command", []string{"backstage", "--city", missing, "hello"}, missing},
+			} {
+				for _, tail := range []struct {
+					name string
+					args []string
+				}{
+					{"flag with a value", []string{"--out", "dir"}},
+					{"flag with its value joined", []string{"--out=dir", "x"}},
+					{"short flag", []string{"-x"}},
+					{"json", []string{"--json"}},
+					{"json and a flag", []string{"--out", "dir", "--json"}},
+					{"a known city", []string{"--city", f.cityB}},
+					{"a known rig", []string{"--rig", "rig-b", "--out", "dir"}},
+					{"a flag of gc without its value", []string{"--city"}},
+					{"a remote city", []string{"--context", "elsewhere"}},
+				} {
+					t.Run(scope.name+"/"+tail.name, func(t *testing.T) {
+						args := append(append([]string(nil), scope.args...), tail.args...)
+						eachPackDispatch(t, args, expectPackRefusal(scope.want))
+					})
+				}
+			}
+		})
+	}
+}
+
+// TestPackCommandJSONFailureNamesWhatIsWrong pins the JSON failure on stdout: an
+// unknown city or rig in front is named, and a word that is no pack's name is
+// still the fault when only the flags behind it name an unknown scope.
+func TestPackCommandJSONFailureNamesWhatIsWrong(t *testing.T) {
+	f := newFrontScopeFixture(t)
+	f.enterCityA(t)
+	missing := filepath.Join(normalizePathForCompare(t.TempDir()), "missing-city")
+
+	for _, tc := range []struct {
+		name string
+		args []string
+		code string
+		word string
+	}{
+		{"unknown city", []string{"--city", missing, "backstage", "hello", "--json"}, "json_scope_not_found", missing},
+		{"unknown rig", []string{"--rig", "missing-rig", "backstage", "hello", "--json"}, "json_scope_not_found", "missing-rig"},
+		{"unknown city, schema", []string{"--city", missing, "backstage", "hello", "--json-schema"}, "json_scope_not_found", missing},
+		{"unknown city between", []string{"backstage", "--city", missing, "hello", "--json"}, "json_scope_not_found", missing},
+		{"unknown city behind a mistyped name", []string{"backstag", "--city", missing, "hello", "--json"}, "json_scope_not_found", missing},
+		{"mistyped name", []string{"backstag", "hello", "--rig", "child", "--json"}, "json_command_not_found", "backstag hello"},
+		{"mistyped name in a known city", []string{"--city", f.cityB, "backstag", "hello", "--city", "child", "--json"}, "json_command_not_found", "backstag hello"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			eachPackDispatch(t, tc.args, func(t *testing.T, code int, stdout, stderr string) {
+				var failure jsonSchemaErrorPayload
+				if err := json.Unmarshal([]byte(stdout), &failure); err != nil {
+					t.Fatalf("stdout=%q stderr=%q: %v", stdout, stderr, err)
+				}
+				if code != 1 || failure.Error.Code != tc.code || !strings.Contains(failure.Error.Message, tc.word) {
+					t.Fatalf("code=%d stdout=%q, want exit 1 and %s with %q", code, stdout, tc.code, tc.word)
 				}
 			})
 		})

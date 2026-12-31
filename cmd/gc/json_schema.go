@@ -236,6 +236,20 @@ func (action jsonPreparedEarlyAction) execute(stdout, stderr io.Writer) (bool, i
 	return action.handled, action.emit(stdout, stderr)
 }
 
+// refuseScope replaces an action for a command that gc could not look for,
+// because the city or rig in front of it does not resolve. The JSON controls
+// would call the command itself not found. The reason goes to stderr, as it does
+// without a JSON control, and to stdout as the JSON failure.
+func (action jsonPreparedEarlyAction) refuseScope(scopeErr error) jsonPreparedEarlyAction {
+	refusal := preparedJSONFailure(action.kind, "json_scope_not_found", scopeErr.Error())
+	writeFailure := refusal.emit
+	refusal.emit = func(stdout, stderr io.Writer) int {
+		fmt.Fprintf(stderr, "gc: %v\n", scopeErr) //nolint:errcheck // best-effort stderr
+		return writeFailure(stdout, stderr)
+	}
+	return refusal
+}
+
 func prepareJSONEarlyAction(root *cobra.Command, args []string) (jsonPreparedEarlyAction, bool) {
 	if action, ok := prepareJSONSchemaRequest(root, args); ok {
 		return action, true

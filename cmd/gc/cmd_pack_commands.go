@@ -2,18 +2,21 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"text/template"
 
 	"github.com/gastownhall/gascity/internal/config"
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 )
 
 func addPackCommandsToRoot(root *cobra.Command, entries []config.PackCommandInfo, cityPath, cityName string, stdout, stderr io.Writer) {
@@ -158,13 +161,7 @@ func resolvePackCommandFallback(args []string, stdout, stderr io.Writer) packCom
 		if cityFlag == "" && rigFlag == "" {
 			return unresolvedPackCommandAction()
 		}
-		// Without the city or rig the caller named, gc cannot tell whether the
-		// word is a pack's name. Say what is wrong instead of calling the
-		// command unknown.
-		return selectedUnknownPackCommandAction(func() int {
-			fmt.Fprintf(stderr, "gc: %v\n", err) //nolint:errcheck // best-effort stderr
-			return 1
-		})
+		return unresolvedPackCommandScopeAction(err, stderr)
 	}
 	cfg, err := quietLoadCityConfig(cityPath)
 	if err != nil {
@@ -172,6 +169,16 @@ func resolvePackCommandFallback(args []string, stdout, stderr io.Writer) packCom
 	}
 
 	return resolveDiscoveredCommandFallback(args, cfg, cityPath, stdout, stderr)
+}
+
+// unresolvedPackCommandScopeAction refuses an invocation whose city or rig gc
+// cannot resolve. Without it gc cannot tell whether the word is a pack's name,
+// so it says what is wrong instead of calling the command unknown.
+func unresolvedPackCommandScopeAction(scopeErr error, stderr io.Writer) packCommandAction {
+	return selectedUnknownPackCommandAction(func() int {
+		fmt.Fprintf(stderr, "gc: %v\n", scopeErr) //nolint:errcheck // best-effort stderr
+		return 1
+	})
 }
 
 // materializePackCommandTreeForArgs gives a pack binding missed by eager
@@ -182,31 +189,33 @@ func resolvePackCommandFallback(args []string, stdout, stderr io.Writer) packCom
 // This is intentionally a narrow injected-argv preparation seam. The central
 // invocation lifecycle will eventually own root-construction pre-scanning;
 // until then, only the existing persistent scope flags are interpreted here.
-func materializePackCommandTreeForArgs(root *cobra.Command, args []string, stdout, stderr io.Writer) {
+//
+// The returned error says why the city or rig in front of the command does not
+// resolve. The root then ends in that error, except for help.
+func materializePackCommandTreeForArgs(root *cobra.Command, args []string, stdout, stderr io.Writer) error {
 	request, ok := packCommandTreeRequest(root, args)
 	if !ok {
-		return
+		return nil
 	}
 
 	if existing := findSubcommand(root, request.binding); existing != nil {
 		if existing.Annotations[productMetricsClassAnnotation] != packCommandClassificationValue {
-			return
+			return nil
 		}
 		if !request.citySet && !request.rigSet {
 			applyPackCommandPreLeafArgs(root, args, request)
-			return
+			return nil
 		}
 		// An explicitly selected scope must never retain a pack node whose
 		// closures captured the ambient city during eager root construction.
 		// Remove it before resolution so every failure and no-match path stays
 		// fail-closed instead of executing stale pack code.
 		root.RemoveCommand(existing)
-		materializeSelectedPackCommandTree(root, args, request, stdout, stderr)
-		return
+		return materializeSelectedPackCommandTree(root, args, request, stdout, stderr)
 	} else if coreCommandNames(root)[request.binding] {
 		// The binding is a built-in alias or one of Cobra's reserved commands.
 		// Packs cannot shadow it, and scope preparation must not remove it.
-		return
+		return nil
 	}
 
 	// A missing binding makes Cobra look like the selected root command, but
@@ -223,7 +232,7 @@ func materializePackCommandTreeForArgs(root *cobra.Command, args []string, stdou
 		}
 	}
 
-	materializeSelectedPackCommandTree(root, args, request, stdout, stderr)
+	return materializeSelectedPackCommandTree(root, args, request, stdout, stderr)
 }
 
 // materializeSelectedPackCommandTree resolves and validates the scoped tree
@@ -231,15 +240,22 @@ func materializePackCommandTreeForArgs(root *cobra.Command, args []string, stdou
 // because a missing tree cannot know the DisableFlagParsing leaf boundary
 // until it probes a real candidate. Cycles, non-convergence, and conflicting
 // stable candidates are blocked at the root so neither ambient nor speculative
-// pack code can execute.
-func materializeSelectedPackCommandTree(root *cobra.Command, args []string, request packCommandTreePreparation, stdout, stderr io.Writer) {
+// pack code can execute. A scope that resolves to no city is blocked there too
+// and returned as the error.
+func materializeSelectedPackCommandTree(root *cobra.Command, args []string, request packCommandTreePreparation, stdout, stderr io.Writer) error {
 	selectedCandidate, selectedRequest, resolution := resolvePackCommandTreeFromScopeSeeds(args, request, resolvePackCommandTreeCandidate)
+	if resolution != packCommandTreeResolutionStable {
+		if scopeErr := unresolvedPackCommandScope(args, request); scopeErr != nil {
+			refuseUnresolvedPackCommandScope(root, scopeErr, stderr)
+			return scopeErr
+		}
+	}
 	switch resolution {
 	case packCommandTreeResolutionUnavailable:
-		return
+		return nil
 	case packCommandTreeResolutionAmbiguous:
 		failClosedPackCommandTree(root, request.binding, stderr)
-		return
+		return nil
 	case packCommandTreeResolutionStable:
 		applyResolvedPackCommandArgs(root, args, request, selectedRequest)
 	}
@@ -250,6 +266,59 @@ func materializeSelectedPackCommandTree(root *cobra.Command, args []string, requ
 	if namespace := findSubcommand(root, request.binding); namespace != nil {
 		installArgUsageErrors(namespace, stderr)
 	}
+	return nil
+}
+
+// unresolvedPackCommandScope returns why a scope that can stand in front of the
+// pack command resolves to no city, or nil when each of them does. The seeds run
+// from the most scope flags to the fewest, so the last one holds what is gc's
+// own whatever the command turns out to be, and is asked first.
+//
+// Where the city in front of the word is known and has no pack of that name, the
+// flags further on tell nothing: only the rig in front is still held against
+// that city. A flag right behind the word is in front of the command all the
+// same, since no pack's name is a command by itself.
+func unresolvedPackCommandScope(args []string, request packCommandTreePreparation) error {
+	front, _ := packCommandRequestThroughBinding(request.binding, args)
+	tail, _ := packCommandArgsAfterBinding(request.binding, args)
+	between := len(tail) > 0 && len(packCommandRootScopeCheckpoints(packCommandTreePreparation{}, tail[:1])) > 0
+	if _, found := resolvePackCommandTreeCandidate(front); !found && !between {
+		if cityPath, err := front.resolveCity(); err == nil {
+			if front.rig == "" {
+				return nil
+			}
+			_, err := resolvePackCommandRig(cityPath, front.rig)
+			return err
+		}
+	}
+	for _, seed := range slices.Backward(packCommandTreeScopeSeeds(args, request)) {
+		if !seed.hasExplicitScope() || seed.hasEmptyExplicitScope() {
+			continue
+		}
+		if _, err := seed.resolveCity(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// refuseUnresolvedPackCommandScope makes the root end in scopeErr. The flags
+// behind the command are the script's, so neither one that gc does not know nor
+// one that it would read as its own may change the error. Help stays as it is,
+// a malformed --help=VALUE included.
+func refuseUnresolvedPackCommandScope(root *cobra.Command, scopeErr error, stderr io.Writer) {
+	refuse := func(cmd *cobra.Command) error {
+		return executeProductMetricsPackAction(cmd, unresolvedPackCommandScopeAction(scopeErr, stderr)).err()
+	}
+	flagError := root.FlagErrorFunc()
+	root.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
+		var invalid *pflag.InvalidValueError
+		if errors.As(err, &invalid) && invalid.GetFlag().Name == "help" {
+			return flagError(cmd, err)
+		}
+		return refuse(cmd)
+	})
+	root.RunE = func(cmd *cobra.Command, _ []string) error { return refuse(cmd) }
 }
 
 func failClosedPackCommandTree(root *cobra.Command, binding string, stderr io.Writer) {
@@ -265,7 +334,7 @@ func applyResolvedPackCommandArgs(root *cobra.Command, args []string, blindReque
 	leafSelected := resolvedRequest.preLeafCommandIndex > 0
 	if leafSelected {
 		// A leaf parses no flags, so Cobra never reads the scope in front of
-		// it. Record that scope here for packCommandRigEnv.
+		// it. Record that scope here for packCommandScopeEnv.
 		if resolvedRequest.citySet {
 			_ = root.PersistentFlags().Set("city", resolvedRequest.city)
 		}
@@ -292,55 +361,130 @@ func applyResolvedPackCommandArgs(root *cobra.Command, args []string, blindReque
 	root.SetArgs(prepared)
 }
 
-// packCommandRigEnv returns the rig variables that the scope in front of a
-// pack's name puts into the command's environment. A named rig must belong to
-// the command's city. A city named alone says nothing about a rig, so the
-// caller's rig stays only while the caller stands in that same city. Without a
-// scope in front the caller's environment passes through as it is.
-func packCommandRigEnv(cityPath string) ([]string, error) {
-	if rigFlag != "" {
+// packCommandScopeEnv returns what the scope in front of a pack command puts
+// into the script's environment: the rig, and in GC_FRONT_SCOPE which of the two
+// flags stood there. GC_CITY and GC_RIG alone cannot tell a scope that was named
+// from one that the caller merely stands in. A named rig must belong to the
+// command's city. A city named alone says nothing about a rig, so the caller's
+// rig stays only where it is shown to be one of that city's. Without a scope in
+// front the caller's rig passes through as it is.
+func packCommandScopeEnv(cityPath string) ([]string, error) {
+	switch {
+	case rigFlag != "":
 		rig, err := resolvePackCommandRig(cityPath, rigFlag)
 		if err != nil {
 			return nil, err
 		}
-		return []string{"GC_RIG=" + rig.Name, "GC_RIG_ROOT=" + rig.Path}, nil
+		front := "rig"
+		if cityFlag != "" {
+			front = "city,rig"
+		}
+		return []string{"GC_FRONT_SCOPE=" + front, "GC_RIG=" + rig.Name, "GC_RIG_ROOT=" + rig.Path}, nil
+	case cityFlag != "":
+		env := []string{"GC_FRONT_SCOPE=city"}
+		own, err := callerRigBelongsToCity(cityPath)
+		if err != nil {
+			return nil, err
+		}
+		if !own {
+			env = append(env, "GC_RIG=", "GC_RIG_ROOT=")
+		}
+		return env, nil
+	default:
+		return []string{"GC_FRONT_SCOPE="}, nil
 	}
-	if cityFlag == "" {
-		return nil, nil
+}
+
+// callerRigBelongsToCity reports whether GC_RIG and GC_RIG_ROOT in the caller's
+// environment are the name and the folder of one of cityPath's rigs. Two cities
+// can use one rig name, so a name without a folder shows it only where the
+// caller's city variables name cityPath.
+func callerRigBelongsToCity(cityPath string) (bool, error) {
+	name, root := strings.TrimSpace(os.Getenv("GC_RIG")), strings.TrimSpace(os.Getenv("GC_RIG_ROOT"))
+	callerCity, known := resolveExplicitCityPathEnv()
+	if known && !samePath(callerCity, cityPath) {
+		return false, nil
 	}
-	callerCity, ok := resolveExplicitCityPathEnv()
-	if !ok || samePath(callerCity, cityPath) {
-		return nil, nil
+	if root == "" && (name == "" || !known) {
+		return false, nil
 	}
-	return []string{"GC_RIG=", "GC_RIG_ROOT="}, nil
+	cfg, err := quietLoadCityConfig(cityPath)
+	if err != nil {
+		return false, fmt.Errorf("rig %q: loading city %s: %w", name, cityPath, err)
+	}
+	resolveRigPaths(cityPath, cfg.Rigs)
+	return slices.ContainsFunc(cfg.Rigs, func(rig config.Rig) bool {
+		return (name == "" || strings.EqualFold(rig.Name, name)) && (root == "" || samePath(rig.Path, root))
+	}), nil
 }
 
 // resolvePackCommandRig finds the rig of cityPath that --rig names, by name or
-// by folder.
+// by folder. A value that fits several rigs equally well is an error.
 func resolvePackCommandRig(cityPath, nameOrPath string) (config.Rig, error) {
 	cfg, err := quietLoadCityConfig(cityPath)
 	if err != nil {
 		return config.Rig{}, fmt.Errorf("rig %q: loading city %s: %w", nameOrPath, cityPath, err)
 	}
 	resolveRigPaths(cityPath, cfg.Rigs)
-	rig, found := rigByName(cfg, nameOrPath)
-	if !found {
-		// Only a folder that exists is taken as a path. A mistyped name would
-		// otherwise be read below the working folder and match the rig there.
-		if info, statErr := os.Stat(nameOrPath); statErr == nil && info.IsDir() {
-			rig, found, err = resolveRigForDir(cfg, cityPath, nameOrPath)
-			if err != nil {
-				return config.Rig{}, fmt.Errorf("rig %q: %w", nameOrPath, err)
-			}
+	rigs := packCommandRigsByName(cfg, nameOrPath)
+	if len(rigs) == 0 {
+		rigs, err = packCommandRigsByFolder(cfg, cityPath, nameOrPath)
+		if err != nil {
+			return config.Rig{}, fmt.Errorf("rig %q: %w", nameOrPath, err)
 		}
 	}
-	if !found {
+	if len(rigs) == 0 {
 		return config.Rig{}, fmt.Errorf("rig %q not found in city %s", nameOrPath, cityPath)
 	}
+	if len(rigs) > 1 {
+		return config.Rig{}, ambiguousCityRigError(nameOrPath, cityPath, rigs)
+	}
+	rig := rigs[0]
 	if strings.TrimSpace(rig.Path) == "" {
 		return config.Rig{}, fmt.Errorf("rig %q has no folder on this machine; bind it with `gc rig add <dir> --name %s`", rig.Name, rig.Name)
 	}
 	return rig, nil
+}
+
+// packCommandRigsByName returns the rig with that exact name, or else every rig
+// whose name differs from it in case alone.
+func packCommandRigsByName(cfg *config.City, name string) []config.Rig {
+	var rigs []config.Rig
+	for _, rig := range cfg.Rigs {
+		if rig.Name == name {
+			return []config.Rig{rig}
+		}
+		if strings.EqualFold(rig.Name, name) {
+			rigs = append(rigs, rig)
+		}
+	}
+	return rigs
+}
+
+// packCommandRigsByFolder returns the rigs whose folder lies deepest around dir,
+// which is also how --rig alone selects the city. A folder outside every rig
+// falls back to the rig that its beads redirect names. Only a folder that exists
+// is taken as a path: a mistyped name would otherwise be read below the working
+// folder and match the rig there.
+func packCommandRigsByFolder(cfg *config.City, cityPath, dir string) ([]config.Rig, error) {
+	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+		return nil, nil
+	}
+	dir = normalizePathForCompare(dir)
+	var around []registeredRigBinding
+	for _, rig := range cfg.Rigs {
+		if strings.TrimSpace(rig.Path) != "" && pathWithinScope(dir, normalizePathForCompare(rig.Path)) {
+			around = append(around, registeredRigBinding{Rig: rig, Path: rig.Path})
+		}
+	}
+	if len(around) == 0 {
+		rig, found, err := rigFromRedirectedBeadsDir(cfg, cityPath, dir)
+		if err != nil || !found {
+			return nil, err
+		}
+		return []config.Rig{rig}, nil
+	}
+	return rigsOfBindings(keepDeepestRigBindings(around)), nil
 }
 
 type packCommandTreeCandidate struct {
@@ -471,18 +615,7 @@ func resolvePackCommandTreeCandidate(request packCommandTreePreparation) (packCo
 		return packCommandTreeCandidate{}, false
 	}
 
-	previousCity, previousRig := cityFlag, rigFlag
-	if request.citySet {
-		cityFlag = request.city
-	}
-	if request.rigSet {
-		rigFlag = request.rig
-	}
-	defer func() {
-		cityFlag, rigFlag = previousCity, previousRig
-	}()
-
-	cityPath, err := resolveCity()
+	cityPath, err := request.resolveCity()
 	if err != nil {
 		return packCommandTreeCandidate{}, false
 	}
@@ -545,6 +678,21 @@ type packCommandTreePreparation struct {
 	preLeafHelpKind     packCommandPreLeafHelpKind
 	preLeafHelpIndex    int
 	preLeafCommandIndex int
+}
+
+// resolveCity resolves the city as if the flags held request's scope.
+func (request packCommandTreePreparation) resolveCity() (string, error) {
+	previousCity, previousRig := cityFlag, rigFlag
+	if request.citySet {
+		cityFlag = request.city
+	}
+	if request.rigSet {
+		rigFlag = request.rig
+	}
+	defer func() {
+		cityFlag, rigFlag = previousCity, previousRig
+	}()
+	return resolveCity()
 }
 
 func (request packCommandTreePreparation) hasExplicitScope() bool {

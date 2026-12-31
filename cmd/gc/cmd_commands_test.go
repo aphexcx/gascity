@@ -2496,7 +2496,7 @@ func TestE1ExplicitScopePreservesBuiltInSameBinding(t *testing.T) {
 	builtin := &cobra.Command{Use: "backstage"}
 	root.AddCommand(builtin)
 
-	materializePackCommandTreeForArgs(root, []string{"--city", city, "backstage", "hello"}, io.Discard, io.Discard)
+	_ = materializePackCommandTreeForArgs(root, []string{"--city", city, "backstage", "hello"}, io.Discard, io.Discard)
 	if got := findSubcommand(root, "backstage"); got != builtin {
 		t.Fatalf("explicit scope replaced built-in command: got=%p want=%p", got, builtin)
 	}
@@ -2504,7 +2504,7 @@ func TestE1ExplicitScopePreservesBuiltInSameBinding(t *testing.T) {
 	aliasRoot := &cobra.Command{Use: "gc"}
 	aliasBuiltin := &cobra.Command{Use: "builtin", Aliases: []string{"backstage"}}
 	aliasRoot.AddCommand(aliasBuiltin)
-	materializePackCommandTreeForArgs(aliasRoot, []string{"backstage", "--city", city, "hello"}, io.Discard, io.Discard)
+	_ = materializePackCommandTreeForArgs(aliasRoot, []string{"backstage", "--city", city, "hello"}, io.Discard, io.Discard)
 	if got := findSubcommand(aliasRoot, "builtin"); got != aliasBuiltin || len(aliasRoot.Commands()) != 1 {
 		t.Fatalf("explicit scope replaced built-in alias: got=%p commands=%d want=%p", got, len(aliasRoot.Commands()), aliasBuiltin)
 	}

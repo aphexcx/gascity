@@ -626,11 +626,31 @@ the selection from its environment:
 | Variable | Value |
 |---|---|
 | `GC_CITY`, `GC_CITY_PATH` | The city root. |
-| `GC_RIG`, `GC_RIG_ROOT` | The name and the folder of the rig that `--rig` names. With `--city` alone, the caller's values stay when it is the caller's own city and are empty when it is another. Without a scope flag, the caller's values pass through. |
+| `GC_RIG`, `GC_RIG_ROOT` | The name and the folder of the rig that `--rig` names. With `--city` alone, the caller's values stay only where they are shown to be a rig of that city: they are the name and the folder of one of its rigs, and the caller's `GC_CITY`, `GC_CITY_PATH` or `GC_CITY_ROOT` names no other city. A name without a folder counts only where one of those names that city. Otherwise both are empty. Without a scope flag, the caller's values pass through. |
+| `GC_FRONT_SCOPE` | Which of the two flags stood in front: `city`, `rig` or `city,rig`. Empty when neither did, also for a command that another command's script calls. |
 
-An unknown city or rig ends in an error before the script starts. Every argument
-after the command words reaches the script unchanged, `--city` and `--rig`
-included.
+`--rig` takes a rig's name or a folder. The innermost rig around a folder counts
+before an outer one. Beside `--city`, a name in another case is accepted where no
+rig has the exact name. A value that fits two rigs of a city equally well is an
+error that names both. An unknown city or rig is an error too. No error starts the
+script.
+
+`GC_CITY` says which city a command runs for. It does not pin that city's own
+store: a `gc bd` in the script still goes by the bead's prefix, `GC_RIG` and the
+working folder. A script that must stay in the store the caller named looks at
+`GC_FRONT_SCOPE` and passes `--city` or `--rig` to `gc bd` itself.
+
+**Arguments.** What follows the command words reaches the script, `--city` and
+`--rig` included. `gc` acts on three flags there itself, unless they stand behind
+a literal `--`:
+
+- `--help` or `-h` prints the command's help, and the script does not start.
+- `--json-schema` prints the command's JSON schemas, and the script does not start.
+- `--json` reaches the script after `gc` has looked at the command's JSON schema.
+  A command without one runs with a warning, or not at all when
+  `GC_JSON_CONTRACT_STRICT=1` is set.
+
+A `--json` or a lone `-` in front of the command words reaches the script as well.
 
 > **Compatibility:** Legacy `pack.toml` `[[commands]]` entries remain loader
 > compatibility for existing packs. New packs should use `commands/<path>/`.

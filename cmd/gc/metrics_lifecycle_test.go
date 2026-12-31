@@ -952,7 +952,7 @@ func TestProductMetricsLifecycleConfigChangeFallbackReportsBeforeInvoke(t *testi
 			root.SetOut(stdout)
 			root.SetErr(stderr)
 			// The initial lazy materialization observes no city or pack.
-			materializePackCommandTreeForArgs(root, test.args, stdout, stderr)
+			_ = materializePackCommandTreeForArgs(root, test.args, stdout, stderr)
 			if findSubcommand(root, "latepack") != nil {
 				t.Fatal("initial materialization unexpectedly found latepack")
 			}

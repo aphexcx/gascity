@@ -28,10 +28,16 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
 - **`gc --city PATH PACK ...` and `gc --rig NAME PACK ...` no longer hand the flag
   to the pack's script.** The script got gc's own flag as its first arguments, and
   most scripts stopped with "unrecognized arguments". It now reads the city from
-  `GC_CITY` and `GC_CITY_PATH`, and the rig from `GC_RIG` and `GC_RIG_ROOT`. A
-  script that took the flag from in front must read those variables, or be called
-  with the flag behind its command, which reaches it as before. An unknown city or
-  rig in front is one error, and the script does not start.
+  `GC_CITY` and `GC_CITY_PATH`, the rig from `GC_RIG` and `GC_RIG_ROOT`, and which
+  of the two flags stood in front from `GC_FRONT_SCOPE` (`city`, `rig` or
+  `city,rig`, empty for neither). With `--city` alone, the caller's `GC_RIG` and
+  `GC_RIG_ROOT` stay only where they are shown to be a rig of that city. A script
+  that took the flag from in front must read those variables, or be called with
+  the flag behind its command, which reaches it as before. One that handed the
+  flag on to `gc bd` to stay in that city's or rig's store must now pass it itself
+  when `GC_FRONT_SCOPE` says so: `GC_CITY` alone does not pin a store. An unknown
+  city or rig in front, or a value that fits two rigs equally well, is an error,
+  and the script does not start.
 
 ### Added
 

@@ -303,7 +303,7 @@ func discoveredHelpRequested(args []string) bool {
 }
 
 func runDiscoveredCommand(entry config.DiscoveredCommand, cityPath, cityName string, args []string, stdinR io.Reader, stdout, stderr io.Writer) int {
-	rigEnv, err := packCommandRigEnv(cityPath)
+	scopeEnv, err := packCommandScopeEnv(cityPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "gc: %v\n", err) //nolint:errcheck // command refusal
 		return 1
@@ -332,7 +332,7 @@ func runDiscoveredCommand(entry config.DiscoveredCommand, cityPath, cityName str
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	cmd.Env = append(os.Environ(), citylayout.PackRuntimeEnv(cityPath, entry.PackName)...)
-	cmd.Env = append(cmd.Env, rigEnv...)
+	cmd.Env = append(cmd.Env, scopeEnv...)
 	cmd.Env = append(cmd.Env,
 		"GC_PACK_DIR="+packDir,
 		"GC_PACK_NAME="+entry.PackName,

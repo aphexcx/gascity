@@ -4,6 +4,8 @@
 # - root city-pack commands surface under the root pack name
 # - the namespace help exposes the discovered command
 # - executing the command carries the root pack and city runtime context
+# - a command that another command's script calls does not inherit the scope
+#   that stood in front of the outer one
 
 env GC_BEADS=file
 env GC_DOLT=skip
@@ -12,12 +14,17 @@ env GC_SESSION=fake
 cd $WORK/city
 
 chmod 755 $WORK/city/commands/hello/run.sh
+chmod 755 $WORK/city/commands/outer/run.sh
 
 exec gc backstage --help
 stdout 'hello'
 
 exec gc backstage hello alpha beta
 stdout 'root pack=backstage city=dogfood args=alpha beta'
+
+exec gc --city $WORK/city backstage outer
+stdout 'outer front=<city>'
+stdout 'inner front=<>'
 
 -- city/city.toml --
 [workspace]
@@ -29,3 +36,8 @@ schema = 2
 -- city/commands/hello/run.sh --
 #!/bin/sh
 echo "root pack=$GC_PACK_NAME city=$GC_CITY_NAME args=$*"
+echo "inner front=<$GC_FRONT_SCOPE>"
+-- city/commands/outer/run.sh --
+#!/bin/sh
+echo "outer front=<$GC_FRONT_SCOPE>"
+gc backstage hello
