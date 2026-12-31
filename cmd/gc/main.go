@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -189,6 +190,13 @@ func runWithRootCommandOptionsAndLifecycle(args []string, stdout, stderr io.Writ
 		contextFlag, cityURLFlag, cityNameFlag = prevContextFlag, prevCityURLFlag, prevCityNameFlag
 	}()
 
+	// A pack's script may itself call gc. The scope in front of the outer call is
+	// not in front of this one, so nothing this one starts may inherit it.
+	if err := os.Unsetenv("GC_FRONT_SCOPE"); err != nil {
+		fmt.Fprintf(stderr, "gc: clearing GC_FRONT_SCOPE: %v\n", err) //nolint:errcheck // best-effort stderr
+		return 1
+	}
+
 	// Initialize OTel telemetry (opt-in via GC_OTEL_METRICS_URL / GC_OTEL_LOGS_URL).
 	provider, err := initializeCLITelemetry(context.Background(), "gascity", version)
 	if err != nil {
@@ -210,8 +218,9 @@ func runWithRootCommandOptionsAndLifecycle(args []string, stdout, stderr io.Writ
 	root.SetArgs(args)
 	root.SetOut(execStdout)
 	root.SetErr(stderr)
+	var unresolvedScope error
 	if options.discoverPackCommands {
-		materializePackCommandTreeForArgs(root, args, execStdout, stderr)
+		unresolvedScope = materializePackCommandTreeForArgs(root, args, execStdout, stderr)
 	}
 	if commandFound := os.Getenv(optionalPackHookEnv); os.Getenv("GC_HOOK_CALLBACK_LANE") == "1" && commandFound != "" {
 		// Scope the opt-in to this invocation. A pack may itself call gc.
@@ -236,6 +245,9 @@ func runWithRootCommandOptionsAndLifecycle(args []string, stdout, stderr io.Writ
 		execStdout.target = observedStdout
 	}
 	if earlyAction, ok := prepareJSONEarlyAction(root, args); ok {
+		if unresolvedScope != nil {
+			earlyAction = earlyAction.refuseScope(unresolvedScope)
+		}
 		earlyOutcome := resolveProductMetricsEarlyOutcome(earlyAction, classification)
 		lifecycle.attemptEarlyOutcome(earlyOutcome)
 		if handled, code := executeProductMetricsEarlyOutcome(earlyOutcome, earlyAction, stdout, stderr); handled {
@@ -1387,10 +1399,31 @@ func resolveRigBindingMatches(value string, matches []registeredRigBinding) (res
 	if len(matches) == 1 {
 		return resolvedContext{CityPath: matches[0].City.Path, RigName: matches[0].Rig.Name}, nil
 	}
+	cityPath := matches[0].City.Path
+	if !slices.ContainsFunc(matches, func(match registeredRigBinding) bool { return match.City.Path != cityPath }) {
+		return resolvedContext{}, ambiguousCityRigError(value, cityPath, rigsOfBindings(matches))
+	}
 	return resolvedContext{}, fmt.Errorf(
 		"rig %q is registered in multiple cities: %s\n  Specify now:  gc --city <name> <command>",
 		value,
 		strings.Join(registeredRigBindingCityNames(matches), ", "))
+}
+
+func rigsOfBindings(bindings []registeredRigBinding) []config.Rig {
+	rigs := make([]config.Rig, 0, len(bindings))
+	for _, binding := range bindings {
+		rigs = append(rigs, binding.Rig)
+	}
+	return rigs
+}
+
+// ambiguousCityRigError reports a rig value that fits several rigs of one city.
+func ambiguousCityRigError(value, cityPath string, rigs []config.Rig) error {
+	names := make([]string, 0, len(rigs))
+	for _, rig := range rigs {
+		names = append(names, strconv.Quote(rig.Name))
+	}
+	return fmt.Errorf("rig %q fits more than one rig of city %s: %s", value, cityPath, strings.Join(names, ", "))
 }
 
 func registeredRigBindingCityNames(matches []registeredRigBinding) []string {

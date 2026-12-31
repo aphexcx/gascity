@@ -824,17 +824,17 @@ func TestE1LoneDashIsTransparentToEagerLazyDiscovery(t *testing.T) {
 		{
 			name:      "before binding with city",
 			args:      []string{"-", "--city", cityB, "backstage", "hello", "payload"},
-			wantExact: "selected-hello args:<-><--city><" + cityB + "><payload>\n",
+			wantExact: "selected-hello args:<-><payload>\n",
 		},
 		{
 			name:      "between binding and leaf with city",
 			args:      []string{"backstage", "-", "--city", cityB, "hello", "payload"},
-			wantExact: "selected-hello args:<-><--city><" + cityB + "><payload>\n",
+			wantExact: "selected-hello args:<-><payload>\n",
 		},
 		{
 			name:      "between intermediate and leaf with rig",
 			args:      []string{"backstage", "repo", "-", "--rig", targetRig, "sync", "payload"},
-			wantExact: "selected-sync args:<-><--rig><" + targetRig + "><payload>\n",
+			wantExact: "selected-sync args:<-><payload>\n",
 		},
 		{
 			name:         "before binding group help",
@@ -914,13 +914,13 @@ func TestE1GlobalJSONControlDoesNotBlockScopedPackResolution(t *testing.T) {
 			name:       "city success after binding",
 			args:       []string{"backstage", "--json", "--city", cityB, "hello", "payload"},
 			wantCode:   0,
-			wantStdout: "selected-hello args:<--city><" + cityB + "><--json><payload>\n",
+			wantStdout: "selected-hello args:<--json><payload>\n",
 		},
 		{
 			name:       "rig success before binding",
 			args:       []string{"--json=1", "--rig", targetRig, "backstage", "hello", "payload"},
 			wantCode:   0,
-			wantStdout: "selected-hello args:<--rig><" + targetRig + "><--json=1><payload>\n",
+			wantStdout: "selected-hello args:<--json=1><payload>\n",
 		},
 		{
 			name:          "selected missing schema fails despite ambient schema",
@@ -1909,12 +1909,12 @@ func TestE1LazyMissingTreeMatchesEagerFlagOwnership(t *testing.T) {
 		{
 			name: "namespace city remains root owned",
 			args: []string{"backstage", "--city", cityB, "hello", "payload"},
-			want: "city-b-hello args:<--city><" + cityB + "><payload>\n",
+			want: "city-b-hello args:<payload>\n",
 		},
 		{
 			name: "intermediate rig remains root owned",
 			args: []string{"backstage", "repo", "--rig=" + targetRig, "sync", "payload"},
-			want: "city-b-sync args:<--rig=" + targetRig + "><payload>\n",
+			want: "city-b-sync args:<payload>\n",
 		},
 		{
 			name: "leaf city separate is child owned",
@@ -2496,7 +2496,7 @@ func TestE1ExplicitScopePreservesBuiltInSameBinding(t *testing.T) {
 	builtin := &cobra.Command{Use: "backstage"}
 	root.AddCommand(builtin)
 
-	materializePackCommandTreeForArgs(root, []string{"--city", city, "backstage", "hello"}, io.Discard, io.Discard)
+	_ = materializePackCommandTreeForArgs(root, []string{"--city", city, "backstage", "hello"}, io.Discard, io.Discard)
 	if got := findSubcommand(root, "backstage"); got != builtin {
 		t.Fatalf("explicit scope replaced built-in command: got=%p want=%p", got, builtin)
 	}
@@ -2504,7 +2504,7 @@ func TestE1ExplicitScopePreservesBuiltInSameBinding(t *testing.T) {
 	aliasRoot := &cobra.Command{Use: "gc"}
 	aliasBuiltin := &cobra.Command{Use: "builtin", Aliases: []string{"backstage"}}
 	aliasRoot.AddCommand(aliasBuiltin)
-	materializePackCommandTreeForArgs(aliasRoot, []string{"backstage", "--city", city, "hello"}, io.Discard, io.Discard)
+	_ = materializePackCommandTreeForArgs(aliasRoot, []string{"backstage", "--city", city, "hello"}, io.Discard, io.Discard)
 	if got := findSubcommand(aliasRoot, "builtin"); got != aliasBuiltin || len(aliasRoot.Commands()) != 1 {
 		t.Fatalf("explicit scope replaced built-in alias: got=%p commands=%d want=%p", got, len(aliasRoot.Commands()), aliasBuiltin)
 	}
