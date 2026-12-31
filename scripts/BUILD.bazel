@@ -5,6 +5,12 @@ load("@rules_go//go:def.bzl", "go_test")
 # former limit of 300 s. It has no shards, because in 2, 4 or 8 of them
 # TestComplexityReportUpdateAndDiffUseStableJSONKeys fails: it needs the git
 # repository that an earlier test makes in the runfiles.
+#
+# TestBeadsPilotRegeneratesTheLinkedBeadsBuildFiles skips here. It reads the
+# BUILD files the beads module ships, and Bazel has no module cache to read them
+# from. Bazel's own copy of the module does not help, because Gazelle has already
+# replaced those files in it. `go test` runs the check when it finds the module in
+# the module cache.
 go_test(
     name = "scripts_test",
     size = "large",
