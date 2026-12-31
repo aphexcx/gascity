@@ -53,6 +53,19 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
 
+      # Hosted runners differ in whose home folders they have and close. Keep
+      # what bazel writes in the job's own temporary folder, and stop before
+      # any build when even that one cannot be written.
+      - name: Give bazel a cache folder this job can write
+        run: |
+          cache="$RUNNER_TEMP/bazel-cache"
+          if ! mkdir -p "$cache" || ! probe=$(mktemp "$cache/write-check.XXXXXX"); then
+            echo "::error::bazel has no cache folder it can write: $cache"
+            exit 1
+          fi
+          rm -f "$probe"
+          echo "startup --output_user_root=$cache" >> "$HOME/.bazelrc"
+
       - name: Install bazel via bazelisk
         run: |
           curl -sSfL -o /tmp/bazelisk \

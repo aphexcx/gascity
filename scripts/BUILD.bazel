@@ -5,6 +5,7 @@ go_test(
     srcs = [
         "add_testenv_import_test.go",
         "bazel_pilot_pins_test.go",
+        "bazel_workflow_cache_test.go",
         "bd_version_pin_test.go",
         "build_provenance_test.go",
         "check_core_boundary_test.go",
