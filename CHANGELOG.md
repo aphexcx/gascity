@@ -121,6 +121,14 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   a server that lives. It also held, for every process, when no server ran. The
   process that made the repair still waits 30 seconds before its next one.
 
+- **Older mail keeps its sender when a city's store moves to gc's own Dolt
+  server.** Before the move, gc wrote mail through `bd`, which keeps the sender in
+  the mail's metadata, and after it gc read the sender column alone. Older mail
+  whose sender had no session of its own, such as a person, was listed without a
+  sender, `gc mail archive --from` passed over it, and `gc mail reply` refused it.
+  gc now takes the name from the metadata when the column is empty. The stored mail
+  is not changed.
+
 - **A named session keeps its conversation over an update that changed its
   configuration.** When a city came back with other skills or another model, a
   named session that was stopped with it started in a new conversation. It now
