@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"log"
 	"os"
@@ -154,7 +155,16 @@ func resolvePackCommandFallback(args []string, stdout, stderr io.Writer) packCom
 
 	cityPath, err := resolveCity()
 	if err != nil {
-		return unresolvedPackCommandAction()
+		if cityFlag == "" && rigFlag == "" {
+			return unresolvedPackCommandAction()
+		}
+		// Without the city or rig the caller named, gc cannot tell whether the
+		// word is a pack's name. Say what is wrong instead of calling the
+		// command unknown.
+		return selectedUnknownPackCommandAction(func() int {
+			fmt.Fprintf(stderr, "gc: %v\n", err) //nolint:errcheck // best-effort stderr
+			return 1
+		})
 	}
 	cfg, err := quietLoadCityConfig(cityPath)
 	if err != nil {
@@ -252,16 +262,85 @@ func failClosedPackCommandTree(root *cobra.Command, binding string, stderr io.Wr
 
 func applyResolvedPackCommandArgs(root *cobra.Command, args []string, blindRequest, resolvedRequest packCommandTreePreparation) {
 	prepared := preparePackCommandArgs(args, resolvedRequest)
-	if blindRequest.scopeCount > resolvedRequest.scopeCount &&
-		(resolvedRequest.preLeafHelpKind == packCommandPreLeafHelpNone || resolvedRequest.preLeafHelpKind == packCommandPreLeafHelpTrue) {
-		// Compatibility: established eager/lazy dispatch passes an ordinary
-		// pre-leaf scope through to DisableFlagParsing children. When a blind
-		// missing-tree scan over-counted later child-owned scopes, remove only
-		// the proven root-owned prefix so the later tokens reach the child
-		// exactly once without changing the established single-scope path.
-		prepared = packCommandArgsWithoutLeadingScopes(prepared, resolvedRequest.scopeCount)
+	leafSelected := resolvedRequest.preLeafCommandIndex > 0
+	if leafSelected {
+		// A leaf parses no flags, so Cobra never reads the scope in front of
+		// it. Record that scope here for packCommandRigEnv.
+		if resolvedRequest.citySet {
+			_ = root.PersistentFlags().Set("city", resolvedRequest.city)
+		}
+		if resolvedRequest.rigSet {
+			_ = root.PersistentFlags().Set("rig", resolvedRequest.rig)
+		}
+	}
+
+	// The scope in front of a leaf is gc's own and has done its work: the child
+	// gets only what follows the leaf. A blind missing-tree scan can also have
+	// counted scopes that the child owns; then the proven gc-owned prefix goes
+	// for a help request too, so the later tokens stay in place exactly once.
+	overCounted := blindRequest.scopeCount > resolvedRequest.scopeCount
+	switch resolvedRequest.preLeafHelpKind {
+	case packCommandPreLeafHelpNone:
+		if leafSelected || overCounted {
+			prepared = packCommandArgsWithoutLeadingScopes(prepared, resolvedRequest.scopeCount)
+		}
+	case packCommandPreLeafHelpTrue:
+		if overCounted {
+			prepared = packCommandArgsWithoutLeadingScopes(prepared, resolvedRequest.scopeCount)
+		}
 	}
 	root.SetArgs(prepared)
+}
+
+// packCommandRigEnv returns the rig variables that the scope in front of a
+// pack's name puts into the command's environment. A named rig must belong to
+// the command's city. A city named alone says nothing about a rig, so the
+// caller's rig stays only while the caller stands in that same city. Without a
+// scope in front the caller's environment passes through as it is.
+func packCommandRigEnv(cityPath string) ([]string, error) {
+	if rigFlag != "" {
+		rig, err := resolvePackCommandRig(cityPath, rigFlag)
+		if err != nil {
+			return nil, err
+		}
+		return []string{"GC_RIG=" + rig.Name, "GC_RIG_ROOT=" + rig.Path}, nil
+	}
+	if cityFlag == "" {
+		return nil, nil
+	}
+	callerCity, ok := resolveExplicitCityPathEnv()
+	if !ok || samePath(callerCity, cityPath) {
+		return nil, nil
+	}
+	return []string{"GC_RIG=", "GC_RIG_ROOT="}, nil
+}
+
+// resolvePackCommandRig finds the rig of cityPath that --rig names, by name or
+// by folder.
+func resolvePackCommandRig(cityPath, nameOrPath string) (config.Rig, error) {
+	cfg, err := quietLoadCityConfig(cityPath)
+	if err != nil {
+		return config.Rig{}, fmt.Errorf("rig %q: loading city %s: %w", nameOrPath, cityPath, err)
+	}
+	resolveRigPaths(cityPath, cfg.Rigs)
+	rig, found := rigByName(cfg, nameOrPath)
+	if !found {
+		// Only a folder that exists is taken as a path. A mistyped name would
+		// otherwise be read below the working folder and match the rig there.
+		if info, statErr := os.Stat(nameOrPath); statErr == nil && info.IsDir() {
+			rig, found, err = resolveRigForDir(cfg, cityPath, nameOrPath)
+			if err != nil {
+				return config.Rig{}, fmt.Errorf("rig %q: %w", nameOrPath, err)
+			}
+		}
+	}
+	if !found {
+		return config.Rig{}, fmt.Errorf("rig %q not found in city %s", nameOrPath, cityPath)
+	}
+	if strings.TrimSpace(rig.Path) == "" {
+		return config.Rig{}, fmt.Errorf("rig %q has no folder on this machine; bind it with `gc rig add <dir> --name %s`", rig.Name, rig.Name)
+	}
+	return rig, nil
 }
 
 type packCommandTreeCandidate struct {

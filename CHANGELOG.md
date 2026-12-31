@@ -25,6 +25,14 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   `[orders] skip` entries that name `wisp-compact` stay valid; the order
   scanner ignores names it does not find.
 
+- **`gc --city PATH PACK ...` and `gc --rig NAME PACK ...` no longer hand the flag
+  to the pack's script.** The script got gc's own flag as its first arguments, and
+  most scripts stopped with "unrecognized arguments". It now reads the city from
+  `GC_CITY` and `GC_CITY_PATH`, and the rig from `GC_RIG` and `GC_RIG_ROOT`. A
+  script that took the flag from in front must read those variables, or be called
+  with the flag behind its command, which reaches it as before. An unknown city or
+  rig in front is one error, and the script does not start.
+
 ### Added
 
 - Agents can set `mail_wake_from` to request reminders for local mail from

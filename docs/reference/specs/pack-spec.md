@@ -619,6 +619,19 @@ An optional `command.toml` may override the default command words or script:
 | `description` | string | no | Short help text. |
 | `run` | string | no | Entrypoint path relative to the command directory. Defaults to `run.sh`. |
 
+**Scope flags.** A `--city` or `--rig` in front of the command words belongs to
+`gc`. It selects the city or the rig and never reaches the script, which reads
+the selection from its environment:
+
+| Variable | Value |
+|---|---|
+| `GC_CITY`, `GC_CITY_PATH` | The city root. |
+| `GC_RIG`, `GC_RIG_ROOT` | The name and the folder of the rig that `--rig` names. With `--city` alone, the caller's values stay when it is the caller's own city and are empty when it is another. Without a scope flag, the caller's values pass through. |
+
+An unknown city or rig ends in an error before the script starts. Every argument
+after the command words reaches the script unchanged, `--city` and `--rig`
+included.
+
 > **Compatibility:** Legacy `pack.toml` `[[commands]]` entries remain loader
 > compatibility for existing packs. New packs should use `commands/<path>/`.
 
