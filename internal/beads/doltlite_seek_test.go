@@ -58,9 +58,9 @@ func TestDoltliteFilterBeforeTimesAppliesSeek(t *testing.T) {
 	}
 }
 
-// The store embeds a BdStore, whose page capability speaks of bd's cut and not
-// of this store's own SQL.
-func TestDoltliteReadStoreDeclinesBdPages(t *testing.T) {
+// The store embeds a BdStore, whose capabilities speak of what bd lists and not of
+// this store's own SQL.
+func TestDoltliteReadStoreDeclinesWhatItsBdStoreSaysOfLists(t *testing.T) {
 	query := ListQuery{
 		Status: "closed", Label: "order-tracking", Limit: 10, TierMode: TierBoth,
 		BDListOnly: true, Sort: SortCreatedDesc, AllowBackingCreatedLimit: true,
@@ -71,5 +71,8 @@ func TestDoltliteReadStoreDeclinesBdPages(t *testing.T) {
 	}
 	if ReaderBoundsListPages(&DoltliteReadStore{BdStore: backing}, query) {
 		t.Fatal("DoltliteReadStore claimed the page capability of its BdStore")
+	}
+	if !ListsWhole(backing, query) || ListsWhole(&DoltliteReadStore{BdStore: backing}, query) {
+		t.Fatal("DoltliteReadStore must not be sure of its lists because its BdStore is")
 	}
 }

@@ -1,6 +1,8 @@
 package session
 
 import (
+	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -380,4 +382,131 @@ func TestListAll_CachePartialDoesNotReadThroughToBackingStore(t *testing.T) {
 	if gotIDs[direct.ID] {
 		t.Errorf("bead %s written directly to backing after PrimeActive leaked into the census — ListAll should be cache-served under a partial prime, not read through to backing", direct.ID)
 	}
+}
+
+// One damaged record, or a failed read of one of bd's two tables, costs a listing
+// with closed sessions that record or that table, and never the sessions it has.
+func TestListAllSessionBeadsWithClosedKeepsWhatADamagedBdStoreHas(t *testing.T) {
+	const good = `{"id":"s-1","title":"good","status":"closed","issue_type":"session","labels":["gc:session"],"created_at":"2026-01-02T03:04:05Z"}`
+	const damaged = `{"id":"s-2","title":"damaged","status":"closed","issue_type":"session","labels":["gc:session"],"created_at":"not-a-time"}`
+	for _, tc := range []struct {
+		name     string
+		list     string // what bd list prints
+		queryErr error  // of bd query, which reads the passing records
+	}{
+		{"a damaged record", "[" + good + "," + damaged + "]", nil},
+		{"the passing records cannot be read", "[" + good + "]", errors.New("exit status 1")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := beads.NewBdStore(t.TempDir(), func(_, _ string, args ...string) ([]byte, error) {
+				if args[0] == "query" {
+					return []byte("[]"), tc.queryErr
+				}
+				return []byte(tc.list), nil
+			})
+			got, err := ListAllSessionBeads(store, beads.ListQuery{IncludeClosed: true, TierMode: beads.TierBoth})
+			if len(got) != 1 || got[0].ID != "s-1" || !beads.IsPartialResult(err) {
+				t.Errorf("listed %+v, error %v; want s-1 and a partial result", got, err)
+			}
+		})
+	}
+}
+
+// A cache that cannot read the closed sessions by type gives the open ones and a
+// partial result. The closed ones are then still found by their label.
+func TestListAllSessionBeadsWithClosedFindsByLabelWhatTheTypeReadLost(t *testing.T) {
+	rows := []beads.Bead{
+		{ID: "s-open", Type: BeadType, Status: "open", Labels: []string{LabelSession}},
+		{ID: "s-closed", Type: BeadType, Status: "closed", Labels: []string{LabelSession}},
+	}
+	backing := &legFaultStore{Store: beads.NewMemStoreFrom(len(rows), rows, nil)}
+	store := beads.NewCachingStoreForTest(backing, nil)
+	if err := store.Prime(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	backing.typeErr = errors.New("boom")
+	got, err := ListAllSessionBeads(store, beads.ListQuery{IncludeClosed: true})
+	if len(got) != 2 || !beads.IsPartialResult(err) {
+		t.Errorf("listed %+v, error %v; want both sessions and a partial result", got, err)
+	}
+}
+
+// handOverStore counts how often a list handed over each record.
+type handOverStore struct {
+	beads.Store
+	handedOver map[string]int
+	queries    []beads.ListQuery
+	afterList  func()
+}
+
+func (s *handOverStore) ListsWhole(q beads.ListQuery) bool { return beads.ListsWhole(s.Store, q) }
+
+func (s *handOverStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	rows, err := s.Store.List(q)
+	s.queries = append(s.queries, q)
+	for _, b := range rows {
+		s.handedOver[b.ID]++
+	}
+	if s.afterList != nil {
+		s.afterList()
+	}
+	return rows, err
+}
+
+// Closed sessions pile up, and every one the store hands over has its attached
+// data, labels and dependencies read first. A listing that takes them in must not
+// get the typed ones a second time for having the label too.
+func TestListAllSessionBeadsGetsEveryClosedRecordOnce(t *testing.T) {
+	rows := []beads.Bead{
+		{ID: "s-live", Type: BeadType, Status: "open", Labels: []string{LabelSession}},
+		{ID: "s-closed", Type: BeadType, Status: "closed", Labels: []string{LabelSession}},
+		{ID: "s-closed-without-label", Type: BeadType, Status: "closed"},
+		{ID: "s-closed-without-type", Status: "closed", Labels: []string{LabelSession}},
+		{ID: "s-live-without-type", Status: "open", Labels: []string{LabelSession}},
+		{ID: "s-task", Type: "task", Status: "closed", Labels: []string{LabelSession}},
+	}
+	want := []string{"s-closed", "s-closed-without-label", "s-closed-without-type", "s-live", "s-live-without-type"}
+	list := func(t *testing.T, store beads.Store, query beads.ListQuery) []string {
+		t.Helper()
+		all, err := ListAllSessionBeads(store, query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, b := range all {
+			ids = append(ids, b.ID)
+		}
+		slices.Sort(ids)
+		return ids
+	}
+
+	t.Run("one hand-over each", func(t *testing.T) {
+		store := &handOverStore{Store: beads.NewMemStoreFrom(len(rows), rows, nil), handedOver: map[string]int{}}
+		if got := list(t, store, beads.ListQuery{IncludeClosed: true}); !slices.Equal(got, want) {
+			t.Errorf("listed %v, want %v", got, want)
+		}
+		for id, times := range store.handedOver {
+			if times != 1 {
+				t.Errorf("the store handed over %s %d times, want once", id, times)
+			}
+		}
+	})
+
+	// A record may get its type back between the two reads. It must not fall out
+	// of both.
+	t.Run("a repair between the reads", func(t *testing.T) {
+		store := &handOverStore{Store: beads.NewMemStoreFrom(len(rows), rows, nil), handedOver: map[string]int{}}
+		store.afterList = func() {
+			store.afterList = nil
+			repaired := BeadType
+			for _, id := range []string{"s-closed-without-type", "s-live-without-type"} {
+				if err := store.Update(id, beads.UpdateOpts{Type: &repaired}); err != nil {
+					t.Error(err)
+				}
+			}
+		}
+		if got := list(t, store, beads.ListQuery{IncludeClosed: true}); !slices.Equal(got, want) {
+			t.Errorf("listed %v, want %v", got, want)
+		}
+	})
 }

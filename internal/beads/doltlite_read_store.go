@@ -41,6 +41,10 @@ func (s *DoltliteReadStore) NeedsSessionTypeFallback() bool { return true }
 // the bd commands of the BdStore it embeds.
 func (s *DoltliteReadStore) BoundsListPages(ListQuery) bool { return false }
 
+// ListsWhole implements WholeLister. This store is not sure of its lists: it takes
+// a failed look for one of its tables for a table that does not exist.
+func (s *DoltliteReadStore) ListsWhole(ListQuery) bool { return false }
+
 type doltliteMetadata struct {
 	Backend      string `json:"backend"`
 	Database     string `json:"database"`

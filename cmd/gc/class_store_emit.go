@@ -525,6 +525,11 @@ func (s *emittingClassStore) BoundsListPages(query beads.ListQuery) bool {
 	return beads.ReaderBoundsListPages(s.Store, query)
 }
 
+// ListsWhole implements beads.WholeLister by asking the wrapped store.
+func (s *emittingClassStore) ListsWhole(query beads.ListQuery) bool {
+	return beads.ListsWhole(s.Store, query)
+}
+
 // ListWithQueueContext preserves cancellation of queued backing reads.
 func (s *emittingClassStore) ListWithQueueContext(ctx context.Context, query beads.ListQuery) ([]beads.Bead, error) {
 	return beads.ListWithQueueContext(ctx, s.Store, query)

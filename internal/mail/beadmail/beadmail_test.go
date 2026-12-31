@@ -2700,8 +2700,10 @@ func TestProvider_DefaultProviderSeesNewHistoricalAliasSessionAcrossCalls(t *tes
 	if msgs[0].Body != "for old route" {
 		t.Fatalf("Inbox(old-route) body = %q, want %q", msgs[0].Body, "for old route")
 	}
-	if got := store.sessionListCallCount(); got != 2 {
-		t.Errorf("broad gc:session List calls = %d, want 2 (default provider must refetch per call to avoid stale shared state)", got)
+	// The first call finds no owner among the live sessions and lists them all;
+	// the second one finds a live owner.
+	if got := store.sessionListCallCount(); got != 3 {
+		t.Errorf("broad gc:session List calls = %d, want 3 (default provider must refetch per call to avoid stale shared state)", got)
 	}
 }
 
@@ -2821,8 +2823,9 @@ func TestProviderCached_RefreshSeesNewHistoricalAliasSession(t *testing.T) {
 	if len(msgs) != 1 || msgs[0].Body != "visible after refresh" {
 		t.Fatalf("Inbox(old-route) = %#v, want new session mail after refresh", msgs)
 	}
-	if got := store.sessionListCallCount(); got != 2 {
-		t.Errorf("broad gc:session List calls = %d, want initial scan plus refresh", got)
+	// The initial scan finds no owner among the live sessions and lists them all.
+	if got := store.sessionListCallCount(); got != 3 {
+		t.Errorf("broad gc:session List calls = %d, want initial scan of both kinds plus refresh", got)
 	}
 }
 
@@ -2944,6 +2947,198 @@ func TestRecipientRoutesAreLiteralWhenTwoLiveSessionsClaimTheAddress(t *testing.
 
 	if got := p.recipientRoutes("contended"); !slices.Equal(got, []string{"contended"}) {
 		t.Fatalf("recipientRoutes = %v, want the literal address only", got)
+	}
+}
+
+// closedListingStore notes every list that takes in closed sessions without
+// naming one: it reads all the sessions there ever were.
+type closedListingStore struct {
+	*beads.MemStore
+	listed []beads.ListQuery
+}
+
+func (s *closedListingStore) List(query beads.ListQuery) ([]beads.Bead, error) {
+	if query.IncludesClosed() && len(query.Metadata) == 0 && len(query.IDs) == 0 {
+		s.listed = append(s.listed, query)
+	}
+	return s.MemStore.List(query)
+}
+
+// A former name belongs to the live session that had it, and to a closed one only
+// when no live session did. The closed ones, which pile up, are listed only then.
+func TestRecipientRoutesOfAFormerNameListClosedSessionsOnlyWithoutALiveOwner(t *testing.T) {
+	type owner struct {
+		alias, status string
+	}
+	for _, tc := range []struct {
+		name        string
+		owners      []owner
+		routes      []string // aliases; the ids and session names go with them
+		listsClosed bool
+	}{
+		{"a live session had it", []owner{{"now", "open"}}, []string{"now"}, false},
+		{"a live and a closed one had it", []owner{{"now", "open"}, {"gone", "closed"}}, []string{"now"}, false},
+		{"two live ones had it", []owner{{"left", "open"}, {"right", "open"}}, nil, false},
+		// A store may call a live session something else than open.
+		{"two live ones had it, one at work", []owner{{"left", "open"}, {"right", "in_progress"}}, nil, false},
+		{"a closed one had it", []owner{{"gone", "closed"}}, []string{"gone"}, true},
+		{"two closed ones had it", []owner{{"gone", "closed"}, {"lost", "closed"}}, nil, true},
+		{"nobody had it", nil, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &closedListingStore{MemStore: beads.NewMemStore()}
+			want := []string{"before"}
+			for _, o := range tc.owners {
+				b := mustCreateSessionBead(t, store.MemStore, map[string]string{"alias": o.alias, "alias_history": "before", "session_name": o.alias + "-1"})
+				if err := store.Update(b.ID, beads.UpdateOpts{Status: &o.status}); err != nil {
+					t.Fatal(err)
+				}
+				if slices.Contains(tc.routes, o.alias) {
+					want = append(want, b.ID, o.alias, o.alias+"-1")
+				}
+			}
+			got := New(store).recipientRoutes("before")
+			slices.Sort(got)
+			slices.Sort(want)
+			if !slices.Equal(got, want) {
+				t.Errorf("recipientRoutes = %v, want %v", got, want)
+			}
+			if listed := len(store.listed) > 0; listed != tc.listsClosed {
+				t.Errorf("listed the closed sessions: %v, want %v: %+v", listed, tc.listsClosed, store.listed)
+			}
+		})
+	}
+}
+
+// labelSkippingStore leaves the labels out of a list that asks for none, as a bd
+// store does from bd 1.0.5 on. A cache fills itself with such a list.
+type labelSkippingStore struct {
+	*beads.MemStore
+}
+
+func (s labelSkippingStore) List(query beads.ListQuery) ([]beads.Bead, error) {
+	rows, err := s.MemStore.List(query)
+	if query.SkipLabels {
+		for i := range rows {
+			rows[i].Labels = nil
+		}
+	}
+	return rows, err
+}
+
+// A former name that two live sessions had is nobody's: it reads no mail sent to
+// the id of either. The controller's cache may lack the second of them, without
+// saying so, and must not make the first one the only owner.
+func TestAFormerNameOfTwoLiveSessionsReadsNeitherOnesMailThroughACache(t *testing.T) {
+	owner := func(id, typ string) beads.Bead {
+		return beads.Bead{ID: id, Type: typ, Status: "open", Labels: []string{session.LabelSession}, Metadata: map[string]string{
+			"alias": id + "-now", "alias_history": "former", "session_name": id + "-runtime",
+		}}
+	}
+	for _, tc := range []struct {
+		name          string
+		before, after []beads.Bead // the second owner, by when the cache was filled
+		want          int
+	}{
+		{"the second lost its type, and the cache has no labels", []beads.Bead{owner("s-second", "")}, nil, 0},
+		{"the second is newer than the cache", nil, []beads.Bead{owner("s-second", session.BeadType)}, 0},
+		{"there is no second", nil, nil, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := append([]beads.Bead{owner("s-first", session.BeadType)}, tc.before...)
+			backing := labelSkippingStore{beads.NewMemStoreFrom(len(rows), rows, nil)}
+			cache := beads.NewCachingStoreForTest(backing, nil)
+			if err := cache.Prime(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			for _, b := range tc.after {
+				if _, err := backing.Create(b); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := cache.Create(beads.Bead{Type: "message", Title: "to the first alone", From: "human", Assignee: "s-first"}); err != nil {
+				t.Fatal(err)
+			}
+
+			msgs, err := NewCached(cache).Inbox("former")
+			if err != nil || len(msgs) != tc.want {
+				t.Errorf("Inbox(former) = %+v, %v; want %d messages", msgs, err, tc.want)
+			}
+			total, unread, err := NewCached(cache).Count("former")
+			if err != nil || total != tc.want || unread != tc.want {
+				t.Errorf("Count(former) = %d, %d, %v; want %d", total, unread, err, tc.want)
+			}
+		})
+	}
+}
+
+// nameTakenBack returns a provider that has looked nobody up yet. The live
+// session s-first and the takers all once had the name "former". Two unread
+// messages went to the id of s-first and one to that of each taker. The takers
+// then got the name back, as their alias or as their session name, behind a cache
+// that was filled before.
+func nameTakenBack(t *testing.T, as string, takers ...string) *Provider {
+	t.Helper()
+	message := func(id, to string) beads.Bead {
+		return beads.Bead{ID: id, Type: "message", Status: "open", Title: "to " + to, From: "human", Assignee: to}
+	}
+	rows := []beads.Bead{message("m-1", "s-first"), message("m-2", "s-first")}
+	for _, id := range append([]string{"s-first"}, takers...) {
+		rows = append(rows, beads.Bead{ID: id, Type: session.BeadType, Status: "open", Labels: []string{session.LabelSession}, Metadata: map[string]string{
+			"alias": id + "-now", "alias_history": "former", "session_name": id + "-runtime",
+		}})
+	}
+	for _, id := range takers {
+		rows = append(rows, message("m-"+id, id))
+	}
+	backing := beads.NewMemStoreFrom(len(rows), rows, nil)
+	cache := beads.NewCachingStoreForTest(backing, nil)
+	if err := cache.Prime(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range takers {
+		b, err := backing.Get(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		change := map[string]string{"session_name": "former"}
+		if as == "alias" {
+			change = session.UpdatedAliasMetadata(b.Metadata, "former")
+		}
+		if err := backing.SetMetadataBatch(id, change); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return NewCached(cache)
+}
+
+// A name that a live session took back reads that session's mail, and not the mail
+// of another one that once had it, also while the controller's cache is older than
+// the change. The first look-up renews that cache, so Inbox and Count are each
+// asked of a store of their own.
+func TestInboxOfANameTakenBackIsItsNewOwners(t *testing.T) {
+	for _, as := range []string{"alias", "session name"} {
+		msgs, err := nameTakenBack(t, as, "s-second").Inbox("former")
+		if err != nil || len(msgs) != 1 || msgs[0].ID != "m-s-second" {
+			t.Errorf("Inbox(former), taken back as %s = %+v, %v; want only the message to s-second", as, msgs, err)
+		}
+		msgs, err = nameTakenBack(t, as, "s-second", "s-third").Inbox("former")
+		if err != nil || len(msgs) != 0 {
+			t.Errorf("Inbox(former), taken back as %s by two = %+v, %v; want none", as, msgs, err)
+		}
+	}
+}
+
+func TestCountOfANameTakenBackIsItsNewOwners(t *testing.T) {
+	for _, as := range []string{"alias", "session name"} {
+		total, unread, err := nameTakenBack(t, as, "s-second").Count("former")
+		if err != nil || total != 1 || unread != 1 {
+			t.Errorf("Count(former), taken back as %s = %d, %d, %v; want the one message to s-second", as, total, unread, err)
+		}
+		total, unread, err = nameTakenBack(t, as, "s-second", "s-third").Count("former")
+		if err != nil || total != 0 || unread != 0 {
+			t.Errorf("Count(former), taken back as %s by two = %d, %d, %v; want 0", as, total, unread, err)
+		}
 	}
 }
 

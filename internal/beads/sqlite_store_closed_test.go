@@ -23,6 +23,7 @@ var (
 		"AtomicConditionalCloserHandle": "reports a capability from an immutable layout field; the closer it returns guards every call",
 		"AtomicTx":                      "reports a constant capability",
 		"IDPrefix":                      "returns an immutable field",
+		"ListsWhole":                    "reports a constant capability",
 		"StoreHealthPath":               "returns an immutable field",
 	}
 )

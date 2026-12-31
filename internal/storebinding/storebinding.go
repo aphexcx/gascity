@@ -185,6 +185,7 @@ type SessionsAddressDirectory interface {
 	ResolveAddress(selector string, includeClosed bool) (session.Info, error)
 	ResolveMailboxAddress(selector string, closed bool) (session.Info, error)
 	ListAddresses(includeClosed bool) ([]session.Info, error)
+	ListLiveAddresses() ([]session.Info, error)
 }
 
 // SessionsStore is the closed typed sessions and durable-waits contract.

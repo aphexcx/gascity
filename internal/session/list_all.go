@@ -20,6 +20,9 @@ import (
 //   - one with Type=BeadType — the authoritative source for session beads
 //   - one with Label=LabelSession — catches repairable Type="" beads
 //
+// Closed sessions pile up, so a listing that includes them first tries to get each
+// bead once (listSessionHalves).
+//
 // Results are unioned, deduped by bead ID, and filtered through
 // IsSessionBeadOrRepairable so the returned slice is exactly the set of
 // beads downstream code treats as sessions.
@@ -49,18 +52,27 @@ func ListAllSessionBeads(store beads.Store, base beads.ListQuery) ([]beads.Bead,
 	byTypeQuery.Type = BeadType
 	byTypeQuery.Label = ""
 	byTypeQuery.Limit = 0
-	byType, typeErr := store.List(byTypeQuery)
-	if typeErr != nil && !beads.IsPartialResult(typeErr) {
-		return nil, fmt.Errorf("listing session beads by type: %w", typeErr)
-	}
 
 	byLabelQuery := base
 	byLabelQuery.Type = ""
 	byLabelQuery.Label = LabelSession
 	byLabelQuery.Limit = 0
-	byLabel, labelErr := store.List(byLabelQuery)
-	if labelErr != nil && !beads.IsPartialResult(labelErr) {
-		return nil, fmt.Errorf("listing session beads by label: %w", labelErr)
+
+	var byType, byLabel []beads.Bead
+	var typeErr, labelErr error
+	whole := false
+	if base.IncludesClosed() {
+		byType, byLabel, whole = listSessionHalves(store, base)
+	}
+	if !whole {
+		byType, typeErr = store.List(byTypeQuery)
+		if typeErr != nil && !beads.IsPartialResult(typeErr) {
+			return nil, fmt.Errorf("listing session beads by type: %w", typeErr)
+		}
+		byLabel, labelErr = store.List(byLabelQuery)
+		if labelErr != nil && !beads.IsPartialResult(labelErr) {
+			return nil, fmt.Errorf("listing session beads by label: %w", labelErr)
+		}
 	}
 
 	seen := make(map[string]struct{}, len(byType)+len(byLabel))
@@ -110,6 +122,27 @@ func ListAllSessionBeads(store beads.Store, base beads.ListQuery) ([]beads.Bead,
 		return out, labelErr
 	}
 	return out, nil
+}
+
+// listSessionHalves lists the typed session beads, and by label only those that
+// lost their type. A store that can look for an empty type (Dolt, SQLite) then
+// reads no bead twice.
+//
+// whole is false when either read has any error, or when the store is not sure to
+// answer both in full; it is then asked neither. The two halves share no bead, so
+// one cannot make up for what the other lacks, as two overlapping lists do.
+func listSessionHalves(store beads.Store, base beads.ListQuery) (typed, withoutType []beads.Bead, whole bool) {
+	base.Limit = 0
+	withoutTypeQuery, typedQuery := sessionHalves(base)
+	if !beads.ListsWhole(store, withoutTypeQuery) || !beads.ListsWhole(store, typedQuery) {
+		return nil, nil, false
+	}
+	withoutType, err := store.List(withoutTypeQuery)
+	if err != nil {
+		return nil, nil, false
+	}
+	typed, err = store.List(typedQuery)
+	return typed, withoutType, err == nil
 }
 
 // ListAllOptions mirrors the beads.ListQuery fields real ListAllSessionBeads

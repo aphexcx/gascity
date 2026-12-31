@@ -76,6 +76,14 @@ func TestMailCheckLooksItsReaderUpOnce(t *testing.T) {
 						half, live, closed, tc.live, tc.closed, strings.Join(calls(), "\n"))
 				}
 			}
+			// No record is read by its id a second time.
+			asked := map[string]int{}
+			for _, call := range calls() {
+				byID := strings.HasPrefix(call, "show ") || strings.Contains(call, " id=") || strings.Contains(call, "--id ")
+				if asked[call]++; byID && asked[call] == 2 {
+					t.Errorf("asked bd %q again:\n%s", call, strings.Join(calls(), "\n"))
+				}
+			}
 		})
 	}
 }
@@ -315,6 +323,94 @@ func (s *listLogStore) List(q beads.ListQuery) ([]beads.Bead, error) {
 		return nil, s.err
 	}
 	return beads.ApplyListQuery(s.rows, q), nil
+}
+
+// askedStore keeps what it was asked. While err is set, that is its only answer.
+type askedStore struct {
+	beads.Store
+	asked []string
+	err   error
+}
+
+func (s *askedStore) Get(id string) (beads.Bead, error) {
+	s.asked = append(s.asked, "get "+id)
+	if s.err != nil {
+		return beads.Bead{}, s.err
+	}
+	return s.Store.Get(id)
+}
+
+func (s *askedStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	s.asked = append(s.asked, fmt.Sprintf("list %s %v %v live=%v", q.Status, q.IDs, q.Metadata, q.Live))
+	if s.err != nil {
+		return nil, s.err
+	}
+	return s.Store.List(q)
+}
+
+// What a command has learned about a session it does not ask again, and it gets
+// the answer the store gave. A failure is no answer, and a write ends them all.
+func TestSessionListingStoreAsksEachQuestionOnce(t *testing.T) {
+	closedByName := beads.ListQuery{Type: session.BeadType, Status: "closed", Metadata: map[string]string{"alias": "seat"}, TierMode: beads.TierBoth}
+	ever := beads.ListQuery{Type: session.BeadType, IncludeClosed: true, TierMode: beads.TierBoth}
+	byID := beads.ListQuery{IDs: []string{"s-old", "s-now"}, IncludeClosed: true, TierMode: beads.TierBoth, Live: true}
+	for _, tc := range []struct {
+		name string
+		ask  func(beads.Store) (any, error)
+		want string // the ids in the answer
+	}{
+		{"a session by id", func(s beads.Store) (any, error) { return s.Get("s-now") }, "s-now"},
+		{"an id nobody has", func(s beads.Store) (any, error) { return s.Get("seat") }, ""},
+		{"closed sessions by name", func(s beads.Store) (any, error) { return s.List(closedByName) }, "s-old"},
+		{"all sessions", func(s beads.Store) (any, error) { return s.List(ever) }, "s-now s-old"},
+		{"who was found, live", func(s beads.Store) (any, error) { return beads.HandlesFor(s).Live.List(byID) }, "s-now s-old"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows := []beads.Bead{
+				{ID: "s-now", Type: session.BeadType, Status: "open", Metadata: map[string]string{"alias": "seat"}},
+				{ID: "s-old", Type: session.BeadType, Status: "closed", Metadata: map[string]string{"alias": "seat"}},
+			}
+			backing := &askedStore{Store: beads.NewMemStoreFrom(len(rows), rows, nil), err: errors.New("the store is away")}
+			listing := &sessionListingStore{Store: backing}
+			ask := func(times int) {
+				t.Helper()
+				before := len(backing.asked)
+				answer, err := tc.ask(listing)
+				var ids []string
+				switch answer := answer.(type) {
+				case beads.Bead:
+					ids = append(ids, answer.ID)
+				case []beads.Bead:
+					for i, b := range answer {
+						ids = append(ids, b.ID)
+						answer[i] = beads.Bead{} // The answer is the caller's own.
+					}
+				}
+				slices.Sort(ids)
+				if got := strings.TrimSpace(strings.Join(ids, " ")); backing.err == nil && got != tc.want {
+					t.Errorf("answer %q, want %q", got, tc.want)
+				}
+				if tc.want != "" && !errors.Is(err, backing.err) || tc.want == "" && err == nil {
+					t.Errorf("error %v, want %v", err, backing.err)
+				}
+				if got := len(backing.asked) - before; got != times {
+					t.Errorf("asked the store %d times, want %d: %v", got, times, backing.asked)
+				}
+			}
+			ask(1)
+			ask(1) // A failure was no answer.
+			backing.err = nil
+			ask(1)
+			ask(0)
+			ask(0)
+			title := "changed"
+			if err := listing.Update("s-now", beads.UpdateOpts{Title: &title}); err != nil {
+				t.Fatal(err)
+			}
+			ask(1)
+			ask(0)
+		})
+	}
 }
 
 func TestSessionListingAsksTheStoreAgainWhenItMust(t *testing.T) {

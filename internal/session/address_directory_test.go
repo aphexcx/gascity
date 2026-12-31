@@ -3,6 +3,7 @@ package session
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -381,5 +382,62 @@ func requireRedactedAddressError(t *testing.T, err error, sensitiveValues ...str
 		if sensitive != "" && strings.Contains(err.Error(), sensitive) {
 			t.Fatalf("address error %q leaks %q", err, sensitive)
 		}
+	}
+}
+
+// Two sessions that have an address settle it: whoever else has it, it is
+// ambiguous. The store is not asked for more of them, which among the closed
+// sessions means a read of every one there is.
+func TestStoreResolveMailboxAddressStopsAtTheSecondOwner(t *testing.T) {
+	for _, closed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("closed %v", closed), func(t *testing.T) {
+			store := &handOverStore{Store: beads.NewMemStore(), handedOver: map[string]int{}}
+			for range 2 {
+				b := mustCreateAddressed(t, store, map[string]string{"alias": "seat", "session_name": "seat"})
+				if closed {
+					if err := store.Close(b.ID); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if _, err := NewStore(beads.SessionStore{Store: store}).ResolveMailboxAddress("seat", closed); !errors.Is(err, ErrAmbiguous) {
+				t.Fatalf("ResolveMailboxAddress = %v, want ErrAmbiguous", err)
+			}
+			for _, q := range store.queries {
+				if q.Metadata["session_name"] != "" {
+					t.Errorf("asked for more owners of a settled address: %+v", q)
+				}
+			}
+		})
+	}
+}
+
+// The live listing has the sessions of the live pass, whatever a store counts as
+// open, and none that is closed.
+func TestStoreListLiveAddressesHasEverySessionThatIsNotClosed(t *testing.T) {
+	rows := []beads.Bead{
+		{ID: "s-open", Type: BeadType, Status: "open", Labels: []string{LabelSession}},
+		{ID: "s-at-work", Type: BeadType, Status: "in_progress"},
+		{ID: "s-without-type", Status: "open", Labels: []string{LabelSession}},
+		{ID: "s-ephemeral", Type: BeadType, Status: "open", Ephemeral: true},
+		{ID: "s-closed", Type: BeadType, Status: "closed", Labels: []string{LabelSession}},
+		{ID: "s-task", Type: "task", Status: "open", Labels: []string{LabelSession}},
+	}
+	infos, err := NewStore(beads.SessionStore{Store: beads.NewMemStoreFrom(len(rows), rows, nil)}).ListLiveAddresses()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, info := range infos {
+		got = append(got, info.ID)
+	}
+	slices.Sort(got)
+	if want := []string{"s-at-work", "s-ephemeral", "s-open", "s-without-type"}; !slices.Equal(got, want) {
+		t.Errorf("ListLiveAddresses = %v, want %v", got, want)
+	}
+
+	broken := &legFaultStore{Store: beads.NewMemStoreFrom(len(rows), rows, nil), labelErr: errors.New("boom")}
+	if infos, err := NewStore(beads.SessionStore{Store: broken}).ListLiveAddresses(); err == nil {
+		t.Errorf("ListLiveAddresses over a failing store = %v, want an error", infos)
 	}
 }
