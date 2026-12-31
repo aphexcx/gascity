@@ -95,8 +95,11 @@ List(Filter{Type, Actor, Since, AfterSeq})
   --> returns matching events as []Event
   --> with a Type, FileRecorder leaves an archive closed when its summary in
       .gc/events-archive-types/ rules the type out. A summary lists the event
-      types of one archive. It is written after the archive was read to its end
-      without an error, and the folder can be deleted at any time
+      types of one archive, with a checksum. It is written after the archive was
+      read to its end without an error. A damaged summary is not used: the archive
+      is read, and the summary written anew if that is possible. The folder can be
+      deleted at any time. A read-only provider and a query with a Limit use no
+      summaries
 
 LatestSeq()
   --> scans file for highest Seq value
@@ -238,7 +241,7 @@ are enforced by the conformance suite in
 | `cmd/gc/cmd_suspend.go` | Records `city.suspended` and `city.resumed` events |
 | `cmd/gc/cmd_mail.go` | Records CLI `mail.*` events for send, read, archive, reply, mark-read/unread, and delete operations |
 | `cmd/gc/cmd_convoy.go` | Records `convoy.created` and `convoy.closed` events |
-| `internal/orders/triggers.go` | Event triggers query the Provider via `List(Filter{Type, AfterSeq})` to check if matching events exist since the last cursor position |
+| `internal/orders/triggers.go` | Event triggers query the Provider via `List(Filter{Type, AfterSeq, WithoutLabel})` to check if matching events exist since the last cursor position, other than those of order-tracking beads |
 
 ## Code Map
 
