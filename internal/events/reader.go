@@ -31,7 +31,9 @@ type Filter struct {
 	// append-only and seq-ordered, so "strictly before this seq" is a
 	// stable resume point regardless of concurrent appends.
 	BeforeSeq uint64
-	Limit     int // cap results at this count (0 or negative = unlimited)
+	// WithoutLabel drops events whose payload is a bead that carries this label.
+	WithoutLabel string
+	Limit        int // cap results at this count (0 or negative = unlimited)
 	// MaxScanBytes bounds how far a tail scan (ReadFilteredTail /
 	// TailProvider.ListTail) walks backward from EOF before giving up,
 	// even if Limit hasn't been reached (0 or negative = unbounded). It
@@ -66,6 +68,9 @@ func matchesFilter(e Event, f Filter) bool {
 		return false
 	}
 	if !f.Until.IsZero() && e.Ts.After(f.Until) {
+		return false
+	}
+	if f.WithoutLabel != "" && payloadHasLabel(e.Payload, f.WithoutLabel) {
 		return false
 	}
 	return true
@@ -204,7 +209,7 @@ func activeScanStart(f *os.File, size int64, afterSeq uint64) int64 {
 // Scanner errors return the events parsed before the error alongside
 // the error.
 func ReadFiltered(path string, filter Filter) ([]Event, error) {
-	result, _, err := readFilteredTracked(path, filter)
+	result, _, err := readFilteredTracked(path, filter, streamArchive)
 	return result, err
 }
 
@@ -213,11 +218,17 @@ type eventSeqWindow struct {
 	last  uint64
 }
 
+// archiveStreamer calls fn for the events of the archive at path until fn
+// returns false. It may leave out events that filter excludes, and fn must
+// expect events that filter excludes.
+type archiveStreamer func(path string, filter Filter, fn func(Event) bool) error
+
 // readFilteredTracked is ReadFiltered plus the archive windows present in its
 // initial directory snapshot. ReadFilteredWithInFlight uses that set to avoid
 // reopening stable archives (including later windows after a Limit is reached)
-// while still detecting an archive promoted after this scan.
-func readFilteredTracked(path string, filter Filter) ([]Event, map[eventSeqWindow]struct{}, error) {
+// while still detecting an archive promoted after this scan. Archives are read
+// through stream.
+func readFilteredTracked(path string, filter Filter, stream archiveStreamer) ([]Event, map[eventSeqWindow]struct{}, error) {
 	dir := filepath.Dir(path)
 	archives, err := archiveFilesIn(dir)
 	if err != nil {
@@ -237,7 +248,7 @@ func readFilteredTracked(path string, filter Filter) ([]Event, map[eventSeqWindo
 			continue
 		}
 		archivePath := filepath.Join(dir, info.Basename)
-		err := streamArchive(archivePath, filter, func(e Event) bool {
+		err := stream(archivePath, filter, func(e Event) bool {
 			if !matchesFilter(e, filter) {
 				return true
 			}
@@ -312,7 +323,7 @@ func readFilteredTracked(path string, filter Filter) ([]Event, map[eventSeqWindo
 // catch-up path; a positive Filter.Limit bounds only ReadFiltered's own scan,
 // not newly discovered rotation sources merged by the recovery pass.
 func ReadFilteredWithInFlight(path string, filter Filter) ([]Event, error) {
-	base, listedArchives, baseErr := readFilteredTracked(path, filter)
+	base, listedArchives, baseErr := readFilteredTracked(path, filter, streamArchive)
 	rotated, rotationErr := readRotationSources(path, filter, listedArchives)
 	if len(rotated) == 0 {
 		if baseErr == nil {

@@ -1,0 +1,413 @@
+package events_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/events/eventstest"
+)
+
+const rareType = events.SessionDialogUnanswered
+
+// history is a city's event log with real archives, made by real rotations.
+type history struct {
+	t    *testing.T
+	dir  string
+	path string
+}
+
+func newHistory(t *testing.T) history {
+	t.Helper()
+	dir := t.TempDir()
+	return history{t: t, dir: dir, path: filepath.Join(dir, "events.jsonl")}
+}
+
+// rotate records evts and rotates them into one archive of their own.
+func (h history) rotate(evts ...events.Event) {
+	h.t.Helper()
+	rec := h.open(&bytes.Buffer{})
+	for _, e := range evts {
+		rec.Record(e)
+	}
+	if result, err := rec.ForceRotate(); err != nil || !result.Rotated {
+		h.t.Fatalf("ForceRotate = %+v, %v", result, err)
+	}
+	rec.WaitForRotations()
+}
+
+func (h history) record(evts ...events.Event) {
+	h.t.Helper()
+	rec := h.open(&bytes.Buffer{})
+	for _, e := range evts {
+		rec.Record(e)
+	}
+}
+
+// open returns a recorder of its own, as every gc process has one.
+func (h history) open(stderr *bytes.Buffer) *events.FileRecorder {
+	h.t.Helper()
+	rec, err := events.NewFileRecorder(h.path, stderr, events.WithoutStartupSweep())
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	h.t.Cleanup(func() { rec.Close() }) //nolint:errcheck // test cleanup
+	return rec
+}
+
+func (h history) list(filter events.Filter) ([]events.Event, error) {
+	h.t.Helper()
+	return h.open(&bytes.Buffer{}).List(filter)
+}
+
+func (h history) mustList(filter events.Filter) []events.Event {
+	h.t.Helper()
+	evts, err := h.list(filter)
+	if err != nil {
+		h.t.Fatalf("List(%+v): %v", filter, err)
+	}
+	return evts
+}
+
+func (h history) archives() []string {
+	h.t.Helper()
+	paths, err := filepath.Glob(filepath.Join(h.dir, "events.jsonl.archive-*.gz"))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return paths
+}
+
+func (h history) summaries() []string {
+	h.t.Helper()
+	paths, err := filepath.Glob(filepath.Join(h.dir, "events-archive-types", "*"))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return paths
+}
+
+// opened returns how many archives one more List(filter) opens.
+func (h history) opened(filter events.Filter) int {
+	h.t.Helper()
+	return eventstest.CountArchiveReads(h.t, h.dir, func() bool {
+		_, err := h.list(filter)
+		return err != nil
+	})
+}
+
+func labeled(t *testing.T, labels ...string) json.RawMessage {
+	t.Helper()
+	payload, err := json.Marshal(map[string][]string{"labels": labels})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return payload
+}
+
+func created(subject string) events.Event {
+	return events.Event{Type: events.BeadCreated, Actor: "test", Subject: subject}
+}
+
+func rare(subject string) events.Event {
+	return events.Event{Type: rareType, Actor: "test", Subject: subject}
+}
+
+func TestListByTypeOpensNoArchiveTwiceForATypeItDoesNotHold(t *testing.T) {
+	h := newHistory(t)
+	for range 4 {
+		h.rotate(created("a"), created("b"))
+	}
+	filter := events.Filter{Type: rareType}
+	if got := h.mustList(filter); len(got) != 0 {
+		t.Fatalf("List = %+v, want nothing", got)
+	}
+
+	if n := h.opened(filter); n != 0 {
+		t.Errorf("a repeated List opened %d of 4 archives, want 0", n)
+	}
+	if n := h.opened(events.Filter{Type: events.MailSent}); n != 0 {
+		t.Errorf("the first List for another absent type opened %d of 4 archives, want 0", n)
+	}
+	if n := h.opened(events.Filter{Type: events.BeadCreated}); n != 4 {
+		t.Errorf("a List for a type every archive holds opened %d of 4 archives, want 4", n)
+	}
+}
+
+func TestListByTypeFindsEveryEventAroundARotation(t *testing.T) {
+	h := newHistory(t)
+	h.rotate(created("a"), rare("before the first list"))
+	h.rotate(created("b"))
+	filter := events.Filter{Type: rareType}
+	h.mustList(filter)
+	h.rotate(rare("just before a rotation"))
+	h.mustList(filter)
+	h.record(rare("in the active log"))
+
+	var got []string
+	for _, e := range h.mustList(filter) {
+		got = append(got, e.Subject)
+	}
+	want := "before the first list, just before a rotation, in the active log"
+	if strings.Join(got, ", ") != want {
+		t.Fatalf("List = %q, want %q", got, want)
+	}
+}
+
+func TestListByTypeAfterSeqOpensOnlyArchivesWithALaterEvent(t *testing.T) {
+	h := newHistory(t)
+	h.rotate(rare("first"), created("a"), created("b"))
+	h.rotate(created("c"))
+	first := h.mustList(events.Filter{Type: rareType})[0].Seq
+
+	// The first archive ends above the cursor, but its last event of the type
+	// is the one at the cursor.
+	if n := h.opened(events.Filter{Type: rareType, AfterSeq: first}); n != 0 {
+		t.Errorf("List after the last event of the type opened %d of 2 archives, want 0", n)
+	}
+	if n := h.opened(events.Filter{Type: rareType, AfterSeq: first - 1}); n != 1 && first > 1 {
+		t.Errorf("List before the last event of the type opened %d of 2 archives, want 1", n)
+	}
+	h.rotate(rare("second"))
+	got := h.mustList(events.Filter{Type: rareType, AfterSeq: first})
+	if len(got) != 1 || got[0].Subject != "second" {
+		t.Fatalf("List after %d = %+v, want the second event", first, got)
+	}
+}
+
+func TestListByTypeAfterSeqHidesNoEarlierEventFromALaterList(t *testing.T) {
+	h := newHistory(t)
+	h.rotate(rare("early"), created("a"), created("b"))
+	cursor := h.mustList(events.Filter{})[1].Seq
+
+	if got := h.mustList(events.Filter{Type: events.BeadCreated, AfterSeq: cursor}); len(got) != 1 || got[0].Subject != "b" {
+		t.Fatalf("List after %d = %+v, want the last event alone", cursor, got)
+	}
+	if got := h.mustList(events.Filter{Type: rareType}); len(got) != 1 {
+		t.Fatalf("List from the start = %+v, want the event before %d", got, cursor)
+	}
+}
+
+func TestListWithoutLabelOpensNoArchiveTwiceForLabeledEventsAlone(t *testing.T) {
+	h := newHistory(t)
+	bookkeeping := events.Event{Type: events.BeadClosed, Actor: "test", Payload: labeled(t, "order-run:x", "order-tracking")}
+	work := events.Event{Type: events.BeadClosed, Actor: "test", Subject: "work", Payload: labeled(t, "work")}
+	h.rotate(bookkeeping, bookkeeping)
+	h.rotate(bookkeeping)
+	filter := events.Filter{Type: events.BeadClosed, WithoutLabel: "order-tracking"}
+
+	// A list that does not ask about the label must not settle the question.
+	h.mustList(events.Filter{Type: events.BeadClosed})
+	if got := h.mustList(filter); len(got) != 0 {
+		t.Fatalf("List = %+v, want nothing", got)
+	}
+	if n := h.opened(filter); n != 0 {
+		t.Errorf("a repeated List opened %d of 2 archives, want 0", n)
+	}
+	if n := h.opened(events.Filter{Type: events.BeadClosed, WithoutLabel: "other"}); n != 2 {
+		t.Errorf("the first List for another label opened %d of 2 archives, want 2", n)
+	}
+	if n := h.opened(filter); n != 0 {
+		t.Errorf("List opened %d of 2 archives after a List for another label, want 0", n)
+	}
+
+	h.rotate(bookkeeping, work, bookkeeping)
+	if got := h.mustList(filter); len(got) != 1 || got[0].Subject != "work" {
+		t.Fatalf("List = %+v, want the event without the label", got)
+	}
+	if n := h.opened(filter); n != 1 {
+		t.Errorf("List opened %d of 3 archives, want the one with an event to deliver", n)
+	}
+	if got := h.mustList(events.Filter{Type: events.BeadClosed}); len(got) != 6 {
+		t.Errorf("List without the label filter = %d events, want 6", len(got))
+	}
+}
+
+func TestListByTypeReportsAnUnreadableArchiveEveryTime(t *testing.T) {
+	h := newHistory(t)
+	h.rotate(created("a"))
+	h.rotate(created("b"), rare("hidden"))
+	h.rotate(created("c"))
+	damaged := h.archives()[1]
+	whole, err := os.ReadFile(damaged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string][]byte{
+		"cut short": whole[:len(whole)-6],
+		"not gzip":  []byte("garbage"),
+		"empty":     nil,
+	} {
+		if err := os.WriteFile(damaged, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for i := range 2 {
+			if evts, err := h.list(events.Filter{Type: rareType}); err == nil {
+				t.Errorf("%s: List %d = %+v without an error, want the archive's read error", name, i+1, evts)
+			} else if !strings.Contains(err.Error(), filepath.Base(damaged)) {
+				t.Errorf("%s: List %d error %q does not name the archive", name, i+1, err)
+			}
+		}
+	}
+
+	if err := os.WriteFile(damaged, whole, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.mustList(events.Filter{Type: rareType}); len(got) != 1 || got[0].Subject != "hidden" {
+		t.Fatalf("List after the repair = %+v, want the hidden event", got)
+	}
+}
+
+func TestListByTypeReportsAnArchiveThatLostItsPermissions(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a file whatever its mode")
+	}
+	h := newHistory(t)
+	h.rotate(created("a"))
+	h.mustList(events.Filter{Type: rareType})
+	if err := os.Chmod(h.archives()[0], 0); err != nil {
+		t.Fatal(err)
+	}
+	if evts, err := h.list(events.Filter{Type: rareType}); err == nil {
+		t.Fatalf("List = %+v without an error, want the archive's read error", evts)
+	}
+}
+
+func TestListByTypeReadsAnArchiveThatChanged(t *testing.T) {
+	h := newHistory(t)
+	h.rotate(created("a"))
+	h.mustList(events.Filter{Type: rareType})
+
+	other := newHistory(t)
+	other.rotate(rare("restored"), created("a"))
+	data, err := os.ReadFile(other.archives()[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(h.archives()[0], data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.mustList(events.Filter{Type: rareType}); len(got) != 1 {
+		t.Fatalf("List = %+v, want the event of the changed archive", got)
+	}
+}
+
+func TestListByTypeReadsTheArchiveWhenItsSummaryIsNoGood(t *testing.T) {
+	h := newHistory(t)
+	h.rotate(rare("kept"))
+	filter := events.Filter{Type: rareType}
+	h.mustList(filter)
+	summaries := h.summaries()
+	if len(summaries) != 1 {
+		t.Fatalf("summaries = %q, want one", summaries)
+	}
+	good, err := os.ReadFile(summaries[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The summary of another version is about this very archive and leaves the
+	// event out.
+	otherVersion := bytes.Replace(good, []byte(`"version":1`), []byte(`"version":0`), 1)
+	otherVersion = bytes.Replace(otherVersion, []byte(rareType), []byte("another.type"), 1)
+	if bytes.Contains(otherVersion, []byte(rareType)) || bytes.Contains(otherVersion, []byte(`"version":1`)) {
+		t.Fatalf("summary %q is not in the expected form", good)
+	}
+	for name, data := range map[string][]byte{
+		"empty":         nil,
+		"cut short":     good[:len(good)/2],
+		"no fields":     []byte("{}"),
+		"null":          []byte("null"),
+		"other version": otherVersion,
+	} {
+		if err := os.WriteFile(summaries[0], data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := h.mustList(filter); len(got) != 1 {
+			t.Errorf("%s: List = %+v, want the event", name, got)
+		}
+		if now, err := os.ReadFile(summaries[0]); err != nil || !bytes.Equal(now, good) {
+			t.Errorf("%s: summary = %q, %v; want it written anew", name, now, err)
+		}
+	}
+}
+
+func TestListByTypeKeepsItsProgressWhenALaterArchiveFails(t *testing.T) {
+	h := newHistory(t)
+	h.rotate(created("a"))
+	h.rotate(created("b"))
+	h.rotate(created("c"))
+	if err := os.WriteFile(h.archives()[2], []byte("garbage"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.list(events.Filter{Type: rareType}); err == nil {
+		t.Fatal("List succeeded over a damaged archive")
+	}
+	if got := h.summaries(); len(got) != 2 {
+		t.Fatalf("summaries = %q, want one for each archive that was read", got)
+	}
+}
+
+func TestListByTypeDropsTheSummaryOfARemovedArchive(t *testing.T) {
+	h := newHistory(t)
+	h.rotate(created("a"))
+	h.rotate(created("b"))
+	h.mustList(events.Filter{Type: rareType})
+	gone := h.archives()[0]
+	if err := os.Remove(gone); err != nil {
+		t.Fatal(err)
+	}
+	h.rotate(created("c"))
+	h.mustList(events.Filter{Type: rareType})
+
+	got := h.summaries()
+	if len(got) != 2 {
+		t.Fatalf("summaries = %q, want one for each of the 2 archives", got)
+	}
+	for _, path := range got {
+		if strings.HasPrefix(filepath.Base(path), filepath.Base(gone)) {
+			t.Errorf("summary %q outlived its archive", path)
+		}
+	}
+}
+
+func TestListByTypeAnswersWhenNoSummaryCanBeWritten(t *testing.T) {
+	h := newHistory(t)
+	h.rotate(created("a"), rare("kept"))
+	h.rotate(created("b"))
+	if err := os.WriteFile(filepath.Join(h.dir, "events-archive-types"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	got, err := h.open(&stderr).List(events.Filter{Type: rareType})
+	if err != nil || len(got) != 1 {
+		t.Fatalf("List = %+v, %v; want the event", got, err)
+	}
+	if n := strings.Count(stderr.String(), "\n"); n != 1 || !strings.Contains(stderr.String(), "events-archive-types") {
+		t.Errorf("stderr = %q, want one line that names the folder", stderr.String())
+	}
+}
+
+func TestListWritesNoSummaryWithoutNeed(t *testing.T) {
+	h := newHistory(t)
+	h.record(created("a"))
+	h.mustList(events.Filter{Type: rareType})
+	if _, err := os.Stat(filepath.Join(h.dir, "events-archive-types")); !os.IsNotExist(err) {
+		t.Fatalf("a log without archives has a summary folder (stat: %v)", err)
+	}
+
+	h.rotate(created("b"))
+	reader := events.NewReadOnlyFileProvider(h.path, &bytes.Buffer{})
+	defer reader.Close() //nolint:errcheck // test cleanup
+	if _, err := reader.List(events.Filter{Type: rareType}); err != nil {
+		t.Fatal(err)
+	}
+	h.mustList(events.Filter{})
+	h.mustList(events.Filter{Type: events.BeadCreated, Limit: 1})
+	if got := h.summaries(); len(got) != 0 {
+		t.Fatalf("summaries = %q, want none from a read-only provider, a list of all types or a limited list", got)
+	}
+}
