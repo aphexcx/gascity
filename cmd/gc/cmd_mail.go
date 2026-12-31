@@ -1786,11 +1786,24 @@ func newMailReadCmd(stdout, stderr io.Writer) *cobra.Command {
 
 Shows the full message details (ID, sender, recipient, subject, date, body).
 A session the message is not for, such as its sender, sees it and leaves it
-unread, so that it stays in the recipient's inbox and reminders.
+unread, so that it stays in the recipient's inbox and reminders. The line that
+says so, "it is for NAME, not for you", can also mean that two sessions share a
+name and are not told apart.
 It stays unread, too, when the command cannot tell whether it is for the session:
-read it again later or, if it is yours, run "gc mail mark-read <id>". A message
-that cannot be looked up is not shown, and the command exits 1.
-The message stays in the store — use "gc mail archive" to remove it.`,
+read it again later or, if it is yours, run the "gc mail mark-read" command that
+the line names, with the same --city and --rig. A message that cannot be looked
+up is not shown, and the command exits 1.
+The message stays in the store — use "gc mail archive" to remove it.
+
+With a mail script (an "exec:" mail provider):
+  - A script without "get" (status 2 or no answer, and nothing on stderr) shows
+    a message only by reading it, so the message is marked whoever asks. A "get"
+    that fails marks nothing.
+  - With a remote city (--context, --city-url, GC_CITY_CONTEXT, GC_CITY_URL or
+    the default context), a session outside any local city leaves the message
+    unread. "gc mail mark-read" marks it.
+  - "gc mail mark-read" needs a script that knows "mark-read". One that answers
+    it with status 2 marks nothing, and the command still reports it as done.`,
 		Args: cobra.ArbitraryArgs,
 		RunE: func(_ *cobra.Command, args []string) error {
 			if cmdMailReadWithJSON(args, jsonOut, stdout, stderr) != 0 {

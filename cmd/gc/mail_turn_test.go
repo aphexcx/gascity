@@ -365,14 +365,20 @@ func TestFinishStoredMailKeepsTheCauseOnOneLine(t *testing.T) {
 	if stdout.Len() != 0 {
 		t.Fatalf("stdout = %q, want nothing", stdout.String())
 	}
-	prev := cityFlag
-	t.Cleanup(func() { cityFlag = prev })
-	cityFlag = "/other city"
-	stderr.Reset()
-	finishStoredMail("gc mail send", mailActionResult{}, false, &failure, false, &stdout, &stderr)
-	finishBroadcast(mailActionResult{}, false, []mailNotifyFailure{failure}, false, &stdout, &stderr)
-	if got := strings.Count(stderr.String(), "gc --city '/other city' session nudge "); got != 2 {
-		t.Fatalf("stderr = %q, want both commands to name the same city", stderr.String())
+	prevCity, prevRig := cityFlag, rigFlag
+	t.Cleanup(func() { cityFlag, rigFlag = prevCity, prevRig })
+	for want, flags := range map[string][2]string{
+		"gc --city '/other city' session nudge ":                    {"/other city", ""},
+		"gc --rig '/other rig' session nudge ":                      {"", "/other rig"},
+		"gc --city '/other city' --rig '/other rig' session nudge ": {"/other city", "/other rig"},
+	} {
+		cityFlag, rigFlag = flags[0], flags[1]
+		stderr.Reset()
+		finishStoredMail("gc mail send", mailActionResult{}, false, &failure, false, &stdout, &stderr)
+		finishBroadcast(mailActionResult{}, false, []mailNotifyFailure{failure}, false, &stdout, &stderr)
+		if got := strings.Count(stderr.String(), want); got != 2 {
+			t.Errorf("stderr = %q, want both commands to begin with %q", stderr.String(), want)
+		}
 	}
 }
 
