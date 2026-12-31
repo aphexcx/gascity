@@ -229,6 +229,52 @@ func newHarness(t *testing.T, stubEnv map[string]string) *harness {
 	return h
 }
 
+// onEachShell runs test once on the system's own bash, which on macOS is 3.2,
+// and once on the bash that the runner's PATH offers first. Each run logs the
+// version its adapter ran on; the two can be the same shell.
+func onEachShell(t *testing.T, test func(t *testing.T, h *harness)) {
+	t.Helper()
+	for _, shell := range []struct{ name, path string }{
+		{name: "system", path: "/bin/bash"},
+		{name: "first on PATH"},
+	} {
+		t.Run(shell.name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newHarness(t, nil)
+			if shell.path != "" {
+				dir := t.TempDir()
+				if err := os.Symlink(shell.path, filepath.Join(dir, "bash")); err != nil {
+					t.Fatalf("put %s first on PATH: %v", shell.path, err)
+				}
+				h.env["PATH"] = dir + string(os.PathListSeparator) + h.env["PATH"]
+			}
+			h.logShellVersion()
+			test(t, h)
+		})
+	}
+}
+
+// logShellVersion logs the version of the shell that runs the adapter. That
+// shell reports it itself: bash sources $BASH_ENV before it starts a script.
+func (h *harness) logShellVersion() {
+	h.t.Helper()
+
+	report := filepath.Join(h.t.TempDir(), "report-version")
+	if err := os.WriteFile(report, []byte(`printf '%s' "$BASH_VERSION" >"$BASH_ENV.out"`+"\n"), 0o600); err != nil {
+		h.t.Fatalf("write version report: %v", err)
+	}
+	h.env["BASH_ENV"] = report
+	h.t.Cleanup(func() {
+		version, err := os.ReadFile(report + ".out")
+		if err != nil {
+			h.t.Errorf("the adapter's shell reported no version: %v", err)
+			return
+		}
+		h.t.Logf("the adapter ran on bash %s", version)
+	})
+}
+
 func (h *harness) envList() []string {
 	out := make([]string, 0, len(h.env))
 	for k, v := range h.env {
@@ -792,24 +838,58 @@ func TestALineSplitAcrossTheDrainWindowStaysOnePrompt(t *testing.T) {
 // missing. A trapped INT on its own does not necessarily end the read: on bash
 // 5.2, if the rest of the line arrives the read resumes and completes with
 // rc=0, so this pins the end-of-input shape, which is the one that would
-// otherwise run the fragment.
+// otherwise run the fragment. In a later line of a paste the finished lines go
+// with the fragment: without it they are not the prompt the sender meant.
 func TestInterruptWithAPartialLineInHandRunsNoPrompt(t *testing.T) {
 	t.Parallel()
 
-	h := newHarness(t, nil)
+	for _, tc := range []struct{ name, paste string }{
+		{name: "only line", paste: "half a prompt, interrupted here"},
+		{name: "later line", paste: "a finished line\nhalf a line, interrupted here"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			onEachShell(t, func(t *testing.T, h *harness) {
+				h.interruptInsideLine(tc.paste, "")
+				if got := h.prompts(); len(got) != 0 {
+					t.Fatalf("an interrupt-truncated fragment was executed as a prompt: %q", got)
+				}
+			})
+		})
+	}
+}
+
+// The interrupt counts against the line it lands in and no other. When that
+// line still ends, nothing of it is missing, and the unfinished last line after
+// it is kept like any other unfinished last line.
+func TestInterruptInAFinishedLineKeepsTheUnfinishedLastLine(t *testing.T) {
+	t.Parallel()
+
+	onEachShell(t, func(t *testing.T, h *harness) {
+		h.interruptInsideLine("a finished line\nan interrupted line", " that still ends\nan unfinished last line")
+		want := "a finished line\nan interrupted line that still ends\nan unfinished last line"
+		if got := h.prompts(); !equalStrings(got, []string{want}) {
+			t.Fatalf("prompts = %q, want %q", got, []string{want})
+		}
+	})
+}
+
+// interruptInsideLine runs the adapter on text, which must stop inside a line,
+// interrupts it there, sends rest and closes its input.
+func (h *harness) interruptInsideLine(text, rest string) {
+	h.t.Helper()
+
 	s := h.start()
 	s.waitForOutput("zcode-repl ready", adapterWaitBudget)
-	s.sendRaw("half a prompt, interrupted here")
+	s.sendRaw(text)
 	// The adapter is silent while reading, so there is no lifecycle signal for
 	// "the bytes are in hand"; this gap is what puts them there.
 	time.Sleep(2500 * time.Millisecond)
 	s.signal(syscall.SIGINT)
-
+	s.sendRaw(rest)
 	if _, code := s.closeAndWait(); code != 0 {
-		t.Fatalf("exit code = %d, want 0", code)
-	}
-	if got := h.prompts(); len(got) != 0 {
-		t.Fatalf("an interrupt-truncated fragment was executed as a prompt: %q", got)
+		h.t.Fatalf("exit code = %d, want 0", code)
 	}
 }
 
@@ -1198,52 +1278,47 @@ func TestInterruptWhileIdleDoesNotExit(t *testing.T) {
 
 // An INT that lands while the adapter waits for a line must not cost that line
 // a byte. bash 3.2 can drop its last one when a trap interrupts a "read" that
-// names a variable. Which bytes it drops changes from read to read, so every
-// line here is interrupted once and the lines end in every printable byte.
+// names a variable. Which bytes it drops changes from read to read, so the test
+// asks for one interrupt on each line, and the lines end in every printable
+// ASCII character, the space included. It does not see where an interrupt lands:
+// one that comes outside a read, or together with the next, proves nothing.
 func TestInterruptedLinesLoseNoByte(t *testing.T) {
 	t.Parallel()
 
-	h := newHarness(t, nil)
-	// The system's own shell first: on macOS that is bash 3.2, also where the
-	// PATH offers a newer one.
-	shells := t.TempDir()
-	if err := os.Symlink("/bin/bash", filepath.Join(shells, "bash")); err != nil {
-		t.Fatalf("put /bin/bash first: %v", err)
-	}
-	h.env["PATH"] = shells + string(os.PathListSeparator) + h.env["PATH"]
-
-	s := h.start()
-	s.waitForOutput("zcode-repl ready", adapterWaitBudget)
-	var lines []string
-	for round := 0; round < 4; round++ {
-		for end := '!'; end <= '~'; end++ {
-			lines = append(lines, fmt.Sprintf("%d %c", round, end))
+	onEachShell(t, func(t *testing.T, h *harness) {
+		s := h.start()
+		s.waitForOutput("zcode-repl ready", adapterWaitBudget)
+		var lines []string
+		for round := 0; round < 4; round++ {
+			for end := ' '; end <= '~'; end++ {
+				lines = append(lines, fmt.Sprintf("%d %c", round, end))
+			}
 		}
-	}
-	s.sendRaw(lines[0][:1])
-	for i, line := range lines {
-		// Nothing tells that the adapter waits. A gap that is too short only
-		// means that this INT comes early and proves nothing.
-		time.Sleep(3 * time.Millisecond)
-		s.signal(syscall.SIGINT)
-		// One write ends this line and begins the next. The adapter then always
-		// waits inside a line, where it has no time limit, so no delay here can
-		// split the prompt.
-		rest := line[1:] + "\n"
-		if i+1 < len(lines) {
-			rest += lines[i+1][:1]
+		s.sendRaw(lines[0][:1])
+		for i, line := range lines {
+			// Nothing tells that the adapter waits. A gap that is too short only
+			// means that this INT comes early and proves nothing.
+			time.Sleep(3 * time.Millisecond)
+			s.signal(syscall.SIGINT)
+			// One write ends this line and begins the next. The adapter then always
+			// waits inside a line, where it has no time limit, so no delay here can
+			// split the prompt.
+			rest := line[1:] + "\n"
+			if i+1 < len(lines) {
+				rest += lines[i+1][:1]
+			}
+			s.sendRaw(rest)
 		}
-		s.sendRaw(rest)
-	}
-	s.waitForTurns(1)
-	if _, code := s.closeAndWait(); code != 0 {
-		t.Fatalf("exit code = %d, want 0", code)
-	}
+		s.waitForTurns(1)
+		if _, code := s.closeAndWait(); code != 0 {
+			t.Fatalf("exit code = %d, want 0", code)
+		}
 
-	want := strings.Join(lines, "\n")
-	if got := h.prompts(); !equalStrings(got, []string{want}) {
-		t.Fatalf("prompts = %q, want one prompt, whole: %q", got, want)
-	}
+		want := strings.Join(lines, "\n")
+		if got := h.prompts(); !equalStrings(got, []string{want}) {
+			t.Fatalf("prompts = %q, want one prompt, whole: %q", got, want)
+		}
+	})
 }
 
 func TestTerminateExitsCleanly(t *testing.T) {

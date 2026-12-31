@@ -415,8 +415,9 @@ cleanup() {
 # looping with the sid intact. Exiting here would kill the pane on every
 # interrupt.
 interrupted=0
+line_interrupted=0
 trap 'cleanup; exit 0' TERM
-trap 'interrupted=1; stop_turn' INT
+trap 'interrupted=1; line_interrupted=1; stop_turn' INT
 trap cleanup EXIT
 
 # Canonical tty input truncates at 4095 bytes, which silently mangles long
@@ -814,6 +815,7 @@ while :; do
     # rest of its line comes from a blocking read that cannot end early. A
     # prompt is therefore only ever run on whole lines.
     while :; do
+        line_interrupted=0
         read_bytes 1 -t "$DRAIN_TIMEOUT"
         peek_rc=$?
         peek="$REPLY"
@@ -827,6 +829,13 @@ while :; do
             continue
         fi
         read_bytes "$MAX_LINE_BYTES"
+        rest_rc=$?
+        # The same two shapes of an INT as at the first line, and the same
+        # answer: drop what is in hand, here the whole paste, since its last
+        # line is cut short. line_interrupted is this line's own mark. An INT in
+        # an earlier line that still ended leaves interrupted set, and an
+        # unfinished last line after it is whole as sent, so that one runs.
+        if (( rest_rc > 128 || (rest_rc != 0 && line_interrupted) )); then continue 2; fi
         line+=$'\n'"$peek$REPLY"
     done
 
