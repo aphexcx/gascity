@@ -1025,6 +1025,9 @@ func startKeptConversationInfo(info sessionpkg.Info) bool {
 // re-read revision where the store has conditional writes. A refused heal is
 // skipped rather than retried. The heal is level-triggered, so the next tick
 // recomputes it from a snapshot that includes the concurrent write.
+//
+// The heal also clears what an ended suspend left on the row of an active
+// session (sessionpkg.EndedSuspendPatch), whoever started it again.
 func healStateWithRollbackInfo(info sessionpkg.Info, alive bool, observed bool, sessFront *sessionpkg.Store, clk clock.Clock, startupTimeout time.Duration, rollbackAvailable bool) (map[string]string, error) {
 	// Closed beads are terminal; their advisory state metadata should not move
 	// (matches healStateWithRollback's session.Status == "closed" guard —
@@ -1033,6 +1036,17 @@ func healStateWithRollbackInfo(info sessionpkg.Info, alive bool, observed bool, 
 		return nil, nil
 	}
 	batch := healStatePatchWithRollbackInfo(info, alive, observed, clk, startupTimeout, rollbackAvailable)
+	if clk != nil {
+		if ended := sessionpkg.EndedSuspendPatch(info, clk.Now()); len(ended) > 0 {
+			// This clears a hold, so a suspend written since the snapshot has to
+			// be seen also where only the store shows it, not yet the cache.
+			unchanged, err := sessFront.LifecycleUnchangedInStore(info)
+			if err != nil || !unchanged {
+				return nil, err
+			}
+			batch = mergeMetadataPatch(batch, ended)
+		}
+	}
 	if len(batch) == 0 {
 		return nil, nil
 	}

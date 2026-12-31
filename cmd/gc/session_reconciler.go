@@ -4366,12 +4366,12 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 		// place: the recovered session stays protected until held_until expires,
 		// and once it is alive again the live keep-alive guard below holds it up,
 		// so this arm cannot re-fire (its !alive precondition). Suspend holds
-		// (sleep_intent="user-hold") and config-suppressed sessions are excluded,
+		// (IsSuspendHeldInfo) and config-suppressed sessions are excluded,
 		// and the respawn arm's own quarantine/circuit-breaker/provider-health
 		// gates still apply. See TestReconcileSessionBeads_HeartbeatHeldDeadSessionRespawns.
 		if !shouldWake && !target.alive && !eval.ConfigSuppressed &&
 			decision.HasAssignedWork && !decision.DeferredTrigger && info.SleepIntent == "" &&
-			lifecycleTimerBlockerInfo(info, clk.Now()) == "user_hold" {
+			lifecycleTimerBlockerInfo(info, clk.Now()) == "user_hold" && !sessionpkg.IsSuspendHeldInfo(info, clk.Now()) {
 			shouldWake = true
 		}
 
@@ -4730,7 +4730,9 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 				hasAssignedWork = true
 			}
 		}
-		if poolFreeable && hasAssignedWork {
+		// A suspended worker is not stranded: it is down on purpose and keeps its
+		// ticket until somebody wakes it.
+		if poolFreeable && hasAssignedWork && !sessionpkg.IsSuspendHeldInfo(info, clk.Now()) {
 			// The runtime is gone but the session bead still owns
 			// in_progress work — almost always a CLI process that
 			// exited or hung without going through the clean drain

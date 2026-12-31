@@ -1683,6 +1683,8 @@ go_test(
         "session_start_turns_test.go",
         "session_startup_menu_test.go",
         "session_state_helpers_test.go",
+        "session_suspend_hold_pool_test.go",
+        "session_suspend_hold_test.go",
         "session_target_test.go",
         "session_template_overrides_test.go",
         "session_template_start_test.go",
