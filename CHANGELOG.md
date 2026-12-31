@@ -227,7 +227,10 @@ during the gf-9x2 rebuild onto v1.5.0 (one block per commit, in pick order).
   nothing to stderr: with a message there `get` counts as failed, and `gc mail
   read` and `gc mail reply` end with that message.
   `gc mail mark-read` marks any mail as before, and so does a person outside a
-  session.
+  session. Where the line about an unread mail names that command, it carries the
+  `--city` and `--rig` of the read, so it can be pasted as it stands. So does the
+  `gc session nudge` command that `--notify` prints when a turn was lost, which
+  left out `--rig`.
 
 - **The request for a mail's turn outlasts a busy nudge queue.** When the queue's
   lock could not be had for 8 seconds, a mail that came through the API lost its

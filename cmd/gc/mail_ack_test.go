@@ -20,6 +20,8 @@ import (
 	"github.com/gastownhall/gascity/internal/mail"
 	"github.com/gastownhall/gascity/internal/mail/beadmail"
 	"github.com/gastownhall/gascity/internal/session"
+	"github.com/gastownhall/gascity/internal/shellquote"
+	"github.com/gastownhall/gascity/internal/supervisor"
 )
 
 const testMailAckHookSleepEnv = "TEST_MAIL_ACK_HOOK_SLEEP_MS"
@@ -729,6 +731,88 @@ func TestMailReadOfAnUnprovedOwnerMarksNothing(t *testing.T) {
 	assertNotAcked(t, store, sender.ID)
 }
 
+// TestMailReadNamesACommandThatMarksTheMail pins that the command gc mail read
+// prints for marking by hand works as it stands: it goes to the city or the rig
+// that the read was told to use, from outside any city.
+func TestMailReadNamesACommandThatMarksTheMail(t *testing.T) {
+	damaged := func(t *testing.T, cityPath, _ string) {
+		appendToMailTestCityConfig(t, cityPath, "\n[[agent]]\nname = 42\n")
+	}
+	noSessionReadable := func(t *testing.T, _, id string) {
+		wrapScopeStoresForTest(t, func(result beads.StoreOpenResult, err error) (beads.StoreOpenResult, error) {
+			result.Store = onlyRecordStore{Store: result.Store, id: id}
+			return result, err
+		})
+	}
+	for _, tt := range []struct {
+		name      string
+		selection func(city, rig string) []string
+		breaks    func(t *testing.T, cityPath, id string)
+	}{
+		{"--city", func(city, _ string) []string { return []string{"--city", city} }, damaged},
+		{"--rig", func(_, rig string) []string { return []string{"--rig", rig} }, noSessionReadable},
+		{"--city and --rig", func(city, rig string) []string { return []string{"--city", city, "--rig", rig} }, damaged},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cityPath, store := setupMailAckTestCity(t, false, "reader")
+			t.Setenv("GC_HOME", t.TempDir())
+			dir := t.TempDir()
+			city, rig := filepath.Join(dir, "the city's own"), filepath.Join(dir, "far rig")
+			if err := os.Symlink(cityPath, city); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(rig, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			appendToMailTestCityConfig(t, cityPath, "\n[[rigs]]\nname = \"far\"\n")
+			site := fmt.Sprintf("[[rig]]\nname = \"far\"\npath = %q\n", rig)
+			if err := os.WriteFile(filepath.Join(cityPath, ".gc", "site.toml"), []byte(site), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := supervisor.NewRegistry(supervisor.RegistryPath()).Register(cityPath, "mail-ack-city"); err != nil {
+				t.Fatal(err)
+			}
+			reader := createTestSessionBead(t, store, "reader", "reader", "asleep", "1", "")
+			m, err := beadmail.New(store).Send("human", "reader", "ruling", "go on")
+			if err != nil {
+				t.Fatal(err)
+			}
+			asMailTestSession(t, reader)
+			leaveMailTestCity(t)
+			tt.breaks(t, cityPath, m.ID)
+
+			stdout, stderr, code := runMailTestCommand(append(tt.selection(city, rig), "mail", "read", m.ID)...)
+			_, rest, _ := strings.Cut(stderr, "; if it is yours, ")
+			command, _, found := strings.Cut(rest, " marks it)")
+			if code != 0 || !strings.Contains(stdout, "go on") || !found {
+				t.Fatalf("gc mail read = %d; stdout=%q stderr=%q; want it shown, and a command that marks it", code, stdout, stderr)
+			}
+			assertNotAcked(t, store, m.ID)
+
+			args, isGC := strings.CutPrefix(command, "gc ")
+			if !isGC {
+				t.Fatalf("the printed command is %q, want one of gc", command)
+			}
+			if stdout, stderr, code := runMailTestCommand(shellquote.Split(args)...); code != 0 {
+				t.Errorf("%s = %d; stdout=%q stderr=%q; want the mail marked", command, code, stdout, stderr)
+			}
+			if b, err := store.Get(m.ID); err != nil || !beadmail.IsRead(b) {
+				t.Errorf("mail %s is read=%t, %v after %s; want it read", m.ID, beadmail.IsRead(b), err, command)
+			}
+		})
+	}
+}
+
+// leaveMailTestCity takes the caller out of the test's city: no flag and no
+// variable names one, and the working directory is in none.
+func leaveMailTestCity(t *testing.T) {
+	t.Helper()
+	cityFlag = ""
+	t.Setenv("GC_CITY", "")
+	t.Setenv("GC_CITY_PATH", "")
+	t.Chdir(t.TempDir())
+}
+
 // TestMailReadOfAPersonNeedsNoStore pins that a person's own mail is marked while
 // the store that keeps its acknowledgement cannot be opened, and that a session's
 // mail is not.
@@ -826,12 +910,7 @@ printf '{"id":"%s","from":"sender","to":"%s","body":"go on"}\n' "$2" "$(cat "$di
 		notForYou = "gc mail read: 7 stays unread: it is for reader, not for you\n"
 		unproved  = "gc mail read: 7 stays unread: whether it is for you cannot be told (read it again later; if it is yours, gc mail mark-read 7 marks it): "
 	)
-	outside := func(t *testing.T) {
-		cityFlag = ""
-		t.Setenv("GC_CITY", "")
-		t.Setenv("GC_CITY_PATH", "")
-		t.Chdir(t.TempDir())
-	}
+	outside := leaveMailTestCity
 	for _, tt := range []struct {
 		name, session string // whose GC_SESSION_ID the caller has: an alias, or a name without a record
 		alias         string // GC_ALIAS and GC_AGENT
@@ -852,11 +931,15 @@ printf '{"id":"%s","from":"sender","to":"%s","body":"go on"}\n' "$2" "$(cat "$di
 		{name: "its recipient, of whom the city knows nothing", session: "gc-999", alias: "guest", to: "guest", marks: true},
 		{name: "its recipient, outside a city", session: "gc-999", alias: "guest", to: "guest", leave: outside, marks: true},
 		{name: "somebody else, outside a city", session: "gc-999", alias: "guest", to: "reader", leave: outside, stderr: notForYou},
-		{name: "a session that carries another's alias, in a city --city does not find", session: "", alias: "reader", to: "reader", flags: []string{"--city", "/no/such/city"}, stderr: unproved + "not a city directory: "},
+		{name: "a session that carries another's alias, in a city --city does not find", session: "", alias: "reader", to: "reader", flags: []string{"--city", "/no/such/city"}, stderr: strings.Replace(unproved, "gc mail mark-read", "gc --city /no/such/city mail mark-read", 1) + "not a city directory: "},
 		{name: "a session that carries another's alias, in a city GC_CITY does not find", session: "", alias: "reader", to: "reader", leave: func(t *testing.T) {
 			outside(t)
 			t.Setenv("GC_CITY", "/no/such/city")
 		}, stderr: unproved + "not in a city directory "},
+		{name: "its recipient, with a remote city that a flag chooses", session: "reader", alias: "reader", to: "reader", leave: func(t *testing.T) {
+			outside(t)
+			t.Setenv("GC_NO_API", "")
+		}, flags: []string{"--city-url", "https://box:9443", "--city-name", "far"}, stderr: unproved + "this command does not support a remote city "},
 		{name: "a session without an alias that carries another's", session: "", alias: "reader", to: "reader", stderr: notForYou},
 		{name: "a session called human", session: "gc-999", alias: "human", to: "human", stderr: "gc mail read: 7 stays unread: it is for human, not for you\n"},
 		{name: "a session called human, outside a city", session: "gc-999", alias: "human", to: "human", leave: outside, stderr: "gc mail read: 7 stays unread: it is for human, not for you\n"},

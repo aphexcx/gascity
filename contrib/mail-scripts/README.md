@@ -60,6 +60,12 @@ open http://127.0.0.1:8765/mail
 | `archive <id>` | `acknowledge_message` | Ack only, no output |
 | `delete <id>` | `acknowledge_message` | Alias for archive |
 
+A script answers an operation it does not know with exit status 2, and gc does
+not report that as an error. When `gc mail read` leaves a message unread and says
+that `gc mail mark-read <id>` marks it, that holds only for a script that knows
+`mark-read`, as this one does. If a script answers it with status 2, the command
+reports the message as marked although nothing was marked.
+
 ### Testing
 
 ```bash

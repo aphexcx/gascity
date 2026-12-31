@@ -22,6 +22,7 @@ import (
 	"github.com/gastownhall/gascity/internal/mail/beadmail"
 	mailexec "github.com/gastownhall/gascity/internal/mail/exec"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
+	"github.com/gastownhall/gascity/internal/shellquote"
 	"github.com/gastownhall/gascity/internal/telemetry"
 )
 
@@ -620,7 +621,7 @@ func tryMailReadForCaller(mp mail.Provider, rec events.Recorder, args []string, 
 	leaveUnread := func(why string) (int, bool) {
 		return showMailLeftUnread(id, msg, why, jsonOut, stdout, stderr), true
 	}
-	ifYours := fmt.Sprintf("if it is yours, gc mail mark-read %s marks it", id)
+	ifYours := fmt.Sprintf("if it is yours, %s mail mark-read %s marks it", gcCommand(), shellquote.Join([]string{id}))
 	unproved := func(err error) (int, bool) {
 		return leaveUnread(fmt.Sprintf("whether it is for you cannot be told (read it again later; %s): %v", ifYours, err))
 	}

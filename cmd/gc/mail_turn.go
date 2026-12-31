@@ -63,13 +63,17 @@ func (r mailActionResult) withTurn(asked bool, failures []mailNotifyFailure) mai
 	return r
 }
 
-// gcCommand is how a printed command starts: gc, for the city this command was
-// told to use.
+// gcCommand is how a printed command starts: gc, for the city and the rig this
+// command was told to use.
 func gcCommand() string {
-	if cityFlag == "" {
-		return "gc"
+	words := []string{"gc"}
+	if cityFlag != "" {
+		words = append(words, "--city", cityFlag)
 	}
-	return shellquote.Join([]string{"gc", "--city", cityFlag})
+	if rigFlag != "" {
+		words = append(words, "--rig", rigFlag)
+	}
+	return shellquote.Join(words)
 }
 
 // finishStoredMail ends a command that has stored one mail: the JSON result if
