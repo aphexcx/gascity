@@ -118,6 +118,9 @@ func TestInboundLineForRetiredRoomMemberFails(t *testing.T) {
 	}
 	// On a busy machine the post is answered before the delivery has ended, with
 	// a receipt that is still pending. The receipt has the verdict afterwards.
+	if status := result.Delivery.Status; status != extmsg.InboundDeliveryPending && status != extmsg.InboundDeliveryFailed {
+		t.Errorf("answer = %+v, want a pending or a failed delivery", result.Delivery)
+	}
 	ended := make(chan struct{})
 	go func() {
 		srv.waitForBackground()
