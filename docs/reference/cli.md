@@ -2879,6 +2879,9 @@ Display a message and mark it as read.
 Shows the full message details (ID, sender, recipient, subject, date, body).
 A session the message is not for, such as its sender, sees it and leaves it
 unread, so that it stays in the recipient's inbox and reminders.
+It stays unread, too, when the command cannot tell whether it is for the session:
+read it again later or, if it is yours, run "gc mail mark-read &lt;id&gt;". A message
+that cannot be looked up is not shown, and the command exits 1.
 The message stays in the store — use "gc mail archive" to remove it.
 
 ```
