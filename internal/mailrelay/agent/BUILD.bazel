@@ -59,6 +59,10 @@ go_test(
         "tells_test.go",
         "testenv_import_test.go",
     ],
+    data = glob(
+        ["*.go"],
+        exclude = ["*_test.go"],
+    ),
     embed = [":agent"],
     deps = [
         "//internal/api",
