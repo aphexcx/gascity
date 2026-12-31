@@ -363,6 +363,8 @@ func TestGetUnsupported(t *testing.T) {
 	}{
 		{"empty-success", "exit 0", true},
 		{"unknown-operation", "exit 2", true},
+		{"unknown-status-with-a-message", "echo 'it went wrong' >&2; exit 2", false},
+		{"empty-success-with-a-message", "echo 'it went wrong' >&2", false},
 		{"invalid-response", "echo '{invalid'", false},
 		{"provider-error", "exit 1", false},
 	} {
@@ -370,7 +372,11 @@ func TestGetUnsupported(t *testing.T) {
 			p := NewProvider(writeScript(t, t.TempDir(), tc.script))
 			_, err := p.Get("m-1")
 			if err == nil || errors.Is(err, ErrGetUnsupported) != tc.unsupported {
-				t.Errorf("Get error = %v, want unsupported=%t", err, tc.unsupported)
+				t.Fatalf("Get error = %v, want unsupported=%t", err, tc.unsupported)
+			}
+			const said = "it went wrong"
+			if want := said + " (a script without get must write nothing to stderr)"; strings.Contains(tc.script, said) != strings.Contains(err.Error(), want) {
+				t.Errorf("Get error = %v for %s; want %q when the script said that", err, tc.script, want)
 			}
 		})
 	}

@@ -1324,7 +1324,7 @@ func resolveLiveConfiguredNamedMailTargetCached(sessStore beads.Store, identifie
 }
 
 func resolveMailTargets(sessStore beads.Store, identifier string) (resolvedMailTarget, error) {
-	return resolveMailTargetsCached(sessStore, identifier, nil)
+	return resolveMailTargetsCached(sessStore, identifier, nil, configuredMailboxAddress)
 }
 
 func resolveMailTargetsWithConfig(cityPath string, cfg *config.City, sessStore beads.Store, identifier string) (resolvedMailTarget, error) {
@@ -1356,10 +1356,20 @@ func resolveMailTargetsWithConfigCached(cityPath string, cfg *config.City, sessS
 			return resolvedMailTarget{}, err
 		}
 	}
-	return resolveMailTargetsCached(sessStore, identifier, cache)
+	seatAddress := configuredMailboxAddress
+	if cfg != nil {
+		// The loaded config names the seats. Another load can fail, and the seat
+		// would then count as absent.
+		seatAddress = func(identifier string) (string, bool) {
+			return configuredMailboxAddressWithConfig(cityPath, cfg, identifier)
+		}
+	}
+	return resolveMailTargetsCached(sessStore, identifier, cache, seatAddress)
 }
 
-func resolveMailTargetsCached(sessStore beads.Store, identifier string, cache *mailIdentitySessionCache) (resolvedMailTarget, error) {
+// resolveMailTargetsCached resolves identifier by the session records, and by
+// seatAddress, the mailbox address of a configured seat, when it has no record.
+func resolveMailTargetsCached(sessStore beads.Store, identifier string, cache *mailIdentitySessionCache, seatAddress func(string) (string, bool)) (resolvedMailTarget, error) {
 	if normalized := normalizeNamedSessionTarget(identifier); normalized == "" || normalized == "human" {
 		return resolvedMailTarget{display: "human", recipients: []string{"human"}}, nil
 	}
@@ -1371,7 +1381,7 @@ func resolveMailTargetsCached(sessStore beads.Store, identifier string, cache *m
 			} else if matched {
 				return target, nil
 			}
-			if address, ok := configuredMailboxAddress(identifier); ok {
+			if address, ok := seatAddress(identifier); ok {
 				return resolvedMailTarget{display: address, recipients: []string{address}}, nil
 			}
 		}
@@ -1433,19 +1443,29 @@ func resolveDefaultMailTargetsForCommand(stderr io.Writer, cmdName string) (reso
 }
 
 func resolveMailTargetCandidates(cityPath string, cfg *config.City, sessStore beads.Store, candidates []string, stderr io.Writer, cmdName string) (resolvedMailTarget, bool) {
+	target, err := lookUpMailTargetCandidates(cityPath, cfg, sessStore, candidates)
+	if err == nil {
+		return target, true
+	}
+	if len(candidates) != 1 && errors.Is(err, session.ErrSessionNotFound) {
+		err = fmt.Errorf("no mail identity resolved (tried %v)", candidates)
+	}
+	fmt.Fprintf(stderr, "%s: %v\n", cmdName, err) //nolint:errcheck // best-effort stderr
+	return resolvedMailTarget{}, false
+}
+
+// lookUpMailTargetCandidates returns the target of the first candidate that has
+// one. The error is ErrSessionNotFound only when every look was made and none of
+// the candidates is a session's or a configured seat's.
+func lookUpMailTargetCandidates(cityPath string, cfg *config.City, sessStore beads.Store, candidates []string) (resolvedMailTarget, error) {
 	cache := &mailIdentitySessionCache{}
 	for _, c := range candidates {
 		target, err := resolveMailTargetsWithConfigCached(cityPath, cfg, sessStore, c, cache)
-		if err == nil {
-			return target, true
-		}
-		if len(candidates) == 1 || !errors.Is(err, session.ErrSessionNotFound) {
-			fmt.Fprintf(stderr, "%s: %v\n", cmdName, err) //nolint:errcheck // best-effort stderr
-			return resolvedMailTarget{}, false
+		if err == nil || !errors.Is(err, session.ErrSessionNotFound) || len(candidates) == 1 {
+			return target, err
 		}
 	}
-	fmt.Fprintf(stderr, "%s: no mail identity resolved (tried %v)\n", cmdName, candidates) //nolint:errcheck // best-effort stderr
-	return resolvedMailTarget{}, false
+	return resolvedMailTarget{}, session.ErrSessionNotFound
 }
 
 func resolveDefaultMailSenderForCommand(cityPath string, cfg *config.City, sessStore beads.Store, stderr io.Writer, cmdName string) (string, bool) {
@@ -1767,6 +1787,9 @@ func newMailReadCmd(stdout, stderr io.Writer) *cobra.Command {
 Shows the full message details (ID, sender, recipient, subject, date, body).
 A session the message is not for, such as its sender, sees it and leaves it
 unread, so that it stays in the recipient's inbox and reminders.
+It stays unread, too, when the command cannot tell whether it is for the session:
+read it again later or, if it is yours, run "gc mail mark-read <id>". A message
+that cannot be looked up is not shown, and the command exits 1.
 The message stays in the store — use "gc mail archive" to remove it.`,
 		Args: cobra.ArbitraryArgs,
 		RunE: func(_ *cobra.Command, args []string) error {

@@ -2641,25 +2641,30 @@ esac
 }
 
 func TestCmdMailReplyExecProviderGetFailure(t *testing.T) {
-	clearRemoteMailIdentityEnv(t)
-	dir := t.TempDir()
-	script := filepath.Join(dir, "mail-exec")
-	data := `#!/bin/sh
+	// Status 2 says that the script has no get, unless it also says what went wrong.
+	for _, status := range []string{"1", "2"} {
+		t.Run("status "+status, func(t *testing.T) {
+			clearRemoteMailIdentityEnv(t)
+			dir := t.TempDir()
+			script := filepath.Join(dir, "mail-exec")
+			data := `#!/bin/sh
 case "$1" in
-  get) echo "get failed" >&2; exit 1 ;;
+  get) echo "get failed" >&2; exit ` + status + ` ;;
   reply) touch "${0%/*}/called" ;;
 esac
 `
-	if err := os.WriteFile(script, []byte(data), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("GC_MAIL", "exec:"+script)
-	var out, stderr bytes.Buffer
-	if rc := cmdMailReply([]string{"gc-1", "answer"}, "", "", false, &out, &stderr); rc != 1 || !strings.Contains(stderr.String(), "get failed") {
-		t.Errorf("get failure: rc=%d stdout=%q stderr=%q", rc, &out, &stderr)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "called")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("unexpected reply marker: stat returned %v", err)
+			if err := os.WriteFile(script, []byte(data), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("GC_MAIL", "exec:"+script)
+			var out, stderr bytes.Buffer
+			if rc := cmdMailReply([]string{"gc-1", "answer"}, "", "", false, &out, &stderr); rc != 1 || !strings.Contains(stderr.String(), "get failed") {
+				t.Errorf("get failure: rc=%d stdout=%q stderr=%q", rc, &out, &stderr)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "called")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("unexpected reply marker: stat returned %v", err)
+			}
+		})
 	}
 }
 

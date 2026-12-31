@@ -537,6 +537,7 @@ case "$op" in
       subject: (.subject // ""),
       body: (.body_md // .subject // ""),
       created_at: (.created_ts // (now | strftime("%Y-%m-%dT%H:%M:%SZ"))),
+      read: true,
       thread_id: $tid,
       reply_to: $rt
     }'

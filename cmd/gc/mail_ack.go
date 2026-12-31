@@ -620,8 +620,9 @@ func tryMailReadForCaller(mp mail.Provider, rec events.Recorder, args []string, 
 	leaveUnread := func(why string) (int, bool) {
 		return showMailLeftUnread(id, msg, why, jsonOut, stdout, stderr), true
 	}
+	ifYours := fmt.Sprintf("if it is yours, gc mail mark-read %s marks it", id)
 	unproved := func(err error) (int, bool) {
-		return leaveUnread(fmt.Sprintf("whether it is for you cannot be told: %v", err))
+		return leaveUnread(fmt.Sprintf("whether it is for you cannot be told (read it again later; %s): %v", ifYours, err))
 	}
 	forSomebodyElse := fmt.Sprintf("it is for %s, not for you", msg.To)
 	// A mail that names the caller's own session, as a reply does, needs no store.
@@ -629,12 +630,12 @@ func tryMailReadForCaller(mp mail.Provider, rec events.Recorder, args []string, 
 		return 0, false
 	}
 	if mailRecipientRoute(msg) == "" {
-		return unproved(errors.New("it names no recipient"))
+		return leaveUnread(fmt.Sprintf("it names no recipient (%s)", ifYours))
 	}
 	if isPerson && !isPersonMailAddress(msg.To) {
 		return leaveUnread(forSomebodyElse)
 	}
-	if storeless && cityPath == "" {
+	if storeless && outsideAnyCity(cfgErr) {
 		// Outside a city no session has a record, and each name is an address of its own.
 		if !isPersonMailAddress(msg.To) && slices.Contains(callers, msg.To) {
 			return 0, false
@@ -670,10 +671,13 @@ func tryMailReadForCaller(mp mail.Provider, rec events.Recorder, args []string, 
 	case !confirmOn && !isPersonMailAddress(msg.To):
 		// A configured seat can have mail before its first session has a record. With
 		// confirmation on, a read is acknowledged by a session, and it has none.
-		seat, isSeat := resolveMailTargetCandidates(cityPath, cfg, sessStore, callers, io.Discard, "gc mail read")
-		if isSeat {
+		seat, err := lookUpMailTargetCandidates(cityPath, cfg, sessStore, callers)
+		switch {
+		case err == nil:
 			isRecipient = slices.Contains(seat.recipients, mailRecipientRoute(msg))
-		} else if storeless && noSession {
+		case !errors.Is(err, sessionpkg.ErrSessionNotFound) && !errors.Is(err, sessionpkg.ErrAmbiguous):
+			return unproved(err)
+		case storeless && noSession && errors.Is(err, sessionpkg.ErrSessionNotFound):
 			// A script has mail for names that the city knows nothing of.
 			isRecipient = slices.Contains(callers, msg.To)
 		}
@@ -694,6 +698,14 @@ func tryMailReadForCaller(mp mail.Provider, rec events.Recorder, args []string, 
 		_ = recordMailAck(mailStore, rec, id, reader, incarnation, mailAckKindRead, time.Now().UTC())
 	}
 	return code, true
+}
+
+// outsideAnyCity reports whether err, the error of resolveCity, says that the
+// caller is in no city. A city that the environment names and that is not found is
+// another matter, and so is a remote one that is the default context: its sessions
+// have records, and nobody looked at them.
+func outsideAnyCity(err error) bool {
+	return isCityDiscoveryNotFound(err) && !localCityEnvPresent()
 }
 
 // showMailLeftUnread shows msg, which mp.Get has fetched, and says why the caller
