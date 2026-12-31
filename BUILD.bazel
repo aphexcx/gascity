@@ -169,6 +169,7 @@ exports_files([
     ".claude/skills/verify/SKILL.md",
     "CONTRIBUTING.md",
     "GNUmakefile",
+    "MODULE.bazel",
     "Makefile",
     "TESTING.md",
     "go.mod",

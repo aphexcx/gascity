@@ -1,7 +1,13 @@
 load("@rules_go//go:def.bzl", "go_test")
 
+# A large test has 900 s. On hosted runners (2026-12-30) this target took 238 s
+# alone. Beside the suite's other tests it took 272 s to 297 s or was cut at its
+# former limit of 300 s. It has no shards, because in 2, 4 or 8 of them
+# TestComplexityReportUpdateAndDiffUseStableJSONKeys fails: it needs the git
+# repository that an earlier test makes in the runfiles.
 go_test(
     name = "scripts_test",
+    size = "large",
     srcs = [
         "add_testenv_import_test.go",
         "bazel_pilot_pins_test.go",
@@ -66,6 +72,7 @@ go_test(
     ) + [
         "//:.claude/skills/verify/SKILL.md",
         "//:CONTRIBUTING.md",
+        "//:MODULE.bazel",
         "//:Makefile",
         "//:go.mod",
         "//:repo_meta",
@@ -73,6 +80,7 @@ go_test(
         "//contrib:all_files",
         "//scripts/testdata/test-go-test-shard/env_required:pkg_files",
         "//scripts/testdata/test-go-test-shard/no_extra_env:pkg_files",
+        "//third_party/patches:beads_migrations.patch",
     ],
     deps = [
         "//internal/bazeltest",
