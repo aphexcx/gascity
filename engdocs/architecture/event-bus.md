@@ -93,6 +93,10 @@ List(Filter{Type, Actor, Since, AfterSeq})
   --> reads all events from .gc/events.jsonl
   --> applies filter predicates (AND semantics)
   --> returns matching events as []Event
+  --> with a Type, FileRecorder leaves an archive closed when its summary in
+      .gc/events-archive-types/ rules the type out. A summary lists the event
+      types of one archive. It is written after the archive was read to its end
+      without an error, and the folder can be deleted at any time
 
 LatestSeq()
   --> scans file for highest Seq value

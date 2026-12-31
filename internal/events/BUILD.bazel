@@ -3,6 +3,7 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "events",
     srcs = [
+        "archive_types.go",
         "backend_payloads.go",
         "control_payloads.go",
         "dispatch_payloads.go",
@@ -34,7 +35,9 @@ go_library(
     ],
     importpath = "github.com/gastownhall/gascity/internal/events",
     visibility = ["//:__subpackages__"],
-    deps = select({
+    deps = [
+        "//internal/fsys",
+    ] + select({
         "@rules_go//go/platform:android": [
             "@org_golang_x_sys//unix",
         ],
@@ -48,6 +51,7 @@ go_library(
 go_test(
     name = "events_test",
     srcs = [
+        "archive_types_test.go",
         "backend_payloads_test.go",
         "conformance_test.go",
         "control_payloads_test.go",

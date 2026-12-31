@@ -833,9 +833,15 @@ func (r *FileRecorder) rotateLocked() (RotationResult, error) {
 	}, nil
 }
 
-// List returns events matching the filter from the underlying file.
+// List returns events matching the filter from the underlying file. For a
+// filter that names a type, it opens an archive only when the archive can hold
+// a match (see archiveTypesDir). A limited list stops at its last match and a
+// read-only provider writes nothing, so neither keeps archive summaries.
 func (r *FileRecorder) List(filter Filter) ([]Event, error) {
-	return ReadFiltered(r.path, filter)
+	if filter.Type == "" || filter.Limit > 0 || r.readOnly {
+		return ReadFiltered(r.path, filter)
+	}
+	return readFilteredByType(r.path, filter, r.stderr)
 }
 
 // ListInFlight returns events matching the filter, including any still stranded

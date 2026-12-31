@@ -2,7 +2,6 @@ package orders
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -383,41 +382,17 @@ func checkEvent(a Order, ep events.Provider, cursorFn CursorFunc) TriggerResult 
 	matched, err := ep.List(events.Filter{
 		Type:     a.On,
 		AfterSeq: cursor,
+		// Exclude the dispatcher's own order-tracking bookkeeping beads so an event
+		// order never self-fires on lifecycle events emitted by those beads (#3720).
+		WithoutLabel: labelOrderTracking,
 	})
 	if err != nil {
 		return TriggerResult{Due: false, Reason: fmt.Sprintf("event: read error: %v", err)}
 	}
-	var count int
-	for _, e := range matched {
-		// Exclude the dispatcher's own order-tracking bookkeeping beads so an event
-		// order never self-fires on lifecycle events emitted by those beads (#3720).
-		if !payloadHasLabel(e.Payload, labelOrderTracking) {
-			count++
-		}
-	}
-	if count == 0 {
+	if len(matched) == 0 {
 		return TriggerResult{Due: false, Reason: "event: no matching events"}
 	}
-	return TriggerResult{Due: true, Reason: fmt.Sprintf("event: %d %s event(s)", count, a.On)}
-}
-
-// payloadHasLabel reports whether a JSON bead payload contains the given label.
-func payloadHasLabel(payload json.RawMessage, label string) bool {
-	if len(payload) == 0 {
-		return false
-	}
-	var p struct {
-		Labels []string `json:"labels"`
-	}
-	if err := json.Unmarshal(payload, &p); err != nil {
-		return false
-	}
-	for _, l := range p.Labels {
-		if l == label {
-			return true
-		}
-	}
-	return false
+	return TriggerResult{Due: true, Reason: fmt.Sprintf("event: %d %s event(s)", len(matched), a.On)}
 }
 
 // MaxSeqFromLabels extracts the highest seq:<N> value from bead labels.
