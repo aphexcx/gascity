@@ -81,6 +81,10 @@ RENEW_KB_PER_SEC=16384
 # What a renewal has beside the backups. The name starts with a dot because the
 # health report takes every other folder here for a database.
 RENEW_DIR="$BACKUP_ARTIFACT_DIR/.renew"
+# Where the order writes down what it says of old backups. The controller drops
+# the output of a run that ends with 0, and an unread mail holds the next ones
+# back. Not in the artifact dir, which is copied offsite.
+OLD_BACKUP_LOG="$CITY_ABS/.gc/runtime/packs/dolt/old-backups.log"
 
 if ! command -v jq >/dev/null 2>&1; then
     echo "backup: jq is required but not found in PATH" >&2
@@ -428,6 +432,24 @@ report_old_backups() {
         printf '%s: the old backup is at %s (%s KB). %s\n' "$db" "$old" "$kb" "$(old_backup_is_over "$db")"
     done
     [ -z "$found" ] || echo "If the disk is full, write to the people who run this city for you before you delete it; never delete the other folder."
+}
+
+# record_old_backups adds the time and what report_old_backups says as an entry to
+# $OLD_BACKUP_LOG, unless the last entry there says the same. So the log grows with
+# a change and not with every run, and its word outlives the old backup.
+record_old_backups() {
+    local said
+    local lines
+
+    said=$(report_old_backups)
+    [ -n "$said" ] || return 0
+    lines=$(printf 'time\n%s\n' "$said" | wc -l)
+    case "$(tail -n "$((lines))" "$OLD_BACKUP_LOG" 2>/dev/null)" in
+        ????-??-??T??:??:??Z$'\n'"$said") return 0 ;;
+    esac
+    { mkdir -p "$(dirname "$OLD_BACKUP_LOG")" &&
+        printf '%s\n%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$said" >>"$OLD_BACKUP_LOG"; } 2>/dev/null ||
+        echo "backup: cannot write to $OLD_BACKUP_LOG what is said here of old backups" >&2
 }
 
 # settle_renewal DB clears away what an unfinished renewal has left, and gives
@@ -828,6 +850,9 @@ acquire_backup_lock() {
 
 acquire_backup_lock
 settle_all_renewals
+# Before the syncs, because one that works may remove an old backup. None does
+# beside a link, and what a link leads to may not answer.
+link_aside >/dev/null || record_old_backups
 
 # GC_BACKUP_DATABASES optionally limits the run to the named scope databases
 # (comma separated).
@@ -973,7 +998,9 @@ if [ "$FAILED_COUNT" -gt 0 ]; then
 
 Each backup sync was attempted up to $BACKUP_SYNC_ATTEMPTS times with a ${BACKUP_SYNC_TIMEOUT_SECS}s bound per attempt. Diagnostics (common credential shapes redacted; a failed sync reports its first failed attempt):$FAILED_DETAILS
 
-A scope listed here has no backup newer than its last successful sync, so the recoverable copy is as old as that run. Check freshness per scope with gc bd backup status.${OLD_BACKUPS:+
+A scope listed here has no backup newer than its last successful sync, so the recoverable copy is as old as that run. Check freshness per scope with gc bd backup status.
+
+If the backup job has replaced a backup since this mail, $OLD_BACKUP_LOG says where the old one lies and until when it stays.${OLD_BACKUPS:+
 
 $OLD_BACKUPS}" \
         "dolt-backup:required-sync" "$FAILED_DBS|$FAILED_DETAILS" \
@@ -1032,6 +1059,7 @@ done <<EOF
 $SYNCED_DBS
 EOF
 report_old_backups | sed 's/^/backup: /'
+record_old_backups
 
 SUMMARY="backup — synced: $SYNCED/$TOTAL, unsupported: $UNSUPPORTED, offsite: $OFFSITE_STATUS"
 [ "$RENEWED" -eq 0 ] || SUMMARY="$SUMMARY, renewed: $RENEWED"

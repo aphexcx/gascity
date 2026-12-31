@@ -177,6 +177,12 @@ backup: hq: the old backup is at /srv/city/.dolt-backup/.renew/old-hq (11440000 
 backup: If the disk is full, write to the people who run this city for you before you delete it; never delete the other folder.
 ```
 
+Whenever this text changes, the order adds it to
+`.gc/runtime/packs/dolt/old-backups.log` in the city. Read that file when you find
+an unread mail about a failed sync: while the mail is unread no other one is sent,
+so it cannot name a backup that was replaced later. The file keeps an entry after
+the old backup is gone.
+
 On a full disk no sync works, so the old backup then stays after the three days
 too. If you run the city yourself, first check that the store still has
 everything you expect: rows it has lost can only come back from the old backup.
