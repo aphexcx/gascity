@@ -2,9 +2,14 @@ package events_test
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -91,6 +96,20 @@ func (h history) summaries() []string {
 	return paths
 }
 
+// summaryFiles returns the contents of the summaries by file name.
+func (h history) summaryFiles() map[string]string {
+	h.t.Helper()
+	files := map[string]string{}
+	for _, path := range h.summaries() {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			h.t.Fatal(err)
+		}
+		files[filepath.Base(path)] = string(data)
+	}
+	return files
+}
+
 // opened returns how many archives one more List(filter) opens.
 func (h history) opened(filter events.Filter) int {
 	h.t.Helper()
@@ -160,7 +179,8 @@ func TestListByTypeFindsEveryEventAroundARotation(t *testing.T) {
 
 func TestListByTypeAfterSeqOpensOnlyArchivesWithALaterEvent(t *testing.T) {
 	h := newHistory(t)
-	h.rotate(rare("first"), created("a"), created("b"))
+	// An event before the first of the type, because AfterSeq 0 asks for all.
+	h.rotate(created("a"), rare("first"), created("b"))
 	h.rotate(created("c"))
 	first := h.mustList(events.Filter{Type: rareType})[0].Seq
 
@@ -169,7 +189,7 @@ func TestListByTypeAfterSeqOpensOnlyArchivesWithALaterEvent(t *testing.T) {
 	if n := h.opened(events.Filter{Type: rareType, AfterSeq: first}); n != 0 {
 		t.Errorf("List after the last event of the type opened %d of 2 archives, want 0", n)
 	}
-	if n := h.opened(events.Filter{Type: rareType, AfterSeq: first - 1}); n != 1 && first > 1 {
+	if n := h.opened(events.Filter{Type: rareType, AfterSeq: first - 1}); n != 1 {
 		t.Errorf("List before the last event of the type opened %d of 2 archives, want 1", n)
 	}
 	h.rotate(rare("second"))
@@ -309,19 +329,21 @@ func TestListByTypeReadsTheArchiveWhenItsSummaryIsNoGood(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The summary of another version is about this very archive and leaves the
-	// event out.
-	otherVersion := bytes.Replace(good, []byte(`"version":1`), []byte(`"version":0`), 1)
-	otherVersion = bytes.Replace(otherVersion, []byte(rareType), []byte("another.type"), 1)
-	if bytes.Contains(otherVersion, []byte(rareType)) || bytes.Contains(otherVersion, []byte(`"version":1`)) {
-		t.Fatalf("summary %q is not in the expected form", good)
+	if !bytes.Equal(sealed(t, good), good) {
+		t.Fatalf("summary %q does not carry the checksum of its other fields", good)
 	}
+	// Whole summaries about this very archive that leave the event out.
+	leavesOut := edited(t, good, `"`+rareType+`"`, `"another.type"`)
+	otherVersion := sealed(t, edited(t, leavesOut, `"version":2`, `"version":3`))
+	noChecksum := checksumField.ReplaceAll(leavesOut, nil)
 	for name, data := range map[string][]byte{
-		"empty":         nil,
-		"cut short":     good[:len(good)/2],
-		"no fields":     []byte("{}"),
-		"null":          []byte("null"),
-		"other version": otherVersion,
+		"empty":            nil,
+		"cut short":        good[:len(good)/2],
+		"no fields":        []byte("{}"),
+		"null":             []byte("null"),
+		"other version":    otherVersion,
+		"no checksum":      noChecksum,
+		"before checksums": edited(t, noChecksum, `"version":2`, `"version":1`),
 	} {
 		if err := os.WriteFile(summaries[0], data, 0o600); err != nil {
 			t.Fatal(err)
@@ -332,6 +354,126 @@ func TestListByTypeReadsTheArchiveWhenItsSummaryIsNoGood(t *testing.T) {
 		if now, err := os.ReadFile(summaries[0]); err != nil || !bytes.Equal(now, good) {
 			t.Errorf("%s: summary = %q, %v; want it written anew", name, now, err)
 		}
+	}
+}
+
+// checksumField is the checksum of a summary, its last field.
+var checksumField = regexp.MustCompile(`,"checksum":"[^"]*"`)
+
+// edited replaces the one place where old stands in a summary.
+func edited(t *testing.T, summary []byte, old, now string) []byte {
+	t.Helper()
+	if n := bytes.Count(summary, []byte(old)); n != 1 {
+		t.Fatalf("summary %q holds %q %d times, want once", summary, old, n)
+	}
+	return bytes.Replace(summary, []byte(old), []byte(now), 1)
+}
+
+// sealed gives a summary the checksum that fits its other fields.
+func sealed(t *testing.T, summary []byte) []byte {
+	t.Helper()
+	if !checksumField.Match(summary) {
+		t.Fatalf("summary %q has no checksum", summary)
+	}
+	sum := sha256.Sum256(checksumField.ReplaceAll(summary, []byte(`,"checksum":""`)))
+	return checksumField.ReplaceAll(summary, []byte(`,"checksum":"`+hex.EncodeToString(sum[:])+`"`))
+}
+
+func TestListByTypeFindsTheEventWhenItsSummaryIsDamagedButValidJSON(t *testing.T) {
+	h := newHistory(t)
+	h.rotate(created("a"), created("b"), rare("kept"))
+	filter := events.Filter{Type: rareType, WithoutLabel: "order-tracking"}
+	kept := h.mustList(filter)
+	if len(kept) != 1 {
+		t.Fatalf("List = %+v, want the event", kept)
+	}
+	last := kept[0].Seq
+	filter.AfterSeq = last - 1
+	summaries := h.summaries()
+	if len(summaries) != 1 {
+		t.Fatalf("summaries = %q, want one", summaries)
+	}
+	good, err := os.ReadFile(summaries[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	lastSeq := fmt.Sprintf(`%q:%d`, rareType, last)
+	for _, damage := range []struct{ name, old, now string }{
+		{"another type name in last_seq", lastSeq, fmt.Sprintf(`%q:%d`, "session.dialog_unanswereD", last)},
+		{"a lower number in last_seq", lastSeq, fmt.Sprintf(`%q:%d`, rareType, last-1)},
+		{"a missing entry in unlabeled", `,"` + rareType + `":true`, ``},
+	} {
+		t.Run(damage.name, func(t *testing.T) {
+			h := history{t: t, dir: h.dir, path: h.path}
+			if err := os.WriteFile(summaries[0], edited(t, good, damage.old, damage.now), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if got := h.mustList(filter); len(got) != 1 || got[0].Subject != "kept" {
+				t.Errorf("List = %+v, want the event", got)
+			}
+			if now, err := os.ReadFile(summaries[0]); err != nil || !bytes.Equal(now, good) {
+				t.Errorf("summary = %q, %v; want it written anew as %q", now, err, good)
+			}
+			if n := h.opened(events.Filter{Type: events.MailSent, WithoutLabel: "order-tracking"}); n != 0 {
+				t.Errorf("a List for an absent type opened %d of 1 archives after the repair, want 0", n)
+			}
+		})
+	}
+}
+
+func TestListWithoutSummaryWritesUsesTheSummariesAndLeavesThemAlone(t *testing.T) {
+	h := newHistory(t)
+	filter := events.Filter{Type: rareType}
+	h.rotate(created("a"))
+	h.rotate(created("b"))
+	h.rotate(created("c"), rare("behind a damaged summary"))
+	h.mustList(filter)
+	if err := os.Remove(h.archives()[0]); err != nil {
+		t.Fatal(err)
+	}
+	damaged := h.summaries()[2]
+	good, err := os.ReadFile(damaged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(damaged, edited(t, good, `"`+rareType+`"`, `"another.type"`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.rotate(created("d"), rare("without a summary"))
+	before := h.summaryFiles()
+
+	reader := events.WithoutSummaryWrites(h.open(&bytes.Buffer{}))
+	got, err := reader.List(filter)
+	if err != nil || len(got) != 2 {
+		t.Errorf("List = %+v, %v; want both events", got, err)
+	}
+	if now := h.summaryFiles(); !maps.Equal(now, before) {
+		t.Errorf("summaries = %q, want them as they were: %q", now, before)
+	}
+	n := eventstest.CountArchiveReads(t, h.dir, func() bool {
+		_, err := reader.List(filter)
+		return err != nil
+	})
+	if n != 2 {
+		t.Errorf("List opened %d of 3 archives, want all but the one with a whole summary", n)
+	}
+
+	if got := h.mustList(filter); len(got) != 2 {
+		t.Errorf("a List that may write = %+v, want both events", got)
+	}
+	if now := h.summaryFiles(); len(now) != 3 || now[filepath.Base(damaged)] != string(good) {
+		t.Errorf("summaries = %q, want one for each of the 3 archives and %q anew", now, good)
+	}
+}
+
+func TestWithoutSummaryWritesReturnsAnotherProviderAsItIs(t *testing.T) {
+	fake := events.NewFake()
+	if got := events.WithoutSummaryWrites(fake); got != events.Provider(fake) {
+		t.Errorf("WithoutSummaryWrites(fake) = %v, want the fake", got)
+	}
+	if got := events.WithoutSummaryWrites(nil); got != nil {
+		t.Errorf("WithoutSummaryWrites(nil) = %v, want nil", got)
 	}
 }
 

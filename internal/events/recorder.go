@@ -838,10 +838,15 @@ func (r *FileRecorder) rotateLocked() (RotationResult, error) {
 // a match (see archiveTypesDir). A limited list stops at its last match and a
 // read-only provider writes nothing, so neither keeps archive summaries.
 func (r *FileRecorder) List(filter Filter) ([]Event, error) {
+	return r.list(filter, true)
+}
+
+// list is List. It writes and removes archive summaries only with keep.
+func (r *FileRecorder) list(filter Filter, keep bool) ([]Event, error) {
 	if filter.Type == "" || filter.Limit > 0 || r.readOnly {
 		return ReadFiltered(r.path, filter)
 	}
-	return readFilteredByType(r.path, filter, r.stderr)
+	return readFilteredByType(r.path, filter, keep, r.stderr)
 }
 
 // ListInFlight returns events matching the filter, including any still stranded

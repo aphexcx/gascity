@@ -1,6 +1,8 @@
 package events
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,14 +18,17 @@ import (
 // .gz archive: the event types in it. An archive never changes once rotation
 // has installed it, so a reader that looks for one type can leave an archive
 // closed when its summary rules the type out. The folder is disposable: a
-// summary that is missing, damaged or about another file costs one read of its
-// archive and is then written anew.
+// summary that is missing, about another file or damaged, which its checksum
+// shows, is never used. The reader that asked for it reads the archive instead
+// and writes the summary anew if it can and may (see WithoutSummaryWrites). A
+// label that only the lost summary knew about costs one more read when it is
+// next asked for.
 const archiveTypesDir = "events-archive-types"
 
 // archiveTypesVersion is written into every summary. Raise it when a summary's
-// meaning changes, or when a line that was skipped as malformed starts to count
-// as an event; summaries of another version are not used.
-const archiveTypesVersion = 1
+// form or meaning changes, or when a line that was skipped as malformed starts
+// to count as an event; summaries of another version are not used.
+const archiveTypesVersion = 2
 
 // archiveTypes is the summary of one archive that was read to its end without
 // an error.
@@ -39,6 +44,21 @@ type archiveTypes struct {
 	// Unlabeled answers Filter.WithoutLabel. For each label that was asked
 	// about, it holds the types with at least one event that does not carry it.
 	Unlabeled map[string]map[string]bool `json:"unlabeled,omitempty"`
+	// Checksum covers every other field. A summary that was damaged on disk can
+	// still be valid JSON about the right file, and would rule out an archive
+	// that holds a match.
+	Checksum string `json:"checksum"`
+}
+
+// checksum returns the Checksum that fits the other fields.
+func (s archiveTypes) checksum() (string, error) {
+	s.Checksum = ""
+	data, err := json.Marshal(s)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 func newArchiveTypes(info os.FileInfo) archiveTypes {
@@ -87,16 +107,37 @@ func (s archiveTypes) add(e Event) {
 	}
 }
 
+// WithoutSummaryWrites returns p for a caller that may only read. Its List
+// answers from the archive summaries as p's does, but neither writes nor
+// removes one: an archive without a good summary is read on every call, until a
+// caller that may write has listed it. Only a FileRecorder keeps summaries; any
+// other provider is returned as it is.
+func WithoutSummaryWrites(p Provider) Provider {
+	if r, ok := p.(*FileRecorder); ok {
+		return summaryReader{r}
+	}
+	return p
+}
+
+// summaryReader is a FileRecorder whose List leaves the archive summaries alone.
+type summaryReader struct{ *FileRecorder }
+
+// List implements Provider. See WithoutSummaryWrites.
+func (r summaryReader) List(filter Filter) ([]Event, error) {
+	return r.list(filter, false)
+}
+
 // readFilteredByType is ReadFiltered for a filter that names a type. It opens
-// an archive only when no summary rules the type out, and leaves a summary of
-// each archive it had to read. A summary that cannot be written costs the next
-// reader time, never an event, so it is reported to stderr and the read goes on.
-func readFilteredByType(path string, filter Filter, stderr io.Writer) ([]Event, error) {
+// an archive only when no summary rules the type out. With keep, it leaves a
+// summary of each archive it had to read. A summary that cannot be written
+// costs the next reader time, never an event, so it is reported to stderr and
+// the read goes on.
+func readFilteredByType(path string, filter Filter, keep bool, stderr io.Writer) ([]Event, error) {
 	dir := filepath.Join(filepath.Dir(path), archiveTypesDir)
 	var wrote bool
 	var writeErr error
 	result, _, err := readFilteredTracked(path, filter, func(archive string, filter Filter, fn func(Event) bool) error {
-		summary, err := streamArchiveByType(dir, archive, filter, fn)
+		summary, err := streamArchiveByType(dir, archive, filter, keep, fn)
 		if err != nil || summary == nil || writeErr != nil {
 			return err
 		}
@@ -114,9 +155,10 @@ func readFilteredByType(path string, filter Filter, stderr io.Writer) ([]Event, 
 }
 
 // streamArchiveByType is streamArchive for a filter that names a type. It does
-// not open an archive whose summary in dir rules the type out. When there is no
-// summary that answers filter, it reads the whole archive and returns one.
-func streamArchiveByType(dir, archive string, filter Filter, fn func(Event) bool) (*archiveTypes, error) {
+// not open an archive whose summary in dir rules the type out. With keep, when
+// there is no summary that answers filter, it reads the whole archive and
+// returns one.
+func streamArchiveByType(dir, archive string, filter Filter, keep bool, fn func(Event) bool) (*archiveTypes, error) {
 	before, err := os.Stat(archive)
 	if err != nil {
 		return nil, streamArchive(archive, filter, fn)
@@ -125,7 +167,7 @@ func streamArchiveByType(dir, archive string, filter Filter, fn func(Event) bool
 	if ok && known.rulesOut(filter) {
 		return nil, nil
 	}
-	if ok && known.answers(filter) {
+	if !keep || (ok && known.answers(filter)) {
 		return nil, streamArchive(archive, filter, fn)
 	}
 
@@ -171,10 +213,18 @@ func readArchiveTypes(dir, archive string, info os.FileInfo) (summary archiveTyp
 	if err := json.Unmarshal(data, &summary); err != nil || !summary.describes(info) {
 		return archiveTypes{}, false
 	}
+	if sum, err := summary.checksum(); err != nil || sum != summary.Checksum {
+		return archiveTypes{}, false
+	}
 	return summary, true
 }
 
 func writeArchiveTypes(dir, archive string, summary archiveTypes) error {
+	sum, err := summary.checksum()
+	if err != nil {
+		return fmt.Errorf("computing the checksum of the summary of %q: %w", filepath.Base(archive), err)
+	}
+	summary.Checksum = sum
 	data, err := json.Marshal(summary)
 	if err != nil {
 		return fmt.Errorf("encoding the summary of %q: %w", filepath.Base(archive), err)

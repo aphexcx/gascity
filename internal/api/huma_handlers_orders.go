@@ -70,7 +70,9 @@ type OrderCheckListOutput struct {
 func (s *Server) humaHandleOrderCheck(_ context.Context, input *OrderCheckInput) (*OrderCheckListOutput, error) {
 	aa := s.state.Orders()
 
-	ep := s.state.EventProvider()
+	// A read leaves the archive summaries alone. The controller's dispatch
+	// writes the ones that an event order needs.
+	ep := events.WithoutSummaryWrites(s.state.EventProvider())
 
 	index := s.latestIndex()
 	cacheKey := cacheKeyFor("orders-check", input)
