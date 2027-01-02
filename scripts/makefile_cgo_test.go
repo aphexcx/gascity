@@ -134,6 +134,7 @@ func TestMakefileDarwinICUPrefix(t *testing.T) {
 					t.Skip("real Darwin ICU build requires macOS")
 				}
 				probe := testCommand("sh", filepath.Join(repoRoot(t), "scripts/lib/icu-prefix.sh"))
+				probe.Env = replaceScriptEnv(os.Environ(), "PATH", hostPath)
 				out, err := probe.CombinedOutput()
 				if err != nil {
 					var exitErr *exec.ExitError

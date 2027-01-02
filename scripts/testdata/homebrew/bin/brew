@@ -1,0 +1,12 @@
+#!/bin/sh
+# Homebrew for the tests in scripts/, with icu4c installed beside this folder.
+# Under a HOME it has not seen, the host's brew downloads its whole package
+# list before it answers the second question. It takes minutes on a slow line.
+case "$*" in
+  'list --formula') echo icu4c ;;
+  '--prefix icu4c') echo "$(dirname "$(dirname "$0")")/opt/icu4c" ;;
+  *)
+    echo "stand-in brew: no answer for: $*" >&2
+    exit 1
+    ;;
+esac
