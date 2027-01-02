@@ -569,7 +569,10 @@ func TestIdleSeparatedPromptsStaySeparate(t *testing.T) {
 	h := newHarness(t, nil)
 	s := h.start()
 	s.send("first prompt")
-	time.Sleep(2500 * time.Millisecond)
+	// The adapter takes whatever arrives within its drain window as one pasted
+	// prompt, so only the first turn's ready line says that the next prompt will
+	// be a turn of its own. A delay does not: a slow start reads both at once.
+	s.waitForTurns(1)
 	s.send("second prompt")
 	s.waitForTurns(2)
 	if _, code := s.closeAndWait(); code != 0 {
@@ -1109,9 +1112,11 @@ func TestInterruptMidTurnContinuesTheLoop(t *testing.T) {
 	h := newHarness(t, map[string]string{"STUB_SLEEP": "5", "STUB_SID": "sess_int"})
 	s := h.start()
 	s.send("slow turn")
-	time.Sleep(3 * time.Second) // inside the stub's sleep
+	// Before this line the adapter may not trap the signal yet, or may still be
+	// draining the prompt: then there is no turn to interrupt.
+	s.waitForOutput("zcode-repl turn in flight", adapterWaitBudget)
 	s.signal(syscall.SIGINT)
-	time.Sleep(2 * time.Second)
+	s.waitForTurns(1)
 
 	if !s.alive() {
 		t.Fatalf("adapter exited on SIGINT; it must absorb it:\n%s", s.output())
